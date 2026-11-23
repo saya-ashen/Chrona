@@ -12,13 +12,14 @@ import { verifyReleaseIdentity } from "./build/release-identity";
 import { buildTargets, type BuildTargetName } from "./build/manifest";
 import { smokeRelease } from "./build/release-smoke";
 import { findResourceDir } from "../apps/cli/src/start-server";
+import { moduleRequestDigest } from "../packages/kernel/src/modules/module-request-digest";
 
 const TERMINAL_RUNS = ["finished", "failed", "cancelled", "timed_out", "provider_unavailable"];
 const TERMINAL_INVOCATIONS = ["succeeded", "failed"];
 const TERMINAL_CALLS = ["executed", "failed", "rejected"];
-const REQUIRED_STATE_TABLES = ["_chrona_migrations", "Module", "Run", "ModuleInvocation", "ModuleCall", "AgentCommand"];
+const REQUIRED_STATE_TABLES = ["_chrona_migrations", "Module", "Run", "ModuleInvocation", "ModuleCall", "AgentCommand", "AgentProvider", "AgentRunProvider"];
 
-export type DeploymentCheck = { key: string; status: "ok" | "error"; message: string; details?: unknown };
+export type DeploymentCheck = { key: string; status: "ok" | "warning" | "error"; message: string; details?: unknown };
 export type DeploymentReport = {
   schema: 1;
   operation: "preflight";
@@ -55,10 +56,28 @@ export type DataStateSummary = {
   unknownStops: number;
   unsettledRuns: number;
   unsettledInvocations: number;
+  historicalAbortReceipts: number;
+  historicalReleaseReceipts: number;
   unsettledCalls: number;
   unsettledCommands: number;
   pendingCallbacks: number;
 };
+
+function stoppedRunReleaseReceipts(db: Database) {
+  const receipts = db.query<{ id: string; requestDigest: string }, []>(`SELECT i.id, i.requestDigest FROM "ModuleInvocation" i
+    WHERE i.status = 'unknown' AND i.caller = 'kernel' AND i.mode = 'sync' AND i.targetBound = 1 AND i.runId IS NULL
+      AND i.finishedAt IS NOT NULL AND i.leaseToken IS NULL AND i.leaseUntil IS NULL AND i.reply = 0 AND i.requestDigest IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM "AgentProvider" p WHERE p.workspaceId = i.workspaceId AND p.moduleId = i.targetModuleId
+        AND json_extract(p.declaration, '$.endpoints.abort') = i.tool)`).all();
+  const stopped = db.query<{ runId: string }, [string]>(`SELECT r.id AS runId FROM "ModuleInvocation" i
+    JOIN "AgentRunProvider" p ON p.moduleId = i.targetModuleId AND p.hash = i.targetHash
+    JOIN "Run" r ON r.id = p.runId AND r.workspaceId = i.workspaceId
+    WHERE i.id = ? AND json_extract(p.declaration, '$.endpoints.release') = i.tool
+      AND r.stopStatus = 'confirmed' AND r.endedAt IS NOT NULL
+      AND r.status IN (${TERMINAL_RUNS.map(value => `'${value}'`).join(',')})`);
+  return receipts.filter(receipt => stopped.all(receipt.id).some(({ runId }) =>
+    moduleRequestDigest({ args: { operationId: runId }, mode: "sync" }) === receipt.requestDigest)).length;
+}
 
 export function summarizeDataState(db: Database): DataStateSummary {
   const present = tables(db);
@@ -66,10 +85,19 @@ export function summarizeDataState(db: Database): DataStateSummary {
   if (missing.length) throw new Error(`Database is missing required Chrona state table(s): ${missing.join(", ")}`);
   const count = (table: string, where: string) => Number((db.query<{ count: number }, []>(`SELECT COUNT(*) AS count FROM "${table}" WHERE ${where}`).get()?.count ?? 0));
   const unknownStops = count("Run", `"stopStatus" = 'unknown'`);
+  const invocations = db.query<{ unsettled: number; abortReceipts: number }, []>(`SELECT COUNT(*) AS unsettled,
+    COUNT(*) FILTER (WHERE i."status" = 'unknown' AND i."caller" = 'kernel' AND i."mode" = 'sync' AND i."targetBound" = 1
+      AND i."runId" IS NULL AND i."finishedAt" IS NOT NULL AND i."leaseToken" IS NULL AND i."leaseUntil" IS NULL AND i."reply" = 0
+      AND EXISTS (SELECT 1 FROM "AgentProvider" p WHERE p."workspaceId" = i."workspaceId"
+        AND p."moduleId" = i."targetModuleId" AND json_extract(p."declaration", '$.endpoints.abort') = i."tool")) AS abortReceipts
+    FROM "ModuleInvocation" i WHERE i."status" NOT IN (${TERMINAL_INVOCATIONS.map(value => `'${value}'`).join(",")})`).get()!;
+  const historicalReleaseReceipts = stoppedRunReleaseReceipts(db);
   return {
     unknownStops,
     unsettledRuns: count("Run", `"status" NOT IN (${TERMINAL_RUNS.map(value => `'${value}'`).join(",")})`),
-    unsettledInvocations: count("ModuleInvocation", `"status" NOT IN (${TERMINAL_INVOCATIONS.map(value => `'${value}'`).join(",")})`),
+    unsettledInvocations: invocations.unsettled - invocations.abortReceipts - historicalReleaseReceipts,
+    historicalReleaseReceipts,
+    historicalAbortReceipts: invocations.abortReceipts,
     unsettledCalls: count("ModuleCall", `"status" NOT IN (${TERMINAL_CALLS.map(value => `'${value}'`).join(",")})
       OR ("status" = 'failed' AND "error" IN ('unknown', 'internal'))`),
     unsettledCommands: count("AgentCommand", `"settled" = 0`),
@@ -145,6 +173,10 @@ export async function runPreflight(args: string[]): Promise<DeploymentReport> {
     const unsettled = state.unsettledRuns + state.unsettledInvocations + state.unsettledCalls
       + state.unsettledCommands + state.pendingCallbacks;
     checks.push({ key: "unsettledWork", status: unsettled === 0 ? "ok" : "error", message: unsettled === 0 ? "Runs, invocations, calls, commands and callbacks are settled." : `${unsettled} unsettled row(s) remain; deployment is blocked.` , details: state });
+    if (state.historicalAbortReceipts > 0) checks.push({ key: "historicalAbortReceipts", status: "warning",
+      message: `${state.historicalAbortReceipts} finished Provider abort call(s) have unknown replies. Their receipts are retained. Run stop confirmation is checked separately.` });
+    if (state.historicalReleaseReceipts > 0) checks.push({ key: "historicalReleaseReceipts", status: "warning",
+      message: `${state.historicalReleaseReceipts} Provider release replies are unknown. Original receipts and confirmed Run stops are retained.` });
     const activeModules = db.query<{ name: string; activeHash: string | null; status: string }, []>('SELECT name, activeHash, status FROM "Module" ORDER BY name').all();
     checks.push({ key: "activeHashes", status: "ok", message: "Active module versions were read from the target database.", details: activeModules.map(module => ({ name: module.name, activeHash: module.activeHash, status: module.status })) });
     const report: DeploymentReport = { schema: 1, operation: "preflight", releaseDir, dataDir, databasePath: resolvedDatabasePath, process, activeModules, checks, passed: checks.every(check => check.status !== "error") };

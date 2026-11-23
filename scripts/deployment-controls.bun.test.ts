@@ -10,6 +10,7 @@ import { acquireSqliteRuntimeLock } from "../packages/db/src/sqlite-runtime-lock
 import { ensureSqliteDatabase } from "../packages/db/src/sqlite-migrations";
 import { restoreSqliteDatabase } from "../packages/db/src/sqlite-backup";
 import { acceptRelease, runPreflight, summarizeDataState } from "./deployment-controls";
+import { moduleRequestDigest } from "../packages/kernel/src/modules/module-request-digest";
 
 const script = join(import.meta.dir, "deployment-controls.ts");
 const migrationsDir = join(import.meta.dir, "../packages/db/prisma/migrations");
@@ -65,6 +66,26 @@ test("terminal runs still block unknown stop", async () => {
   } finally { await f.close(); }
 });
 
+test("a release receipt is historical only when its original request matches a confirmed stopped Run", async () => {
+  const f = await fixture();
+  try {
+    f.db.exec(runSql + `UPDATE Run SET endedAt = CURRENT_TIMESTAMP;
+      INSERT INTO AgentRunProvider (runId, providerId, moduleId, hash, revision, declaration, providerOptions)
+      VALUES ('run', 'provider', 'provider-module', 'pinned', 'revision', '{"endpoints":{"release":"release"}}', '{}');`);
+    const digest = moduleRequestDigest({ args: { operationId: "run" }, mode: "sync" });
+    f.db.run(`INSERT INTO ModuleInvocation (id, workspaceId, caller, target, targetBound, targetModuleId, targetHash, tool, args, key,
+      requestDigest, mode, status, finishedAt) VALUES ('release', 'workspace', 'kernel', 'provider', 1, 'provider-module', 'pinned',
+      'release', '{}', 'original', ?, 'sync', 'unknown', CURRENT_TIMESTAMP)`, [digest]);
+    expect(summarizeDataState(f.db)).toMatchObject({ unsettledInvocations: 0, historicalReleaseReceipts: 1 });
+    f.db.exec("UPDATE Run SET stopStatus = 'unknown'");
+    expect(summarizeDataState(f.db)).toMatchObject({ unknownStops: 1, unsettledInvocations: 1, historicalReleaseReceipts: 0 });
+    f.db.exec("UPDATE Run SET stopStatus = 'confirmed'; UPDATE ModuleInvocation SET requestDigest = 'other'");
+    expect(summarizeDataState(f.db)).toMatchObject({ unsettledInvocations: 1, historicalReleaseReceipts: 0 });
+    f.db.run("UPDATE ModuleInvocation SET requestDigest = ?, targetHash = 'changed'", [digest]);
+    expect(summarizeDataState(f.db)).toMatchObject({ unsettledInvocations: 1, historicalReleaseReceipts: 0 });
+  } finally { await f.close(); }
+});
+
 test.each(["succeeded", "failed"])("terminal invocation %s blocks until its callback is handled", async status => {
   const f = await fixture();
   try {
@@ -107,6 +128,26 @@ test("preflight CLI binds PID, external database and resource root, and failed c
     expect(JSON.parse(success.stdout)).toMatchObject({ passed: true, activeModules: [], databasePath: f.databasePath, process: { pid: child.pid, resourceRoot: join(release, "resources") } });
     const wrongPid = [...args]; wrongPid[wrongPid.indexOf("--pid") + 1] = String(process.pid);
     await expect(runPreflight(wrongPid)).rejects.toThrow("not owned by requested process");
+    f.db.exec(`INSERT INTO AgentProvider (workspaceId, id, moduleId, hash, revision, declaration, updatedAt)
+      VALUES ('workspace', 'provider', 'provider-module', 'new-hash', 'revision', '{"endpoints":{"abort":"stop"}}', CURRENT_TIMESTAMP);
+      INSERT INTO ModuleInvocation (id, workspaceId, caller, target, targetBound, targetModuleId, targetHash, tool, args, key, mode, status, finishedAt)
+      VALUES ('old-stop', 'workspace', 'kernel', 'provider', 1, 'provider-module', 'old-hash', 'stop', '{}', 'old-stop', 'sync', 'unknown', CURRENT_TIMESTAMP);`);
+    const historical = cli("preflight", args);
+    expect(JSON.parse(historical.stdout)).toMatchObject({ passed: true, checks: expect.arrayContaining([
+      expect.objectContaining({ key: "historicalAbortReceipts", status: "warning" }),
+    ]) });
+    expect(historical.status).toBe(0);
+    expect(f.db.query("SELECT status FROM ModuleInvocation WHERE id = 'old-stop'").get()).toEqual({ status: "unknown" });
+    for (const [change, restore] of [
+      ["tool = 'publish'", "tool = 'stop'"],
+      ["finishedAt = NULL", "finishedAt = CURRENT_TIMESTAMP"],
+      ["leaseToken = 'held'", "leaseToken = NULL"],
+      ["reply = 1", "reply = 0"],
+    ]) {
+      f.db.exec(`UPDATE ModuleInvocation SET ${change}`);
+      expect(summarizeDataState(f.db)).toMatchObject({ unsettledInvocations: 1, historicalAbortReceipts: 0 });
+      f.db.exec(`UPDATE ModuleInvocation SET ${restore}`);
+    }
     f.db.exec(runSql + "UPDATE Run SET stopStatus = 'unknown'");
     const failed = cli("preflight", args);
     expect(failed.status).toBe(1);
