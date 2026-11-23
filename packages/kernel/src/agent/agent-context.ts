@@ -8,7 +8,7 @@ import { createProviderControl } from "./provider-channel";
 import { assertApprovedAgentPrincipal } from "./agent-context-admission";
 import { selectContextTools } from "./agent-context-tools";
 import { selectAgentProvider, providerView, type ProviderBinding } from "./agent-provider";
-import { contextDigest, contextRequestDigest, modulePrincipal, ownedContext, type AgentPrincipal, type ModulePrincipal } from "./agent-context-state";
+import { agentCommandId, contextRequestDigest, modulePrincipal, ownedContext, type AgentPrincipal, type ModulePrincipal } from "./agent-context-state";
 import { executeContextCommand, type ContextCommand } from "./agent-context-admission";
 
 export { ownedRun, view, type ModulePrincipal } from "./agent-context-state";
@@ -43,8 +43,7 @@ async function selectContextProvider(ports: StewardPorts, principal: ModulePrinc
 }
 
 async function registeredRunReceipt(ports: StewardPorts, principal: ModulePrincipal, args: Record<string, unknown>) {
-  const prior = await ports.db.agentCommand.findUnique({ where: { id: `agent-command:${contextDigest([principal.workspaceId,
-    principal.caller.moduleId, "run", args.requestKey])}` } });
+  const prior = await ports.db.agentCommand.findUnique({ where: { id: agentCommandId(principal, "run", args.requestKey) } });
   if (!prior) return;
   await assertApprovedAgentPrincipal(ports.db, principal);
   if (prior.hash !== principal.caller.hash || prior.requestDigest !== contextRequestDigest(args)) throw new CallError("conflict",
@@ -53,7 +52,7 @@ async function registeredRunReceipt(ports: StewardPorts, principal: ModulePrinci
 }
 
 async function selectRunTools(ports: StewardPorts, principal: ModulePrincipal, args: Record<string, unknown>) {
-  const selection = await selectContextTools(ports, principal, args.tools as import("@chrona/contracts/steward").RoutedTarget[]);
+  const selection = await selectContextTools(ports, principal, args.tools as import("@chrona/contracts/steward").AgentRunTool[]);
   if ((args.content as string[]).some(ref => !ref.startsWith(`${selection.caller.module}/`))) throw new CallError("forbidden",
     "Agent input content must belong to the originating module");
   return selection;

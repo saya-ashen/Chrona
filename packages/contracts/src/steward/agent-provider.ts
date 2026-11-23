@@ -5,6 +5,11 @@ import { runtimeTranscriptSchema } from "./local-runtime";
 
 const id = z.string().min(1).max(128);
 const tool = z.string().regex(/^[a-z][a-z0-9-]{1,40}$/);
+export const agentRunToolSchema = z.union([
+  routedTargetSchema.options[0],
+  routedTargetSchema.options[1].extend({ direct: z.boolean().optional() }),
+]);
+export type AgentRunTool = z.infer<typeof agentRunToolSchema>;
 /** Backend options are Provider-owned JSON; callers cannot supply kernel launch identity. */
 export const providerOptionsSchema = z.record(z.string().max(200), z.json()).refine(value => new TextEncoder().encode(JSON.stringify(value)).byteLength <= 65_536, "Provider options exceed 64 KiB");
 export const agentProviderCapabilitiesSchema = z.object({ conversation: z.boolean(), completion: z.boolean(), native: z.boolean(), images: z.boolean(), interactions: z.boolean(), resume: z.boolean(), liveTranscript: z.literal(true).optional() }).strict();
@@ -45,27 +50,38 @@ export const agentRunInput = z.object({
   providerId: z.string().min(1).max(64).optional(), contextId: id.optional(), prompt: z.string().trim().min(1).max(200_000),
   cwd: z.string().min(1).max(8192).optional(),
   content: z.array(z.string().min(1).max(1000)).max(10).default([]), lane: z.enum(["foreground", "background"]).default("background"),
-  tools: z.array(routedTargetSchema).max(100).default([]), providerOptions: providerOptionsSchema.default({}), kind: z.enum(["conversation", "completion"]).default("conversation"),
+  tools: z.array(agentRunToolSchema).default([]), providerOptions: providerOptionsSchema.default({}), kind: z.enum(["conversation", "completion"]).default("conversation"),
 }).strict();
 export const agentReadInput = z.object({ runId: id, cursor: z.string().max(1000).optional(), limit: z.number().int().min(1).max(100).default(50), waitMs: z.number().int().min(0).max(30_000).default(0), view: z.enum(["normalized", "native"]).default("normalized"), live: z.literal(true).optional() }).strict();
 export const agentWriteInput = z.object({ runId: id, input: z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("message"), text: z.string().trim().min(1).max(20_000) }).strict(),
   z.object({ kind: z.literal("answer"), questionId: id, answer: providerAnswerSchema }).strict(),
 ]) }).strict();
-export const agentReadOutput = z.object({ run: agentRunViewSchema, items: z.array(z.object({ sequence: z.number().int().nonnegative(), at: z.string(), kind: z.string(), payload: z.json() }).strict()).max(100), nextCursor: z.string().nullable(), ended: z.boolean(), interactions: z.array(providerInteractionSchema).max(12), transcript: runtimeTranscriptSchema.optional(), transcriptState: z.object({ status: z.enum(["available", "pending", "unavailable"]), reason: z.string().optional() }).strict().optional() }).strict();
+export const agentReadOutput = z.object({ run: agentRunViewSchema.extend({ error: z.string().optional() }), items: z.array(z.object({ sequence: z.number().int().nonnegative(), at: z.string(), kind: z.string(), payload: z.json() }).strict()).max(100), nextCursor: z.string().nullable(), ended: z.boolean(), interactions: z.array(providerInteractionSchema).max(12), transcript: runtimeTranscriptSchema.optional(), transcriptState: z.object({ status: z.enum(["available", "pending", "unavailable"]), reason: z.string().optional() }).strict().optional() }).strict();
 export const agentNativeInput = z.object({ runId: id, request: providerOptionsSchema }).strict();
 export const providerNativeInput = z.object({ operationId: id, request: providerOptionsSchema }).strict();
 export const providerNativeOutput = z.object({ response: providerOptionsSchema }).strict();
+const agentRecoverInput = z.union([
+  z.object({ sourceHash: id.optional(), requestKey: z.string().min(1).max(200) }).strict(),
+  z.object({ runId: id, contextId: id }).strict(),
+]);
+const agentRecoverOutput = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("unadmitted") }).strict(),
+  z.object({ state: z.literal("current"), runId: id, contextId: id }).strict(),
+  z.object({ state: z.literal("pending"), runId: id, contextId: id }).strict(),
+  z.object({ state: z.literal("stopped"), runId: id, contextId: id, effectsPending: z.boolean() }).strict(),
+]);
 export const kernelAgentInputs = {
   register: agentProviderRegisterInput,
   providers: pageInput.extend({ id: z.string().min(1).max(64).optional() }),
   inspect: agentInspectInput, run: agentRunInput, read: agentReadInput, write: agentWriteInput,
-  stop: z.object({ runId: id }).strict(), native: agentNativeInput,
+  stop: z.object({ runId: id }).strict(), native: agentNativeInput, recover: agentRecoverInput,
 };
 export const kernelAgentOutputs = {
   register: agentProviderViewSchema, providers: pageOutput(agentProviderViewSchema), inspect: agentInspectOutput,
   run: agentRunViewSchema, read: agentReadOutput,
-  write: z.object({ accepted: z.literal(true) }).strict(), stop: agentRunViewSchema.extend({ stopConfirmed: z.boolean() }), native: providerNativeOutput,
+  write: z.object({ accepted: z.literal(true) }).strict(), stop: agentRunViewSchema.extend({ stopConfirmed: z.boolean() }),
+  native: providerNativeOutput, recover: agentRecoverOutput,
 };
 export type AgentProviderRegistration = z.infer<typeof agentProviderRegisterInput>;
 export type AgentProviderView = z.infer<typeof agentProviderViewSchema>;

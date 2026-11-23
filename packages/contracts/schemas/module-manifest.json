@@ -167,6 +167,13 @@
           "readOnly": {
             "type": "boolean",
             "const": true
+          },
+          "materialAdmission": {
+            "type": "string",
+            "enum": [
+              "new",
+              "update"
+            ]
           }
         },
         "required": [

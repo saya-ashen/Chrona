@@ -5,7 +5,7 @@ import "../modules/module-effects";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { moduleManifestSchema, runToolResultSchema, RUN_LIMITS } from "@chrona/contracts/steward";
+import { moduleManifestSchema, runToolResultSchema, RUN_LIMITS, type AgentRunTool } from "@chrona/contracts/steward";
 import { admitContextPrimitive } from "./agent-context";
 import { callContextTool, contextRunTools, selectContextTools } from "./agent-context-tools";
 import { callSync, kernelOrigin } from "../modules/module-calls";
@@ -14,7 +14,7 @@ import { moduleSupervisor } from "../modules/module-supervisor";
 import { testModuleProcess } from "../__testing__/module-test-process";
 import { createRuns } from "../execution/runs";
 import { createTools } from "../tools";
-import { registerToolDelegations, retainToolDelegation } from "../modules/tool-delegation";
+import { callWithToolDelegations, registerToolDelegations, retainToolDelegation } from "../modules/tool-delegation";
 import { testDb } from "../__testing__/test-db";
 import type { StewardPorts } from "../ports";
 
@@ -26,7 +26,7 @@ const tool = (name: string, visibility = ["modules"]) => ({ name, description: n
 const targets = ["context-origin.observe", "context-origin.self", "context-origin.bounce", "context-peer.back"];
 
 /** Real admission, Run claim, router and supervisor; the wire peer only replaces application handlers. */
-async function fixture(selectedTargets = targets, beforeStart?: () => Promise<void>, authority?: "owner") {
+async function fixture(selectedTargets: AgentRunTool[] | ((moduleId: string) => AgentRunTool[]) = targets, beforeStart?: () => Promise<void>, authority?: "owner") {
   registerSystemModules();
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp(join(tmpdir(), "chrona-context-entry-"));
   const databases = await db.$queryRawUnsafe<{ name: string; file: string }[]>("PRAGMA database_list");
@@ -62,7 +62,7 @@ async function fixture(selectedTargets = targets, beforeStart?: () => Promise<vo
   }
   const principal = { workspaceId, ownerId: "owner", caller: { kind: "module" as const, moduleId: origin.id, hash: origin.activeHash! } };
   const admitted = await admitContextPrimitive(ports, principal, "context", { requestKey: "context" }) as { contextId: string };
-  await admitContextPrimitive(ports, principal, "run", { requestKey: "run", contextId: admitted.contextId, lane: "background", prompt: "offline", tools: selectedTargets, content: [] });
+  await admitContextPrimitive(ports, principal, "run", { requestKey: "run", contextId: admitted.contextId, lane: "background", prompt: "offline", tools: typeof selectedTargets === "function" ? selectedTargets(origin.id) : selectedTargets, content: [] });
   const run = (await createRuns(ports, workspaceId).claimNext("background"))!;
   const context = (await contextRunTools(ports, run))!;
   const invoke = (name: string, candidate = context) => callContextTool(ports, candidate, name, {}, { deadline: Date.now() + 5000 });
@@ -79,6 +79,69 @@ test("an owner application can select credential management tools for its Run", 
   }
   const ordinary = await fixture();
   await expect(selectContextTools(ordinary.ports, ordinary.principal, ["secrets.list"])).rejects.toMatchObject({ code: "forbidden" });
+});
+
+test("Run tool exposure survives admission and still requires the caller's permission", async () => {
+  const f = await fixture(moduleId => ["context-origin.observe", { moduleId, tool: "observe", direct: true },
+    { moduleId, tool: "self" }]);
+  expect(f.context.catalog.map(({ name, exposure }) => [name, exposure])).toEqual([
+    ["m_context_origin_observe", "direct"], ["m_context_origin_self", "deferred"],
+  ]);
+  expect(await f.invoke("m_context_origin_observe")).toMatchObject({ result: { caller: { moduleId: f.origin.id } } });
+  await expect(selectContextTools(f.ports, f.principal, [{ moduleId: f.origin.id, tool: "mutate", direct: true }]))
+    .rejects.toMatchObject({ code: "forbidden" });
+});
+
+test("direct exposure cannot replace the selected route when model tool names collide", async () => {
+  const f = await fixture([], undefined, "owner");
+  const selectedTargets: AgentRunTool[] = [];
+  for (const [name, toolName, visibility] of [["foo-bar", "baz", "modules"], ["foo", "bar-baz", "owner"]] as const) {
+    const module = await f.db.module.create({ data: { workspaceId: f.workspaceId, name, status: "active", activeHash: "v1" } });
+    await installTestModuleVersion(f.ports, module, moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"],
+      effects: [], tools: [tool(toolName, [visibility])] }));
+    selectedTargets.push({ moduleId: module.id, tool: toolName, direct: visibility === "owner" });
+  }
+  const selected = await selectContextTools(f.ports, f.principal, selectedTargets);
+  expect(selected.entries.map(entry => [entry.name, entry.module.name, entry.direct])).toEqual([["m_foo_bar_baz", "foo-bar", false]]);
+});
+
+test("user tool discovery only returns routes selectable despite generated-name collisions", async () => {
+  const f = await fixture([], undefined, "owner");
+  for (const [name, toolName] of [["app-alpha", "echo"], ["app", "alpha-echo"]] as const) {
+    const module = await f.db.module.create({ data: { workspaceId: f.workspaceId, name, status: "active", activeHash: "v1" } });
+    await installTestModuleVersion(f.ports, module, moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"],
+      effects: [], tools: [tool(toolName, ["owner"])] }));
+  }
+  const origin = { ...kernelOrigin(f.workspaceId), caller: f.context.caller };
+  const query = { query: "echo" };
+  const reference = (await callSync(f.ports, origin, "modules.tools", query)).output as { items: unknown[] };
+  expect(reference.items).toHaveLength(2);
+  const visible = (await callSync(f.ports, origin, "modules.tools", { ...query, audience: "user" })).output as { items: { target: AgentRunTool }[] };
+  expect(visible.items).toHaveLength(1);
+  const selected = await selectContextTools(f.ports, f.principal, visible.items.map(item => item.target));
+  expect(selected.entries.map(entry => entry.name)).toEqual(["m_app_alpha_echo"]);
+});
+
+test("applications can read interface metadata without delegating the directory to a model", async () => {
+  const f = await fixture(["modules.describe"], undefined, "owner");
+  expect(f.context.entries.map(entry => entry.name)).toEqual(["m_modules_describe"]);
+  await expect(selectContextTools(f.ports, f.principal, ["modules.tools"])).rejects.toMatchObject({ code: "forbidden" });
+});
+
+test("approvals.request is available to applications but cannot be selected or delegated synchronously", async () => {
+  const f = await fixture(["approvals.status"]);
+  const origin = { ...kernelOrigin(f.workspaceId), caller: f.context.caller };
+  expect(f.context.catalog.map(tool => tool.name)).toEqual(["m_approvals_status"]);
+  await expect(selectContextTools(f.ports, f.principal, ["approvals.request"])).rejects.toMatchObject({ code: "forbidden" });
+  await expect(callWithToolDelegations(f.ports, origin, { target: { moduleId: f.other.id, tool: "relay" },
+    args: {}, delegations: { reference: "approvals.request" } })).rejects.toMatchObject({ code: "forbidden" });
+  const query = "approvals.request";
+  expect((await callSync(f.ports, origin, "modules.tools", { query })).output).toMatchObject({ items: [{ target: query }] });
+  expect((await callSync(f.ports, origin, "modules.tools", { query, audience: "user" })).output).toMatchObject({ items: [] });
+  await f.db.agentRunAdmission.update({ where: { runId: f.run.id }, data: { targets: [
+    { target: query, moduleId: "system:approvals" }, { target: "approvals.status", moduleId: "system:approvals" },
+  ] } });
+  expect((await contextRunTools(f.ports, f.run))?.catalog.map(tool => tool.name)).toEqual(["m_approvals_status"]);
 });
 
 test("an ordinary module can delegate its own tool for one synchronous call", async () => {

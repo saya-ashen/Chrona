@@ -120,7 +120,7 @@ test("checked wildcard and real owners manage resources while preserving caller 
   }
   expect(await f.direct(ordinary, settings, "get")).toHaveProperty("timezone", "UTC");
   for (const caller of [wildcard, { kind: "owner", via: null }] satisfies Caller[]) {
-    const discovered = await f.routed(caller, "modules.describe", { query: "approvals" });
+    const discovered = await f.routed(caller, "modules.tools", { query: "approvals" });
     expect(discovered.output).not.toEqual(expect.arrayContaining([expect.objectContaining({ target: "approvals.grants" })]));
     expect(discovered.output).not.toEqual(expect.arrayContaining([expect.objectContaining({ target: "approvals.revoke-grant" })]));
     for (const target of ["approvals.grants", "approvals.revoke-grant", "schedules.list", "schedules.create", "projects.list"]) {

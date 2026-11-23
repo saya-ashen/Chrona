@@ -186,7 +186,7 @@ export const moduleEventSchema = z.object({
      */
     z.object({ kind: z.literal("tool"), id: slug, firedAt: iso, args: z.record(z.string(), z.unknown()),
       caller: callerSchema.optional(),
-      call: z.object({ id: z.string().max(128), key: z.string().max(500).nullable(), attempt: z.number().int().min(1), chain: z.array(slug).max(16), delegate: callerSchema.optional(), executionRunId: z.string().min(1).max(128).optional() }).strict().optional() }).strict(),
+      call: z.object({ id: z.string().max(128), key: z.string().max(500).nullable(), attempt: z.number().int().min(1), chain: z.array(slug).max(16), delegate: callerSchema.optional(), executionRunId: z.string().min(1).max(128).optional(), deadlineAt: iso.optional() }).strict().optional() }).strict(),
     /** The result of an async call this module made with `reply: true` (`id` is always "call"). */
     z.object({ kind: z.literal("call_result"), id: z.literal("call"), firedAt: iso, callId: z.string().max(128), target: routedTargetSchema, key: z.string().max(500),
       status: z.enum(["succeeded", "failed", "unknown"]), output: z.json().optional(), error: z.string().max(2000).optional() }).strict(),
@@ -297,7 +297,8 @@ export const updateSettingsSchema = z.object({ wake: wakeBudgetSchema.optional()
 
 /** Shared inputs used by the public modules router; candidate inputs are exported separately. */
 export const modulesToolInputSchemas = {
-  describe: pageInput.extend({ target: routedTargetSchema.optional(), query: z.string().optional(), audience: z.enum(["caller", "user"]).default("caller") }),
+  describe: z.object({ moduleId: z.string().min(1).max(128), observationInventory: z.boolean().optional() }).strict(),
+  tools: pageInput.extend({ target: routedTargetSchema.optional(), query: z.string().optional(), audience: z.enum(["caller", "user"]).default("caller"), detail: z.boolean().optional() }),
   rollback: z.object({ moduleId: z.string().min(1), hash: moduleVersionHashSchema, reason: z.string().min(1) }).strict(),
 } as const;
 

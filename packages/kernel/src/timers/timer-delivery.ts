@@ -9,6 +9,36 @@ import { localDayKey } from "@chrona/domain/steward/local-day";
 
 export const storedTimerRule = z.object({ revision: z.string(), hash: z.string(), schedule: timerScheduleSchema }).strict();
 type Db = StewardPorts["db"] | Prisma.TransactionClient;
+export async function removeObsoleteTimers(tx: Prisma.TransactionClient, workspaceId: string, moduleId: string, hash: string) {
+  const timers = await tx.timer.findMany({ where: { workspaceId, moduleId, status: { notIn: ["retiring", "unknown"] } },
+    select: { id: true, status: true, rule: true } });
+  const obsolete = timers.filter(timer => {
+    if (timer.status === "stale") return true;
+    const binding = z.object({ hash: z.string() }).safeParse(timer.rule);
+    return binding.success && binding.data.hash !== hash;
+  });
+  const inFlight = new Set(["running", "cancelling"]);
+  const running = obsolete.filter(timer => inFlight.has(timer.status)).map(timer => timer.id);
+  const settled = obsolete.filter(timer => !inFlight.has(timer.status)).map(timer => timer.id);
+  if (running.length) await tx.timer.updateMany({ where: { id: { in: running } }, data: { status: "retiring", nextAt: null } });
+  if (settled.length) await tx.timer.deleteMany({ where: { id: { in: settled } } });
+}
+export async function settleTimerSchedule(tx: Prisma.TransactionClient, id: string, revision: string,
+  result: { status: string; lastResult: string; deferredAt: Date | null }) {
+  const timer = await tx.timer.findUnique({ where: { id } });
+  if (!timer || !["running", "retiring", "cancelling"].includes(timer.status) || storedTimerRule.parse(timer.rule).revision !== revision) return;
+  if (timer.status === "retiring" && result.status !== "unknown") {
+    await tx.timer.delete({ where: { id } });
+    return;
+  }
+  if (timer.status === "cancelling" && result.status !== "unknown") {
+    await tx.timer.update({ where: { id }, data: { status: "cancelled", nextAt: null } });
+    return;
+  }
+  const nextAt = result.status === "succeeded" ? timer.nextAt : result.deferredAt;
+  const status = result.status === "succeeded" ? (nextAt ? "active" : "done") : result.status;
+  await tx.timer.update({ where: { id }, data: { status, nextAt, lastResult: result.lastResult } });
+}
 export function nextTimerAt(schedule: z.infer<typeof timerScheduleSchema>, scheduledAt: Date, now: Date) {
   return schedule.kind === "every" ? new Date(scheduledAt.getTime() + (Math.floor((now.getTime() - scheduledAt.getTime()) / schedule.milliseconds) + 1) * schedule.milliseconds) : null;
 }
@@ -34,6 +64,8 @@ export async function dispatchTimer(ports: StewardPorts, workspaceId: string, in
         await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${workspaceId}`;
         const timer = await tx.timer.findUniqueOrThrow({ where: { id: input.timerId } });
         const rule = storedTimerRule.parse(timer.rule);
+        if (["retiring", "cancelling"].includes(timer.status) && rule.revision === input.revision)
+          throw Object.assign(new CallError("unavailable", "Timer application changed"), { timerDeferred: true });
         if (timer.status !== "running" || rule.revision !== input.revision) throw new CallError("conflict", "Timer cancelled or replaced");
         const module = await tx.module.findFirst({ where: { id: timer.moduleId!, workspaceId, status: "active", activeHash: rule.hash } });
         if (!module) throw Object.assign(new CallError("unavailable", "Timer application changed"), { timerDeferred: true });
@@ -51,6 +83,12 @@ export async function dispatchTimer(ports: StewardPorts, workspaceId: string, in
     }
   });
 }
+function recoveredOutcome(rows: { exitCode: number | null; output: Prisma.JsonValue }[], attempts: number) {
+  const other = rows.filter(row => !(row.exitCode === 1 && (row.output as { delivery?: string } | null)?.delivery === "not_sent"));
+  if (other.length === 1 && other[0]!.exitCode === 0) return { status: "succeeded", error: null };
+  if (attempts === 1 && rows.length === 1 && other.length === 0) return { status: "deferred", error: "Timer delivery was not sent" };
+  return { status: "unknown", error: "Timer delivery interrupted; outcome unknown" };
+}
 /** Completion evidence is bound to the unique event id, approved hash and application. Never replay. */
 export async function recoverTimers(ports: StewardPorts, workspaceId: string) {
   const interrupted = await ports.db.moduleInvocation.findMany({ where: { workspaceId, mode: "timer", status: "running" } });
@@ -59,14 +97,12 @@ export async function recoverTimers(ports: StewardPorts, workspaceId: string) {
     const args = z.object({ timerId: z.string(), revision: z.string() }).parse(invocation.args);
     const completed = invocation.targetModuleId && invocation.targetHash ? await tx.moduleRun.findMany({ where: {
       moduleId: invocation.targetModuleId, hash: invocation.targetHash, triggerId: invocation.id }, select: { exitCode: true, output: true } }) : [];
-    const delivered = completed.filter(row => !(row.exitCode === 1 && (row.output as { delivery?: string } | null)?.delivery === "not_sent"));
-    const succeeded = delivered.length === 1 && delivered[0]!.exitCode === 0;
+    const { status, error } = recoveredOutcome(completed, invocation.attempts);
     const changed = await tx.moduleInvocation.updateMany({ where: { id: invocation.id, status: "running" }, data: {
-      status: succeeded ? "succeeded" : "unknown", error: succeeded ? null : "Timer delivery interrupted", finishedAt: ports.now() } });
+      status, error, finishedAt: ports.now() } });
     if (!changed.count) return;
-    const timer = await tx.timer.findUnique({ where: { id: args.timerId } });
-    if (timer?.status !== "running" || storedTimerRule.parse(timer.rule).revision !== args.revision) return;
-    await tx.timer.update({ where: { id: timer.id }, data: succeeded ? { status: timer.nextAt ? "active" : "done",
-      lastResult: "delivered" } : { status: "unknown", nextAt: null, lastResult: "Timer delivery interrupted; outcome unknown" } });
+    await settleTimerSchedule(tx, args.timerId, args.revision, {
+      status: status === "deferred" ? "failed" : status, deferredAt: null, lastResult: error ?? "delivered",
+    });
   });
 }

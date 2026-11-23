@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { KERNEL_MODULE_NAMES, LOCAL_CAPABILITY_NAMES } from "./module-lifecycle";
+const systemTargetPattern = new RegExp(`^(?:${[...KERNEL_MODULE_NAMES, ...LOCAL_CAPABILITY_NAMES].join("|")})\\.[a-z][a-z0-9-]*$`);
 export const routedTargetSchema = z.union([
-  z.string().regex(/^[a-z][a-z0-9-]*\.[a-z][a-z0-9-]*$/).refine(value => [...KERNEL_MODULE_NAMES, ...LOCAL_CAPABILITY_NAMES].some(namespace => value.startsWith(`${namespace}.`)), "Applications must be addressed by moduleId"),
+  z.string().regex(systemTargetPattern).describe("Kernel or local capability target. For an application use {moduleId, tool}."),
   z.object({ moduleId: z.string().min(1).max(128), tool: z.string().regex(/^[a-z][a-z0-9-]{1,40}$/) }).strict(),
 ]);
 export type RoutedTarget = z.infer<typeof routedTargetSchema>;

@@ -1,8 +1,8 @@
 import { z } from "zod";
-import type { RoutedTarget } from "@chrona/contracts/steward";
+import type { AgentRunTool } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { admitted, callSync, CallError, type Caller, type CallOrigin } from "../modules/module-calls";
-import { moduleTools, catalogEntry } from "../modules/module-tools";
+import { runToolEntries, catalogEntry } from "../modules/module-tools";
 import { canDelegateTool } from "../modules/module-call-admission";
 import { assertApprovedAgentPrincipal, type ModulePrincipal } from "./agent-context-state";
 import { runExpired } from "../execution/run-finish";
@@ -10,24 +10,24 @@ import { runExpired } from "../execution/run-finish";
 import { withAgentContextEntry } from "./agent-context-entry";
 
 /** Select only interfaces that the originating module itself can call. No Provider or owner upgrade. */
-export async function selectContextTools(ports: StewardPorts, principal: ModulePrincipal, targets: RoutedTarget[]) {
+export async function selectContextTools(ports: StewardPorts, principal: ModulePrincipal, targets: AgentRunTool[]) {
   const module = await ports.db.module.findUniqueOrThrow({ where: { id: principal.caller.moduleId }, select: { name: true } });
   const caller = { ...principal.caller, module: module.name } satisfies Caller;
-  const entries = [...await moduleTools(ports, { workspaceId: principal.workspaceId, audience: "modules" }), ...await moduleTools(ports, {
-    workspaceId: principal.workspaceId, audience: "owner" })];
-  const selected = [] as typeof entries;
-  const names = new Set<string>();
+  const entries = await runToolEntries(ports, principal.workspaceId);
+  const selectedByName = new Map<string, (typeof entries)[number]>();
   for (const target of targets) {
     const entry = entries.find(entry => typeof target === "string" ? `${entry.module.name}.${entry.tool.name}` === target : entry.module.id === target.moduleId && entry.tool.name === target.tool);
     if (!entry) throw new CallError("not_found", `Agent tool ${target} not found`);
     if (!canDelegateTool(entry.module.name, entry.tool.name) || !await admitted(ports.db, caller, entry.tool, principal.workspaceId, entry.module)) {
       throw new CallError("forbidden", `Agent caller cannot use ${target}`);
     }
-    // Explicit Run selections must be callable without workspace focus or tool search.
-    if (names.has(entry.name)) continue;
-    names.add(entry.name);
-    selected.push({ ...entry, direct: true });
+    const direct = typeof target !== "string" && target.direct === true;
+    const prior = selectedByName.get(entry.name);
+    if (!prior || (direct && prior.module.id === entry.module.id && prior.tool.name === entry.tool.name)) {
+      selectedByName.set(entry.name, { ...entry, direct });
+    }
   }
+  const selected = [...selectedByName.values()];
   return { caller, entries: selected, catalog: selected.map(catalogEntry), runId: undefined as string | undefined, workspaceId: principal.workspaceId };
 }
 export async function contextRunTools(ports: StewardPorts, run: { id: string; sessionId: string | null; workspaceId: string }) {
@@ -41,8 +41,10 @@ export async function contextRunTools(ports: StewardPorts, run: { id: string; se
   const tools = await ports.db.agentRunAdmission.findFirst({ where: { runId: run.id, moduleId, hash } });
   if (!tools) return null;
   const { targets } = z.object({ targets: z.array(z.object({ target: z.string(), moduleId: z.string(),
-    contractHash: z.string().optional() }).strict()).max(100) }).parse(tools);
-  const selected = await selectContextTools(ports, principal, targets.map(item => item.target));
+    direct: z.boolean().optional(), contractHash: z.string().optional() }).strict()) }).parse(tools);
+  const selected = await selectContextTools(ports, principal, targets
+    .filter(item => item.moduleId !== "system:approvals" || item.target !== "approvals.request")
+    .map(item => item.direct ? { moduleId: item.moduleId, tool: item.target.split(".")[1]!, direct: true } : item.target));
   for (const entry of selected.entries) {
     const bound = targets.find(item => item.target === `${entry.module.name}.${entry.tool.name}`)!;
     if (entry.module.id !== bound.moduleId) throw new CallError("conflict", "Admitted Run tool identity changed");

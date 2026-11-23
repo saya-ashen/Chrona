@@ -10,7 +10,7 @@ import { diagnosticText, recordModuleRecovery, type ModuleFailureEvidence } from
 export type Reply = ReturnType<typeof moduleEventReplySchema.parse>;
 /** `chain`/`path`: the routed call path of the event being handled (see module-calls). */
 export type CallScope = { workspaceId: string; moduleId: string; hash: string; receiverActivationId?: string; manifest: ModuleManifest;
-  moduleRunId?: string; eventKey?: string; chain?: string[]; path?: string[] };
+  inboundTool?: import("./module-call-types").InboundTool; moduleRunId?: string; eventKey?: string; chain?: string[]; path?: string[]; deadline?: number; beforeDelivery?: () => Promise<void> };
 /** Where a failed delivery stopped: never reached the module, the module answered with an error, or lost after sending. */
 export type DeliveryStage = "unavailable" | "handler" | "lost";
 export function staged(error: unknown, stage: DeliveryStage) {
@@ -29,6 +29,16 @@ export type DeliveryOptions = { private?: boolean; /** Observations keep only in
   /** false: record the run, not its result. */ retainOutput?: boolean; chain?: string[]; path?: string[]; timeoutMs?: number; deadline?: number;
   activationId?: string | null; beforeDelivery?: () => Promise<void>; dispatch?: (send: () => void) => Promise<void>;
   validateResult?: (result: unknown) => string | null; callerRunId?: string };
+export function eventCaller(event: ModuleEvent): CallScope["inboundTool"] {
+  const { trigger } = event;
+  if (trigger.kind !== "tool" || !trigger.caller) return undefined;
+  return { caller: trigger.caller, name: trigger.id, args: trigger.args };
+}
+function withRunDeadline(event: ModuleEvent, deadline: number): ModuleEvent {
+  const { trigger } = event;
+  if (trigger.kind !== "tool" || !trigger.call?.executionRunId) return event;
+  return { ...event, trigger: { ...trigger, call: { ...trigger.call, deadlineAt: new Date(deadline).toISOString() } } };
+}
 export async function sendModuleEvent(ports: StewardPorts, instance: Instance, event: ModuleEvent, timeoutMs: number,
   { deadline, beforeDelivery, dispatch, scope }: Pick<DeliveryOptions, "deadline" | "beforeDelivery" | "dispatch"> & { scope?: CallScope }) {
   const remaining = deadline === undefined ? timeoutMs : Math.min(timeoutMs, deadline - ports.now().getTime());
@@ -40,6 +50,8 @@ export async function sendModuleEvent(ports: StewardPorts, instance: Instance, e
     else send();
   };
   let reply: Reply;
+  if (scope) scope = { ...scope, beforeDelivery, deadline: deadline === undefined ? undefined : ports.now().getTime() + remaining };
+  if (deadline !== undefined) event = withRunDeadline(event, scope?.deadline ?? deadline);
   try { reply = await instance.channel!.send(event, remaining, fenced, scope); }
   catch (error) { throw staged(error, (error as { written?: boolean }).written === false ? "unavailable" : "lost"); }
   if ("error" in reply) throw staged(Object.assign(new Error(reply.error), { code: reply.errorCode, reason: reply.errorReason }), "handler");

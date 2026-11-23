@@ -8,6 +8,7 @@ import { createRuns, liveRuns } from "../execution/runs";
 import { audit } from "../audit";
 import { diagnosticText } from "../modules/module-diagnostics";
 import { callsSettled, drainCalls } from "../modules/module-calls";
+import { expireModuleRequests } from "../approvals";
 import { createProviderChannel } from "../agent/provider-channel";
 import { providerStartGate } from "../agent/provider-start";
 import { startLocalProvider } from "../execution/local-runtime";
@@ -146,7 +147,7 @@ export function createTick(ports: StewardPorts) {
           }
         }],
         ["reconcile", async () => { await reconcileAgentStops(ports, workspaceId); }],
-        ["launch", launch], ["expire", async () => { await runs.expireLeases(now); }],
+        ["launch", launch], ["expire", async () => { await runs.expireLeases(now); await expireModuleRequests(ports, workspaceId, now); }],
         // Routed async calls (notifications among them) are delivered beside the tick.
         ["calls", async () => { void drainCalls(ports, workspaceId).catch(error => console.error(JSON.stringify({ component: "tick",
           event: "drain_calls.failed", workspaceId: workspaceId, error: String(error).slice(0, 2000) }))); }],
@@ -164,9 +165,15 @@ export function createTick(ports: StewardPorts) {
   } });
 }
 
+const conversationSystemPrompt = [
+  "Keep the Chrona instance serving this conversation running unless the user explicitly authorizes stopping or restarting it for this task.",
+  "This includes indirect stops or restarts through shell commands, service managers, background jobs, timers or deployment scripts. Inspect scripts before running them.",
+  "Install, upgrade and roll back applications through Chrona lifecycle tools. If the required tool or authorization is missing, or submission fails, explain the blocker and ask for what is needed. An application upgrade request does not authorize stopping Chrona. Report activation from its receipt.",
+].join("\n");
+
 async function genericInput(ports: StewardPorts, run: ClaimedRun, sessionId: string | null) {
   const tools = await contextRunTools(ports, run);
   if (!tools) return null;
   return { images: await contextRunImages(ports, run), prompt: run.prompt, inbound: null,
-    sessionId, hostPaths: [], content: [], systemPrompt: "", resources: "configured" as const };
+    sessionId, hostPaths: [], content: [], systemPrompt: run.lane === "foreground" ? conversationSystemPrompt : "", resources: "configured" as const };
 }

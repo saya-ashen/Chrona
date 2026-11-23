@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -41,6 +42,34 @@ async function refusal(operation: Promise<unknown>) {
   expect(result.error).toBeInstanceOf(Error);
   return result.error as Error & { code: string; reason?: string };
 }
+test("inbound admission binds actual owner and submitter and rechecks authorization on replay", async () => {
+  const f = await fixture();
+  const receiver = { ...f.caller, kind: "module" as const };
+  await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: receiver.moduleId, hash } },
+    data: { manifest: { ...manifest("author"), uses: ["modules.admit"], tools: [{ name: "submit", description: "Submit material", parameters: { type: "object" }, output: {}, visibility: ["owner"], materialAdmission: "new" }] } } });
+  const args = { target: { name: "alpha", moduleId: null, expectedActiveHash: null }, operationKey: createHash("sha256").update("original").digest("hex") };
+  const admit = (caller?: Caller, name = "submit", target = "alpha") => callSync(f.ports, { workspaceId: f.workspace.id, caller: receiver,
+    inboundTool: caller && { caller, name, args: { input: { item: { name: target }, requestKey: "original" } } },
+    chain: [], path: [] }, "modules.admit", args);
+  await expect(admit()).rejects.toMatchObject({ code: "forbidden" });
+  await expect(admit(receiver)).rejects.toMatchObject({ code: "forbidden" });
+  await expect(admit(owner, "list")).rejects.toMatchObject({ code: "forbidden" });
+  await expect(admit(owner, "submit", "other")).rejects.toMatchObject({ code: "forbidden" });
+  const result = await admit(owner);
+  expect(result.output).toMatchObject({ submitter: { moduleId: receiver.moduleId, hash }, target: args.target });
+  expect((await admit(owner)).output).toEqual(result.output);
+  await expect(admit(receiver)).rejects.toMatchObject({ code: "forbidden" });
+});
+
+test("a changed checked snapshot does not consume the material admission", async () => {
+  const f = await fixture();
+  const item = { ...f.submission.item, materialDigest: "0".repeat(64) };
+  const error = await refusal(f.routed(f.submission.requestKey, item));
+  expect(error).toMatchObject({ code: "invalid", reason: "submission_refused", message: "Candidate material changed before submission" });
+  await expect(checkCandidates(f.ports, f.workspace.id, f.caller, { admissionId: f.submission.admissionId,
+    requestKey: f.submission.requestKey })).rejects.toThrow("Candidate receipt not found");
+});
+
 function pauseFirstSnapshot() {
   let release!: () => void, entered!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });

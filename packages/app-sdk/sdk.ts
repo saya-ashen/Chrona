@@ -13,7 +13,7 @@ export type Caller = { kind: "module"; module: string; moduleId: string; hash: s
 /** Private wire shape used to settle retained timer receipts. */
 type WireTrigger = { kind: "timer"; id: string; eventId: string; timerId: string; timerRevision: string; scheduledAt: string; firedAt: string; payload: unknown }
   | { kind: "schedule"; id: string; firedAt: string; scheduleId?: string; payload?: Record<string, unknown> }
-  | { kind: "tool"; id: string; firedAt: string; args: Record<string, unknown>; caller?: Caller; call?: { id: string; key: string | null; attempt: number; chain: string[]; delegate?: Caller; /** Kernel-bound original Agent run, absent for ordinary module calls. */ executionRunId?: string } }
+  | { kind: "tool"; id: string; firedAt: string; args: Record<string, unknown>; caller?: Caller; call?: { id: string; key: string | null; attempt: number; chain: string[]; delegate?: Caller; /** Kernel-bound original Agent run, absent for ordinary module calls. */ executionRunId?: string; deadlineAt?: string } }
   | { kind: "call_result"; id: "call"; firedAt: string; callId: string; target: CallTarget; key: string; status: "succeeded" | "failed" | "unknown"; output?: unknown; error?: string }
   /** Once per active version, and again when a declared dependency changes version: renew its registrations here. */
   | { kind: "activated"; id: "activated"; firedAt: string };
@@ -31,7 +31,7 @@ type ArgsOf<K extends Contract> = ChronaCalls[K] extends { args: infer A } ? A :
 type OutputOf<K extends Contract> = ChronaCalls[K] extends { output: infer O } ? O : never;
 type SyncOptions = CallOptions & { mode?: "sync" };
 // These kernel tools never enqueue routed async work; a Run has its own lifecycle.
-const syncOnlyAgentTargets = ["agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native"] as const;
+const syncOnlyAgentTargets = ["agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover"] as const;
 type SyncOnlyAgentTarget = typeof syncOnlyAgentTargets[number];
 type Call = {
   <K extends Contract>(target: K, ...rest: object extends ArgsOf<K> ? [args?: ArgsOf<K>, options?: SyncOptions] : [args: ArgsOf<K>, options?: SyncOptions]): Promise<OutputOf<K>>;

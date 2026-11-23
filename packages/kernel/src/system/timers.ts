@@ -6,7 +6,7 @@ import { json } from "./shared";
 export const timers: SystemModule = {
   name: "timers", description: "Application-owned persistent wakeups under kernel budgets.", tools: publicSystemTools.timers,
   async handle({ ports, workspaceId, caller, call }, name, args) {
-    if (name !== "list" && !call?.key) throw new CallError("invalid", "Timer writes require a call key");
-    return json(await timerTool(ports, workspaceId, caller, name, args));
+    if (name === "cancel" && !call?.key) throw new CallError("invalid", "Timer cancellation requires a call key");
+    return json(await timerTool(ports, workspaceId, caller, { name, args, keyed: !!call?.key }));
   },
 };

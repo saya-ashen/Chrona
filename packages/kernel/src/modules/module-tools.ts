@@ -47,6 +47,11 @@ export async function moduleTools(ports: StewardPorts, scope: Scope): Promise<En
   await addModuleTools(ports, modules, audience, { tools, names, toolsets });
   return tools;
 }
+export async function runToolEntries(ports: StewardPorts, workspaceId: string) {
+  const modules = await moduleTools(ports, { workspaceId, audience: "modules" });
+  const owner = await moduleTools(ports, { workspaceId, audience: "owner" });
+  return [...modules, ...owner];
+}
 type Resolved = Awaited<ReturnType<typeof moduleTools>>[number];
 function toolset({ module, manifest }: Resolved) {
   return { name: `module_${module.name.replaceAll("-", "_")}`,

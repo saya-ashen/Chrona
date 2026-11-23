@@ -29,6 +29,15 @@ export async function assertInitialInstallRetry(tx: Prisma.TransactionClient,
     throw new InitialInstallRetryConflict("Initial installation cannot be retried while a version is selected or awaiting a decision");
   }
 }
+function assertInitialRetryMaterial(previous: { status: string; report: unknown } | null) {
+  if (!previous) return;
+  const report = previous.report as BuildReport | null;
+  if (previous.status === "rejected" && report?.dependencies && report.continuity === undefined &&
+    report.errors?.length === 1 && report.errors[0] === "bun is not available on this host" && Bun.which("bun")) {
+    return;
+  }
+  throw new InitialInstallRetryConflict("Retry initial installation with material that has not already been submitted");
+}
 async function queueVersion(context: ModuleContext, submission: Submission, retryInitialInstall?: boolean) {
   const { db, ports } = context, { moduleId, hash, versionId, manifest, intent, source, report } = submission;
   return db.$transaction(async tx => {
@@ -36,8 +45,8 @@ async function queueVersion(context: ModuleContext, submission: Submission, retr
     await assertExactReleaseUpdateIn(context, tx, moduleId, report, module);
     if (retryInitialInstall) {
       await assertInitialInstallRetry(tx, module);
-      const previous = await tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } }, select: { id: true } });
-      if (previous) throw new InitialInstallRetryConflict("Retry initial installation with material that has not already been submitted");
+      const previous = await tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } }, select: { status: true, report: true } });
+      assertInitialRetryMaterial(previous);
     }
     // Preserve submission order for failure streaks even within one millisecond.
     const latest = await tx.moduleVersion.findFirst({ where: { moduleId }, orderBy: { createdAt: "desc" } });
@@ -118,9 +127,7 @@ async function submitStaging(context: ModuleContext, submission: Omit<Submission
   await storeVersionMaterial(context.platform, files);
   const existing = await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash } } });
   assertExactReleaseCandidate(existing, input.exactReleaseUpdate);
-  if (input.retryInitialInstall && existing) {
-    throw new InitialInstallRetryConflict("Retry initial installation with material that has not already been submitted");
-  }
+  if (input.retryInitialInstall) assertInitialRetryMaterial(existing);
   const hasEntry = files.some(file => file.path === moduleMaterialEntryPath(manifest.entry));
   const hasMigrate = hasMigration(manifest, files);
   if (existing?.status === "approved") return { moduleId: module.id, hash, status: "approved", report: existing.report as BuildReport };

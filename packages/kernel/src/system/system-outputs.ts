@@ -3,7 +3,10 @@ import { moduleHealthSummarySchema } from "../modules/module-diagnostics";
 import { appSchema, approvalSchema, providerRunViewSchema, healthSchema, APPROVAL_STATUSES, routedTargetSchema } from "@chrona/contracts/steward";
 
 export const runtimeOutput = healthSchema.extend({ at: z.string().datetime() });
-export const runsOutput = z.array(providerRunViewSchema);
+export const runsOutput = z.array(providerRunViewSchema.extend({
+  moduleId: z.string().nullable(),
+  providerId: z.string().nullable(),
+}));
 export const approvalsListOutput = z.array(approvalSchema);
 export const approvalOutput = approvalSchema;
 export const approvalRequestOutput = z.object({ approval: z.string(), decision: z.enum(["approved", "denied"]) });
@@ -16,8 +19,9 @@ export const modulesListOutput = z.array(appSchema.extend({
 }));
 const toolExampleOutput = z.object({ description: z.string().optional(), args: z.record(z.string(), z.json()), result: z.json().optional() });
 const toolErrorOutput = z.object({ code: z.string(), description: z.string(), recovery: z.string() });
-export const modulesToolsOutput = z.array(z.object({ moduleId: z.string().optional(), hash: z.string().optional(),
-  target: routedTargetSchema, label: z.string(), description: z.string(), inputSchema: z.record(z.string(), z.json()),
+export const modulesToolIndex = z.object({ moduleId: z.string().optional(), hash: z.string().optional(),
+  target: routedTargetSchema, label: z.string(), description: z.string() });
+export const modulesToolsOutput = z.array(modulesToolIndex.extend({ inputSchema: z.record(z.string(), z.json()),
   outputSchema: z.json().nullable(), examples: z.array(toolExampleOutput).nullable(), sideEffects: z.array(z.string()).nullable(),
   errors: z.array(toolErrorOutput).nullable(), retry: z.string(), idempotent: z.boolean() }));
 export const secretGetOutput = z.object({ value: z.record(z.string(), z.string()) });
@@ -34,6 +38,6 @@ export const modulesReferenceOutput = z.union([z.array(referenceIndex), referenc
   inputSchema: z.record(z.string(), z.json()), outputSchema: z.json().nullable(),
   documentation: z.string().nullable(), examples: z.json().nullable(), sideEffects: z.array(z.string()).nullable(), errors: z.json().nullable(),
   retry: z.string(), admission: z.object({ visibility: z.array(z.enum(["kernel", "provider", "owner", "modules"])), uses: z.string(),
-    idempotent: z.boolean() }),
+    idempotent: z.boolean(), readOnly: z.literal(true).optional() }),
   routingErrors: z.array(z.string()),
 })]);

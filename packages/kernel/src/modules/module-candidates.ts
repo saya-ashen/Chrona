@@ -116,6 +116,8 @@ async function freezeItem(context: ModuleContext, admission: CandidateAdmissionR
   const root = await ownContent(context, admission.input.submitter.moduleId);
   const item = input.item;
   const files = await snapshotModuleMaterial(root, item.dir);
+  const materialDigest = moduleMaterialDigest(files);
+  if (item.materialDigest !== undefined && item.materialDigest !== materialDigest) throw new StewardError("invalid", "Candidate material changed before submission");
   const manifestFile = files.find(file => file.path === "module.json");
   let rawManifest: unknown;
   try { rawManifest = JSON.parse(Buffer.from(manifestFile?.bytes ?? []).toString("utf8")); }
@@ -126,7 +128,7 @@ async function freezeItem(context: ModuleContext, admission: CandidateAdmissionR
     !files.some(file => file.path === manifest.data.migrate))) throw new StewardError("invalid",
     "Candidate name, entry or migration material does not match its manifest");
   const target = admission.input.target;
-  return { item, target, manifest, files, moduleId: target.moduleId ?? randomUUID(), versionId: randomUUID(), materialDigest: moduleMaterialDigest(files) };
+  return { item, target, manifest, files, moduleId: target.moduleId ?? randomUUID(), versionId: randomUUID(), materialDigest };
 }
 async function submissionInvocation(db: CandidateDb, workspaceId: string, caller: Caller, input: CandidateSubmitInput) {
   if (caller.kind !== "module") return null;
@@ -251,7 +253,10 @@ export async function checkCandidates(ports: StewardPorts, workspaceId: string, 
   return ports.db.$transaction(async tx => {
     let set: CandidateSet | null;
     if ("receiptId" in input) set = await readCandidateSetIn(context, tx, input.receiptId);
-    else {
+    else if (!("admissionId" in input)) {
+      if (caller.kind !== "module") throw new StewardError("forbidden", "A submitter identity is required to query by key");
+      set = await readCandidateSetIn(context, tx, candidateRequestId("submission", workspaceId, caller, input.requestKey));
+    } else {
       const admission = await readCandidateAdmissionIn(context, tx, input.admissionId);
       set = admission.receiptId ? await readCandidateSetIn(context, tx, admission.receiptId) : null;
       if (set && set.requestKey !== input.requestKey) throw new StewardError("conflict", "Submission request key does not match the fixed receipt");

@@ -9,7 +9,7 @@ import { readVersionSource, versionSource } from "./module-source";
 import { assertExternalModule, ModuleIdentityError } from "./module-identity";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { listenPaths, moduleManifestSchema, secretNames } from "@chrona/contracts/steward";
 import { createApprovals } from "../approvals";
 import { intentSchema, json, requireModule, expireModuleApprovals, type ModuleContext, type ModuleVersion, type BuildReport,
   type Proposal } from "./module-context";
@@ -30,18 +30,20 @@ function exposedTools(manifest: ReturnType<typeof moduleManifestSchema.parse>) {
   return manifest.tools.filter(tool => tool.visibility.some(value => value === "modules" || value === "kernel")).map(tool => tool.name);
 }
 function reviewPrefix(manifest: ReturnType<typeof moduleManifestSchema.parse>, report: BuildReport, diff: string) {
-  const libraries = [report.dependencies?.npm && "npm（bun.lock）", report.dependencies?.python && "Python（uv.lock）"].filter(Boolean).join("、") || "无";
+  const showList = (items: readonly string[]) => items.join("、") || "无";
+  const libraries = [report.dependencies?.npm && "npm（bun.lock）", report.dependencies?.python && "Python（uv.lock）"].filter(Boolean).join("、");
   const exposed = exposedTools(manifest);
-  return `联网：${manifest.effects.includes("network") ? "是" : "否"}\n调用其他模块：${manifest.uses.map(target => target === "*" ? "所有对你开放的工具（*）" : target).join("、") || "无"}；供其他模块调用：${exposed.join("、") || "无"}\n系统程序：${manifest.packages.join("、") || "无"}；语言库：${libraries}\n${diff}\n`;
+  const oauth = manifest.secrets.flatMap(secret => typeof secret === "object" && secret.oauth ? [secret.name] : []);
+  const uses = manifest.uses.includes("*") ? "所有对该应用开放的工具（*）" : `${manifest.uses.length} 项`;
+  return `联网：${manifest.effects.includes("network") ? "是" : "否"}\nowner 权限：${manifest.authority ?? "无"}\n凭据：${showList(secretNames(manifest))}；OAuth：${showList(oauth)}\n调用声明：${uses}；对外工具：${exposed.length} 项\n监听路径：${showList(listenPaths(manifest))}\n系统程序：${showList(manifest.packages)}；语言库：${libraries || "无"}\n${diff}\n`;
 }
-/** Output schemas and examples describe results, not authority: the review shows their digest, so declaring contracts still fits the preview. */
 export function reviewManifest(value: unknown) {
   const digest = (part: unknown) => { const text = JSON.stringify(part);
     return `sha256:${createHash("sha256").update(text).digest("hex").slice(0, 12)}（${text.length} 字符，完整内容见版本）`; };
   const manifest = value as { tools?: unknown } | null;
   if (!manifest || typeof manifest !== "object" || !Array.isArray(manifest.tools)) return JSON.stringify(value ?? "", null, 2);
   const tools = manifest.tools.map(tool => tool && typeof tool === "object"
-    ? Object.fromEntries(Object.entries(tool).map(([key, part]) => [key, (key === "output" || key === "examples") &&
+    ? Object.fromEntries(Object.entries(tool).map(([key, part]) => [key, ["description", "parameters", "output", "examples"].includes(key) &&
       part != null ? digest(part) : part])) : tool);
   return JSON.stringify({ ...manifest, tools }, null, 2);
 }
@@ -49,13 +51,12 @@ async function reviewPreview(context: ModuleContext, review: Review, active: Awa
   const { version, module, report, files, needsMigration } = review, { hash } = version;
   const manifest = moduleManifestSchema.parse(version.manifest), intent = intentSchema.parse(version.intent);
   const diff = ["--- active", "+++ proposed", ...compactDiff(active?.manifest ? reviewManifest(active.manifest) : "", reviewManifest(manifest))].join("\n");
-  const prefix = reviewPrefix(manifest, report, diff);
-  const suffix = `${continuityPreview(report.continuity!, needsMigration)}意图：${JSON.stringify(intent)}\nhash: ${hash}`;
-  // Fail closed rather than silently hiding manifest or intent being approved.
-  let preview: string | null = null;
-  if ((prefix + suffix).length <= 20_000) preview = insertCodeDiff(prefix, suffix,
-    codeDifference(module.activeHash ? await readVersionSource(context, module.id, module.activeHash) : [], files), hash);
-  return { active, manifest, hash, preview };
+  const excerpt = (label: string, value: string, limit: number) => value.length <= limit ? value
+    : `${value.slice(0, limit)}\n…${label}已截断；完整版本可用 m_modules_checkout 检出 hash ${hash}`;
+  const prefix = reviewPrefix(manifest, report, excerpt("清单差异", diff, 3_000));
+  const suffix = `${continuityPreview(report.continuity!, needsMigration)}意图：${excerpt("意图", JSON.stringify(intent), 1_500)}\nhash: ${hash}`;
+  const changes = codeDifference(module.activeHash ? await readVersionSource(context, module.id, module.activeHash) : [], files);
+  return insertCodeDiff(prefix, suffix, changes, hash);
 }
 const SUPERSEDED = "Superseded by newer candidate ";
 export const superseded = (report: unknown) => (report as BuildReport | null)?.errors?.[0]?.startsWith(SUPERSEDED) === true;
@@ -127,12 +128,7 @@ export async function requestReview(context: ModuleContext, review: Review): Pro
     }
     return { moduleId: module.id, hash, status: "approved", report };
   }
-  const { preview } = await reviewPreview(context, review, active);
-  if (preview === null) {
-    report.errors = ["Review preview exceeds 20000 characters (manifest diff, intent and results); shrink the manifest change or split the update"];
-    await db.moduleVersion.update({ where: { moduleId_hash: { moduleId: module.id, hash } }, data: { status: "rejected", report: json(report) } });
-    return { moduleId: module.id, hash, status: "rejected", report };
-  }
+  const preview = await reviewPreview(context, review, active);
   const card = { moduleId: module.id, action: "activate_module" as const, title: `启用模块 ${module.name}`,
     detail: review.needsMigration ? "此版本需要迁移已有数据" : addsCredentials(version, active) ? "此版本需要新的凭据或 owner 权限" : "启用此固定版本", payload: {
       kind: "activate_module" as const, moduleId: module.id, hash }, preview };

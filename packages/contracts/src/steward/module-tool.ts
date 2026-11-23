@@ -18,5 +18,6 @@ export const moduleToolSchema = z.object({
   idempotent: z.boolean().default(false),
   /** Recomputable observation: no execution history. Explicit keys still retain their exact reply. */
   readOnly: z.literal(true).optional(),
+  materialAdmission: z.enum(["new", "update"]).optional(),
 }).strict();
 export type ModuleTool = z.infer<typeof moduleToolSchema>;

@@ -750,6 +750,26 @@ test("proposal tests a private snapshot and creates a hash-bound plain-text appr
   expect((await f.service.modules.list())[0]!.activeHash).toBeNull();
 });
 
+test("a large first-install manifest reaches approval with its exact hash and authority visible", async () => {
+  const f = await fixture();
+  const path = join(f.dir, "module.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  manifest.authority = "owner";
+  manifest.params = Object.fromEntries(Array.from({ length: 24 }, (_, index) => [
+    `setting-${index}`, { type: "string", value: "x".repeat(1_500) },
+  ]));
+  await writeFile(path, JSON.stringify(manifest));
+  const candidate = await f.propose();
+  expect(candidate.status).toBe("pending_review");
+  const approval = (await f.service.approvals.list())[0]!;
+  expect(approval.preview.length).toBeLessThan(10_000);
+  expect(approval.preview).toContain("owner 权限：owner");
+  expect(approval.preview).toContain("凭据：credential_1");
+  expect(approval.preview).toContain(`清单差异已截断；完整版本可用 m_modules_checkout 检出 hash ${candidate.hash}`);
+  await f.approve(candidate.approvalId!);
+  expect((await f.service.modules.list())[0]!.activeHash).toBe(candidate.hash);
+});
+
 test("approval switches approved hashes atomically and rollback preserves single-app activation history", async () => {
   const f = await fixture(), first = await f.propose();
   await f.approve(first.approvalId!);
@@ -816,7 +836,6 @@ test("huge code diff truncates with checkout hash while manifest and intent stay
   expect(preview.length).toBeLessThanOrEqual(20_000);
   expect(preview).toContain("=== index.ts (changed) ===");
   expect(preview).toContain(`意图：${JSON.stringify(intent)}`);
-  // v2-22: what changes in the manifest is always shown whole (see module-preview).
   expect(preview).toContain('+     "credential_new"');
   expect(preview.endsWith(`…代码差异过长，已截断；完整代码可用 m_modules_checkout 检出 hash ${second.hash}`)).toBe(true);
 });
@@ -919,15 +938,6 @@ test("invalid manifests reject without inventing a module identity or leaking pa
   expect(await f.db.module.count()).toBe(0);
   expect(await f.db.approval.count()).toBe(0);
   expect(await readdir(join(f.dataDir, "platform/staging"))).toEqual([]);
-});
-
-test("oversized review text fails closed instead of hiding manifest changes", async () => {
-  const f = await fixture();
-  const manifest = JSON.parse(await readFile(join(f.dir, "module.json"), "utf8"));
-  manifest.params = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`field-${i}`, { type: "string", value: "x".repeat(2000) }]));
-  await writeFile(join(f.dir, "module.json"), JSON.stringify(manifest));
-  expect((await f.propose()).status).toBe("rejected");
-  expect(await f.db.approval.count()).toBe(0);
 });
 
 test("pending versions cannot activate directly", async () => {
@@ -1096,9 +1106,12 @@ test("proposals omit local Git metadata from the committed source", async () => 
 test("registered module routes retain fixed materials and reject removed upstream authority", async () => {
   const f = await fixture(false), proposal = await f.propose();
   const system = listSystemModules().find(module => module.name === "modules")!;
-  expect(system.tools.map(tool => tool.name)).toEqual(["list", "describe", "health", "admit", "source", "submit", "receipt", "enable", "disable", "rollback", "remove", "operation"]);
+  expect(system.tools.map(tool => tool.name)).toEqual(["list", "describe", "tools", "health", "admit", "source", "submit", "receipt", "enable", "disable", "rollback", "remove", "operation"]);
   const scope = { workspaceId: f.workspace.id, caller: { kind: "owner" as const, via: null }, chain: [], path: [] };
-  const list = modulesListOutput.parse(((await callSync(f.ports, scope, "modules.list", {})).output as {items: unknown}).items);
+  const compact = (await callSync(f.ports, scope, "modules.list", { name: "price-watch" })).output as { items: object[] };
+  expect(compact.items).toHaveLength(1);
+  expect(Object.keys(compact.items[0]!).sort()).toEqual(["activeHash", "id", "name", "status"]);
+  const list = modulesListOutput.parse(((await callSync(f.ports, scope, "modules.list", { detail: true })).output as {items: unknown}).items);
   expect(list.find(item => item.id === proposal.moduleId)?.versions[0]).toMatchObject({ hash: proposal.hash });
   expect(list.find(item => item.id === proposal.moduleId)?.versions[0]).not.toHaveProperty("git");
   for (const caller of [scope.caller, { kind: "provider" as const, runId: "untrusted-provider" }]) {

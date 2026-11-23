@@ -4,6 +4,7 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { testDb } from "../__testing__/test-db";
+import { assertExplicitRetryIssuesFreshAttempt } from "../__testing__/state-machine-invariants";
 import { createExternalModuleInstaller, externalPackageCatalog, installExternal, installationId, recordInstallationResult, refreshInstallationReceipts, rejectionSummary } from "./module-install";
 import { readKernelFacts, selectFactConsumer } from "../notification-facts";
 import { requestRemove, removeApproved } from "./module-remove";
@@ -130,6 +131,42 @@ test("a rejected first install can retry fixed material with the same identity a
   expect(await installExternal(f.ports, f.workspaceId, retry)).toMatchObject({ status: "installed", hash: next.hash, moduleId: candidate.moduleId });
   await recordInstallationResult(f.ports, f.workspaceId, { ...failed, status: "installed", error: null }, "building");
   expect(await installExternal(f.ports, f.workspaceId, first)).toEqual(failed);
+});
+
+test("after Bun becomes available an explicit initial retry can reuse the verified material", async () => {
+  const f = await fixture(), context = moduleContext(f.ports, f.workspaceId);
+  await f.resource("files", { packages: ["bun"] });
+  const installed = { npm: false, python: false, packages: {} };
+  let attempts = 0;
+  let bunAvailable = false;
+  f.ports.packages = { install: async () => {
+    attempts++;
+    return { errors: bunAvailable ? [] : ["bun is not available on this host"], installed };
+  } };
+  const first = { package: "files", mode: "install" as const, requestKey: "without-bun" };
+  await assertExplicitRetryIssuesFreshAttempt({
+    async runFailingAttempt() {
+      const candidate = await installExternal(f.ports, f.workspaceId, first);
+      await buildPending(context);
+      await refreshInstallationReceipts(f.ports, f.workspaceId);
+      const failed = await installExternal(f.ports, f.workspaceId, first);
+      expect(failed).toMatchObject({ status: "failed", hash: candidate.hash });
+      return failed;
+    },
+    async retry(failed) {
+      bunAvailable = true;
+      const retry = { ...first, requestKey: "with-bun" };
+      expect(await installExternal(f.ports, f.workspaceId, retry)).toMatchObject({
+        status: "building", hash: failed.hash, moduleId: failed.moduleId,
+      });
+      await expect(installExternal(f.ports, f.workspaceId, { ...first, requestKey: "overlap" })).rejects.toMatchObject({ code: "conflict" });
+      await buildPending(context);
+      await refreshInstallationReceipts(f.ports, f.workspaceId);
+      expect(await installExternal(f.ports, f.workspaceId, retry)).toMatchObject({ status: "installed", hash: failed.hash });
+      expect(await installExternal(f.ports, f.workspaceId, first)).toEqual(failed);
+    },
+    observedDownstreamAttempts: () => attempts,
+  });
 });
 
 test("real adapter copies read-only official resources and only queues once", async () => {

@@ -9,8 +9,10 @@ import { assertApprovedAgentPrincipal } from "../agent/agent-context-admission";
 import { admitContextPrimitive, ownedRun, view, type ModulePrincipal } from "../agent/agent-context";
 import { assertAgentInterruptPrincipal } from "../agent/agent-context-admission";
 import { contextInteractions } from "../agent/agent-context-read";
+import { recoverAgentRun } from "../agent/agent-run-recovery";
 import { callProviderEndpoint, listAgentProviders, registerAgentProvider, runProviderBinding, providerSnapshot } from "../agent/agent-provider";
 import { maskProviderPayload } from "../agent/agent-provider-redaction";
+import { diagnosticText } from "../modules/module-diagnostics";
 import { liveRuns } from "../execution/runs";
 import { finishRunFromProviderStatus } from "../agent/agent-provider-finalization";
 import type { StewardPorts } from "../ports";
@@ -59,7 +61,7 @@ async function read(ports: StewardPorts, principal: ModulePrincipal, args: Retur
   }
   const items = rows.map(row => ({ sequence: row.sequence, at: row.createdAt.toISOString(), kind: row.kind, payload: row.payload }));
   const sequence = items.at(-1)?.sequence ?? after;
-  return { run: view(run), items, nextCursor: view(run).active || items.length === args.limit ? Buffer.from(JSON.stringify({ runId: run.id, kind: args.view, sequence })).toString("base64url") : null, ended: !view(run).active, interactions: await contextInteractions(ports, run), ...(args.view === "normalized" ? { transcriptState } : {}), ...(transcript ? { transcript } : {}) };
+  return { run: { ...view(run), ...(run.error ? { error: diagnosticText(run.error, 2000) } : {}) }, items, nextCursor: view(run).active || items.length === args.limit ? Buffer.from(JSON.stringify({ runId: run.id, kind: args.view, sequence })).toString("base64url") : null, ended: !view(run).active, interactions: await contextInteractions(ports, run), ...(args.view === "normalized" ? { transcriptState } : {}), ...(transcript ? { transcript } : {}) };
 }
 
 function matchesInspection(result: { query: string; version: number }, request: { query: string; version: number }) {
@@ -98,9 +100,30 @@ async function inspect(ports: StewardPorts, principal: ModulePrincipal, args: Re
   return { query, version, data: maskProviderPayload(result.data.data) };
 }
 
+async function stop(ports: StewardPorts, principal: ModulePrincipal, { runId }: ReturnType<typeof kernelAgentInputs.stop.parse>, key: string) {
+  const { workspaceId } = principal, command = { runId, requestKey: key };
+  await assertAgentInterruptPrincipal(ports.db, principal, runId);
+  const admission = await admitContextPrimitive(ports, principal, "interrupt", command) as { perform: boolean };
+  if (admission.perform) {
+    const binding = await runProviderBinding(ports, workspaceId, runId), handle = liveRuns.get(runId);
+    if (handle) await handle.abort();
+    else if (await ports.db.providerLaunch.findUnique({ where: { runId } })) {
+      await callProviderEndpoint(ports, workspaceId, { ...binding, requestKey: `provider-stop:${runId}:${key}` }, "abort", { operationId: runId });
+    }
+    await admitContextPrimitive(ports, principal, "interrupt", command, true);
+    const status = await callProviderEndpoint(ports, workspaceId, binding, "status", { operationId: runId }).catch(error => {
+      console.error(JSON.stringify({ component: "agent", event: "stop_status.failed", runId, error: String(error) }));
+      return null;
+    });
+    await finishRunFromProviderStatus(ports, workspaceId, runId, status);
+  }
+  const current = await ownedRun(ports.db, principal, runId);
+  return { ...view(current), stopConfirmed: current.stopStatus === "confirmed" };
+}
+
 export const agent: SystemModule = {
   name: "agent", description: "Registered providers and caller-owned durable Agent Runs.", tools: publicSystemTools.agent,
-  unrecorded: ["register", "providers", "inspect", "run", "read", "write", "stop", "native"],
+  unrecorded: ["register", "providers", "inspect", "run", "read", "write", "stop", "native", "recover"],
   async handle({ ports, workspaceId, caller, call, run: scope }, name, raw) {
     if (name === "register") return json(await registerAgentProvider(ports, workspaceId, caller, kernelAgentInputs.register.parse(raw)));
     if (name === "providers") return json(await listAgentProviders(ports, workspaceId, kernelAgentInputs.providers.parse(raw)));
@@ -108,6 +131,7 @@ export const agent: SystemModule = {
     const principal = { workspaceId, ownerId: "owner", caller } satisfies ModulePrincipal;
     if (name === "inspect") return json(await inspect(ports, principal, kernelAgentInputs.inspect.parse(raw)));
     if (name === "read") return json(await read(ports, principal, kernelAgentInputs.read.parse(raw)));
+    if (name === "recover") return json(await recoverAgentRun(ports, principal, kernelAgentInputs.recover.parse(raw)));
     if (!call?.key) throw new CallError("invalid", "Agent commands require a call key");
     if (name === "run") {
       const args = kernelAgentInputs.run.parse(raw);
@@ -130,24 +154,7 @@ export const agent: SystemModule = {
       }
       return { accepted: true };
     }
-    if (name === "stop") {
-      const args = kernelAgentInputs.stop.parse(raw), command = { ...args, requestKey: call.key };
-      await assertAgentInterruptPrincipal(ports.db, principal, args.runId);
-      const admission = await admitContextPrimitive(ports, principal, "interrupt", command) as { perform: boolean };
-      if (admission.perform) {
-        const binding = await runProviderBinding(ports, workspaceId, args.runId), handle = liveRuns.get(args.runId);
-        if (handle) await handle.abort();
-        else if (await ports.db.providerLaunch.findUnique({ where: { runId: args.runId } })) await callProviderEndpoint(ports, workspaceId, { ...binding, requestKey: `provider-stop:${args.runId}:${call.key}` }, "abort", { operationId: args.runId });
-        await admitContextPrimitive(ports, principal, "interrupt", command, true);
-        const status = await callProviderEndpoint(ports, workspaceId, binding, "status", { operationId: args.runId }).catch(error => {
-          console.error(JSON.stringify({ component: "agent", event: "stop_status.failed", runId: args.runId, error: String(error) }));
-          return null;
-        });
-        await finishRunFromProviderStatus(ports, workspaceId, args.runId, status);
-      }
-      const current = await ownedRun(ports.db, principal, args.runId);
-      return json({ ...view(current), stopConfirmed: current.stopStatus === "confirmed" });
-    }
+    if (name === "stop") return json(await stop(ports, principal, kernelAgentInputs.stop.parse(raw), call.key));
     if (name === "native") {
       const args = kernelAgentInputs.native.parse(raw);
       await ownedRun(ports.db, principal, args.runId);

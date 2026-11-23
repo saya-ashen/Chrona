@@ -32,8 +32,18 @@ async function usage(ports: StewardPorts, workspaceId: string, args: Record<stri
 async function runs(ports: StewardPorts, workspaceId: string, args: Record<string, unknown>) {
   const input = { cursor: args.cursor, limit: args.limit }, scope = `runs:${workspaceId}:${args.sessionId ?? ""}`;
   const position = pagePosition(input, scope);
-  const ids = await ports.db.run.findMany({ where: { workspaceId, ...(args.sessionId ? { sessionId: String(args.sessionId) } : {}), ...(position.after ? { id: { gt: position.after } } : {}) }, orderBy: { id: "asc" }, take: position.limit + 1, select: { id: true } });
-  return json(apiPage(await createProviderControl(ports, workspaceId).list(args.sessionId as string | undefined, ids.map(row => row.id)), input, scope, row => row.id));
+  const selected = await ports.db.run.findMany({
+    where: { workspaceId, ...(args.sessionId ? { sessionId: String(args.sessionId) } : {}), ...(position.after ? { id: { gt: position.after } } : {}) },
+    orderBy: { id: "asc" }, take: position.limit + 1,
+    select: { id: true, agentAdmission: { select: { moduleId: true } }, agentProvider: { select: { providerId: true } } },
+  });
+  const bindings = new Map(selected.map(row => [row.id, row]));
+  const views = await createProviderControl(ports, workspaceId).list(args.sessionId as string | undefined, selected.map(row => row.id));
+  const items = views.map(view => {
+    const binding = bindings.get(view.id);
+    return { ...view, moduleId: binding?.agentAdmission?.moduleId ?? null, providerId: binding?.agentProvider?.providerId ?? null };
+  });
+  return json(apiPage(items, input, scope, row => row.id));
 }
 async function records(ports: StewardPorts, workspaceId: string, args: Record<string, unknown>) {
   const scope = `records:${workspaceId}`, position = pagePosition(args, scope);

@@ -36,6 +36,7 @@ async function fixture() {
   const database = databases.find(row => row.name === "main")!.file;
   const workspaceId = (await db.workspace.create({ data: { name: "Run provenance" } })).id;
   const received: ToolTrigger[] = [], providerCalls: string[] = [];
+  let beforeObserve: (() => void) | undefined;
   const peer = testModuleProcess(async (event, call, input) => {
     if (event.trigger.kind !== "tool") return {};
     const trigger = event.trigger;
@@ -45,6 +46,8 @@ async function fixture() {
       return { result: { name: "offline", supportsRunModel: true, complete: false, available: true, sandboxed: false, error: null } };
     }
     if (trigger.id === "forward") return { result: await call("call", { target: "provenance-target.observe", args: z.record(z.string(), z.json()).parse(trigger.args), mode: "sync", reply: false }) };
+    beforeObserve?.();
+    if (beforeObserve) return { result: await call("call", { target: "modules.list", args: {}, mode: "sync", reply: false }) };
     received.push(trigger);
     return { result: { caller: trigger.caller, call: trigger.call, args: trigger.args } };
   });
@@ -80,7 +83,8 @@ async function fixture() {
   }
   const { run, contextId } = await start("original-run");
   const spoof = { executionRunId: "untrusted-argument-run", caller: provider };
-  return { db, ports, workspaceId, caller, origin, run, contextId, runs, gateway, received, providerCalls, spoof, start };
+  return { db, ports, workspaceId, caller, origin, run, contextId, runs, gateway, received, providerCalls, spoof, start,
+    onObserve(hook: () => void) { beforeObserve = hook; } };
 }
 
 test("selected Agent tool delivery carries its authenticated Run and original module/hash", async () => {
@@ -116,6 +120,16 @@ test("ordinary module wire calls cannot spoof Run provenance or caller through a
   expect(f.received[1]!.call).not.toHaveProperty("executionRunId");
 });
 
+test("nested calls inherit the original delivery fence without gaining an SDK Run identity", async () => {
+  const f = await fixture();
+  let current = true;
+  f.onObserve(() => { current = false; });
+  const reply = await callSync(f.ports, { ...kernelOrigin(f.workspaceId), deadline: Date.now() + 5000, beforeDelivery: async () => {
+    if (!current) throw new Error("Original delivery revoked");
+  } }, "provenance-caller.forward", {});
+  expect(reply.output).toMatchObject({ result: { output: { error: { code: "failed" } } } });
+});
+
 test("retained delivery preserves the original Run and caller after a newer Run starts", async () => {
   const f = await fixture();
   await f.gateway.call(f.run.token, "m_provenance_target_observe", f.spoof, { timeoutSeconds: 5, key: "retained" });
@@ -135,7 +149,10 @@ test("retained delivery preserves the original Run and caller after a newer Run 
   expect({ status: settled.status, error: settled.error }).toEqual({ status: "succeeded", error: null });
   expect(f.received).toHaveLength(2);
   const replay = f.received[1]!;
-  expect(replay).toMatchObject({ args: original.args, caller: original.caller, call: { ...original.call, attempt: 2 } });
+  const { deadlineAt, ...identity } = original.call!;
+  expect(deadlineAt).toBeDefined();
+  expect(replay).toMatchObject({ args: original.args, caller: original.caller, call: { ...identity, attempt: 2 } });
+  expect(replay.call?.deadlineAt).toBeUndefined();
   expect(replay.call!.executionRunId).toBe(f.run.id);
   expect(replay.call!.executionRunId).not.toBe(newer.run.id);
   expect(settled).toMatchObject({ runId: f.run.id, callerModuleId: f.caller.moduleId, callerHash: f.caller.hash, attempts: 2, status: "succeeded" });

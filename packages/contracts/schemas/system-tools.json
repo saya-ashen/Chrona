@@ -824,13 +824,13 @@
         },
         "tools": {
           "default": [],
-          "maxItems": 100,
           "type": "array",
           "items": {
             "anyOf": [
               {
                 "type": "string",
-                "pattern": "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"
+                "pattern": "^(?:modules|approvals|settings|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local)\\.[a-z][a-z0-9-]*$",
+                "description": "Kernel or local capability target. For an application use {moduleId, tool}."
               },
               {
                 "type": "object",
@@ -843,6 +843,9 @@
                   "tool": {
                     "type": "string",
                     "pattern": "^[a-z][a-z0-9-]{1,40}$"
+                  },
+                  "direct": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -1012,6 +1015,9 @@
             },
             "active": {
               "type": "boolean"
+            },
+            "error": {
+              "type": "string"
             }
           },
           "required": [
@@ -1638,6 +1644,153 @@
     ],
     "idempotent": false
   },
+  "agent.recover": {
+    "input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "sourceHash": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "requestKey": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "requestKey"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "runId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "contextId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          "required": [
+            "runId",
+            "contextId"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "output": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "unadmitted"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "current"
+            },
+            "runId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "contextId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          "required": [
+            "state",
+            "runId",
+            "contextId"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "pending"
+            },
+            "runId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "contextId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          "required": [
+            "state",
+            "runId",
+            "contextId"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "stopped"
+            },
+            "runId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "contextId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "effectsPending": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "state",
+            "runId",
+            "contextId",
+            "effectsPending"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "visibility": [
+      "modules"
+    ],
+    "idempotent": true
+  },
   "activity.runtime": {
     "input": {
       "type": "object",
@@ -2075,6 +2228,18 @@
                 "type": "string",
                 "format": "date-time",
                 "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+              },
+              "moduleId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "providerId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -2087,7 +2252,9 @@
               "usage",
               "resources",
               "interactions",
-              "updatedAt"
+              "updatedAt",
+              "moduleId",
+              "providerId"
             ],
             "additionalProperties": false
           }
@@ -3124,19 +3291,22 @@
   },
   "approvals.request": {
     "input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "title": {
-          "type": "string",
-          "description": "What the user decides, e.g. 开始模拟实验"
+          "type": "string"
         },
         "detail": {
-          "type": "string",
-          "description": "Why, and what follows"
+          "type": "string"
         },
         "preview": {
+          "type": "string"
+        },
+        "expiresAt": {
           "type": "string",
-          "description": "Exactly what will be done"
+          "format": "date-time",
+          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
         }
       },
       "required": [
@@ -3236,6 +3406,14 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 100
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "detail": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -3248,448 +3426,491 @@
           "maxItems": 100,
           "type": "array",
           "items": {
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 128
-              },
-              "name": {
-                "type": "string",
-                "pattern": "^[a-z][a-z0-9-]{1,40}$"
-              },
-              "description": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "maxLength": 300
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "status": {
-                "type": "string",
-                "enum": [
-                  "active",
-                  "paused"
-                ]
-              },
-              "activeHash": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "maxLength": 64
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "origin": {
-                "type": "string",
-                "enum": [
-                  "kernel",
-                  "external"
-                ]
-              },
-              "capabilities": {
+            "anyOf": [
+              {
                 "type": "object",
                 "properties": {
-                  "build": {
-                    "type": "boolean"
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
                   },
-                  "propose": {
-                    "type": "boolean"
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]{1,40}$"
                   },
-                  "activate": {
-                    "type": "boolean"
+                  "description": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 300
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
-                  "update": {
-                    "type": "boolean"
-                  },
-                  "rollback": {
-                    "type": "boolean"
-                  },
-                  "remove": {
-                    "type": "boolean"
-                  },
-                  "install": {
-                    "type": "boolean"
-                  },
-                  "enable": {
-                    "type": "boolean"
-                  },
-                  "disable": {
-                    "type": "boolean"
-                  },
-                  "configure": {
-                    "type": "boolean"
-                  },
-                  "diagnose": {
-                    "type": "boolean"
-                  }
-                },
-                "required": [
-                  "build",
-                  "propose",
-                  "activate",
-                  "update",
-                  "rollback",
-                  "remove",
-                  "install",
-                  "enable",
-                  "disable",
-                  "configure",
-                  "diagnose"
-                ],
-                "additionalProperties": false
-              },
-              "health": {
-                "type": "object",
-                "properties": {
-                  "module": {
-                    "type": "string"
-                  },
-                  "moduleId": {
-                    "type": "string"
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "active",
+                      "paused"
+                    ]
                   },
                   "activeHash": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "configuredStatus": {
-                    "type": "string"
-                  },
-                  "observedAt": {
-                    "type": "string"
-                  },
-                  "runtime": {
                     "anyOf": [
                       {
-                        "type": "object",
-                        "properties": {
-                          "state": {
-                            "type": "string",
-                            "enum": [
-                              "running",
-                              "starting",
-                              "stopping"
-                            ]
-                          },
-                          "pid": {
-                            "type": [
-                              "number",
-                              "null"
-                            ]
-                          }
-                        },
-                        "required": [
-                          "state",
-                          "pid"
-                        ],
-                        "additionalProperties": false
+                        "type": "string",
+                        "maxLength": 64
                       },
                       {
-                        "type": "object",
-                        "properties": {
-                          "state": {
-                            "type": "string",
-                            "const": "unknown"
-                          },
-                          "pid": {
-                            "type": [
-                              "number",
-                              "null"
-                            ]
-                          },
-                          "error": {
-                            "type": "string",
-                            "maxLength": 1000
-                          }
-                        },
-                        "required": [
-                          "state",
-                          "pid"
-                        ],
-                        "additionalProperties": false
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "origin": {
+                    "type": "string",
+                    "enum": [
+                      "kernel",
+                      "external"
+                    ]
+                  },
+                  "capabilities": {
+                    "type": "object",
+                    "properties": {
+                      "build": {
+                        "type": "boolean"
                       },
-                      {
-                        "type": "object",
-                        "properties": {
-                          "state": {
-                            "type": "string",
-                            "enum": [
-                              "unobserved",
-                              "backoff",
-                              "unavailable",
-                              "idle",
-                              "paused"
-                            ]
+                      "propose": {
+                        "type": "boolean"
+                      },
+                      "activate": {
+                        "type": "boolean"
+                      },
+                      "update": {
+                        "type": "boolean"
+                      },
+                      "rollback": {
+                        "type": "boolean"
+                      },
+                      "remove": {
+                        "type": "boolean"
+                      },
+                      "install": {
+                        "type": "boolean"
+                      },
+                      "enable": {
+                        "type": "boolean"
+                      },
+                      "disable": {
+                        "type": "boolean"
+                      },
+                      "configure": {
+                        "type": "boolean"
+                      },
+                      "diagnose": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "build",
+                      "propose",
+                      "activate",
+                      "update",
+                      "rollback",
+                      "remove",
+                      "install",
+                      "enable",
+                      "disable",
+                      "configure",
+                      "diagnose"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "health": {
+                    "type": "object",
+                    "properties": {
+                      "module": {
+                        "type": "string"
+                      },
+                      "moduleId": {
+                        "type": "string"
+                      },
+                      "activeHash": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "configuredStatus": {
+                        "type": "string"
+                      },
+                      "observedAt": {
+                        "type": "string"
+                      },
+                      "runtime": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "state": {
+                                "type": "string",
+                                "enum": [
+                                  "running",
+                                  "starting",
+                                  "stopping"
+                                ]
+                              },
+                              "pid": {
+                                "type": [
+                                  "number",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "state",
+                              "pid"
+                            ],
+                            "additionalProperties": false
                           },
-                          "pid": {
+                          {
+                            "type": "object",
+                            "properties": {
+                              "state": {
+                                "type": "string",
+                                "const": "unknown"
+                              },
+                              "pid": {
+                                "type": [
+                                  "number",
+                                  "null"
+                                ]
+                              },
+                              "error": {
+                                "type": "string",
+                                "maxLength": 1000
+                              }
+                            },
+                            "required": [
+                              "state",
+                              "pid"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "state": {
+                                "type": "string",
+                                "enum": [
+                                  "unobserved",
+                                  "backoff",
+                                  "unavailable",
+                                  "idle",
+                                  "paused"
+                                ]
+                              },
+                              "pid": {
+                                "type": "null"
+                              }
+                            },
+                            "required": [
+                              "state",
+                              "pid"
+                            ],
+                            "additionalProperties": false
+                          }
+                        ]
+                      },
+                      "activation": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "activationId": {
+                                "type": "string"
+                              },
+                              "hash": {
+                                "type": "string"
+                              },
+                              "status": {
+                                "type": "string",
+                                "enum": [
+                                  "awaiting-verification",
+                                  "verified",
+                                  "failed",
+                                  "rolled-back"
+                                ]
+                              },
+                              "activatedAt": {
+                                "type": "string"
+                              },
+                              "observedCapabilities": {
+                                "maxItems": 100,
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
+                              }
+                            },
+                            "required": [
+                              "activationId",
+                              "hash",
+                              "status",
+                              "activatedAt",
+                              "observedCapabilities"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
                             "type": "null"
                           }
-                        },
-                        "required": [
-                          "state",
-                          "pid"
-                        ],
-                        "additionalProperties": false
-                      }
-                    ]
-                  },
-                  "activation": {
-                    "anyOf": [
-                      {
-                        "type": "object",
-                        "properties": {
-                          "activationId": {
-                            "type": "string"
-                          },
-                          "hash": {
-                            "type": "string"
-                          },
-                          "status": {
-                            "type": "string",
-                            "enum": [
-                              "awaiting-verification",
-                              "verified",
-                              "failed",
-                              "rolled-back"
-                            ]
-                          },
-                          "activatedAt": {
-                            "type": "string"
-                          },
-                          "observedCapabilities": {
-                            "maxItems": 100,
-                            "type": "array",
-                            "items": {
-                              "type": "string"
-                            }
-                          }
-                        },
-                        "required": [
-                          "activationId",
-                          "hash",
-                          "status",
-                          "activatedAt",
-                          "observedCapabilities"
-                        ],
-                        "additionalProperties": false
+                        ]
                       },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "consecutiveFailures": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 9007199254740991
-                  },
-                  "incident": {
-                    "anyOf": [
-                      {
-                        "type": "object",
-                        "properties": {
-                          "id": {
-                            "type": "string"
-                          },
-                          "revision": {
-                            "type": "integer",
-                            "exclusiveMinimum": 0,
-                            "maximum": 9007199254740991
-                          },
-                          "status": {
-                            "type": "string",
-                            "enum": [
-                              "retrying",
-                              "unresolved",
-                              "verifying",
-                              "recovered"
-                            ]
-                          },
-                          "failures": {
-                            "type": "number"
-                          },
-                          "lastAt": {
-                            "type": "string"
-                          },
-                          "reason": {
-                            "type": "string",
-                            "maxLength": 300
-                          },
-                          "deliveryUnknown": {
-                            "type": "boolean"
-                          },
-                          "pendingTriggers": {
-                            "maxItems": 50,
-                            "type": "array",
-                            "items": {
-                              "type": "string"
-                            }
-                          }
-                        },
-                        "required": [
-                          "id",
-                          "revision",
-                          "status",
-                          "failures",
-                          "lastAt",
-                          "reason",
-                          "deliveryUnknown",
-                          "pendingTriggers"
-                        ],
-                        "additionalProperties": false
+                      "consecutiveFailures": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
                       },
-                      {
-                        "type": "null"
+                      "incident": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "revision": {
+                                "type": "integer",
+                                "exclusiveMinimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "status": {
+                                "type": "string",
+                                "enum": [
+                                  "retrying",
+                                  "unresolved",
+                                  "verifying",
+                                  "recovered"
+                                ]
+                              },
+                              "failures": {
+                                "type": "number"
+                              },
+                              "lastAt": {
+                                "type": "string"
+                              },
+                              "reason": {
+                                "type": "string",
+                                "maxLength": 300
+                              },
+                              "deliveryUnknown": {
+                                "type": "boolean"
+                              },
+                              "pendingTriggers": {
+                                "maxItems": 50,
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "revision",
+                              "status",
+                              "failures",
+                              "lastAt",
+                              "reason",
+                              "deliveryUnknown",
+                              "pendingTriggers"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "contractFailureCount": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "open": {
+                        "type": "boolean"
+                      },
+                      "nextAction": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "truncated": {
+                        "type": "boolean"
                       }
-                    ]
+                    },
+                    "required": [
+                      "module",
+                      "moduleId",
+                      "activeHash",
+                      "configuredStatus",
+                      "observedAt",
+                      "runtime",
+                      "activation",
+                      "consecutiveFailures",
+                      "incident",
+                      "contractFailureCount",
+                      "open",
+                      "nextAction",
+                      "truncated"
+                    ],
+                    "additionalProperties": false
                   },
-                  "contractFailureCount": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 9007199254740991
+                  "versions": {
+                    "maxItems": 5,
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "hash": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string"
+                        },
+                        "createdAt": {
+                          "type": "string"
+                        },
+                        "errors": {
+                          "anyOf": [
+                            {
+                              "maxItems": 5,
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "maxLength": 300
+                              }
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "hash",
+                        "status",
+                        "createdAt",
+                        "errors"
+                      ],
+                      "additionalProperties": false
+                    }
                   },
-                  "open": {
-                    "type": "boolean"
-                  },
-                  "nextAction": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "truncated": {
-                    "type": "boolean"
+                  "runs": {
+                    "maxItems": 5,
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "hash": {
+                          "type": "string"
+                        },
+                        "triggerId": {
+                          "type": "string"
+                        },
+                        "firedAt": {
+                          "type": "string"
+                        },
+                        "exitCode": {
+                          "type": "number"
+                        },
+                        "error": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "maxLength": 1000
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "createdAt": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "hash",
+                        "triggerId",
+                        "firedAt",
+                        "exitCode",
+                        "error",
+                        "createdAt"
+                      ],
+                      "additionalProperties": false
+                    }
                   }
                 },
                 "required": [
-                  "module",
-                  "moduleId",
+                  "id",
+                  "name",
+                  "description",
+                  "status",
                   "activeHash",
-                  "configuredStatus",
-                  "observedAt",
-                  "runtime",
-                  "activation",
-                  "consecutiveFailures",
-                  "incident",
-                  "contractFailureCount",
-                  "open",
-                  "nextAction",
-                  "truncated"
+                  "origin",
+                  "capabilities",
+                  "health",
+                  "versions",
+                  "runs"
                 ],
                 "additionalProperties": false
               },
-              "versions": {
-                "maxItems": 5,
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "properties": {
-                    "hash": {
-                      "type": "string"
-                    },
-                    "status": {
-                      "type": "string"
-                    },
-                    "createdAt": {
-                      "type": "string"
-                    },
-                    "errors": {
-                      "anyOf": [
-                        {
-                          "maxItems": 5,
-                          "type": "array",
-                          "items": {
-                            "type": "string",
-                            "maxLength": 300
-                          }
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    }
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
                   },
-                  "required": [
-                    "hash",
-                    "status",
-                    "createdAt",
-                    "errors"
-                  ],
-                  "additionalProperties": false
-                }
-              },
-              "runs": {
-                "maxItems": 5,
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "hash": {
-                      "type": "string"
-                    },
-                    "triggerId": {
-                      "type": "string"
-                    },
-                    "firedAt": {
-                      "type": "string"
-                    },
-                    "exitCode": {
-                      "type": "number"
-                    },
-                    "error": {
-                      "anyOf": [
-                        {
-                          "type": "string",
-                          "maxLength": 1000
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "createdAt": {
-                      "type": "string"
-                    }
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]{1,40}$"
                   },
-                  "required": [
-                    "id",
-                    "hash",
-                    "triggerId",
-                    "firedAt",
-                    "exitCode",
-                    "error",
-                    "createdAt"
-                  ],
-                  "additionalProperties": false
-                }
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "active",
+                      "paused"
+                    ]
+                  },
+                  "activeHash": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 64
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "id",
+                  "name",
+                  "status",
+                  "activeHash"
+                ],
+                "additionalProperties": false
               }
-            },
-            "required": [
-              "id",
-              "name",
-              "description",
-              "status",
-              "activeHash",
-              "origin",
-              "capabilities",
-              "health",
-              "versions",
-              "runs"
-            ],
-            "additionalProperties": false
+            ]
           }
         },
         "nextCursor": {
@@ -3717,6 +3938,120 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
+        "moduleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "observationInventory": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "moduleId"
+      ],
+      "additionalProperties": false
+    },
+    "output": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{1,40}$"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "active",
+            "paused"
+          ]
+        },
+        "activeHash": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 300
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "observationInventory": {
+          "$ref": "#/$defs/__schema0"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "status",
+        "activeHash",
+        "description"
+      ],
+      "additionalProperties": false,
+      "$defs": {
+        "__schema0": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/__schema0"
+              }
+            },
+            {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "$ref": "#/$defs/__schema0"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "visibility": [
+      "modules",
+      "owner",
+      "provider"
+    ],
+    "idempotent": true
+  },
+  "modules.tools": {
+    "input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
         "cursor": {
           "type": "string",
           "maxLength": 1000
@@ -3731,7 +4066,8 @@
           "anyOf": [
             {
               "type": "string",
-              "pattern": "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"
+              "pattern": "^(?:modules|approvals|settings|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local)\\.[a-z][a-z0-9-]*$",
+              "description": "Kernel or local capability target. For an application use {moduleId, tool}."
             },
             {
               "type": "object",
@@ -3764,6 +4100,9 @@
             "caller",
             "user"
           ]
+        },
+        "detail": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -3790,7 +4129,8 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "pattern": "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"
+                        "pattern": "^(?:modules|approvals|settings|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local)\\.[a-z][a-z0-9-]*$",
+                        "description": "Kernel or local capability target. For an application use {moduleId, tool}."
                       },
                       {
                         "type": "object",
@@ -3953,11 +4293,83 @@
         {
           "type": "object",
           "properties": {
+            "items": {
+              "maxItems": 100,
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "moduleId": {
+                    "type": "string"
+                  },
+                  "hash": {
+                    "type": "string"
+                  },
+                  "target": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^(?:modules|approvals|settings|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local)\\.[a-z][a-z0-9-]*$",
+                        "description": "Kernel or local capability target. For an application use {moduleId, tool}."
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "moduleId": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 128
+                          },
+                          "tool": {
+                            "type": "string",
+                            "pattern": "^[a-z][a-z0-9-]{1,40}$"
+                          }
+                        },
+                        "required": [
+                          "moduleId",
+                          "tool"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "target",
+                  "label",
+                  "description"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "nextCursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "items",
+            "nextCursor"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
             "target": {
               "anyOf": [
                 {
                   "type": "string",
-                  "pattern": "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"
+                  "pattern": "^(?:modules|approvals|settings|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local)\\.[a-z][a-z0-9-]*$",
+                  "description": "Kernel or local capability target. For an application use {moduleId, tool}."
                 },
                 {
                   "type": "object",
@@ -4090,6 +4502,10 @@
                 },
                 "idempotent": {
                   "type": "boolean"
+                },
+                "readOnly": {
+                  "type": "boolean",
+                  "const": true
                 }
               },
               "required": [
@@ -4377,8 +4793,7 @@
     },
     "visibility": [
       "modules",
-      "owner",
-      "provider"
+      "owner"
     ],
     "idempotent": true
   },
@@ -5368,71 +5783,127 @@
   "modules.admit": {
     "input": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "type": "object",
-      "properties": {
-        "submitter": {
+      "anyOf": [
+        {
           "type": "object",
           "properties": {
-            "moduleId": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128
-            },
-            "hash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "required": [
-            "moduleId",
-            "hash"
-          ],
-          "additionalProperties": false
-        },
-        "target": {
-          "type": "object",
-          "properties": {
-            "name": {
-              "type": "string",
-              "pattern": "^[a-z][a-z0-9-]{1,40}$"
-            },
-            "moduleId": {
-              "anyOf": [
-                {
+            "submitter": {
+              "type": "object",
+              "properties": {
+                "moduleId": {
                   "type": "string",
                   "minLength": 1,
                   "maxLength": 128
                 },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "expectedActiveHash": {
-              "anyOf": [
-                {
+                "hash": {
                   "type": "string",
                   "pattern": "^[a-f0-9]{64}$"
-                },
-                {
-                  "type": "null"
                 }
-              ]
+              },
+              "required": [
+                "moduleId",
+                "hash"
+              ],
+              "additionalProperties": false
+            },
+            "target": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9-]{1,40}$"
+                },
+                "moduleId": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "expectedActiveHash": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{64}$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "moduleId",
+                "expectedActiveHash"
+              ],
+              "additionalProperties": false
             }
           },
           "required": [
-            "name",
-            "moduleId",
-            "expectedActiveHash"
+            "submitter",
+            "target"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operationKey": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "target": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9-]{1,40}$"
+                },
+                "moduleId": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "expectedActiveHash": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{64}$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "moduleId",
+                "expectedActiveHash"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "operationKey",
+            "target"
           ],
           "additionalProperties": false
         }
-      },
-      "required": [
-        "submitter",
-        "target"
-      ],
-      "additionalProperties": false
+      ]
     },
     "output": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -5515,6 +5986,7 @@
       "additionalProperties": false
     },
     "visibility": [
+      "modules",
       "owner"
     ],
     "idempotent": true
@@ -5632,6 +6104,10 @@
                 "changes"
               ],
               "additionalProperties": false
+            },
+            "materialDigest": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
             }
           },
           "required": [
@@ -5799,6 +6275,18 @@
           },
           "required": [
             "receiptId"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "requestKey": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "requestKey"
           ],
           "additionalProperties": false
         },

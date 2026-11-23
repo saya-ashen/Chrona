@@ -12,6 +12,7 @@ import { testDb } from "../__testing__/test-db";
 import { assertInterleavedSettlementConverges } from "../__testing__/state-machine-invariants";
 import { testModuleProcess } from "../__testing__/module-test-process";
 import { moduleSupervisor } from "./module-supervisor";
+import { expireModuleRequests } from "../approvals";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -21,7 +22,8 @@ async function fixture() {
   const db = testDb(), dataDir = await mkdtemp(join(tmpdir(), "chrona-requests-"));
   cleanups.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const w = (await db.workspace.create({ data: { name: "requests" } })).id;
-  const ports: StewardPorts = { db, dataDir, now: () => new Date("2026-10-27T03:00:00Z"), publicUrl: null };
+  let now = new Date("2026-10-27T03:00:00Z");
+  const ports: StewardPorts = { db, dataDir, now: () => now, publicUrl: null };
   const api = createStewardService(ports).forWorkspace(w);
   async function moduleNamed(name: string, part: Record<string, unknown>) {
     const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], ...part });
@@ -38,7 +40,7 @@ async function fixture() {
   }
   // Async calls also drain in the background as soon as they are queued.
   const settle = async () => { await callsSettled(ports); await runDueCalls(ports, w); await callsSettled(ports); };
-  return { db, dataDir, ports, w, api, moduleNamed, settle };
+  return { db, dataDir, ports, w, api, moduleNamed, settle, setNow(value: Date) { now = value; } };
 }
 
 for (const name of ["okx_demo", "qq_bot"]) test(`${name}: any module may declare a user-saved credential; values never enter records`, async () => {
@@ -108,6 +110,20 @@ test("approvals.request waits for the user's decision and sends it back; approve
   expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: String(second.callId) } })).toMatchObject({ status: "succeeded", output: { approval: next.id, decision: "denied" } });
 });
 
+test("a timed tool approval cannot be accepted after expiry and settles its original call", async () => {
+  const f = await fixture();
+  const app = await f.moduleNamed("requester", { uses: ["approvals.request", "approvals.status"] });
+  const expiresAt = new Date(f.ports.now().getTime() + 10_000);
+  const queued = await app.call("approvals.request", { title: "Read one batch", expiresAt: expiresAt.toISOString() }, { key: "one-batch" });
+  await f.settle();
+  const card = await f.db.approval.findFirstOrThrow({ where: { status: "open" } });
+  f.setNow(expiresAt);
+  await expect(f.api.approvals.resolve(card.id, { decision: "approve", scope: "once" })).rejects.toMatchObject({ code: "conflict" });
+  await expireModuleRequests(f.ports, f.w, expiresAt);
+  expect((await app.call("approvals.status", { approval: card.id })).output).toMatchObject({ status: "expired" });
+  expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: String(queued.callId) } })).toMatchObject({ status: "failed", error: "Approval request expired" });
+});
+
 test("installed identities and contracts are readable; credentials and approvals require the current owner", async () => {
   const f = await fixture();
   const trader = await f.moduleNamed("trader", { effects: ["network"], secrets: ["okx_demo"], uses: ["approvals.request"], tools: [{ name: "start", description: "s", visibility: ["modules", "owner"], parameters: { type: "object", properties: {}, required: [] },
@@ -119,11 +135,11 @@ test("installed identities and contracts are readable; credentials and approvals
   const other = await f.moduleNamed("other", {});
   await web.call("secrets.set", { name: "okx_demo", value: { apiKey: "k-secret" } });
   const approval = await f.api.approvals.create({ action: "modify_external", moduleId: trader.module.id, title: "trader：开始", detail: "", preview: "", payload: {} });
-  const view = ((await web.call("modules.list", {})).output as { items: unknown[] }).items;
+  const view = ((await web.call("modules.list", { detail: true })).output as { items: unknown[] }).items;
   expect(view).toContainEqual(expect.objectContaining({ id: trader.module.id, name: "trader", activeHash: trader.module.activeHash!, origin: "external", capabilities: expect.objectContaining({ remove: true }), versions: [expect.objectContaining({ hash: trader.module.activeHash!, status: "approved" })] }));
-  expect((await other.call("modules.list", {})).output).toEqual({ items: view, nextCursor: null });
-  expect((await other.call("modules.describe", { query: "trader.start" } )).output).toMatchObject({ items: [{ target: { moduleId: trader.module.id, tool: "start" }, moduleId: trader.module.id, hash: trader.module.activeHash! }] });
-  expect((await other.call("modules.describe", { target: { moduleId: trader.module.id, tool: "start" } })).output).toMatchObject({ target: { moduleId: trader.module.id, tool: "start" }, source: { kind: "module", hash: trader.module.activeHash! }, admission: { visibility: ["modules", "owner"], uses: "trader.start" } });
+  expect((await other.call("modules.list", { detail: true })).output).toEqual({ items: view, nextCursor: null });
+  expect((await other.call("modules.tools", { query: "trader.start", detail: true } )).output).toMatchObject({ items: [{ target: { moduleId: trader.module.id, tool: "start" }, moduleId: trader.module.id, hash: trader.module.activeHash! }] });
+  expect((await other.call("modules.tools", { target: { moduleId: trader.module.id, tool: "start" } })).output).toMatchObject({ target: { moduleId: trader.module.id, tool: "start" }, source: { kind: "module", hash: trader.module.activeHash! }, admission: { visibility: ["modules", "owner"], uses: "trader.start" } });
   const credentials = ((await web.call("secrets.list", {})).output as { items: unknown[] }).items;
   const approvals = ((await web.call("approvals.list", {})).output as { items: unknown[] }).items;
   expect(credentials).toEqual([{ name: "okx_demo", configured: true, updatedAt: expect.any(String), modules: ["trader"] }]);
@@ -168,6 +184,11 @@ test.each([
         handles.push(handle);
         await Promise.race([entered.promise, delivery.then(() => { throw new Error("Delivery never reached waiting barrier"); })]);
         if (reenter) {
+          await f.db.approval.createMany({ data: Array.from({ length: 200 }, (_, index) => ({
+            workspaceId: f.w, moduleId: app.module.id, action: "modify_external", title: `Newer decision ${scenario}:${index}`,
+            detail: "fixture", preview: "fixture", status: "denied", createdAt: new Date("2026-10-28T00:00:00Z"),
+            payload: { kind: "module_request", call: `newer:${scenario}:${index}`, hash: app.module.activeHash! },
+          })) });
           await f.db.moduleInvocation.update({ where: { id: queued.callId }, data: { leaseUntil: new Date(0) } });
           const replay = runDueCalls({ ...f.ports, db }, f.w);
           handle.delivery = Promise.all([delivery, replay]).then(counts => counts.reduce((sum, count) => sum + count, 0));
@@ -194,7 +215,7 @@ test.each([
       },
       isStuckWaiting: state => state.status === "waiting",
     });
-    expect(await f.db.approval.count()).toBe(2);
+    expect(await f.db.approval.count()).toBe(reenter ? 402 : 2);
   } finally {
     for (const handle of handles) handle.release();
     await Promise.allSettled(handles.map(handle => handle.delivery));

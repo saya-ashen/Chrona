@@ -12,7 +12,7 @@ import { moduleFailurePolicy } from "./module-failure-policy";
 import { moduleContext } from "./module-context";
 import { ensureVersionMaterial } from "./module-source";
 import { assertModuleOperation } from "./module-identity";
-import { recordEventResult, validateTrigger, trackDelivery, eventLimits, sendModuleEvent, activationChanged, availableInstance, evidence,
+import { recordEventResult, validateTrigger, trackDelivery, eventLimits, sendModuleEvent, eventCaller, activationChanged, availableInstance, evidence,
   failureDetail, deliveryFailure, handlerFailureData, isClosing,
   instanceStatus, isHandlerRejection, keyOf, moduleEffects, restartDelay, staged, triggerKey, type CallScope, type Delivery,
   type DeliveryOptions, type DeliveryStage, type Instance, type Options, type Process, type Reply, type Timers } from "./module-supervisor-state";
@@ -402,7 +402,8 @@ class ModuleSupervisor {
     instance.busy = true;
     instance.activeEvents++;
     const scope: CallScope = { ...instance.scope, moduleRunId: run.id,
-      eventKey: `${event.trigger.id}:${event.trigger.firedAt}`, chain, path };
+      eventKey: `${event.trigger.id}:${event.trigger.firedAt}`, chain, path,
+      inboundTool: eventCaller(event) };
     try {
       const reply = await this.sendEvent(instance, event, module.workspaceId, { requested: timeoutMs, dispatch, scope, deadline, beforeDelivery });
       const succeeded = await recordEventResult(this.ports, { instance, event, workspaceId: module.workspaceId, runId: run.id, reply, validateResult,

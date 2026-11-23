@@ -156,7 +156,7 @@ test.each([299, 300, 301, 800])("%i-character incident reasons satisfy routed he
   const listed = await createModules(f.ports, f.workspace.id).list();
   expect(listed[0]!.health).toEqual(health.items[0]!);
   // Exercise another legitimate routed request after both diagnostic outputs were validated.
-  const next = await callSync(f.ports, origin, "modules.describe", { query: "modules.health" });
+  const next = await callSync(f.ports, origin, "modules.tools", { query: "modules.health" });
   expect(next.output).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ target: "modules.health" })]) });
   // Keyless reads leave no ledger rows.
   expect(await f.db.moduleInvocation.count({ where: { id: { in: [healthCall.callId, diagnosticsCall.callId, next.callId] } } })).toBe(0);

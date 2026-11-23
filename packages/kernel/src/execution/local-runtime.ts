@@ -22,14 +22,17 @@ export async function runtimeCall<T>(ports: StewardPorts, workspaceId: string, t
   return (await callSync(ports, kernelOrigin(workspaceId), target, args, options)).output as T;
 }
 async function retainRunTools(ports: StewardPorts, workspaceId: string, { runId: operationId, token }: ProviderRunInput,
-  binding: { moduleId: string; hash: string }) {
+  binding: { moduleId: string; hash: string }, startToolFields: Awaited<ReturnType<typeof assertProviderBinding>>["startToolFields"]) {
   const { run } = await authenticateRun(ports.db, token, ports.now());
   if (run.id !== operationId || run.workspaceId !== workspaceId) throw new CallError("forbidden", "Provider launch exceeds the claimed Run");
   const admission = await ports.db.agentRunAdmission.findUnique({ where: { runId: operationId }, select: { targets: true } });
   const context = Array.isArray(admission?.targets) && admission.targets.length ? await contextRunTools(ports, run) : null;
   const grants: ReturnType<typeof retainToolDelegation>[] = [];
   const schema = runtimeToolSchema.omit({ reference: true });
-  const definitions = context?.catalog.map(({ name, description, inputSchema }) => schema.parse({ name, description, parameters: inputSchema }));
+  const definitions = context?.catalog.map(({ name, description, inputSchema, namespace, exposure }) =>
+    schema.parse({ name, description, parameters: inputSchema,
+      ...(startToolFields.namespace ? { namespace } : {}),
+      ...(exposure === "direct" && startToolFields.direct ? { direct: true } : {}) }));
   const tools = context && definitions?.map((definition, index) => {
     const entry = context.entries[index]!;
     const grant = retainToolDelegation(ports, { workspaceId, authorizer: context.caller, recipient: binding,
@@ -53,7 +56,7 @@ export async function startLocalProvider(ports: StewardPorts, workspaceId: strin
     key?: string) => callProviderEndpoint<T>(ports, workspaceId, { ...binding, requestKey: key }, name, args);
   let settle!: (outcome: import("@chrona/contracts/steward").RuntimeEvent & { kind: "settled" }) => void;
   const completion = new Promise<import("@chrona/contracts/steward").RuntimeEvent & { kind: "settled" }>(resolve => { settle = resolve; });
-  const { tools, grants } = await retainRunTools(ports, workspaceId, input, binding);
+  const { tools, grants } = await retainRunTools(ports, workspaceId, input, binding, declaration.startToolFields);
   const callback = retainProviderCallbacks(ports, workspaceId, { provider: binding, events: input.events, operationId, settled: settle });
   const release = () => { callback.release(); for (const grant of grants) grant.release(); };
   const { events: _events, callTool: _callTool, token: _token, deadline, tools: _tools, ...request } = input;

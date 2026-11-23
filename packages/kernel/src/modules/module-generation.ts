@@ -13,6 +13,7 @@ import { pauseIn } from "./module-status";
 import { fenceAgentModuleIn, abortDrainedAgentRuns } from "../agent/module-drain";
 import { assertExecutionModuleIdle } from "../execution/execution-module-guard";
 import { ensureVersionMaterial } from "./module-source";
+import { removeObsoleteTimers } from "../timers/timer-delivery";
 
 export async function activateIn(context: ModuleContext, tx: Prisma.TransactionClient, { moduleId, hash, reason, dataHandling }: {
   moduleId: string; hash: string; reason: "activate" | "rollback"; dataHandling?: string }) {
@@ -49,6 +50,7 @@ export async function switchActiveIn(context: ModuleContext, tx: Prisma.Transact
   const manifest = moduleManifestSchema.parse(version.manifest);
   await assertListenAvailable(tx, moduleId, manifest);
   await ensureVersionMaterial(context, version);
+  if (module.activeHash !== hash) await removeObsoleteTimers(tx, workspaceId, moduleId, hash);
   await tx.module.update({ where: { id: moduleId }, data: { activeHash: hash, status: "active", ...(module.activeHash !== hash ? {
     activationId: randomUUID(), executionFenceAt: null } : {}) } });
   if (preservePause && module.status === "paused") await pauseIn(context, tx, moduleId, { source: "chrona", reason: "版本切换保留原停用状态" });

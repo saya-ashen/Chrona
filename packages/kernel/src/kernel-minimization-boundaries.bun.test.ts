@@ -32,8 +32,8 @@ test("private event host stays undiscoverable and accepts only its admitted Prov
   for (const audience of ["owner", "provider", "modules"] as const) {
     expect((await moduleTools(f.ports, { workspaceId: f.workspaceId, audience })).some(tool => tool.module.name === "runtime-callback")).toBe(false);
   }
-  for (const caller of [ordinary, { kind: "owner" as const, via: null }, { kind: "provider" as const, runId: "run" }]) {
-    const reply = await callSync(f.ports, { workspaceId: f.workspaceId, caller, chain: [], path: [] }, "modules.describe", {});
+  for (const caller of [ordinary, { kind: "owner" as const, via: null }]) {
+    const reply = await callSync(f.ports, { workspaceId: f.workspaceId, caller, chain: [], path: [] }, "modules.tools", {});
     expect((reply.output as { items: { target: unknown }[] }).items.some(tool => typeof tool.target === "string" && tool.target.startsWith("runtime-callback."))).toBe(false);
   }
   const origin = { workspaceId: f.workspaceId, caller: ordinary, chain: [], path: [] };
@@ -84,10 +84,10 @@ test("retired contribution declarations are rejected instead of granting a kerne
 });
 test("tool discovery exposes only the current approved application version", async () => {
   registerSystemModules();
-  const f = await fixture(), entry = await f.app("entry-test", { uses: ["modules.describe"] });
+  const f = await fixture(), entry = await f.app("entry-test", { uses: ["modules.tools"] });
   const application = await f.app("fixture-app", { tools: [{ name: "read", description: "Read fixture data", visibility: ["modules"], parameters: { type: "object", properties: {} }, output: { type: "object", properties: {}, additionalProperties: false } }] });
   const origin = { workspaceId: f.workspaceId, caller: entry, chain: [], path: [] };
-  const read = () => callSync(f.ports, origin, "modules.describe", { query: "fixture-app" });
+  const read = () => callSync(f.ports, origin, "modules.tools", { query: "fixture-app" });
   const tools = ((await read()).output as { items: { target: { moduleId: string; tool: string }; moduleId: string; hash: string }[] }).items;
   expect(tools.map(tool => `fixture-app.${tool.target.tool}`).sort()).toEqual(["fixture-app.read"]);
   for (const tool of tools) expect(tool).toMatchObject({ moduleId: application.moduleId, hash: application.hash });

@@ -33,12 +33,12 @@ async function fixture(handler?: Parameters<typeof testModuleProcess>[0]) {
   return { db, ports, workspace, app, received, advance: (ms: number) => { time += ms; }, owner: { ...kernelOrigin(workspace.id), caller: { kind: "owner" as const, via: null } } };
 }
 
-test("seven public namespaces expose exactly the target 43 tools; old names are rejected", async () => {
+test("seven public namespaces expose exactly the target 45 tools; old names are rejected", async () => {
   const f = await fixture();
   expect(listSystemModules().map(row => row.name).sort()).toEqual(["activity", "agent", "approvals", "modules", "secrets", "settings", "timers"]);
-  expect(listSystemModules().flatMap(row => row.tools)).toHaveLength(43);
-  expect(listSystemModules().find(row => row.name === "agent")?.tools.map(tool => tool.name).sort()).toEqual(["inspect", "native", "providers", "read", "register", "run", "stop", "write"]);
-  for (const target of ["modules.tools", "modules.reference", "modules.diagnostics", "modules.admit-candidates", "modules.candidate-check"]) await expect(callSync(f.ports, f.owner, target, {})).rejects.toMatchObject({ code: "not_found" });
+  expect(listSystemModules().flatMap(row => row.tools)).toHaveLength(45);
+  expect(listSystemModules().find(row => row.name === "agent")?.tools.map(tool => tool.name).sort()).toEqual(["inspect", "native", "providers", "read", "recover", "register", "run", "stop", "write"]);
+  for (const target of ["modules.reference", "modules.diagnostics", "modules.admit-candidates", "modules.candidate-check"]) await expect(callSync(f.ports, f.owner, target, {})).rejects.toMatchObject({ code: "not_found" });
   const page = await callSync(f.ports, f.owner, "modules.list", { limit: 1 });
   expect(page.output).toMatchObject({ items: [], nextCursor: null });
 });
@@ -149,9 +149,18 @@ test("record pagination crosses the old 200-row window without dropping equal ti
 test("run pagination includes runs older than the old 15-row window", async () => {
   const f = await fixture();
   await f.db.run.createMany({ data: Array.from({ length: 24 }, (_, i) => ({ id: `run-${String(i).padStart(3, "0")}`, workspaceId: f.workspace.id, lane: "background", trigger: "message", status: "queued", provider: "offline", tokenHash: `token-${i}`, cwd: f.ports.dataDir, prompt: "" })) });
+  await f.db.agentRunAdmission.create({ data: {
+    runId: "run-012", moduleId: "origin-app", hash: "origin-hash", targets: [], content: [],
+  } });
+  await f.db.agentRunProvider.create({ data: {
+    runId: "run-012", providerId: "bound-provider", moduleId: "provider-app", hash: "provider-hash",
+    revision: "bound-revision", declaration: {}, providerOptions: {},
+  } });
   const first = (await callSync(f.ports, f.owner, "activity.runs", { limit: 12 })).output as { items: { id: string }[]; nextCursor: string };
   const second = (await callSync(f.ports, f.owner, "activity.runs", { limit: 12, cursor: first.nextCursor })).output as { items: { id: string }[]; nextCursor: string | null };
   expect(new Set([...first.items, ...second.items].map(row => row.id)).size).toBe(24); expect(second.nextCursor).toBeNull();
+  expect(first.items[0]).toMatchObject({ id: "run-000", moduleId: null, providerId: null });
+  expect(second.items[0]).toMatchObject({ id: "run-012", moduleId: "origin-app", providerId: "bound-provider" });
 });
 
 test("interrupted timer claims become unknown before any delivery and are never replayed", async () => {

@@ -2,10 +2,11 @@ import { expect, test } from "bun:test";
 import * as contracts from "./index";
 
 test("shared modules inputs expose only schemas used by the public router", () => {
-  expect(Object.keys(contracts.modulesToolInputSchemas)).toEqual(["describe", "rollback"]);
-  expect(contracts.modulesToolInputSchemas.describe.parse({})).toEqual({ limit: 50, audience: "caller" });
-  expect(contracts.modulesToolInputSchemas.describe.parse({ target: { moduleId: "author-id", tool: "submit" } })).toEqual({ target: { moduleId: "author-id", tool: "submit" }, limit: 50, audience: "caller" });
-  expect(contracts.modulesToolInputSchemas.describe.safeParse({ target: { moduleId: "author-id", tool: "submit" }, dir: "checkout" }).success).toBe(false);
+  expect(Object.keys(contracts.modulesToolInputSchemas)).toEqual(["describe", "tools", "rollback"]);
+  expect(contracts.modulesToolInputSchemas.describe.parse({ moduleId: "author-id" })).toEqual({ moduleId: "author-id" });
+  expect(contracts.modulesToolInputSchemas.describe.safeParse({ moduleId: "author-id", query: "submit" }).success).toBe(false);
+  expect(contracts.modulesToolInputSchemas.tools.parse({ target: { moduleId: "author-id", tool: "submit" } })).toEqual({ target: { moduleId: "author-id", tool: "submit" }, limit: 50, audience: "caller" });
+  expect(contracts.modulesToolInputSchemas.tools.safeParse({ target: { moduleId: "author-id", tool: "submit" }, dir: "checkout" }).success).toBe(false);
   expect(contracts.modulesToolInputSchemas.rollback.safeParse({ module: "example" }).success).toBe(false);
   expect(contracts.modulesToolInputSchemas.rollback.safeParse({ module: "example", hash: "a".repeat(64), dir: "checkout" }).success).toBe(false);
 });

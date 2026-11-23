@@ -8,7 +8,7 @@ import { validateExecutionAnswer } from "./provider-channel";
 import type { selectContextTools } from "./agent-context-tools";
 import { assertProviderBinding, providerSnapshot, type ProviderBinding } from "./agent-provider";
 import { reserveCompletionIn, refused } from "../modules/module-model-budget";
-import { assertApprovedAgentPrincipal, contextDigest, contextRequestDigest, view, ownedContext, ownedRun, type ModulePrincipal } from "./agent-context-state";
+import { agentCommandId, assertApprovedAgentPrincipal, contextRequestDigest, view, ownedContext, ownedRun, type ModulePrincipal } from "./agent-context-state";
 
 export { assertApprovedAgentPrincipal } from "./agent-context-state";
 
@@ -72,6 +72,7 @@ async function assertRunProvider(tx: Prisma.TransactionClient, context: Awaited<
   if (args.contextId && !declaration.capabilities.resume && kind === "conversation") throw new CallError("unavailable",
     "Provider does not support context continuation");
   if ((args.content as string[]).length && !declaration.capabilities.images) throw new CallError("unavailable", "Provider does not support images");
+  return declaration;
 }
 
 async function reserveCompletion(ports: StewardPorts, tx: Prisma.TransactionClient, command: ContextCommand): Promise<Prisma.InputJsonValue | undefined> {
@@ -107,7 +108,10 @@ async function admitRun(ports: StewardPorts, tx: Prisma.TransactionClient, comma
   const { principal, args, selection } = command;
   const { workspaceId } = principal;
   const context = await runContext(ports, tx, command);
-  await assertRunProvider(tx, context, command);
+  const provider = await assertRunProvider(tx, context, command);
+  if (provider && selection!.entries.some(entry => entry.direct) && (args.kind === "completion" || !provider.startToolFields.direct)) {
+    throw new CallError("unsupported", "Provider does not support direct Run tools");
+  }
   if (context.status !== "active") throw new CallError("conflict", "Agent context is not active");
   const active = await tx.run.findFirst({ where: { workspaceId, sessionId: context.id, OR: [{ status: { in: ["queued", "running"] } }, {
     stopStatus: "unknown" }] }, select: { id: true } });
@@ -118,7 +122,8 @@ async function admitRun(ports: StewardPorts, tx: Prisma.TransactionClient, comma
   const run = await createRuns(ports, workspaceId).enqueue({ cwd, sessionId: context.id, lane: args.lane as "foreground" | "background",
     trigger: "source", prompt: String(args.prompt) }, tx);
   await tx.agentRunAdmission.create({ data: { runId: run.id, moduleId: principal.caller.moduleId, hash: principal.caller.hash,
-    targets: selection!.entries.map(entry => ({ target: `${entry.module.name}.${entry.tool.name}`, moduleId: entry.module.id })),
+    targets: selection!.entries.map(entry => ({ target: `${entry.module.name}.${entry.tool.name}`, moduleId: entry.module.id,
+      ...(entry.direct ? { direct: true } : {}) })),
     content: args.content as string[] } });
   await bindProviderRun(ports, tx, run.id, command);
   return view(run);
@@ -154,7 +159,7 @@ export async function executeContextCommand(ports: StewardPorts, tx: Prisma.Tran
   const { principal, name, args, settle } = command;
   const { workspaceId } = principal;
   await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${workspaceId}`;
-  const key = `agent-command:${contextDigest([workspaceId, principal.caller.moduleId, name, args.requestKey])}`;
+  const key = agentCommandId(principal, name, args.requestKey);
   const hash = contextRequestDigest(args), previous = await tx.agentCommand.findUnique({ where: { id: key } });
   // Replaying or settling an exact admitted receipt cannot authorize another effect during drain.
   if (previous) return replayReceipt(tx, previous, command);

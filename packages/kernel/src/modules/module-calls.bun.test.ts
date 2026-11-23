@@ -779,12 +779,12 @@ test("approved owner authority reaches owner and modules tools but not kernel-on
   const f = await fixture({
     alpha: async (_event, call) => {
       const results: Record<string, unknown> = {};
-      for (const target of ["beta.hidden", "beta.echo", "beta.private", "modules.describe"]) results[target] = await call("call", { target, args: target === "modules.describe" ? {} : { text: "x" } } as never);
+      for (const target of ["beta.hidden", "beta.echo", "beta.private", "modules.tools"]) results[target] = await call("call", { target, args: target === "modules.tools" ? {} : { text: "x" } } as never);
       return { result: results };
     },
     beta: async event => ({ result: { tool: (event.trigger as { id: string }).id } }),
   });
-  const alpha = moduleManifestSchema.parse({ name: "alpha", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["*", "modules.describe"], authority: "owner", tools: [tool("pong")] });
+  const alpha = moduleManifestSchema.parse({ name: "alpha", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["*", "modules.tools"], authority: "owner", tools: [tool("pong")] });
   await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: f.alpha.id, hash: f.hashes.alpha! } }, data: { manifest: alpha } });
   const results = output(await f.fire()) as Record<string, { result?: { output: unknown }; error?: { code: string } }>;
   expect(results["beta.hidden"]).toMatchObject({ result: { output: { tool: "hidden" } } });
@@ -792,7 +792,7 @@ test("approved owner authority reaches owner and modules tools but not kernel-on
   expect(results["beta.private"]).toMatchObject({ error: { code: "forbidden" } });
   expect(await f.db.moduleCall.findMany({ where: { method: "call" }, select: { status: true, error: true } })).toEqual([{ status: "rejected", error: "forbidden" }]);
   // Discovery uses the same visibility rule, independent of declared target contracts.
-  expect((results["modules.describe"]!.result!.output as { items: { target: { moduleId: string; tool: string } | string }[] }).items.flatMap(entry => typeof entry.target !== "string" && entry.target.moduleId === f.beta.id ? [`beta.${entry.target.tool}`] : [])).toEqual(["beta.again", "beta.bounce", "beta.crash", "beta.echo", "beta.hidden", "beta.look", "beta.unlisted"]);
+  expect((results["modules.tools"]!.result!.output as { items: { target: { moduleId: string; tool: string } | string }[] }).items.flatMap(entry => typeof entry.target !== "string" && entry.target.moduleId === f.beta.id ? [`beta.${entry.target.tool}`] : [])).toEqual(["beta.again", "beta.bounce", "beta.crash", "beta.echo", "beta.hidden", "beta.look", "beta.unlisted"]);
 });
 
 test("a module can call a modules-visible tool absent from uses; retired contributions stay unavailable", async () => {
@@ -825,11 +825,11 @@ test("installed paused apps stay undiscoverable and never dispatch sync or queue
     calls.push(await enqueueCall({ tx: f.db, ports: f.ports, origin: kernelOrigin(f.workspace.id), target: `${name}.echo`, raw: {} }, { key: `paused-${name}` }));
   }
   const pausedIds = new Set((await f.db.module.findMany({ where: { workspaceId: f.workspace.id, name: { in: [...pausedNames] } } })).map(row => row.id));
-  const found = (await callSync(f.ports, { ...kernelOrigin(f.workspace.id), caller: { kind: "owner", via: null } }, "modules.describe", { query: "echo" })).output as { items: { target: unknown }[] };
+  const found = (await callSync(f.ports, { ...kernelOrigin(f.workspace.id), caller: { kind: "owner", via: null } }, "modules.tools", { query: "echo" })).output as { items: { target: unknown }[] };
   expect(found.items.some(item => item.target === "beta.echo")).toBe(false); // beta.echo is not owner visible.
   expect(found.items.filter(item => typeof item.target === "object" && item.target && pausedIds.has((item.target as { moduleId: string }).moduleId))).toEqual([]);
   // A module audience still sees ordinary application tools.
-  const visible = (await callSync(f.ports, { ...kernelOrigin(f.workspace.id), caller: { kind: "module", module: "alpha", moduleId: f.alpha.id, hash: f.hashes.alpha! } }, "modules.describe", { query: "echo" })).output as { items: { target: unknown }[] };
+  const visible = (await callSync(f.ports, { ...kernelOrigin(f.workspace.id), caller: { kind: "module", module: "alpha", moduleId: f.alpha.id, hash: f.hashes.alpha! } }, "modules.tools", { query: "echo" })).output as { items: { target: unknown }[] };
   expect(visible.items.map(item => item.target)).toContainEqual({ moduleId: f.beta.id, tool: "echo" });
   expect(visible.items.filter(item => typeof item.target === "object" && item.target && pausedIds.has((item.target as { moduleId: string }).moduleId))).toEqual([]);
   for (let attempt = 1; attempt <= 6; attempt++) {

@@ -4,6 +4,8 @@ import type { Caller, Tool, RoutedTool } from "./module-call-types";
 import { currentCallerManifest } from "./module-owner";
 
 export function canDelegateTool(moduleName: string, toolName: string) {
+  if (moduleName === "modules" && toolName === "tools") return false;
+  if (moduleName === "approvals" && toolName === "request") return false;
   return moduleName !== "secrets" || ["list", "set", "remove"].includes(toolName);
 }
 
@@ -23,4 +25,9 @@ export async function admitted(db: StewardPorts["db"] | Prisma.TransactionClient
   const provider = await db.agentProvider.findFirst({ where: { workspaceId, moduleId: caller.moduleId }, select: { id: true } });
   if (!provider) return true;
   return target.name === "web" && tool.name === "page-set" && !!(await currentCallerManifest(db, workspaceId, caller))?.uses.includes("web.page-set");
+}
+
+export function keylessSystemCall(system: { name: string } | undefined, tool: string, args: Record<string, unknown>, unrecorded: boolean) {
+  return unrecorded || system?.name === "timers" && tool === "set" ||
+    system?.name === "modules" && tool === "admit" && args.operationKey !== undefined;
 }

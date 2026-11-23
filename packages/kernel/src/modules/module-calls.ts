@@ -19,7 +19,7 @@ import { StewardError } from "../errors";
 import type { SystemTool } from "./module-system-types";
 export type { SystemTool, SystemModule } from "./module-system-types";
 import { isAgentContextEntry } from "../agent/agent-context-entry";
-import { admitted } from "./module-call-admission";
+import { admitted, keylessSystemCall } from "./module-call-admission";
 export { admitted } from "./module-call-admission";
 export { moduleCallbackContractHash, validateToolArgs, moduleToolExampleError } from "./module-tool-contract";
 export { registerLocalModule, registerSystemModule, listSystemModules, listLocalModules } from "./module-registry";
@@ -94,8 +94,8 @@ async function invokeSystemSync({ ports, origin, resolved, args, rowId, rowKey, 
   rowKey?: string; finish?: (data: Prisma.ModuleInvocationUpdateInput) => Promise<unknown>; quiet: boolean }) {
   try {
     await origin.beforeDelivery?.();
-    const output = await resolved.system!.handle({ ports, workspaceId: origin.workspaceId, caller: origin.caller, run: origin.run,
-      deadline: origin.deadline, call: { id: rowId, key: rowKey, mode: "sync" } }, resolved.tool.name, args);
+    const output = await resolved.system!.handle({ ports, workspaceId: origin.workspaceId, caller: origin.caller,
+      inboundTool: origin.inboundTool, run: origin.run, deadline: origin.deadline, call: { id: rowId, key: rowKey, mode: "sync" } }, resolved.tool.name, args);
     const schema = (resolved.tool as SystemTool).output;
     if (resolved.module.id.startsWith("local:") && schema && !schema.safeParse(output).success) throw new CallError("failed",
       "Local capability output contract mismatch");
@@ -164,7 +164,8 @@ async function invokeModuleSync({ ports, origin, resolved, target, args, chain, 
   await finish({ status: "succeeded", output: transient ? Prisma.DbNull : output as Prisma.InputJsonValue });
   return { callId: rowId, output: output as Json };
 }
-async function validateSyncRoute(ports: StewardPorts, origin: CallOrigin, target: string, expectedTarget?: ExpectedModuleTarget) {
+async function validateSyncRoute(ports: StewardPorts, origin: CallOrigin, target: string, expectedTarget?: ExpectedModuleTarget, key?: string) {
+  if (key && target === "agent.recover") throw new CallError("invalid", "Agent recovery does not accept a call key");
   const resolved = await resolveTarget(ports.db, origin.workspaceId, target);
   if (expectedTarget?.hash !== undefined) assertExpectedTarget(resolved, expectedTarget);
   if (resolved instanceof CallError) throw resolved;
@@ -242,12 +243,12 @@ export async function callSync(ports: StewardPorts, origin: CallOrigin, requeste
   }
   const target = await routedTargetName(ports.db, origin.workspaceId, requestedTarget);
   assertExpectedRequest(requestedTarget, expectedTarget);
-  const { resolved, route: { chain, path } } = await validateSyncRoute(ports, origin, target, expectedTarget);
+  const { resolved, route: { chain, path } } = await validateSyncRoute(ports, origin, target, expectedTarget, key);
   assertRoutedIdentity(requestedTarget, resolved);
   assertProviderHash(resolved.module.activeHash, expectedHash);
   const args = validArgs(resolved.tool, raw), now = ports.now(), quiet = privateTransport || unrecorded(resolved);
   if (!key) {
-    if (unrecorded(resolved)) {
+    if (keylessSystemCall(resolved.system, resolved.tool.name, args, unrecorded(resolved))) {
       return invokeSystemSync({ ports, origin, resolved, target, args, chain, path, now, rowId: randomUUID(), quiet });
     }
     if (resolved.tool.readOnly) {

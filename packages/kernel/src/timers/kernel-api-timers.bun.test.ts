@@ -1,4 +1,7 @@
-import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
+import { join } from "node:path";
+import { moduleContext } from "../modules/module-context";
+import { switchActiveIn } from "../modules/module-generation";
+import { installTestModuleVersion, storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
 import { afterEach, expect, test } from "bun:test";
 import "../modules/module-effects";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -52,7 +55,7 @@ test("cancel confirmed before process connects prevents the unsent timer", async
   f.advance(60_000); await drainTimers(f.ports, f.workspace.id);
   expect(cancelledBeforeSend).toBe(true);
   expect(f.received).toHaveLength(0);
-  expect((await f.db.timer.findFirstOrThrow()).status).toBe("cancelled");
+  expect((await callSync(f.ports, app.origin, "timers.list", {})).output).toMatchObject({ items: [{ id: "check", status: "cancelled" }] });
 });
 
 test("slow handlers cannot backdate another application wake admission", async () => {
@@ -111,21 +114,112 @@ test("restart reconciles exact successful completion without redelivery", async 
 });
 
 
-test("observed version drift remains stale after rollback until a fresh set", async () => {
-  const f = await fixture(), app = await f.app("version-clock");
+test("keyless set preserves an identical plan and updates changed configuration", async () => {
+  const f = await fixture(), app = await f.app("ensure-clock");
+  const args = { id: "check", schedule: { kind: "every", milliseconds: 60_000 }, payload: { a: 1, b: 2 } };
+  const first = (await callSync(f.ports, app.origin, "timers.set", args)).output;
+  f.advance(10_000);
+  expect((await callSync(f.ports, app.origin, "timers.set", { ...args, payload: { b: 2, a: 1 } })).output).toEqual(first);
+  const update = { ...args, schedule: { ...args.schedule, milliseconds: 120_000 } };
+  const changed = (await callSync(f.ports, app.origin, "timers.set", update)).output;
+  expect(changed).not.toEqual(first);
+  expect(changed).toMatchObject({ schedule: update.schedule, nextAt: new Date(f.ports.now().getTime() + 120_000).toISOString() });
+  f.advance(120_000);
+  await drainTimers(f.ports, f.workspace.id);
+  expect(f.received).toHaveLength(1);
+  expect((await callSync(f.ports, app.origin, "timers.set", update)).output).toMatchObject({ lastResult: "delivered" });
+});
+
+test("switching versions removes obsolete schedules before the replacement registers and preserves unknown outcomes", async () => {
+  const f = await fixture(), app = await f.app("version-clock"), other = await f.app("other-clock");
   const args = { id: "check", schedule: { kind: "every", milliseconds: 60_000 } };
   await callSync(f.ports, app.origin, "timers.set", args, { key: "set-v1" });
-  await f.db.moduleVersion.create({ data: { moduleId: app.row.id, hash: "v2", manifest: app.manifest, source: "user", status: "approved", intent: {}, report: {} } });
-  await f.db.module.update({ where: { id: app.row.id }, data: { activeHash: "v2" } });
-  const v2Origin = { ...app.origin, caller: { ...app.origin.caller, hash: "v2" } };
-  expect((await callSync(f.ports, v2Origin, "timers.list", {})).output).toMatchObject({ items: [{ status: "stale", nextAt: null }] });
-  await f.db.module.update({ where: { id: app.row.id }, data: { activeHash: app.row.activeHash } });
-  expect((await callSync(f.ports, app.origin, "timers.list", {})).output).toMatchObject({ items: [{ status: "stale", nextAt: null }] });
-  f.advance(120_000); await drainTimers(f.ports, f.workspace.id);
-  expect(f.received).toHaveLength(0);
-  await callSync(f.ports, app.origin, "timers.set", args, { key: "set-again" });
+  await callSync(f.ports, app.origin, "timers.set", { ...args, id: "uncertain" }, { key: "set-uncertain" });
+  await f.db.timer.updateMany({ where: { moduleId: app.row.id, timerId: "uncertain" }, data: { status: "unknown", nextAt: null } });
+  await callSync(f.ports, other.origin, "timers.set", { ...args, schedule: { ...args.schedule, milliseconds: 300_000 } }, { key: "set-other" });
+  const hash = await storeTestModuleMaterial(join(f.ports.dataDir, "platform"), app.manifest, "v2");
+  await f.db.moduleVersion.create({ data: { moduleId: app.row.id, hash, manifest: app.manifest, source: "user", status: "approved", intent: {}, report: {} } });
+  const context = moduleContext(f.ports, f.workspace.id);
+  await f.db.$transaction(tx => switchActiveIn(context, tx, app.row.id, hash));
+  expect(await f.db.timer.count({ where: { moduleId: app.row.id, timerId: "check" } })).toBe(0);
+  const v2Origin = { ...app.origin, caller: { ...app.origin.caller, hash } };
+  expect((await callSync(f.ports, v2Origin, "timers.list", {})).output).toMatchObject({ items: [{ id: "uncertain", status: "unknown" }] });
+  expect((await callSync(f.ports, other.origin, "timers.list", {})).output).toMatchObject({ items: [{ id: "check", status: "active" }] });
+  await callSync(f.ports, v2Origin, "timers.cancel", { id: "uncertain" }, { key: "cancel-uncertain" });
+  await f.db.workspace.update({ where: { id: f.workspace.id }, data: { settings: { wake: { minIntervalMs: 120_000 } } } });
+  expect((await callSync(f.ports, v2Origin, "timers.set", { ...args, id: "uncertain" })).output)
+    .toMatchObject({ id: "uncertain", status: "unknown", nextAt: null });
+  await f.db.workspace.update({ where: { id: f.workspace.id }, data: { settings: {} } });
+  await callSync(f.ports, v2Origin, "timers.set", args);
   f.advance(60_000); await drainTimers(f.ports, f.workspace.id);
   expect(f.received).toHaveLength(1);
+  const delivered = await f.db.moduleInvocation.findFirstOrThrow({ where: { mode: "timer", status: "succeeded", targetModuleId: app.row.id } });
+  await f.db.$transaction(tx => switchActiveIn(context, tx, app.row.id, app.origin.caller.hash, { operation: "rollback" }));
+  expect((await callSync(f.ports, app.origin, "timers.list", {})).output).toMatchObject({ items: [{ id: "uncertain", status: "unknown" }] });
+  expect(await f.db.moduleInvocation.findUnique({ where: { id: delivered.id } })).toMatchObject({ status: "succeeded" });
+  f.advance(60_000); await drainTimers(f.ports, f.workspace.id);
+  expect(f.received).toHaveLength(1);
+  await moduleSupervisor(f.ports).settleModule(app.row.id);
+  await callSync(f.ports, app.origin, "timers.set", args);
+  f.advance(60_000); await drainTimers(f.ports, f.workspace.id);
+  expect(await f.db.moduleInvocation.findFirst({ where: { mode: "timer", targetHash: app.origin.caller.hash },
+    select: { status: true, error: true } })).toMatchObject({ status: "succeeded", error: null });
+  expect(f.received).toHaveLength(2);
+});
+
+test("restart settles a retired timer when its only attempt was certainly not sent", async () => {
+  const f = await fixture(), app = await f.app("unsent-clock");
+  const args = { id: "check", schedule: { kind: "every", milliseconds: 60_000 } };
+  await callSync(f.ports, app.origin, "timers.set", args);
+  const timer = await f.db.timer.findFirstOrThrow();
+  const eventId = "interrupted-unsent-timer";
+  await f.db.timer.update({ where: { id: timer.id }, data: { status: "retiring", nextAt: null } });
+  await f.db.moduleInvocation.create({ data: { id: eventId, workspaceId: f.workspace.id,
+    caller: "kernel", target: app.row.name, targetIdentity: app.row.id, targetBound: true, targetModuleId: app.row.id,
+    targetHash: app.origin.caller.hash, tool: "timer", args: { timerId: timer.id, revision: (timer.rule as { revision: string }).revision },
+    key: eventId, mode: "timer", status: "running", attempts: 1 } });
+  await f.db.moduleRun.create({ data: { moduleId: app.row.id, hash: app.origin.caller.hash, triggerId: eventId,
+    firedAt: f.ports.now(), exitCode: 1, output: { delivery: "not_sent" } } });
+  await drainTimers(f.ports, f.workspace.id);
+  expect((await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: eventId } })).status).toBe("deferred");
+  expect((await callSync(f.ports, app.origin, "timers.set", args)).output).toMatchObject({ status: "active" });
+  expect(f.received).toHaveLength(0);
+});
+
+test("an in-flight delivery cannot re-arm its timer after upgrade and rollback", async () => {
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const f = await fixture(async event => {
+    if (event.trigger.kind === "timer") { started.resolve(); await finish.promise; }
+    return { result: { ok: true } };
+  });
+  const app = await f.app("running-clock"), context = moduleContext(f.ports, f.workspace.id);
+  const hash = await storeTestModuleMaterial(context.platform, app.manifest, "v2");
+  await f.db.moduleVersion.create({ data: { moduleId: app.row.id, hash, manifest: app.manifest, source: "user", status: "approved", intent: {}, report: {} } });
+  await callSync(f.ports, app.origin, "timers.set", { id: "check", schedule: { kind: "every", milliseconds: 60_000 } }, { key: "set-v1" });
+  f.advance(60_000);
+  const delivery = drainTimers(f.ports, f.workspace.id);
+  try {
+    await started.promise;
+    await f.db.$transaction(tx => switchActiveIn(context, tx, app.row.id, hash));
+    await f.db.$transaction(tx => switchActiveIn(context, tx, app.row.id, app.origin.caller.hash, { operation: "rollback" }));
+    expect((await callSync(f.ports, app.origin, "timers.list", {})).output).toMatchObject({ items: [] });
+    await expect(callSync(f.ports, app.origin, "timers.set", { id: "check", schedule: { kind: "every", milliseconds: 60_000 } }))
+      .rejects.toMatchObject({ code: "conflict" });
+  } finally {
+    finish.resolve();
+    await delivery;
+  }
+  expect(await f.db.timer.count()).toBe(0);
+  expect(await f.db.moduleInvocation.findFirst({ where: { mode: "timer" } })).toMatchObject({ status: "succeeded" });
+  f.advance(60_000); await drainTimers(f.ports, f.workspace.id);
+  expect(f.received).toHaveLength(1);
+});
+
+test("listing clears stale schedules left by an earlier kernel", async () => {
+  const f = await fixture(), app = await f.app("stale-clock");
+  await callSync(f.ports, app.origin, "timers.set", { id: "check", schedule: { kind: "every", milliseconds: 60_000 } }, { key: "set" });
+  await f.db.timer.updateMany({ where: { moduleId: app.row.id }, data: { status: "stale", nextAt: null } });
+  expect((await callSync(f.ports, app.origin, "timers.list", {})).output).toEqual({ items: [], nextCursor: null });
 });
 
 

@@ -14,14 +14,14 @@ async function releaseResources(root: string) {
 
 for (const inherited of [undefined, "/synthetic/untrusted-node-path"]) test(`trusted release SDK resolves with inherited NODE_PATH=${inherited}`, async () => {
   const root = await mkdtemp("/tmp/chrona-sdk-release-"), original = process.env.NODE_PATH;
-  const channel = await createModuleChannel({ onCall: async call => ({ id: call.id, error: { code: call.method === "call" && call.params.target === "modules.describe" ? "unavailable" : "conflict", message: "bounded fixture error" } }) });
+  const channel = await createModuleChannel({ onCall: async call => ({ id: call.id, error: { code: call.method === "call" && call.params.target === "modules.tools" ? "unavailable" : "conflict", message: "bounded fixture error" } }) });
   let child: ReturnType<ReturnType<typeof createScriptSandbox>["startModule"]> | undefined;
   try {
     if (inherited === undefined) delete process.env.NODE_PATH; else process.env.NODE_PATH = inherited;
     const codeDir = join(root, "release/resources/builtin/probe"), dataDir = join(root, "data");
     await mkdir(codeDir, { recursive: true }); await mkdir(dataDir);
     await writeFile(join(codeDir, "package.json"), JSON.stringify({ name: "probe", type: "module", dependencies: {} }));
-    await writeFile(join(codeDir, "module.json"), JSON.stringify({ effects: [], uses: ["modules.list", "modules.describe"] }));
+    await writeFile(join(codeDir, "module.json"), JSON.stringify({ effects: [], uses: ["modules.list", "modules.tools"] }));
     await writeFile(join(codeDir, "tsconfig.json"), JSON.stringify({ compilerOptions: { module: "esnext", moduleResolution: "bundler" } }));
     await writeFile(join(codeDir, "test.ts"), `import assert from "node:assert/strict";
 import { startModule } from "chrona/testing";
@@ -33,7 +33,7 @@ try {
   console.log(typeof startModule);
 } finally { await module.stop(); }
 `);
-    await writeFile(join(codeDir, "index.ts"), 'import { on, chrona } from "chrona"; on("tool", async () => { const codes = []; for (const target of ["modules.list", "modules.describe"]) { try { await chrona.call(target, {}); } catch (error) { codes.push((error as {code:string}).code); } } return { result: { sdk: true, inherited: process.env.NODE_PATH ?? null, codes } }; });');
+    await writeFile(join(codeDir, "index.ts"), 'import { on, chrona } from "chrona"; on("tool", async () => { const codes = []; for (const target of ["modules.list", "modules.tools"]) { try { await chrona.call(target, {}); } catch (error) { codes.push((error as {code:string}).code); } } return { result: { sdk: true, inherited: process.env.NODE_PATH ?? null, codes } }; });');
     const before = await readFile(join(codeDir, "index.ts"), "utf8");
     const { sdk } = await releaseResources(root);
     const sandbox = createScriptSandbox({ executionMode: "trusted-local", dataDir, moduleSdk: sdk });
