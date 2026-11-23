@@ -6,9 +6,11 @@ Chrona 提供通用 kernel、宿主 runtime、CLI 和 SDK，供独立维护的�
 
 kernel 负责应用生命周期、工具路由、真实调用方、审批、凭据、唯一 Run 队列、预算、取消及持久 timer。宿主提供本地进程执行与传输。CLI 启动 runtime、提供回环 HTTP kernel agent bridge，以及管理、诊断和备份命令。SDK 定义应用传输与构建合同。
 
-具体应用源码、页面、Provider 适配器、依赖包和发行制品由各自仓库维护，应用自行构建、发布并说明安装方式。本仓库与发行包不含默认应用；全新 kernel 启动时创建数据库和默认 workspace，不安装应用，也不调用模型。
+具体应用源码、页面、Provider 适配器、依赖包和发行制品由各自仓库维护，应用自行构建、发布并说明安装方式。内核归档默认不带应用。用户发行组合可以内附独立 Setup 向导；全新 kernel 仍可直接启动并创建数据库和默认 workspace。
 
 ## 运行发行版
+
+使用内附 Setup 的发行包前，请先安装 **Bun ≥ 1.4.2**，并确认 `bun --version` 可运行。解压后，在交互式终端运行 `./chrona setup`（Windows 为 `.\chrona.exe setup`）。向导允许选择一个或多个 Provider 并指定新对话的默认项，也可稍后配置。批准激活后，打开终端给出的一次性链接设置登录密码，并继续配置 Provider。链接有效期为 15 分钟。需要新链接时，先在安装终端按 `Ctrl+C` 停止 Chrona，再运行 `chrona setup --login-link`。安装失败后，先解决终端指出的问题，再运行 `chrona setup --retry`；暂停审批后，直接重新运行 `chrona setup`。
 
 从 [GitHub Releases](https://github.com/saya-ashen/Chrona/releases) 下载对应平台的归档，用 `SHA256SUMS` 核对下载文件，然后解压并保留同目录下的发行资源。
 
@@ -30,7 +32,7 @@ $env:DATABASE_URL = "file:$env:CHRONA_DATA_DIR/chrona.db"
 
 如果正在使用 Chrona 0.3.x，请保留原数据目录和完整备份。重构后的 kernel 需要单独的数据库，会拒绝旧 schema。
 
-按各应用仓库的说明构建，把每个应用的完整发行材料放入同名子目录，例如 `external/pi`。将 `CHRONA_MODULE_RESOURCES` 设为 `external` 的绝对路径。kernel 初始化数据库后，先停服务，再执行 `chrona admin install pi --request-key install-pi`，然后重启以处理构建。用 `chrona admin catalog` 查看回执。若需要审批，停服务后运行 `chrona admin approvals`，确认目标并执行 `chrona admin approve <id>`，再重启。恢复流程见[运维说明](docs/zh/operations.md)。
+按各应用仓库的说明构建，把每个应用的完整发行材料放入同名子目录，例如 `external/pi`。将 `CHRONA_MODULE_RESOURCES` 设为 `external` 的绝对路径。kernel 初始化数据库后，先停服务，再在交互式终端运行 `chrona admin install pi`。命令会构建固定发行材料，重跑时复用原回执，只有实际需要激活审批时才提示。安装完成后重启 Chrona。恢复流程见[运维说明](docs/zh/operations.md)。
 
 ## 从源码运行
 
@@ -60,7 +62,7 @@ bun run build
 bun run build:smoke
 ```
 
-构建将 CLI/kernel、数据库迁移、SDK、runtime 声明和本机进程监管器打包至 `dist/releases/`。发行 smoke 检查打包 CLI，并用临时数据启动空 kernel，不需要应用、浏览器或模型。
+构建将 CLI/kernel、数据库迁移、SDK、runtime 声明和本机进程监管器打包至 `dist/releases/`。发行方可在构建时设置 `CHRONA_RELEASE_SETUP_DIR`，指向同时包含 `setup.mjs` 和固定版本 `catalog.json` 的目录。构建完整包时，同时将 `CHRONA_RELEASE_SETUP_MODULES_DIR` 指向要内附的应用材料目录。发行 smoke 检查打包 CLI，并用临时数据启动空 kernel，不需要应用、浏览器或模型。
 
 应用在各自仓库构建和发行。根目录安装、lint、typecheck 和验证命令只处理本源码树，不恢复应用副本。
 

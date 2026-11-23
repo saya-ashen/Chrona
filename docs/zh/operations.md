@@ -24,7 +24,7 @@ schema 和唯一初始 SQL 位于 `packages/db/prisma/`，Client 生成路径为
 
 写管理前停止使用同一数据目录的服务。`chrona admin modules`、`catalog`、`approvals` 用于核对状态；`approve <approvalId>` 只批准具体动作。安装使用显式应用资源目录 `CHRONA_MODULE_RESOURCES`，不从源码或固定名单恢复材料。
 
-`chrona admin install <package> --request-key <key>` 受理受检构建，`building` 或 `pending_approval` 不表示已激活。查询未知结果使用原 key，明确重试才使用新 key。`--update --exact-release` 仍要求真实材料和当前批准身份，不是跳过检查的入口。应用移除后启动不自动补装，首装不存在免审批路径。
+停服后可在交互式终端运行 `chrona admin install <package>`，从固定发行材料构建并继续原安装回执。内核若产生待批版本，命令会展示该版本并询问是否激活。`--request-key <key>` 保留原有脚本排队入口，查询未知结果使用原 key，明确重试才使用新 key。已有应用用 `--update` 提交更新。首次登录链接过期时，停服后运行 `chrona setup --login-link` 补发。
 
 Git checkout、worktree、历史和可选 bundle 由 Author 或发行方通过现有工具维护。内核不提供 Git 关联或推送命令；安装、源码导出与回滚使用精确 SHA256 完整材料。参见[材料与 Git 边界](module-git.md)。
 

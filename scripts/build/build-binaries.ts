@@ -91,6 +91,17 @@ export async function prepareReleaseResources(releaseDir: string) {
   for (const resource of buildArtifacts.resources) await copyResource(resource, releaseDir);
   const resourcesRoot = resolve(releaseDir, buildArtifacts.resourcesRoot);
   await prepareReleaseProcessHelper(resourcesRoot);
+  const setup = process.env.CHRONA_RELEASE_SETUP_DIR?.trim();
+  const modules = process.env.CHRONA_RELEASE_SETUP_MODULES_DIR?.trim();
+  if (modules && !setup) throw new Error("CHRONA_RELEASE_SETUP_MODULES_DIR requires CHRONA_RELEASE_SETUP_DIR");
+  if (setup) {
+    for (const name of ["setup.mjs", "catalog.json"]) {
+      await copyResource({ from: resolve(setup, name), to: `${buildArtifacts.resourcesRoot}/setup/${name}`, required: true }, releaseDir);
+    }
+  }
+  if (modules) {
+    await copyResource({ from: resolve(modules), to: `${buildArtifacts.resourcesRoot}/setup/modules`, required: true }, releaseDir);
+  }
 }
 
 export async function buildBinary(target: BuildTargetName) {

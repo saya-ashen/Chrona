@@ -1,5 +1,8 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { createInterface } from "node:readline/promises";
+import { approveCandidate, openActivation } from "./setup";
 import { PrismaClient } from "@chrona/db/generated/prisma/client";
 import { acquireSqliteRuntimeLock } from "@chrona/db/sqlite-runtime-lock";
 import { sqlitePathFromFileUrl } from "@chrona/db/sqlite-url";
@@ -7,7 +10,7 @@ import { PrismaBunSqlite } from "prisma-adapter-bun-sqlite";
 import { createSecrets, createStewardService, moduleSupervisor, refreshInstallationReceipts, type StewardPorts } from "@chrona/kernel";
 import { getChronaDataDir } from "./start-server";
 import { createModuleRuntimePorts } from "@chrona/host";
-import { moduleInstallRequestSchema, moduleVersionHashSchema } from "@chrona/contracts/steward";
+import { moduleInstallRequestSchema, moduleVersionHashSchema, type ModuleInstallRequest, type ModuleInstallResult } from "@chrona/contracts/steward";
 
 export type AdminCommand = "diagnostics" | "modules" | "catalog" | "install" | "rollback" | "disable" | "enable" | "remove" | "approvals" | "approve" | "reject";
 type AdminApi = ReturnType<ReturnType<typeof createStewardService>["forWorkspace"]>;
@@ -27,6 +30,50 @@ async function changeModule(db: PrismaClient, api: AdminApi, command: AdminComma
   const result = rollback.status === "pending_approval" ? (await api.approvals.resolve(rollback.approvalId, { decision: "approve", scope: "once" }, "cli")).approval : rollback;
   await db.audit.create({ data: { workspaceId, actorKey: "user", kind: "admin_rollback", subjectId: module.id, details: { source: "cli", hash } } });
   return result;
+}
+const pendingInstall = new Set(["pending", "building", "pending_approval"]);
+async function isCurrentInstall(db: PrismaClient, previous: { mode: string; status: string; hash: string | null; moduleId: string | null },
+  selection: ModuleInstallRequest, releaseHash: string) {
+  if (previous.mode !== selection.mode || previous.status !== "installed" || previous.hash !== releaseHash || !previous.moduleId) return false;
+  const module = await db.module.findUnique({ where: { id: previous.moduleId }, select: { activeHash: true } });
+  return module?.activeHash === releaseHash;
+}
+async function automaticInstallSelection(api: AdminApi, db: PrismaClient, selection: ModuleInstallRequest): Promise<ModuleInstallRequest> {
+  const head = await db.moduleInstallationHead.findUnique({ where: { workspaceId_package: { workspaceId: "ws_default", package: selection.package } },
+    include: { installation: true } });
+  const previous = head?.installation;
+  if (previous?.mode === selection.mode && pendingInstall.has(previous.status)) return { ...selection, requestKey: previous.requestKey };
+  const candidate = (await api.modules.catalog()).find(entry => entry.name === selection.package);
+  if (!candidate?.releaseHash) throw new Error(`No fixed release material for ${selection.package}`);
+  if (previous && await isCurrentInstall(db, previous, selection, candidate.releaseHash)) {
+    return { ...selection, requestKey: previous.requestKey };
+  }
+  const attempt = createHash("sha256").update(`${candidate.releaseHash}:${previous?.id ?? "first"}`).digest("hex");
+  return { ...selection, expectedReleaseHash: candidate.releaseHash, requestKey: `admin:${selection.mode}:${attempt}` };
+}
+async function confirmInstall(api: AdminApi, selection: ModuleInstallRequest, receipt: ModuleInstallResult) {
+  if (receipt.status !== "pending_approval" || !process.stdin.isTTY || !process.stdout.isTTY) return receipt;
+  const terminal = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const approved = await approveCandidate(api, receipt, async candidate => {
+      console.log(`${candidate.name} ${candidate.hash}\n${candidate.detail}`);
+      return (await terminal.question("Approve activation? [y/N] ")).trim().toLowerCase() === "y";
+    });
+    return approved ? api.modules.install(selection) : receipt;
+  } finally { terminal.close(); }
+}
+async function installApplication(api: AdminApi, db: PrismaClient, args: string[]) {
+  if (args.length > 3) throw new Error("Invalid install arguments");
+  const [name, mode, explicitKey] = args as [string | undefined, string | undefined, string | undefined];
+  const selection = moduleInstallRequestSchema.parse({ package: name, mode, requestKey: explicitKey ?? "automatic" });
+  if (explicitKey !== undefined) return api.modules.install(selection);
+  const request = await automaticInstallSelection(api, db, selection);
+  let receipt = await api.modules.install(request);
+  if (receipt.status === "building" || receipt.status === "pending_approval" && !await openActivation(api, receipt)) {
+    await api.modules.buildPending();
+    receipt = await api.modules.install(request);
+  }
+  return confirmInstall(api, request, receipt);
 }
 function adminLocation(options: { dataDir?: string; databaseUrl?: string }) {
   const dataDir = options.dataDir ?? getChronaDataDir();
@@ -57,11 +104,7 @@ export async function runAdmin(command: AdminCommand, args: string[] = [], optio
       modules: () => api.modules.list(),
       diagnostics: () => api.modules.diagnostics(args[0]),
       catalog: () => api.modules.catalog(),
-      install: () => {
-        if (args.length > 3) throw new Error("Invalid install arguments");
-        const request = moduleInstallRequestSchema.parse({ package: args[0], mode: args[1], requestKey: args[2] });
-        return api.modules.install(request);
-      },
+      install: () => installApplication(api, db, args),
       approvals: () => api.approvals.list("open"),
       approve: async () => { const resolved = (await api.approvals.resolve(args[0]!, { decision: "approve", scope: "once" }, "cli")).approval; await refreshInstallationReceipts(ports, workspaceId); return resolved; },
       reject: async () => { const resolved = (await api.approvals.resolve(args[0]!, { decision: "deny", scope: "once" }, "cli")).approval; await refreshInstallationReceipts(ports, workspaceId); return resolved; },

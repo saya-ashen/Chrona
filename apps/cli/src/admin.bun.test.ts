@@ -47,7 +47,8 @@ async function offlineResources(dataDir: string, name: string) {
   writeFileSync(join(dir, "module.json"), JSON.stringify({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], ...(name === "mcp" ? { uses: ["*"],
       authority: "owner"
 } : {}) }));
-  writeFileSync(join(dir, "index.ts"), "// synthetic offline recovery fixture\n");
+  writeFileSync(join(dir, "index.ts"), name === "mcp" ? 'import { on } from "chrona"; on("tool", async () => ({}));\n'
+    : "// synthetic offline recovery fixture\n");
   writeFileSync(join(dir, "test.ts"), "// checked on restart\n");
   await seedTestModuleRelease(external, name);
   return root;
@@ -254,6 +255,23 @@ test.each(["author", "files", "events", "mcp", "mind"])("stopped-service officia
     expect(await f.db.moduleRun.count()).toBe(0);
     expect(log.mock.calls.some(call => String(call[0]).includes("Restart Chrona"))).toBe(true);
     const released = acquireSqliteRuntimeLock(f.options.databaseUrl); released.release();
+  } finally {
+    if (previous === undefined) delete process.env.CHRONA_MODULE_RESOURCES; else process.env.CHRONA_MODULE_RESOURCES = previous;
+    log.mockRestore();
+  }
+});
+
+test("automatic install resumes the pending candidate without release files", async () => {
+  const f = await fixture(), log = spyOn(console, "log").mockImplementation(() => {});
+  const previous = process.env.CHRONA_MODULE_RESOURCES;
+  const external = join(await offlineResources(f.options.dataDir, "mcp"), "external");
+  process.env.CHRONA_MODULE_RESOURCES = external;
+  try {
+    const first = await runAdmin("install", ["mcp", "install"], f.options);
+    expect(first).toMatchObject({ status: "pending_approval", approvalId: expect.any(String), requestKey: expect.stringMatching(/^admin:install:/) });
+    process.env.CHRONA_MODULE_RESOURCES = join(f.options.dataDir, "absent");
+    expect(await runAdmin("install", ["mcp", "install"], f.options)).toEqual(first);
+    expect(await f.db.moduleVersion.count({ where: { module: { name: "mcp" } } })).toBe(1);
   } finally {
     if (previous === undefined) delete process.env.CHRONA_MODULE_RESOURCES; else process.env.CHRONA_MODULE_RESOURCES = previous;
     log.mockRestore();

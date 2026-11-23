@@ -18,6 +18,15 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       if (!options.startServer) throw new Error("chrona start is only available in packaged Chrona binaries.");
       await options.startServer(input);
     });
+  program.command("setup").description("Install and configure applications from a bundled Setup")
+    .option("--no-open", "Do not open Chrona in the default browser")
+    .option("--retry", "Retry a failed Setup installation after fixing its cause")
+    .option("--login-link", "Reissue a one-time link for an already installed Web application")
+    .action(async ({ retry, loginLink }: { retry?: boolean; loginLink?: boolean }) => {
+      if (!options.startServer) throw new Error("chrona setup is only available in packaged Chrona binaries.");
+      const complete = await (await import("./setup")).runSetup({ retry, loginLink });
+      if (complete) await options.startServer({ open: false });
+    });
   program.command("backup").description("Back up SQLite, platform, sessions and secrets while the server is stopped")
     .argument("<output>", "Backup database path")
     .action((output: string) => {
@@ -51,9 +60,9 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
   admin.command("catalog").description("List official external packages and saved installation receipts").action(async () => { await (await import("./admin")).runAdmin("catalog"); });
   admin.command("install <package>").description("Explicitly install an official external package while the service is stopped")
     .option("--update", "Explicitly update an already installed package", false)
-    .requiredOption("--request-key <key>", "Stable key; reuse after an uncertain receipt")
-    .action(async (name: string, input: { update: boolean; requestKey: string }) => {
-      await (await import("./admin")).runAdmin("install", [name, input.update ? "update" : "install", input.requestKey]);
+    .option("--request-key <key>", "Explicit key for a separate attempt")
+    .action(async (name: string, input: { update: boolean; requestKey?: string }) => {
+      await (await import("./admin")).runAdmin("install", [name, input.update ? "update" : "install", ...(input.requestKey ? [input.requestKey] : [])]);
     });
   admin.command("diagnostics [module]").description("Read saved module faults and recovery attempts without starting Chrona").action(async (module?: string) => { await (await import("./admin")).runAdmin("diagnostics", module ? [module] : []); });
   admin.command("approvals").description("List pending approvals, including recovery decisions").action(async () => { await (await import("./admin")).runAdmin("approvals"); });

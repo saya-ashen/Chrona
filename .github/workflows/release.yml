@@ -80,11 +80,43 @@ jobs:
       - name: Verify native release helper and staged SDK
         run: bun test scripts/build/build-binaries.bun.test.ts
 
+      - name: Stage pinned Linux x64 Setup materials
+        if: matrix.target == 'linux-x64'
+        shell: bash
+        env:
+          SETUP_URL: ${{ vars.CHRONA_LINUX_X64_SETUP_URL }}
+          SETUP_SHA256: ${{ vars.CHRONA_LINUX_X64_SETUP_SHA256 }}
+        run: |
+          if [[ "$SETUP_URL" != https://* || ! "$SETUP_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+            echo 'Configure CHRONA_LINUX_X64_SETUP_URL and CHRONA_LINUX_X64_SETUP_SHA256 for this release.' >&2
+            exit 1
+          fi
+          archive="$RUNNER_TEMP/chrona-setup.tar.gz"
+          setup_dir=$(mktemp -d "$RUNNER_TEMP/chrona-setup.XXXXXX")
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --output "$archive" -- "$SETUP_URL"
+          printf '%s  %s\n' "$SETUP_SHA256" "$archive" | sha256sum --check --status
+          tar -xzf "$archive" -C "$setup_dir"
+          test -s "$setup_dir/setup.mjs"
+          jq -e '.schema == 1 and (.targets | type == "object")' "$setup_dir/catalog.json" > /dev/null
+          bun -e '
+            import { resolveExternalRelease } from "./packages/kernel/src/modules/module-release";
+            const moduleExternalResources = process.argv[1];
+            for (const app of ["web", "pi", "chat"]) {
+              const release = await resolveExternalRelease({ moduleExternalResources }, app);
+              console.log(app, release.hash);
+            }
+          ' "$setup_dir/modules"
+          printf 'CHRONA_RELEASE_SETUP_DIR=%s\nCHRONA_RELEASE_SETUP_MODULES_DIR=%s/modules\n' "$setup_dir" "$setup_dir" >> "$GITHUB_ENV"
+
       - name: Build binary
         run: bun scripts/chrona.ts build ${{ matrix.target }}
 
       - name: Smoke test binary
         run: bun scripts/chrona.ts build smoke -- --target ${{ matrix.target }}
+
+      - name: Name Linux x64 user release
+        if: matrix.target == 'linux-x64'
+        run: mv dist/releases/chrona-linux-x64{,-full}.tar.gz
 
       - name: Verify Windows owner-only storage
         if: runner.os == 'Windows'
@@ -94,7 +126,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: chrona-${{ matrix.target }}
-          path: dist/releases/chrona-${{ matrix.target }}.*
+          path: dist/releases/chrona-${{ matrix.target }}*.tar.gz
           if-no-files-found: error
 
   create-release:

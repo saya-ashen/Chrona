@@ -92,12 +92,14 @@ function banner() {
   console.log("");
 }
 
-function browserHost(host: string): string {
-  return host === "0.0.0.0" ? "localhost" : host;
+export function chronaLocalUrl(host: string, port: number): string {
+  if (host === "0.0.0.0" || host === "::" || host === "[::]") host = "localhost";
+  if (host.includes(":") && !host.startsWith("[")) host = `[${host}]`;
+  return `http://${host}:${port}`;
 }
 
 function openBrowser(host: string, port: number) {
-  const url = `http://${browserHost(host)}:${port}`;
+  const url = chronaLocalUrl(host, port);
   try {
     if (process.platform === "darwin") {
       Bun.spawn(["open", url], { stdio: ["ignore", "ignore", "ignore"] });
@@ -139,7 +141,7 @@ export async function startChronaServer(bootServer: BootChronaServer, options: C
 
   const host = process.env.HOST ?? "127.0.0.1";
   const port = Number.parseInt(process.env.PORT ?? "3101", 10);
-  const appUrl = `http://${browserHost(host)}:${port}`;
+  const appUrl = chronaLocalUrl(host, port);
   console.log(`🚀 Starting Chrona on ${appUrl}`);
   console.log("");
 
