@@ -211,6 +211,8 @@ const eslintConfig = defineConfig([
     "**/dist/**",
     "**/coverage/**",
     "**/*.min.js",
+    // Upstream design skill ships browser demos and its own checks.
+    ".agents/skills/design-taste-frontend/**",
     // Historical plans, frozen candidate snapshots, and throwaway scratch dirs are not live source.
     "plans/**",
     "playwright-report/**",
