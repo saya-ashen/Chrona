@@ -36,7 +36,8 @@ async function assertListenAvailable(tx: Prisma.TransactionClient, moduleId: str
   if (!manifest.listen) return;
   for (const other of await tx.module.findMany({ where: { id: { not: moduleId }, status: "active", activeHash: { not: null } } })) {
     const active = await tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: other.id, hash: other.activeHash! } } });
-    const taken = active ? listenPaths(moduleManifestSchema.parse(active.manifest)).find(path => listenPaths(manifest).includes(path)) : undefined;
+    const listen = moduleManifestSchema.shape.listen.parse((active?.manifest as { listen?: unknown } | undefined)?.listen);
+    const taken = listenPaths({ listen }).find(path => listenPaths(manifest).includes(path));
     if (taken) throw new StewardError("conflict", `${taken} is served by module ${other.name}`);
   }
 }

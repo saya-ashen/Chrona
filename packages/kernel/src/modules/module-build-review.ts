@@ -8,6 +8,7 @@ import { StewardError } from "../errors";
 import { ensureVersionMaterial, readVersionSource, versionSource } from "./module-source";
 import { assertExternalModule, ModuleIdentityError } from "./module-identity";
 import { createHash } from "node:crypto";
+import { z } from "zod";
 import { join } from "node:path";
 import { listenPaths, moduleManifestSchema, secretNames } from "@chrona/contracts/steward";
 import { createApprovals } from "../approvals";
@@ -69,10 +70,12 @@ async function supersedeCandidates(context: ModuleContext, moduleId: string, has
       ...report, errors: [`${SUPERSEDED}${hash}`] }) } });
   }
 }
-/** New credential declarations require the owner's confirmation. */
+// Compare historical capability fields without reopening the old tool contract.
+const previousCapabilities = z.object({ scopes: moduleManifestSchema.shape.scopes, secrets: moduleManifestSchema.shape.secrets });
+
 function addsCapabilities(version: ModuleVersion, active: ModuleVersion | null) {
-  const manifest = moduleManifestSchema.parse(version.manifest), previous = active ? moduleManifestSchema.parse(active.manifest) : null;
-  return requiresCapabilityApproval(manifest, previous);
+  const manifest = moduleManifestSchema.parse(version.manifest);
+  return requiresCapabilityApproval(manifest, active ? previousCapabilities.parse(active.manifest) : null);
 }
 /** Checks passed and nothing needs the owner: activate now and tell them afterwards. */
 async function activateChecked(context: ModuleContext, { version, module }: Review, update: boolean) {
@@ -130,7 +133,7 @@ export async function requestReview(context: ModuleContext, review: Review): Pro
     return { moduleId: module.id, hash, status: "approved", report };
   }
   const preview = await reviewPreview(context, review, active);
-  const previous = active ? moduleManifestSchema.parse(active.manifest).scopes : [];
+  const previous = active ? previousCapabilities.parse(active.manifest).scopes : [];
   const added = moduleManifestSchema.parse(version.manifest).scopes.filter(scope => !previous.includes(scope));
   const reasons = [review.needsMigration ? "此版本需要迁移已有数据" : "此版本需要新的凭据或内核权限",
     ...(added.length ? [`新增内核权限：${added.join("、")}`] : [])];

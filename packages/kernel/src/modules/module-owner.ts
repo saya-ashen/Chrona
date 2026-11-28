@@ -19,7 +19,7 @@ export async function hasKernelScope(db: StewardPorts["db"] | Prisma.Transaction
 }
 
 /** Credential and scope expansion require the same approval on every activation path. */
-export function requiresCapabilityApproval(manifest: ModuleManifest, previous: ModuleManifest | null) {
+export function requiresCapabilityApproval(manifest: ModuleManifest, previous: Pick<ModuleManifest, "scopes" | "secrets"> | null) {
   const had = previous ? secretNames(previous) : [];
   return secretNames(manifest).some(name => !had.includes(name)) || addsOAuthDefinitions(manifest, previous)
     || manifest.scopes.some(scope => !previous?.scopes.includes(scope));
