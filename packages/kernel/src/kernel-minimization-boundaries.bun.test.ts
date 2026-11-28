@@ -24,12 +24,12 @@ async function fixture() {
 }
 test("private event host stays undiscoverable and accepts only its admitted Provider module version", async () => {
   registerSystemModules(); registerProviderCallbacks();
-  const f = await fixture(), ordinary = await f.app("ordinary", { uses: ["*"], authority: "owner" });
+  const f = await fixture(), ordinary = await f.app("ordinary", { uses: ["*"], scopes: ["owner:tools", "secrets:manage"] });
   const provider = await f.app("pi", { uses: ["runtime-callback.event"] });
   const providerOrigin = { workspaceId: f.workspaceId, caller: provider, chain: [], path: [] };
   const host = listLocalModules().find(module => module.name === "runtime-callback");
   expect(host?.tools.map(tool => tool.name).sort()).toEqual(["event"]);
-  for (const audience of ["owner", "provider", "modules"] as const) {
+  for (const audience of ["owner", "modules"] as const) {
     expect((await moduleTools(f.ports, { workspaceId: f.workspaceId, audience })).some(tool => tool.module.name === "runtime-callback")).toBe(false);
   }
   for (const caller of [ordinary, { kind: "owner" as const, via: null }]) {
@@ -78,7 +78,7 @@ test("retired contribution declarations are rejected instead of granting a kerne
     if (!parsed.success) expect(parsed.error.issues).toContainEqual(expect.objectContaining({ code: "unrecognized_keys", keys: ["contributes"] }));
   }
   const f = await fixture(), entry = await f.app("entry-test", { uses: ["*"],
-      authority: "owner"
+      scopes: ["owner:tools", "secrets:manage"]
 });
   await expect(callSync(f.ports, { workspaceId: f.workspaceId, caller: entry, chain: [], path: [] }, "modules.contributions", { section: "memory" })).rejects.toMatchObject({ code: "not_found" });
 });

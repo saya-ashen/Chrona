@@ -1,7 +1,8 @@
+import { timerWakeSettings } from "../settings";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { moduleManifestSchema, timerSetInput, wakeBudgetSchema, type ModuleEvent } from "@chrona/contracts/steward";
+import { moduleManifestSchema, timerSetInput, type ModuleEvent } from "@chrona/contracts/steward";
 import { Prisma } from "@chrona/db/generated/prisma/client";
 import type { StewardPorts } from "../ports";
 import type { Caller } from "../modules/module-call-types";
@@ -54,7 +55,7 @@ async function setTimer(tx: Prisma.TransactionClient, module: { id: string; work
   const existing = await tx.timer.findUnique({ where: { id } });
   if (existing && retainTimer(existing, activeHash!, input, keyed)) return view(existing);
   const workspace = await tx.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
-  const wake = wakeBudgetSchema.parse((workspace.settings as { wake?: unknown } | null)?.wake ?? {});
+  const wake = timerWakeSettings(workspace.settings);
   const nextAt = firstWake(input.schedule, now, wake.minIntervalMs);
   if (!existing && await tx.timer.count({ where: { workspaceId, moduleId } }) >= 100) throw new CallError("conflict",
     "An application may hold at most 100 timers");

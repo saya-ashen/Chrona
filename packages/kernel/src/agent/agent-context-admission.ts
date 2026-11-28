@@ -1,11 +1,12 @@
 import { join } from "node:path";
-import type { Prisma } from "@chrona/db";
+import { Prisma } from "@chrona/db";
 import { moduleManifestSchema, type providerAnswerSchema } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { CallError } from "../modules/module-call-error";
 import { createRuns } from "../execution/runs";
 import { validateExecutionAnswer } from "./provider-channel";
 import type { selectContextTools } from "./agent-context-tools";
+import { moduleCallbackContractHash } from "../modules/module-tool-contract";
 import { assertProviderBinding, providerSnapshot, type ProviderBinding } from "./agent-provider";
 import { reserveCompletionIn, refused } from "../modules/module-model-budget";
 import { agentCommandId, assertApprovedAgentPrincipal, contextRequestDigest, view, ownedContext, ownedRun, type ModulePrincipal } from "./agent-context-state";
@@ -104,14 +105,28 @@ async function bindProviderRun(ports: StewardPorts, tx: Prisma.TransactionClient
   await tx.run.update({ where: { id: runId }, data: { provider: providerSnapshot(binding.declaration).id } });
 }
 
+function runToolBindings(entries: NonNullable<ContextCommand["selection"]>["entries"],
+  provider: Awaited<ReturnType<typeof assertRunProvider>>, completion: boolean, timeoutSeconds?: number) {
+  if (provider && entries.some(entry => entry.direct) && (completion || !provider.startToolFields.direct)) {
+    throw new CallError("unsupported", "Provider does not support direct Run tools");
+  }
+  if (provider && !provider.startToolFields.minimumWaitSeconds && (timeoutSeconds ?? 0) > 60 && entries.some(entry => entry.confirmation)) {
+    throw new CallError("unsupported", "This provider only supports 1 minute for tool confirmation. Select 1 minute or update the provider.");
+  }
+  return entries.map(entry => ({ target: `${entry.module.name}.${entry.tool.name}`, moduleId: entry.module.id,
+    ...(entry.direct ? { direct: true } : {}),
+    ...(entry.expectedHash ? { expectedHash: entry.expectedHash } : {}),
+    ...(entry.confirmation ? { confirmation: { ...entry.confirmation, ...(timeoutSeconds === undefined ? {} : { timeoutSeconds }) },
+      activeHash: entry.module.activeHash, contractHash: moduleCallbackContractHash(entry.tool) } : {}) }));
+}
+
 async function admitRun(ports: StewardPorts, tx: Prisma.TransactionClient, command: ContextCommand) {
   const { principal, args, selection } = command;
   const { workspaceId } = principal;
   const context = await runContext(ports, tx, command);
   const provider = await assertRunProvider(tx, context, command);
-  if (provider && selection!.entries.some(entry => entry.direct) && (args.kind === "completion" || !provider.startToolFields.direct)) {
-    throw new CallError("unsupported", "Provider does not support direct Run tools");
-  }
+  const confirmationTimeoutSeconds = args.confirmationTimeoutSeconds as number | undefined;
+  const targets = runToolBindings(selection!.entries, provider, args.kind === "completion", confirmationTimeoutSeconds);
   if (context.status !== "active") throw new CallError("conflict", "Agent context is not active");
   const active = await tx.run.findFirst({ where: { workspaceId, sessionId: context.id, OR: [{ status: { in: ["queued", "running"] } }, {
     stopStatus: "unknown" }] }, select: { id: true } });
@@ -122,9 +137,7 @@ async function admitRun(ports: StewardPorts, tx: Prisma.TransactionClient, comma
   const run = await createRuns(ports, workspaceId).enqueue({ cwd, sessionId: context.id, lane: args.lane as "foreground" | "background",
     trigger: "source", prompt: String(args.prompt) }, tx);
   await tx.agentRunAdmission.create({ data: { runId: run.id, moduleId: principal.caller.moduleId, hash: principal.caller.hash,
-    targets: selection!.entries.map(entry => ({ target: `${entry.module.name}.${entry.tool.name}`, moduleId: entry.module.id,
-      ...(entry.direct ? { direct: true } : {}) })),
-    content: args.content as string[] } });
+    targets, content: args.content as string[] } });
   await bindProviderRun(ports, tx, run.id, command);
   return view(run);
 }
@@ -148,6 +161,11 @@ async function controlRun(ports: StewardPorts, tx: Prisma.TransactionClient, com
 async function applyCommand(ports: StewardPorts, tx: Prisma.TransactionClient, command: ContextCommand) {
   if (command.name === "context") return createContext(ports, tx, command.principal);
   if (command.name === "run") return admitRun(ports, tx, command);
+  if (command.name === "clear-tool-allowances") {
+    const context = await ownedContext(tx, command.principal, String(command.args.contextId));
+    await tx.agentContext.update({ where: { id: context.id }, data: { toolAllowances: Prisma.DbNull } });
+    return { accepted: true };
+  }
   return controlRun(ports, tx, command);
 }
 

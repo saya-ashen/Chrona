@@ -29,15 +29,19 @@ async function retainRunTools(ports: StewardPorts, workspaceId: string, { runId:
   const context = Array.isArray(admission?.targets) && admission.targets.length ? await contextRunTools(ports, run) : null;
   const grants: ReturnType<typeof retainToolDelegation>[] = [];
   const schema = runtimeToolSchema.omit({ reference: true });
-  const definitions = context?.catalog.map(({ name, description, inputSchema, namespace, exposure }) =>
-    schema.parse({ name, description, parameters: inputSchema,
+  const definitions = context?.catalog.map(({ name, description, inputSchema, namespace, exposure }, index) => {
+    const confirmationSeconds = context.entries[index]?.confirmation?.timeoutSeconds;
+    return schema.parse({ name, description, parameters: inputSchema,
+      ...(startToolFields.minimumWaitSeconds && confirmationSeconds ? { minimumWaitSeconds: confirmationSeconds + 30 } : {}),
       ...(startToolFields.namespace ? { namespace } : {}),
-      ...(exposure === "direct" && startToolFields.direct ? { direct: true } : {}) }));
+      ...(exposure === "direct" && startToolFields.direct ? { direct: true } : {}) });
+  });
   const tools = context && definitions?.map((definition, index) => {
     const entry = context.entries[index]!;
     const grant = retainToolDelegation(ports, { workspaceId, authorizer: context.caller, recipient: binding,
       target: `${entry.module.name}.${entry.tool.name}`, async invoke({ args, key, timeoutSeconds, delegate, active }) {
-        const result = await createTools(ports).call(token, definition.name, args, { key, timeoutSeconds,
+        const wait = Math.max(timeoutSeconds ?? 60, definition.minimumWaitSeconds ?? 0);
+        const result = await createTools(ports).call(token, definition.name, args, { key, timeoutSeconds: wait,
           delegate: { caller: delegate, hash: entry.module.activeHash!, active } });
         return json(result.result);
       } });
@@ -80,19 +84,24 @@ export async function startLocalProvider(ports: StewardPorts, workspaceId: strin
     try { await endpoint("start", start, `provider-start:${operationId}`); }
     catch (error) { release(); throw error; }
     done = (async () => {
+      let idle = false;
       try {
         for (;;) {
           let timer: ReturnType<typeof setTimeout> | undefined;
           const wake = await Promise.race([completion, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 5_000);
             })]).finally(() => clearTimeout(timer));
-          if (wake) return wake.outcome;
+          if (wake) { idle = wake.outcome.stopEvidence === "provider_idle"; return wake.outcome; }
           const status = await endpoint<{ outcome: unknown; failure: boolean }>("status", { operationId });
-          if (status.outcome) return runtimeOutcomeSchema.parse(status.outcome);
+          if (status.outcome) {
+            const outcome = runtimeOutcomeSchema.parse(status.outcome);
+            idle = outcome.stopEvidence === "provider_idle";
+            return outcome;
+          }
           if (status.failure) throw new CallError("unknown", "Provider completion requires reconciliation");
         }
       } finally {
         release();
-        await endpoint("release", { operationId }).catch(error => {
+        if (!idle) await endpoint("release", { operationId }).catch(error => {
           console.error(JSON.stringify({ component: "local-runtime", event: "release.failed", operationId, error: String(error) }));
         });
       }

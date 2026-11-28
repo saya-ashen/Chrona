@@ -4,7 +4,7 @@ import { join, relative } from "node:path";
 import type { Prisma } from "@chrona/db";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { audit } from "../audit";
-import { createApprovals } from "../approvals";
+import { createApprovals, withdrawApplicationRequests } from "../approvals";
 import { moduleRemovePayloadSchema } from "./module-remove-payload";
 import { StewardError } from "../errors";
 import { requireModule, type ModuleContext } from "./module-context";
@@ -43,6 +43,8 @@ async function assertNoPendingWork(db: Db, module: Row) {
   if (await db.moduleInvocation.count({ where: { workspaceId: module.workspaceId, AND: [
     { OR: [{ callerModuleId: module.id }, { target: module.name }] },
     { OR: [{ status: { in: ["queued", "running", "waiting", "unknown"] } }, { reply: true, repliedAt: null }] },
+    // Removal settles the app's own pending decisions in the deletion transaction.
+    { NOT: { callerModuleId: module.id, status: 'waiting', targetIdentity: 'system:approvals', tool: 'request' } },
   ] } })) throw new StewardError("conflict", "应用仍有未结束、结果未知的调用或未处理回调，请先核对调用结果");
   if (await db.moduleCall.count({ where: { moduleId: module.id, OR: [{ status: { in: ["pending", "queued", "running", "waiting", "unknown"] } }, { status: "failed", error: { in: ["unknown", "internal"] } }] } })) throw new StewardError("conflict", "应用仍有未核实的执行记录，请先核对已有结果");
 }
@@ -95,6 +97,7 @@ export async function removeApproved(context: ModuleContext, action: ApprovedAct
       await tx.workspace.update({ where: { id: workspaceId }, data: { settings: { ...settings, moduleSettings: rest } as Prisma.InputJsonValue } });
     }
     await tx.moduleRemoval.create({ data: { moduleId, workspaceId, name, hash, createdAt: ports.now() } });
+    await withdrawApplicationRequests(tx, current, 'Requesting application removed', ports.now());
     await tx.module.delete({ where: { id: moduleId } });
     await audit(tx, { workspaceId, actor: "user", kind: "module_removed", subjectId: moduleId, details: { name, hash, backup } });
   });

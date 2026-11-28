@@ -52,7 +52,7 @@ async function fixture(definition = google, publicUrl: string | null = "https://
   }
   async function owner() {
     const manifest = moduleManifestSchema.parse({ name: "web", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["*"],
-        authority: "owner"
+        scopes: ["secrets:manage"]
     });
     const page = await db.module.create({ data: { workspaceId, name: "web", activeHash: "page" } });
     await db.moduleVersion.create({ data: { moduleId: page.id, hash: "page", manifest, source: "provider", intent: {}, report: {}, status: "approved" } });
@@ -169,7 +169,7 @@ test("undeclared OAuth authorization requires checked owner authority rather tha
   const manifest = moduleManifestSchema.parse(version.manifest);
   const args = { ...f.args, scopes: google.scopes };
   for (const part of [{ uses: ["secrets.authorize"] }, { uses: ["chat.send"] }, { uses: [], listen: "/" }]) {
-    await f.db.moduleVersion.update({ where, data: { manifest: { ...manifest, authority: undefined, ...part } } });
+    await f.db.moduleVersion.update({ where, data: { manifest: { ...manifest, scopes: [], ...part } } });
     await expect(owner("secrets.authorize", args)).rejects.toMatchObject({ code: "forbidden" });
   }
   await f.db.moduleVersion.update({ where, data: { manifest, status: "candidate" } });

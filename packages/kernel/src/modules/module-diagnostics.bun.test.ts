@@ -236,7 +236,7 @@ test("detailed diagnostics admit Provider, owner and available modules without a
     const request = callSync(f.ports, origin, "modules.health", { moduleId: f.module.id, detail: true });
     expect((await request).output).toMatchObject({ items: [{ module: "example", incidents: [{ failures: 1 }] }] });
   }
-  for (const caller of [{ kind: "owner" as const, via: null }, { kind: "provider" as const, runId: "test-run" }]) {
+  for (const caller of [{ kind: "owner" as const, via: null }, { kind: "system" as const, module: "agent" }]) {
     expect((await callSync(f.ports, { workspaceId: f.workspace.id, caller, chain: [], path: [] }, "modules.health", {} )).output).toMatchObject({ items: expect.any(Array) });
   }
 });

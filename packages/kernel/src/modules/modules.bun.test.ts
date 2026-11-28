@@ -55,7 +55,7 @@ async function fixture(credentials = true) {
   const service = createStewardService(ports).forWorkspace(workspace.id);
   const root = join(dataDir, "sessions", "test"), dir = join(root, "price-watch");
   await mkdir(dir, { recursive: true });
-  const manifest = { name: "price-watch", entry: "index.ts", tools: [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "provider", "modules"], output: {}, parameters: { type: "object", properties: {} } }], effects: [], uses: ["notify.send"], tests: ["test.ts"] };
+  const manifest = { name: "price-watch", entry: "index.ts", tools: [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "modules"], output: {}, parameters: { type: "object", properties: {} } }], effects: [], uses: ["notify.send"], tests: ["test.ts"] };
   async function write(value = 1) {
     await writeFile(join(dir, "module.json"), JSON.stringify({ ...manifest, ...(credentials ? { secrets: [`credential_${value}`] } : {}), params: { threshold: { type: "number", value } } }));
     await writeFile(join(dir, "index.ts"), `console.log(${value})`);
@@ -740,7 +740,7 @@ test("proposal tests a private snapshot and creates a hash-bound plain-text appr
   expect(f.starts[0]!.codeDir).toContain("/platform/staging/");
   expect(await readdir(join(f.dataDir, "platform/staging"))).toEqual([]);
   const approval = (await f.service.approvals.list())[0]!;
-  expect(approval.preview.startsWith("联网：否\n")).toBe(true);
+  expect(approval.preview.startsWith("内核权限：无\n")).toBe(true);
   expect(approval.preview).toContain(result.hash);
   expect(approval.preview).toContain("Track the price");
   expect(approval.preview).toContain("+++ proposed");
@@ -754,7 +754,7 @@ test("a large first-install manifest reaches approval with its exact hash and au
   const f = await fixture();
   const path = join(f.dir, "module.json");
   const manifest = JSON.parse(await readFile(path, "utf8"));
-  manifest.authority = "owner";
+  Object.assign(manifest, { scopes: ["owner:tools"] });
   manifest.params = Object.fromEntries(Array.from({ length: 24 }, (_, index) => [
     `setting-${index}`, { type: "string", value: "x".repeat(1_500) },
   ]));
@@ -763,7 +763,7 @@ test("a large first-install manifest reaches approval with its exact hash and au
   expect(candidate.status).toBe("pending_review");
   const approval = (await f.service.approvals.list())[0]!;
   expect(approval.preview.length).toBeLessThan(10_000);
-  expect(approval.preview).toContain("owner 权限：owner");
+  expect(approval.preview).toContain("内核权限：owner:tools");
   expect(approval.preview).toContain("凭据：credential_1");
   expect(approval.preview).toContain(`清单差异已截断；完整版本可用 m_modules_checkout 检出 hash ${candidate.hash}`);
   await f.approve(candidate.approvalId!);
@@ -928,7 +928,7 @@ test("invalid manifests reject without inventing a module identity or leaking pa
   await writeFile(join(f.dir, "module.json"), "invalid JSON");
   expect(await f.propose()).toMatchObject({ status: "rejected", moduleId: null, report: { tests: [], errors: ["module.json: missing or not valid JSON"] } });
   // Real Pi run: a human title as name must come back as a fixable field error.
-  await writeFile(join(f.dir, "module.json"), JSON.stringify({ name: "喝水提醒", entry: "index.ts", tools: [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "provider", "modules"], output: {}, parameters: { type: "object", properties: {} } }], effects: [], tests: ["test.ts"] }));
+  await writeFile(join(f.dir, "module.json"), JSON.stringify({ name: "喝水提醒", entry: "index.ts", tools: [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "modules"], output: {}, parameters: { type: "object", properties: {} } }], effects: [], tests: ["test.ts"] }));
   expect(await f.propose()).toMatchObject({ status: "rejected", moduleId: null, report: { errors: [expect.stringMatching(/^name: /)] } });
   // Every removed field fails strictly, even when its legacy value is empty.
   for (const [field, value] of Object.entries({ triggers: [], settings: {}, contributes: {}, healthCheck: "health.ts" })) {
@@ -1114,7 +1114,7 @@ test("registered module routes retain fixed materials and reject removed upstrea
   const list = modulesListOutput.parse(((await callSync(f.ports, scope, "modules.list", { detail: true })).output as {items: unknown}).items);
   expect(list.find(item => item.id === proposal.moduleId)?.versions[0]).toMatchObject({ hash: proposal.hash });
   expect(list.find(item => item.id === proposal.moduleId)?.versions[0]).not.toHaveProperty("git");
-  for (const caller of [scope.caller, { kind: "provider" as const, runId: "untrusted-provider" }]) {
+  for (const caller of [scope.caller, { kind: "system" as const, module: "agent" }]) {
     await expect(callSync(f.ports, { ...scope, caller }, "modules.upstream", { action: "status", moduleId: proposal.moduleId! })).rejects.toMatchObject({ code: "not_found" });
   }
 });

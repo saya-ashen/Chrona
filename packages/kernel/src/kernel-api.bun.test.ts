@@ -23,9 +23,9 @@ async function fixture(handler?: Parameters<typeof testModuleProcess>[0]) {
   const peer = testModuleProcess(async (event, call, input) => { received.push(event.trigger); return handler ? handler(event, call, input) : { result: { ok: true } }; });
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(time), sandbox: { available: true, isolated: true, startModule: peer.startModule } };
   cleanup.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
-  async function app(name: string, authority?: "owner") {
+  async function app(name: string, scope?: "settings:manage") {
     const row = await db.module.create({ data: { workspaceId: workspace.id, name, activeHash: `${name}-v1` } });
-    const manifest = moduleManifestSchema.parse({ name, authority, uses: ["*"], keepAlive: true, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "observe", description: "Observe", visibility: ["modules", "owner"], parameters: { type: "object", properties: {} }, output: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } }] });
+    const manifest = moduleManifestSchema.parse({ name, scopes: scope ? [scope] : [], uses: ["*"], keepAlive: true, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "observe", description: "Observe", visibility: ["modules", "owner"], parameters: { type: "object", properties: {} }, output: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } }] });
     row.activeHash = await installTestModuleVersion(ports, row, manifest);
     const origin = { ...kernelOrigin(workspace.id), caller: { kind: "module" as const, module: name, moduleId: row.id, hash: row.activeHash! } };
     return { row, origin, manifest };
@@ -33,10 +33,10 @@ async function fixture(handler?: Parameters<typeof testModuleProcess>[0]) {
   return { db, ports, workspace, app, received, advance: (ms: number) => { time += ms; }, owner: { ...kernelOrigin(workspace.id), caller: { kind: "owner" as const, via: null } } };
 }
 
-test("seven public namespaces expose exactly the target 45 tools; old names are rejected", async () => {
+test("seven public namespaces expose exactly the target 46 tools; old names are rejected", async () => {
   const f = await fixture();
   expect(listSystemModules().map(row => row.name).sort()).toEqual(["activity", "agent", "approvals", "modules", "secrets", "settings", "timers"]);
-  expect(listSystemModules().flatMap(row => row.tools)).toHaveLength(45);
+  expect(listSystemModules().flatMap(row => row.tools)).toHaveLength(46);
   expect(listSystemModules().find(row => row.name === "agent")?.tools.map(tool => tool.name).sort()).toEqual(["inspect", "native", "providers", "read", "recover", "register", "run", "stop", "write"]);
   for (const target of ["modules.reference", "modules.diagnostics", "modules.admit-candidates", "modules.candidate-check"]) await expect(callSync(f.ports, f.owner, target, {})).rejects.toMatchObject({ code: "not_found" });
   const page = await callSync(f.ports, f.owner, "modules.list", { limit: 1 });
@@ -44,9 +44,13 @@ test("seven public namespaces expose exactly the target 45 tools; old names are 
 });
 
 test("wildcard dependencies grant no owner authority; approved explicit authority does", async () => {
-  const f = await fixture(), ordinary = await f.app("ordinary"), entry = await f.app("entry", "owner");
+  const f = await fixture(), ordinary = await f.app("ordinary"), entry = await f.app("entry", "settings:manage");
   await expect(callSync(f.ports, ordinary.origin, "settings.update", { timezone: "UTC" })).rejects.toMatchObject({ code: "forbidden" });
   expect((await callSync(f.ports, entry.origin, "settings.update", { timezone: "UTC" })).output).toMatchObject({ timezone: "UTC" });
+  await expect(callSync(f.ports, { ...entry.origin, beforeDelivery: async () => {
+    await f.db.module.update({ where: { id: entry.row.id }, data: { status: "disabled" } });
+  } }, "settings.update", { timezone: "Asia/Tokyo" })).rejects.toMatchObject({ code: "forbidden" });
+  expect((await callSync(f.ports, f.owner, "settings.get", {})).output).toMatchObject({ timezone: "UTC" });
 });
 
 test("public wire requires application IDs and rejects JSON-text settings", async () => {
@@ -84,15 +88,32 @@ test("timer ownership, keyed replacement, missed-occurrence coalescing and cance
   f.advance(120_000); await drainTimers(f.ports, f.workspace.id); expect(f.received).toHaveLength(1);
 });
 
-test("timer minimum, wake budget and version drift prevent delivery", async () => {
+test("timer registration enforces the minimum interval and version drift prevents delivery", async () => {
   const f = await fixture(), app = await f.app("clock");
   await expect(callSync(f.ports, app.origin, "timers.set", { id: "fast", schedule: { kind: "every", milliseconds: 1000 } }, { key: "fast" })).rejects.toMatchObject({ code: "invalid" });
   await callSync(f.ports, app.origin, "timers.set", { id: "check", schedule: { kind: "every", milliseconds: 60_000 } }, { key: "set" });
-  await callSync(f.ports, f.owner, "settings.update", { wake: { minIntervalMs: 60_000, dailyLimit: 0, moduleDailyLimit: 100 } });
-  f.advance(120_000); await drainTimers(f.ports, f.workspace.id); expect(f.received).toHaveLength(0);
-  await callSync(f.ports, f.owner, "settings.update", { wake: { minIntervalMs: 60_000, dailyLimit: 1000, moduleDailyLimit: 100 } });
+  f.advance(120_000);
   await f.db.module.update({ where: { id: app.row.id }, data: { activeHash: "clock-v2" } });
   await drainTimers(f.ports, f.workspace.id); expect(f.received).toHaveLength(0);
+});
+
+test("stored daily wake caps are ignored and the minimum interval remains configurable", async () => {
+  const f = await fixture(), app = await f.app("clock");
+  await f.db.workspace.update({ where: { id: f.workspace.id }, data: {
+    settings: { wake: { minIntervalMs: 60_000, dailyLimit: 0, moduleDailyLimit: 0 } },
+  } });
+  expect((await callSync(f.ports, f.owner, "settings.update", {})).output).toMatchObject({ wake: { minIntervalMs: 60_000 } });
+  await callSync(f.ports, app.origin, "timers.set", { id: "check", schedule: { kind: "every", milliseconds: 60_000 } });
+  f.advance(60_000);
+  await drainTimers(f.ports, f.workspace.id);
+  expect(f.received).toHaveLength(1);
+  await callSync(f.ports, f.owner, "settings.update", { wake: { minIntervalMs: 120_000 } });
+  f.advance(60_000);
+  await drainTimers(f.ports, f.workspace.id);
+  expect(f.received).toHaveLength(1);
+  f.advance(60_000);
+  await drainTimers(f.ports, f.workspace.id);
+  expect(f.received).toHaveLength(2);
 });
 
 test("pagination is deterministic and refuses another endpoint's cursor", async () => {
@@ -229,7 +250,7 @@ test("public errors retain a bounded recovery reason across keyed replay", async
 
 
 test("a paused caller cannot replay a previously successful keyed wire call", async () => {
-  const f = await fixture(), app = await f.app("revoked-entry", "owner");
+  const f = await fixture(), app = await f.app("revoked-entry", "settings:manage");
   const scope = { workspaceId: f.workspace.id, moduleId: app.row.id, hash: app.row.activeHash!, manifest: app.manifest };
   const request = moduleCallSchema.parse({ id: "wire", method: "call", params: { target: "settings.update", args: { timezone: "UTC" }, key: "before-pause" } });
   expect(await handleModuleCall(f.ports, scope, request)).toHaveProperty("result");
@@ -246,14 +267,13 @@ test("repeating an approved decision does not repeat its external callback", asy
   expect(approved).toBe(1);
 });
 
-test("an exhausted app's 100 due timers do not starve another app", async () => {
+test("an app waiting for its minimum interval does not starve another app", async () => {
   const f = await fixture(), busy = await f.app("busy-clock"), other = await f.app("other-clock");
-  await callSync(f.ports, f.owner, "settings.update", { wake: { moduleDailyLimit: 1 } });
   for (let i = 0; i < 100; i++) await callSync(f.ports, busy.origin, "timers.set", { id: `check-${i}`, schedule: { kind: "every", milliseconds: 60_000 } }, { key: `set-${i}` });
-  await callSync(f.ports, other.origin, "timers.set", { id: "other", schedule: { kind: "at", at: new Date(f.ports.now().getTime() + 180_000).toISOString() } }, { key: "set-other" });
+  await callSync(f.ports, other.origin, "timers.set", { id: "other", schedule: { kind: "at", at: new Date(f.ports.now().getTime() + 90_000).toISOString() } }, { key: "set-other" });
   f.advance(60_000); await drainTimers(f.ports, f.workspace.id);
   expect(f.received).toHaveLength(1);
-  f.advance(120_000); await drainTimers(f.ports, f.workspace.id);
+  f.advance(30_000); await drainTimers(f.ports, f.workspace.id);
   expect(f.received).toHaveLength(2);
   expect(f.received[1]).toMatchObject({ kind: "timer", timerId: "other" });
 });

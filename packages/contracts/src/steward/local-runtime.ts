@@ -3,7 +3,8 @@ import { providerQuestionSchema, providerProgressSchema, providerUsageSchema, pr
 
 /** Local capability modules use the routed JSON contract; handles and callbacks stay inside their owner. */
 export const runtimeOperationSchema = z.object({ operationId: z.string().min(1).max(128) }).strict();
-export const runtimeOutcomeSchema = z.object({ outcome: z.enum(["finished", "failed", "timed_out", "unavailable"]), sessionId: z.string().nullable(), error: z.string().nullable() }).strict();
+export const runtimeOutcomeSchema = z.object({ outcome: z.enum(["finished", "failed", "timed_out", "unavailable"]), sessionId: z.string().nullable(), error: z.string().nullable(),
+  stopEvidence: z.literal("provider_idle").optional() }).strict();
 export const runtimeHealthSchema = z.object({ name: z.string().min(1), supportsRunModel: z.boolean(), complete: z.boolean(), available: z.boolean(), sandboxed: z.boolean(), error: z.string().nullable() }).strict();
 export const runtimeCompletionSchema = z.object({ text: z.string(), inputTokens: z.number().int().nonnegative().nullable(), outputTokens: z.number().int().nonnegative().nullable() }).strict();
 export const runtimeTranscriptSchema = z.array(z.discriminatedUnion("kind", [
@@ -15,6 +16,7 @@ export const runtimeImageSchema = z.object({ mime: z.string().max(200), base64: 
 export const runtimeToolSchema = z.object({
   name: z.string().max(64), description: z.string(), parameters: z.record(z.string(), z.json()), reference: z.string().uuid(),
   direct: z.boolean().optional(),
+  minimumWaitSeconds: z.number().int().min(60).max(86_430).optional(),
   namespace: z.object({ name: z.string().min(1).max(128), description: z.string().max(500) }).strict().optional(),
 }).strict();
 export const runtimeToolCallSchema = z.object({ name: z.string().max(200), args: z.record(z.string(), z.json()),

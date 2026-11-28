@@ -35,7 +35,7 @@ async function fixture() {
   return { db, dataDir, ports, workspace, call };
 }
 const manifest = moduleManifestSchema.parse({ name: "target", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["modules.tools"],
-  tools: [{ name: "read", description: "Read", visibility: ["modules", "owner", "provider"], idempotent: true, readOnly: true, parameters: { type: "object", properties: {}, required: [] },
+  tools: [{ name: "read", description: "Read", visibility: ["modules", "owner"], idempotent: true, readOnly: true, parameters: { type: "object", properties: {}, required: [] },
       output: {}
 }] });
 async function active(f: Awaited<ReturnType<typeof fixture>>, name = "target") {
@@ -160,7 +160,7 @@ test("live directory exposes discovery and fixed material authoring without reti
   const caller: Caller = { kind: "module", module: "target", moduleId: module.id, hash: "v1" };
   const directory = await f.call("modules.tools", {}, caller) as { items: { target: string }[] };
   const targets = directory.items.map(item => item.target);
-  for (const current of ["modules.tools", "modules.health", "modules.submit", "modules.receipt"]) expect(targets).toContain(current);
+  for (const current of ["modules.tools", "modules.health", "modules.receipt"]) expect(targets).toContain(current);
   for (const removed of ["modules.checkout", "modules.propose", "modules.check", "modules.request-group", "build.request"]) expect(targets).not.toContain(removed);
 });
 

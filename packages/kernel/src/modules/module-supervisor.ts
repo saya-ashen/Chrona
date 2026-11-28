@@ -12,7 +12,7 @@ import { moduleFailurePolicy } from "./module-failure-policy";
 import { moduleContext } from "./module-context";
 import { ensureVersionMaterial } from "./module-source";
 import { assertModuleOperation } from "./module-identity";
-import { recordEventResult, validateTrigger, trackDelivery, eventLimits, sendModuleEvent, eventCaller, activationChanged, availableInstance, evidence,
+import { recordEventResult, validateTrigger, trackDelivery, eventLimits, sendModuleEvent, activationChanged, availableInstance, evidence,
   failureDetail, deliveryFailure, handlerFailureData, isClosing,
   instanceStatus, isHandlerRejection, keyOf, moduleEffects, restartDelay, staged, triggerKey, type CallScope, type Delivery,
   type DeliveryOptions, type DeliveryStage, type Instance, type Options, type Process, type Reply, type Timers } from "./module-supervisor-state";
@@ -44,6 +44,9 @@ class ModuleSupervisor {
   }
   /** Code directories a running or retiring process still executes from. */
   liveHashes() { return new Set([...this.instances.values()].map(instance => instance.hash)); }
+  hasProcessUsing(hash: string) {
+    return [...this.instances.values()].some(instance => instance.hash === hash && (instance.process || instance.stopUnknown));
+  }
   private isStopped() { return this.stopped; }
   private close(instance: Instance): Promise<void> {
     if (instance.closePromise) return instance.closePromise;
@@ -223,7 +226,8 @@ class ModuleSupervisor {
     if (isClosing(instance)) throw new Error("Module instance closed before start");
     const process = sandbox.startModule!({ codeDir, dataDir, contentDir, env: { CHRONA_PUBLIC_URL: ports.publicUrl ?? "",
       CHRONA_KERNEL_URL: ports.kernelUrl ?? "", CHRONA_MODULE_BINDINGS: bindings }, entry: instance.manifest.entry,
-      ipcEndpoint: instance.channel.endpoint, ipcToken: instance.channel.token, network: instance.manifest.effects.includes("network") });
+      ipcEndpoint: instance.channel.endpoint, ipcToken: instance.channel.token,
+      identity: { moduleId: instance.moduleId, name: instance.manifest.name, hash: instance.hash }, network: instance.manifest.effects.includes("network") });
     instance.process = process;
     // Install exit observers before yielding after startModule returns.
     return this.connect(instance, process);
@@ -402,8 +406,7 @@ class ModuleSupervisor {
     instance.busy = true;
     instance.activeEvents++;
     const scope: CallScope = { ...instance.scope, moduleRunId: run.id,
-      eventKey: `${event.trigger.id}:${event.trigger.firedAt}`, chain, path,
-      inboundTool: eventCaller(event) };
+      eventKey: `${event.trigger.id}:${event.trigger.firedAt}`, chain, path };
     try {
       const reply = await this.sendEvent(instance, event, module.workspaceId, { requested: timeoutMs, dispatch, scope, deadline, beforeDelivery });
       const succeeded = await recordEventResult(this.ports, { instance, event, workspaceId: module.workspaceId, runId: run.id, reply, validateResult,
@@ -520,7 +523,7 @@ class ModuleSupervisor {
 export function createModuleSupervisor(ports: StewardPorts, { timers = globalThis, idleMs = 10 * 60_000, backoffMs = 1000 }: Options = {}) {
   const runtime = new ModuleSupervisor(ports, timers, idleMs, backoffMs);
   // Preserve the closure API: consumers may extract methods without a receiver.
-  return { liveHashes: runtime.liveHashes.bind(runtime), deliver: runtime.deliver.bind(runtime),
+  return { liveHashes: runtime.liveHashes.bind(runtime), hasProcessUsing: runtime.hasProcessUsing.bind(runtime), deliver: runtime.deliver.bind(runtime),
     reconcile: runtime.reconcile.bind(runtime), listener: runtime.listener.bind(runtime),
     status: runtime.status.bind(runtime), start: runtime.start.bind(runtime), stop: runtime.stop.bind(runtime),
       settleModule: runtime.settleModule.bind(runtime) };

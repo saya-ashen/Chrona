@@ -38,7 +38,7 @@ test.each([
     const string = { type: "string" }, object = { type: "object", properties: {}, additionalProperties: true };
     const properties = { ...Object.fromEntries(["operationId", "runId", "token", "lane", "cwd", "sessionDir", "prompt", "systemPrompt", "resources", "callbacks"].map(key => [key, string])), sessionId: { type: ["string", "null"] }, deadline: { type: ["string", "null"] }, providerOptions: object };
     const module = await db.module.create({ data: { workspaceId, name: "deadline-backend", status: "active", activeHash: "v1" } });
-    const manifest = moduleManifestSchema.parse({ name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["runtime-callback.event"], tools: Object.values(declaration.endpoints).map(name => ({ name, description: name, visibility: ["kernel"], parameters: { type: "object", properties: name === "health" ? {} : properties }, output: {} })) });
+    const manifest = moduleManifestSchema.parse({ name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["agent.register", "runtime-callback.event"], tools: Object.values(declaration.endpoints).map(name => ({ name, description: name, visibility: ["kernel"], parameters: { type: "object", properties: name === "health" ? {} : properties }, output: {} })) });
     module.activeHash = await installTestModuleVersion(ports, module, manifest);
     const caller = { kind: "module" as const, module: module.name, moduleId: module.id, hash: module.activeHash! };
     await registerAgentProvider(ports, workspaceId, caller, declaration);

@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { ensureVersionMaterial } from "./module-source";
 import { mkdtemp, rm } from "node:fs/promises";
 import { KERNEL_MODULE_NAMES, LOCAL_CAPABILITY_NAMES, moduleManifestSchema } from "@chrona/contracts/steward";
 import { storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
@@ -26,7 +27,10 @@ async function fixture() {
     const oldHash = await storeTestModuleMaterial(context.platform, manifest, "old"), nextHash = await storeTestModuleMaterial(context.platform, manifest, "next");
     module.activeHash = oldHash;
     await db.module.update({ where: { id: module.id }, data: { activeHash: oldHash } });
-    for (const hash of [oldHash, nextHash]) await db.moduleVersion.create({ data: { moduleId: module.id, hash, manifest, source, status: "approved", intent: { changes: [hash] }, report: {} } });
+    for (const hash of [oldHash, nextHash]) {
+      const version = await db.moduleVersion.create({ data: { moduleId: module.id, hash, manifest, source, status: "approved", intent: { changes: [hash] }, report: {} } });
+      await ensureVersionMaterial(context, version);
+    }
     return { ...module, manifest, oldHash, nextHash };
   }
   return { db, workspace, ports, context, app, dataDir };

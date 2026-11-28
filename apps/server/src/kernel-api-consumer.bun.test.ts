@@ -45,7 +45,7 @@ test("independent consumer crosses HTTP and real SDK, then resumes persisted rec
     const installed = [];
     for (const name of ["consumer-owner", "consumer-ordinary"]) {
 
-      const manifest = moduleManifestSchema.parse({ name, ...(name === "consumer-owner" ? { authority: "owner" } : {}), entry: "index.ts", tests: ["test.ts"], keepAlive: true, listen: "/api/" + name, effects: [], uses: ["*"], tools: [{ name: "echo", description: "Receipt counter fixture", idempotent: false, visibility: ["modules", "owner"], parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"] }, output: { type: "object", properties: { value: { type: "string" }, count: { type: "integer" } }, required: ["value", "count"] } }] });
+      const manifest = moduleManifestSchema.parse({ name, ...(name === "consumer-owner" ? { scopes: ["owner:tools", "activity:read", "activity:manage", "approvals:resolve", "secrets:manage", "modules:lifecycle", "settings:manage"] } : {}), entry: "index.ts", tests: ["test.ts"], keepAlive: true, listen: "/api/" + name, effects: [], uses: ["*"], tools: [{ name: "echo", description: "Receipt counter fixture", idempotent: false, visibility: ["modules", "owner"], parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"] }, output: { type: "object", properties: { value: { type: "string" }, count: { type: "integer" } }, required: ["value", "count"] } }] });
       const module = await db.module.create({ data: { workspaceId, name, activeHash: null } });
       module.activeHash = await installTestModuleVersion({ db, dataDir }, module, manifest, name, bridge);
       installed.push(module);

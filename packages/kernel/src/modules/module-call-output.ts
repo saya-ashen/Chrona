@@ -2,6 +2,7 @@ import { compileModuleOutput } from "@chrona/contracts/steward";
 import type { DeliveryStage } from "./module-supervisor-state";
 import type { RoutedTool, Tool } from "./module-call-types";
 import type { SystemTool } from "./module-system-types";
+import type { Target } from "./module-call-target";
 import { parseInput, StewardError } from "../errors";
 import { validateToolArgs } from "./module-tool-contract";
 import { CallError, publicCallError, publicCallReason, type CallErrorCode } from "./module-call-error";
@@ -39,6 +40,13 @@ export function checkModuleOutput(target: string, tool: RoutedTool, output: unkn
 export function validArgs(tool: RoutedTool, raw: unknown) {
   try { return (tool as SystemTool).input ? parseInput((tool as SystemTool).input!, raw) as Record<string, unknown> : validateToolArgs(tool as Tool, raw); }
   catch (error) { throw new CallError("invalid", error instanceof StewardError ? error.message : "Invalid call arguments"); }
+}
+
+export function unrecorded({ system, tool }: Target) { return system?.unrecorded?.includes(tool.name) || false; }
+export function synchronousOnly(target: Target) { return target.tool.retainInput === false || unrecorded(target); }
+export function asyncArgs(target: Target, raw: unknown) {
+  if (synchronousOnly(target)) throw new CallError("invalid", "Tool accepts only synchronous input");
+  return validArgs(target.tool, raw);
 }
 
 /** Maps a failed delivery: never reached the target, the target answered with an error, or lost after it was sent. */

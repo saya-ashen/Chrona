@@ -14,7 +14,7 @@ async function fixture() {
   await cp(join(import.meta.dirname, "../../app-sdk"), join(root, "node_modules", "chrona"), { recursive: true });
   await writeFile(join(root, "module.json"), JSON.stringify({ entry: "index.ts", effects: [], uses: ["fixture.echo"] }));
   await writeFile(join(root, "index.ts"), `import { chrona, on } from "chrona";
-on("tool", async event => ({ result: await chrona.call("fixture.echo", event.args) }));
+on("tool", async event => ({ result: { output: await chrona.call("fixture.echo", event.args), self: chrona.self, frozen: Object.isFrozen(chrona.self) } }));
 chrona.serve(async request => {
   if (new URL(request.url).pathname === "/redirect") return new Response(null, { status: 302, headers: { location: "http://127.0.0.1:1/private" } });
   return Response.json({ headers: Object.fromEntries(request.headers), method: request.method, body: await request.text() }, { headers: { "set-cookie": "owner=untrusted; Path=/", "x-chrona-module-token": "response-must-be-stripped" } });
@@ -28,7 +28,8 @@ test("distributed SDK/testing use authenticated IPC and HTTP, with no Unix socke
   const before = process.env.CHRONA_MODULE;
   process.env.CHRONA_MODULE = root;
   cleanups.push(() => { if (before === undefined) delete process.env.CHRONA_MODULE; else process.env.CHRONA_MODULE = before; });
-  const module = await startModule(join(root, "index.ts"), { stubs: { "fixture.echo": args => args } });
+  const self = { moduleId: "fixture-id", name: "fixture", hash: "fixture-version" };
+  const module = await startModule(join(root, "index.ts"), { self, stubs: { "fixture.echo": args => args } });
   cleanups.push(() => module.stop());
   const { endpoint, token } = await module.httpReady;
   expect(endpoint).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
@@ -43,7 +44,7 @@ test("distributed SDK/testing use authenticated IPC and HTTP, with no Unix socke
   expect(body.headers["x-chrona-module-token"]).toBeUndefined();
   expect(JSON.stringify(body)).not.toContain(token);
   const event = await module.send({ trigger: { kind: "tool", id: "echo", firedAt: new Date().toISOString(), args: { value: "roundtrip" } }, now: new Date().toISOString(), params: {} });
-  expect(event.result).toEqual({ result: { value: "roundtrip" } });
+  expect(event.result).toEqual({ result: { output: { value: "roundtrip" }, self, frozen: true } });
   expect(module.calls[0]?.params.target).toBe("fixture.echo");
   expect((await module.fetch("/redirect", { redirect: "follow" })).status).toBe(302);
   await expect(module.fetch("http://localhost:1/")).rejects.toThrow("local path");

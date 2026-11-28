@@ -1,6 +1,7 @@
 import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { afterDatabaseCommit } from "@chrona/db";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,7 +34,7 @@ async function fixture(python = false) {
   const calls: string[] = [];
   const packages: NonNullable<StewardPorts["packages"]> = { install: async input => {
     calls.push(input.dir);
-    expect(input.packages).toEqual(python ? ["git", "python3"] : ["git"]);
+    expect(input.packages).toEqual(input.only ? [] : python ? ["git", "python3"] : ["git"]);
     const dependency = join(input.dir, python ? ".venv" : "node_modules", "recovered");
     await mkdir(dependency, { recursive: true });
     await writeFile(join(dependency, "index.js"), "export const value = 42;");
@@ -102,6 +103,94 @@ test.each([false, true])("ordinary restart installs dependencies before launchin
   expect((await stat(join(f.final, "bin/program"))).mode & 0o777).toBe(0o555);
   expect((await stat(join(f.final, "module.json"))).mode & 0o777).toBe(0o444);
   await f.immutable();
+});
+
+test("an existing approved checkout repairs missing npm dependencies once before concurrent readers launch", async () => {
+  const f = await fixture();
+  f.packages.installedNpmDependencies = dir => existsSync(join(dir, "node_modules/recovered/index.js"));
+  await ensureVersionMaterial(f.context, f.version);
+  const original = await stat(f.final);
+  await rm(join(f.final, "node_modules"), { recursive: true });
+  await Promise.all([ensureVersionMaterial(f.context, f.version), ensureVersionMaterial(f.context, f.version)]);
+  expect(f.calls).toHaveLength(2);
+  expect((await stat(f.final)).ino).toBe(original.ino);
+  const child = Bun.spawnSync([process.execPath, "--no-install", "index.ts"], { cwd: f.final });
+  expect(child.stderr.toString()).toBe("");
+  expect(child.exitCode).toBe(0);
+  await f.immutable();
+});
+
+test("rollback restores npm dependencies before selecting the approved version", async () => {
+  const f = await fixture(), install = f.packages.install;
+  const { rollback } = await import("./module-activation");
+  f.packages.installedNpmDependencies = dir => existsSync(join(dir, "node_modules/recovered/index.js"));
+  await ensureVersionMaterial(f.context, f.version);
+  await rm(join(f.final, "node_modules"), { recursive: true });
+  f.packages.install = async () => { throw new Error("dependency unavailable"); };
+  await expect(rollback(f.context, f.module.id, f.version.hash)).rejects.toThrow("dependency unavailable");
+  expect((await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).activeHash).toBeNull();
+  f.packages.install = install;
+  expect(await rollback(f.context, f.module.id, f.version.hash)).toMatchObject({ status: "active", activeHash: f.version.hash });
+  expect(f.packages.installedNpmDependencies(f.final)).toBe(true);
+});
+
+test.each([
+  ["approved activation", false], ["approved activation", true], ["automatic rollback", false], ["automatic rollback", true],
+] as const)("%s prepares missing npm outside a write transaction (failure=%s)", async (operation, fail) => {
+  const f = await fixture(), install = f.packages.install;
+  const { onApproved } = await import("./module-activation");
+  const { recordModuleActivation, updateModuleEvolution } = await import("./module-evolution");
+  const { rollbackFailedStart } = await import("./module-generation");
+  const current = "current";
+  await f.db.module.update({ where: { id: f.module.id }, data: { activeHash: current, dataSchema: 1 } });
+  await ensureVersionMaterial(f.context, f.version);
+  await rm(join(f.final, "node_modules"), { recursive: true });
+  f.packages.installedNpmDependencies = dir => existsSync(join(dir, "node_modules/recovered/index.js"));
+  f.packages.install = async input => {
+    let outside = false;
+    afterDatabaseCommit(() => { outside = true; });
+    expect(outside).toBe(true);
+    expect((await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).activeHash).toBe(current);
+    if (fail) throw new Error("cold dependency unavailable");
+    return install(input);
+  };
+  if (operation === "approved activation") {
+    await f.db.moduleVersion.update({ where: { id: f.version.id }, data: { status: "pending_review" } });
+    const payload = { kind: "activate_module", moduleId: f.module.id, hash: f.version.hash };
+    const approval = await f.db.approval.create({ data: { workspaceId: f.workspace.id, moduleId: f.module.id, action: "activate_module",
+      status: "approved", title: "activate fixture", detail: "", preview: "", payload } });
+    const applied = onApproved(f.context, { workspaceId: f.workspace.id, approvalId: approval.id, payload });
+    if (fail) await expect(applied).rejects.toThrow("cold dependency unavailable");
+    else await applied;
+  } else {
+    await f.db.moduleVersion.create({ data: { moduleId: f.module.id, hash: current, manifest: { ...JSON.parse(JSON.stringify(f.version.manifest)) },
+      source: "user", status: "approved", intent: {}, report: { tests: [] } } });
+    const activation = await f.db.$transaction(tx => recordModuleActivation(f.context, tx, {
+      moduleId: f.module.id, previousHash: f.version.hash, hash: current }));
+    await updateModuleEvolution(f.db, { workspaceId: f.workspace.id, moduleId: f.module.id, activationId: activation.activationId,
+      hash: current, status: "failed", now: f.ports.now() });
+    expect(await rollbackFailedStart(f.context, f.module.id, current, activation.activationId)).toMatchObject({ rolledBack: !fail });
+  }
+  expect(f.calls).toHaveLength(fail ? 1 : 2);
+  expect((await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).activeHash).toBe(fail ? current : f.version.hash);
+});
+
+test("recovering a checked candidate prepares missing dependencies before automatic activation", async () => {
+  const f = await fixture(), install = f.packages.install;
+  const { recoverReviews } = await import("./module-build-review");
+  f.packages.installedNpmDependencies = dir => existsSync(join(dir, "node_modules/recovered/index.js"));
+  f.packages.install = async input => {
+    let outside = false;
+    afterDatabaseCommit(() => { outside = true; });
+    expect(outside).toBe(true);
+    return install(input);
+  };
+  await f.db.moduleVersion.update({ where: { id: f.version.id }, data: { status: "pending_review",
+    report: { tests: [], continuity: { status: "skipped" } } } });
+  await recoverReviews(f.context);
+  expect(f.calls).toHaveLength(1);
+  expect((await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).activeHash).toBe(f.version.hash);
+  expect(f.packages.installedNpmDependencies(f.final)).toBe(true);
 });
 
 test("checkout failure leaves no partial final and retry restores complete material", async () => {

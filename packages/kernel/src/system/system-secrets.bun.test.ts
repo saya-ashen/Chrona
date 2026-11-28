@@ -82,11 +82,10 @@ test("credential declarations and exact uses do not grant owner management autho
   await f.db.moduleVersion.update({ where: f.where, data: { manifest: { ...f.manifest, uses: ["secrets.set", "secrets.list", "secrets.remove", "chat.send"], listen: "/" } } });
   const cases: [string, Record<string, unknown>][] = [["set", { name: "qq_bot", value: { key: "private" } }], ["remove", { name: "qq_bot" }], ["list", {}]];
   for (const [tool, args] of cases) {
-    await expect(f.direct(f.caller, tool, args)).rejects.toMatchObject({ code: "forbidden" });
     await expect(f.routed(tool, args)).rejects.toMatchObject({ code: "forbidden" });
   }
   await f.db.moduleVersion.update({ where: f.where, data: { manifest: { ...f.manifest, uses: ["*"],
-      authority: "owner"
+      scopes: ["secrets:manage"]
 } } });
   await f.routed("set", { name: "qq_bot", value: { key: "private" } });
   expect((await f.routed()).output).toEqual({ value: { key: "private" } });

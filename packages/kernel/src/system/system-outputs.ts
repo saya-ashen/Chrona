@@ -20,7 +20,7 @@ export const modulesListOutput = z.array(appSchema.extend({
 const toolExampleOutput = z.object({ description: z.string().optional(), args: z.record(z.string(), z.json()), result: z.json().optional() });
 const toolErrorOutput = z.object({ code: z.string(), description: z.string(), recovery: z.string() });
 export const modulesToolIndex = z.object({ moduleId: z.string().optional(), hash: z.string().optional(),
-  target: routedTargetSchema, label: z.string(), description: z.string() });
+  target: routedTargetSchema, label: z.string(), description: z.string(), policy: z.enum(["allow", "ask"]).optional() });
 export const modulesToolsOutput = z.array(modulesToolIndex.extend({ inputSchema: z.record(z.string(), z.json()),
   outputSchema: z.json().nullable(), examples: z.array(toolExampleOutput).nullable(), sideEffects: z.array(z.string()).nullable(),
   errors: z.array(toolErrorOutput).nullable(), retry: z.string(), idempotent: z.boolean() }));
@@ -37,7 +37,7 @@ const referenceIndex = z.object({ target: routedTargetSchema, label: z.string(),
 export const modulesReferenceOutput = z.union([z.array(referenceIndex), referenceIndex.extend({
   inputSchema: z.record(z.string(), z.json()), outputSchema: z.json().nullable(),
   documentation: z.string().nullable(), examples: z.json().nullable(), sideEffects: z.array(z.string()).nullable(), errors: z.json().nullable(),
-  retry: z.string(), admission: z.object({ visibility: z.array(z.enum(["kernel", "provider", "owner", "modules"])), uses: z.string(),
+  retry: z.string(), admission: z.object({ visibility: z.array(z.enum(["kernel", "owner", "modules"])), uses: z.string(), policy: z.enum(["allow", "ask"]),
     idempotent: z.boolean(), readOnly: z.literal(true).optional() }),
   routingErrors: z.array(z.string()),
 })]);

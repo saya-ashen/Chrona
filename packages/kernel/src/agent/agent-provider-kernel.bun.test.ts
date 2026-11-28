@@ -20,6 +20,7 @@ import "../modules/module-effects";
 import { registerSystemModules } from "../system/system-modules";
 import { fenceAgentModule, fenceAgentVersionChange } from "./module-drain";
 import { switchActiveIn } from "../modules/module-generation";
+import { ensureVersionMaterial } from "../modules/module-source";
 import { finishRunFromProviderStatus } from "./agent-provider-finalization";
 import { requestRemove } from "../modules/module-remove";
 import { moduleContext } from "../modules/module-context";
@@ -38,7 +39,7 @@ function latch() {
   const promise = new Promise<void>(done => { resolve = done; });
   return { promise, resolve };
 }
-async function fixture(onControl?: (name: string) => Promise<void>, registration = declaration, toolExposure = false) {
+async function fixture(onControl?: (name: string) => Promise<void>, registration = declaration, toolExposure = false, transcriptPages = false) {
   registerSystemModules();
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp(join(tmpdir(), "chrona-provider-kernel-"));
   const databases = await db.$queryRawUnsafe<{ name: string; file: string }[]>("PRAGMA database_list");
@@ -59,6 +60,12 @@ async function fixture(onControl?: (name: string) => Promise<void>, registration
     if (name === "abort" && confirmStop) stopped = true;
     if (name === "status") return { result: { operationId: args.operationId, outcome: stopped ? { outcome: "finished", sessionId: null, error: null } : null, failure: false } };
     if (name === "inspect") return { result: { query: args.query, version: args.version, data: { operationId: args.operationId ?? null, apiKey: "private" } } };
+    if (name === "transcript" && args.page === true && args.cursor === "expired") {
+      throw new CallError("cursor_expired", "Transcript cursor expired");
+    }
+    if (name === "transcript" && args.page === true) return { result: args.cursor
+      ? { items: transcript, nextCursor: null, gaps: [] }
+      : { items: [], nextCursor: "first", gaps: [{ reason: "record_too_large", file: "private.jsonl" }] } };
     if (name === "transcript") return { result: transcript };
     if (name === "complete") return { result: { text: "bounded completion", inputTokens: 2, outputTokens: 3 } };
     return { result: {} };
@@ -72,7 +79,8 @@ async function fixture(onControl?: (name: string) => Promise<void>, registration
     ...(toolExposure ? { direct: { type: "boolean" }, namespace: { type: "object", properties: { name: string, description: string } } } : {}),
   }, required: ["name", "description", "parameters", "reference"] } } });
   const backend = await db.module.create({ data: { workspaceId, name: "test-backend", status: "active", activeHash: "backend-v1" } });
-  const manifest = moduleManifestSchema.parse({ name: backend.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["runtime-callback.event"], tools: Object.values(registration.endpoints).map(name => ({ name, description: name, visibility: ["kernel"], parameters: { type: "object", properties: name === "health" ? {} : name === "start" ? startProperties : name === "native" ? { operationId: string, request: object } : name === "inspect" ? { operationId: string, configurationRevision: string, query: string, version: { type: "number" }, args: object } : name === "transcript" ? { sessionDir: string, runId: string, limit: { type: "number" } } : name === "complete" ? { commandKey: string, prompt: string, system: string, model: string, thinking: string, configurationRevision: string, maxOutputTokens: { type: "number" }, timeoutMs: { type: "number" } } : { operationId: string, message: string } }, output: {} })).concat([{ name: "configure", description: "Provider configuration", visibility: ["owner"], parameters: { type: "object", properties: {} }, output: {} }]) });
+  const manifest = moduleManifestSchema.parse({ name: backend.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.register", "runtime-callback.event"], tools: Object.values(registration.endpoints).map(name => ({ name, description: name, visibility: ["kernel"], ...(transcriptPages && name === "transcript" ? { readOnly: true } : {}), parameters: { type: "object", properties: name === "health" ? {} : name === "start" ? startProperties : name === "native" ? { operationId: string, request: object } : name === "inspect" ? { operationId: string, configurationRevision: string, query: string, version: { type: "number" }, args: object } : name === "transcript" ? { sessionDir: string, runId: string, limit: { type: "number" },
+    ...(transcriptPages ? { page: { type: "boolean" }, cursor: string } : {}) } : name === "complete" ? { commandKey: string, prompt: string, system: string, model: string, thinking: string, configurationRevision: string, maxOutputTokens: { type: "number" }, timeoutMs: { type: "number" } } : { operationId: string, message: string } }, output: {} })).concat([{ name: "configure", description: "Provider configuration", visibility: ["owner"], parameters: { type: "object", properties: {} }, output: {} }]) });
   backend.activeHash = await installTestModuleVersion(ports, backend, manifest);
   const backendCaller = { kind: "module" as const, module: backend.name, moduleId: backend.id, hash: backend.activeHash! };
   async function installCaller(name: string) {
@@ -169,7 +177,9 @@ test("a new application version recovers its drained Run without gaining context
   const hash = await installTestModuleVersion(f.ports, module, oldVersion.manifest as Record<string, unknown>, "successor");
   await f.db.module.update({ where: { id: module.id }, data: { activeHash: f.caller.hash } });
   await fenceAgentVersionChange(f.ports, f.workspaceId, module.id, hash);
-  const activate = () => f.db.$transaction(tx => switchActiveIn(moduleContext(f.ports, f.workspaceId), tx, module.id, hash));
+  const context = moduleContext(f.ports, f.workspaceId);
+  await ensureVersionMaterial(context, await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: module.id, hash } } }));
+  const activate = () => f.db.$transaction(tx => switchActiveIn(context, tx, module.id, hash));
   await expect(activate()).rejects.toMatchObject({ code: "conflict" });
   const outcome = { outcome: "finished", sessionId: null, error: null } as const;
   await callSync(f.ports, { ...kernelOrigin(f.workspaceId), caller: f.backendCaller }, "runtime-callback.event", {
@@ -197,6 +207,40 @@ test("a new application version recovers its drained Run without gaining context
   expect(await f.db.run.count()).toBe(1);
   expect(f.requests.filter(row => row.name === "start")).toHaveLength(1);
 }, 10000);
+
+test("transcript pages use the owned session, separate cursors and bounded records", async () => {
+  const f = await fixture(undefined, declaration, false, true);
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const { runId, contextId } = await f.run("history");
+  const request = { runId, transcriptPage: { limit: 10 } };
+  const first = { transcriptPage: { items: [], nextCursor: `${runId}:first`, gaps: ["record_too_large"] } };
+  const origin = { ...kernelOrigin(f.workspaceId), caller: f.caller };
+  expect((await callSync(f.ports, origin, "agent.read", request)).output).toEqual(first);
+  expect(await f.db.moduleInvocation.count({ where: { targetModuleId: f.backendCaller.moduleId, tool: "transcript" } })).toBe(0);
+  expect(f.requests.at(-1)).toMatchObject({ name: "transcript", args: { page: true, limit: 10,
+    sessionDir: join(f.ports.dataDir, "sessions", contextId, ".chrona", "sessions") } });
+  const last = { id: "history", at: "", kind: "tool" as const, tool: "inspect", args: '{"apiKey":"private"}' };
+  const deep = { ...last, id: "deep", args: '{"nested":'.repeat(70) + '0' + '}'.repeat(70) };
+  f.setTranscript([deep, last]);
+  const cursor = first.transcriptPage.nextCursor;
+  const result = await f.invoke("read", { runId, transcriptPage: { cursor } });
+  expect(result).toEqual({ transcriptPage: { items: [{ ...deep, args: "[unavailable]" }, { ...last, args: '{"apiKey":"[redacted]"}' }],
+    nextCursor: null, gaps: ["unreadable_tool_arguments"] } });
+  const other = await f.run("another-history");
+  await expect(f.invoke("read", { runId: other.runId, transcriptPage: { cursor } })).rejects.toMatchObject({ code: "invalid" });
+  await expect(callSync(f.ports, origin, "agent.read", { runId, transcriptPage: { cursor: `${runId}:expired` } }))
+    .rejects.toMatchObject({ code: "conflict", reason: "cursor_expired" });
+  const caller = await f.installCaller("another-owner");
+  await expect(callSync(f.ports, { ...kernelOrigin(f.workspaceId), caller }, "agent.read", request)).rejects.toMatchObject({ code: "not_found" });
+});
+
+test("legacy transcript endpoints do not receive unsupported page fields", async () => {
+  const f = await fixture();
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const { runId } = await f.run("legacy-history");
+  await expect(f.invoke("read", { runId, transcriptPage: {} })).rejects.toMatchObject({ code: "unavailable", reason: "unsupported" });
+  expect(f.requests.some(request => request.name === "transcript")).toBe(false);
+});
 
 test("normalized reads retain development transcripts larger than a native reply bound", async () => {
   const f = await fixture();

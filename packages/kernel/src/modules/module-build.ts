@@ -84,7 +84,7 @@ async function checkBuildCandidate({ context, module, version, manifest, staging
   const continuityResult = await checkContinuity(context, staging, module, manifest, continuity);
   let { passed } = continuityResult;
   const { needsMigration } = continuityResult;
-  if (passed) report.errors = await smokeRun(context, staging, manifest);
+  if (passed) report.errors = await smokeRun(context, staging, manifest, { moduleId: module.id, hash: version.hash });
   if (buildHasErrors(report)) passed = false; else delete report.errors;
   // Only engine-owned immutable copies are tested, hashed and installed.
   if (passed) {

@@ -2,6 +2,7 @@ import { Prisma } from "@chrona/db";
 import { join } from "node:path";
 import { collectMaterialObjects, withMaterialPublication } from "./modules/module-artifacts";
 import { sweepModuleDirectories } from "./modules/module-files";
+import { restoringModuleCheckouts } from "./modules/module-source";
 import { moduleSupervisor } from "./modules/module-supervisor";
 import type { StewardPorts } from "./ports";
 
@@ -54,7 +55,9 @@ export async function collectStore(ports: StewardPorts, now: Date) {
     const retained = new Set([...live, ...versions.map(version => version.hash)]);
     for (const module of modules) retained.add(module.activeHash!);
     const checkoutsRemoved = await sweepModuleDirectories(platform, "store", retained);
-    const result = { versionsRemoved, checkoutsRemoved, ...await collectMaterialObjects(platform, retained) };
+    const materials = await collectMaterialObjects(platform, retained);
+    const dependenciesRemoved = await ports.packages?.collectUnusedNpmDependencies?.(restoringModuleCheckouts, now);
+    const result = { versionsRemoved, checkoutsRemoved, ...materials, ...(dependenciesRemoved === undefined ? {} : { dependenciesRemoved }) };
     if (Object.values(result).some(Boolean)) console.info(JSON.stringify({ component: "store-gc", event: "store_gc.collected", ...result }));
     return result;
   });

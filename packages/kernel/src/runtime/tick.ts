@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
 import type { StewardPorts } from "../ports";
 import { createModules } from "../modules/modules";
+import { releaseIdleProviderRun } from "../agent/agent-provider-finalization";
 import { reconcileAgentStops } from "../agent/agent-recovery";
 import { createRuns, liveRuns } from "../execution/runs";
 import { audit } from "../audit";
@@ -21,10 +22,13 @@ import { contextRunTools } from "../agent/agent-context-tools";
 import { contextRunImages } from "../agent/agent-context-read";
 
 type ClaimedRun = NonNullable<Awaited<ReturnType<ReturnType<typeof createRuns>["claimNext"]>>>;
-type PendingFinalization = { run: ClaimedRun; outcome: Awaited<ReturnType<ProviderAdapter["start"]>["done"]>; stopEvidence?: "provider_exited" };
+type PendingFinalization = { run: ClaimedRun; outcome: Awaited<ReturnType<ProviderAdapter["start"]>["done"]>; stopEvidence?: "provider_exited" | "provider_idle" };
 async function finishProvider(ports: StewardPorts, pending: Map<string, PendingFinalization>, entry: PendingFinalization) {
   const { run, outcome, stopEvidence } = entry;
-  try { await createRuns(ports, run.workspaceId).finish(run.id, outcome, { stopEvidence }); }
+  try {
+    await createRuns(ports, run.workspaceId).finish(run.id, outcome, { stopEvidence });
+    if (stopEvidence === "provider_idle") await releaseIdleProviderRun(ports, run.workspaceId, run.id);
+  }
   catch (error) {
     pending.set(run.id, entry);
     console.error(JSON.stringify({ component: "tick", event: "run_finalize_failed", runId: run.id,
@@ -37,7 +41,7 @@ async function finishProvider(ports: StewardPorts, pending: Map<string, PendingF
 }
 function finalizeProvider(ports: StewardPorts, run: ClaimedRun, channel: ReturnType<typeof createProviderChannel>,
   handle: ReturnType<ProviderAdapter["start"]>, pending: Map<string, PendingFinalization>) {
-  // Only the actual Provider handle proves process exit; the start gate may resolve before launch.
+  // The Provider handle confirms the Run stopped. A launch gate cannot provide that evidence.
   return handle.done.then(async outcome => {
     try { await channel.close(); }
     catch (error) {
@@ -45,7 +49,7 @@ function finalizeProvider(ports: StewardPorts, run: ClaimedRun, channel: ReturnT
         error: diagnosticText(String(error).replaceAll(run.token, "[Redacted]"), 2000) }));
       outcome = { ...outcome, outcome: "failed", error: "Execution interaction persistence failed" };
     }
-    await finishProvider(ports, pending, { run, outcome, stopEvidence: "provider_exited" });
+    await finishProvider(ports, pending, { run, outcome, stopEvidence: outcome.stopEvidence ?? "provider_exited" });
   }, async error => {
     console.error(JSON.stringify({ component: "tick", event: "provider_completion.failed", runId: run.id,
       error: diagnosticText(String(error).replaceAll(run.token, "[Redacted]"), 2000) }));

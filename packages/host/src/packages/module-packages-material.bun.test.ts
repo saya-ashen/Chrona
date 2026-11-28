@@ -16,7 +16,7 @@ test("local vendored material keeps single-link files through dependency prepara
       "module.json": JSON.stringify({ name: "fixture", entry: "index.ts" }),
       "index.ts": "export {};",
       "package.json": JSON.stringify({ name: "fixture", dependencies: { dep: "file:vendor/dep" } }),
-      "bun.lock": "frozen fixture lock",
+      "bun.lock": '{"packages":{"dep":["dep@file:vendor/dep",{}]}}',
     };
     const artifacts = { "vendor/dep/package.json": '{"name":"dep","version":"1.0.0","main":"index.js"}', "vendor/dep/index.js": "module.exports = 42;" };
     for (const [path, bytes] of Object.entries({ ...source, ...artifacts })) await writeFile(join(dir, path), bytes);
@@ -32,14 +32,14 @@ test("local vendored material keeps single-link files through dependency prepara
 import { copyFile, link, mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 const args = process.argv.slice(2);
-if (!args.includes("--frozen-lockfile") || !args.includes("--ignore-scripts")) process.exit(2);
+if (!args.includes("--frozen-lockfile") || !args.includes("--ignore-scripts") || !args.includes("hoisted")) process.exit(2);
 const copy = args.includes("--backend=copyfile") ? copyFile : link;
 const vendor = join(process.cwd(), "vendor/dep"), installed = join(process.cwd(), "node_modules/dep");
 await mkdir(installed, { recursive: true });
 for (const name of await readdir(vendor)) await copy(join(vendor, name), join(installed, name));
 `);
     await chmod(executable, 0o755);
-    expect(await createModulePackages().install({ dir, packages: [] })).toEqual({ errors: [], installed: { npm: true, python: false, packages: {} } });
+    expect(await createModulePackages({ dataDir: root }).install({ dir, packages: [] })).toEqual({ errors: [], installed: { npm: true, python: false, packages: {} } });
     expect(moduleMaterialDigest(await snapshotModuleMaterial(root, "module", { verifyTree: true }))).toBe(original);
     for (const path of Object.keys(artifacts)) expect((await stat(join(dir, path))).nlink).toBe(1);
     expect(await readFile(join(dir, "bun.lock"), "utf8")).toBe(source["bun.lock"]);

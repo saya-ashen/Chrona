@@ -1,11 +1,10 @@
 import { withTimerLock } from "./timer-lock";
 import { z } from "zod";
-import { timerScheduleSchema, wakeBudgetSchema } from "@chrona/contracts/steward";
+import { timerScheduleSchema } from "@chrona/contracts/steward";
 import type { Prisma } from "@chrona/db";
 import type { StewardPorts } from "../ports";
 import { CallError } from "../modules/module-call-error";
-import { budgetTimezone } from "../settings";
-import { localDayKey } from "@chrona/domain/steward/local-day";
+import { timerWakeSettings } from "../settings";
 
 export const storedTimerRule = z.object({ revision: z.string(), hash: z.string(), schedule: timerScheduleSchema }).strict();
 type Db = StewardPorts["db"] | Prisma.TransactionClient;
@@ -45,15 +44,11 @@ export function nextTimerAt(schedule: z.infer<typeof timerScheduleSchema>, sched
 /** Count durable admissions, including interrupted deliveries; exclude known unsent deferrals and this claim. */
 export async function wakeAllowance(db: Db, workspaceId: string, now: Date, claimId?: string) {
   const workspace = await db.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
-  const wake = wakeBudgetSchema.parse((workspace.settings as { wake?: unknown } | null)?.wake ?? {});
-  const timezone = budgetTimezone(workspace.settings), day = localDayKey(now, timezone);
+  const { minIntervalMs } = timerWakeSettings(workspace.settings);
   const recent = await db.moduleInvocation.findMany({ where: { workspaceId, mode: "timer", status: { not: "deferred" }, ...(claimId ? {
-    id: { not: claimId } } : {}), createdAt: { gte: new Date(now.getTime() - 48 * 3600_000), lte: now } }, select: { targetModuleId: true,
-    createdAt: true } });
-  const today = recent.filter(item => localDayKey(item.createdAt, timezone) === day);
-  return (moduleId: string) => today.length < wake.dailyLimit
-    && today.filter(item => item.targetModuleId === moduleId).length < wake.moduleDailyLimit
-    && !recent.some(item => item.targetModuleId === moduleId && item.createdAt.getTime() > now.getTime() - wake.minIntervalMs);
+    id: { not: claimId } } : {}), createdAt: { gt: new Date(now.getTime() - minIntervalMs), lte: now } }, select: { targetModuleId: true } });
+  const gated = new Set(recent.map(item => item.targetModuleId));
+  return (moduleId: string) => !gated.has(moduleId);
 }
 /** Runtime serialization covers final validation, durable admission and synchronous transport write. */
 export async function dispatchTimer(ports: StewardPorts, workspaceId: string, input: { timerId: string; revision: string; eventId: string;
@@ -71,7 +66,7 @@ export async function dispatchTimer(ports: StewardPorts, workspaceId: string, in
         if (!module) throw Object.assign(new CallError("unavailable", "Timer application changed"), { timerDeferred: true });
         const now = ports.now();
         if (!(await wakeAllowance(tx, workspaceId, now, input.eventId))(module.id)) throw Object.assign(new CallError("conflict",
-          "Timer wake budget exhausted"), { timerDeferred: true });
+          "Module timer minimum interval has not elapsed"), { timerDeferred: true });
         await tx.moduleInvocation.update({ where: { id: input.eventId }, data: { createdAt: now } });
         await tx.timer.update({ where: { id: timer.id }, data: { lastAt: now, nextAt: nextTimerAt(rule.schedule, input.scheduledAt, now) } });
       });

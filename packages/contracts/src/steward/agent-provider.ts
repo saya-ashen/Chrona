@@ -1,13 +1,16 @@
 import { z } from "zod";
 import { pageInput, pageOutput, routedTargetSchema } from "./kernel-api";
-import { providerAnswerSchema, providerInteractionSchema } from "./provider";
+import { confirmationTimeoutSecondsSchema, providerAnswerSchema, providerInteractionSchema } from "./provider";
 import { runtimeTranscriptSchema } from "./local-runtime";
 
 const id = z.string().min(1).max(128);
 const tool = z.string().regex(/^[a-z][a-z0-9-]{1,40}$/);
 export const agentRunToolSchema = z.union([
   routedTargetSchema.options[0],
-  routedTargetSchema.options[1].extend({ direct: z.boolean().optional() }),
+  routedTargetSchema.options[1].extend({ direct: z.boolean().optional(), expectedHash: z.string().min(1).max(128).optional(),
+    expectedContractHash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+    confirmation: z.union([z.literal(false), z.object({ previewFields: z.array(z.string().min(1).max(100)).max(16),
+      allowForContext: z.literal(true).optional() }).strict()]).optional() }),
 ]);
 export type AgentRunTool = z.infer<typeof agentRunToolSchema>;
 /** Backend options are Provider-owned JSON; callers cannot supply kernel launch identity. */
@@ -50,14 +53,25 @@ export const agentRunInput = z.object({
   providerId: z.string().min(1).max(64).optional(), contextId: id.optional(), prompt: z.string().trim().min(1).max(200_000),
   cwd: z.string().min(1).max(8192).optional(),
   content: z.array(z.string().min(1).max(1000)).max(10).default([]), lane: z.enum(["foreground", "background"]).default("background"),
-  tools: z.array(agentRunToolSchema).default([]), providerOptions: providerOptionsSchema.default({}), kind: z.enum(["conversation", "completion"]).default("conversation"),
+  tools: z.array(agentRunToolSchema).default([]),
+  confirmationTimeoutSeconds: confirmationTimeoutSecondsSchema.optional(),
+  providerOptions: providerOptionsSchema.default({}), kind: z.enum(["conversation", "completion"]).default("conversation"),
 }).strict();
-export const agentReadInput = z.object({ runId: id, cursor: z.string().max(1000).optional(), limit: z.number().int().min(1).max(100).default(50), waitMs: z.number().int().min(0).max(30_000).default(0), view: z.enum(["normalized", "native"]).default("normalized"), live: z.literal(true).optional() }).strict();
-export const agentWriteInput = z.object({ runId: id, input: z.discriminatedUnion("kind", [
+const agentEventReadInput = z.object({ runId: id, cursor: z.string().max(1000).optional(), limit: z.number().int().min(1).max(100).default(50), waitMs: z.number().int().min(0).max(30_000).default(0), view: z.enum(["normalized", "native"]).default("normalized"), live: z.literal(true).optional() }).strict();
+const transcriptPageInput = z.object({ runId: id, transcriptPage: z.object({
+  cursor: z.string().min(1).max(17_000).optional(), limit: z.number().int().min(1).max(100).default(50),
+}).strict() }).strict();
+export const agentReadInput = z.union([agentEventReadInput, transcriptPageInput]);
+export const agentWriteInput = z.union([z.object({ contextId: id, input: z.object({ kind: z.literal("clear-tool-allowances") }).strict() }).strict(),
+  z.object({ runId: id, input: z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("message"), text: z.string().trim().min(1).max(20_000) }).strict(),
   z.object({ kind: z.literal("answer"), questionId: id, answer: providerAnswerSchema }).strict(),
-]) }).strict();
-export const agentReadOutput = z.object({ run: agentRunViewSchema.extend({ error: z.string().optional() }), items: z.array(z.object({ sequence: z.number().int().nonnegative(), at: z.string(), kind: z.string(), payload: z.json() }).strict()).max(100), nextCursor: z.string().nullable(), ended: z.boolean(), interactions: z.array(providerInteractionSchema).max(12), transcript: runtimeTranscriptSchema.optional(), transcriptState: z.object({ status: z.enum(["available", "pending", "unavailable"]), reason: z.string().optional() }).strict().optional() }).strict();
+]) }).strict()]);
+const agentEventReadOutput = z.object({ run: agentRunViewSchema.extend({ error: z.string().optional() }), items: z.array(z.object({ sequence: z.number().int().nonnegative(), at: z.string(), kind: z.string(), payload: z.json() }).strict()).max(100), nextCursor: z.string().nullable(), ended: z.boolean(), interactions: z.array(providerInteractionSchema).max(12), transcript: runtimeTranscriptSchema.optional(), transcriptState: z.object({ status: z.enum(["available", "pending", "unavailable"]), reason: z.string().optional() }).strict().optional() }).strict();
+export const agentTranscriptPageSchema = z.object({
+  items: runtimeTranscriptSchema.max(100), nextCursor: z.string().min(1).max(17_000).nullable(), gaps: z.array(z.string().max(100)).max(100),
+}).strict();
+export const agentReadOutput = z.union([agentEventReadOutput, z.object({ transcriptPage: agentTranscriptPageSchema }).strict()]);
 export const agentNativeInput = z.object({ runId: id, request: providerOptionsSchema }).strict();
 export const providerNativeInput = z.object({ operationId: id, request: providerOptionsSchema }).strict();
 export const providerNativeOutput = z.object({ response: providerOptionsSchema }).strict();

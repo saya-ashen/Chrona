@@ -18,7 +18,12 @@ export const candidateIntentSchema = z.object({ changes: z.array(z.string().trim
   preserves: z.array(z.string().trim().min(1).max(500)).max(20).default([]) }).strict();
 export const candidateSubmitInputSchema = z.object({ admissionId: id, requestKey, item: z.object({ name, dir: relativeDir,
   intent: candidateIntentSchema, materialDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict() }).strict();
-export const candidateSourceInputSchema = z.object({ admissionId: id, moduleId: id, hash: moduleVersionHashSchema, to: relativeDir }).strict();
+export const fixedCandidateSubmitInputSchema = candidateSubmitInputSchema.omit({ admissionId: true }).extend({
+  target: candidateTargetSchema,
+  item: candidateSubmitInputSchema.shape.item.extend({ materialDigest: candidateSubmitInputSchema.shape.item.shape.materialDigest.unwrap() }),
+}).strict();
+const exactSourceSchema = z.object({ moduleId: id, hash: moduleVersionHashSchema, to: relativeDir }).strict();
+export const candidateSourceInputSchema = exactSourceSchema.extend({ admissionId: id });
 /** The two exact selectors are exclusive; there is deliberately no latest selector. */
 export const candidateCheckInputSchema = z.union([
   z.object({ receiptId: id }).strict(),

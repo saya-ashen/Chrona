@@ -19,7 +19,7 @@ type ModuleExecution = { workspaceId: string; moduleId: string; hash: string; ac
 type Reply = ReturnType<typeof moduleCallReplySchema.parse>;
 
 function originOf(scope: CallScope): CallOrigin {
-  return { workspaceId: scope.workspaceId, caller: { kind: "module", module: scope.manifest.name, moduleId: scope.moduleId, hash: scope.hash }, chain: scope.chain ?? [], path: scope.path ?? [], inboundTool: scope.inboundTool, deadline: scope.deadline, beforeDelivery: scope.beforeDelivery,
+  return { workspaceId: scope.workspaceId, caller: { kind: "module", module: scope.manifest.name, moduleId: scope.moduleId, hash: scope.hash }, chain: scope.chain ?? [], path: scope.path ?? [], deadline: scope.deadline, beforeDelivery: scope.beforeDelivery,
     run: { ...(scope.moduleRunId ? { moduleRunId: scope.moduleRunId } : {}), ...(scope.eventKey ? { eventKey: scope.eventKey } : {}) } };
 }
 const failed = (id: string, error: unknown): Reply => error instanceof CallError

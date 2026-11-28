@@ -32,6 +32,7 @@ async function retainOrdinaryTool(ports: StewardPorts, origin: CallOrigin, targe
   const name = await routedTargetName(ports.db, workspaceId, target);
   const resolved = await resolveTarget(ports.db, workspaceId, name);
   if (resolved instanceof CallError) throw resolved;
+  if (resolved.tool.policy === "ask") throw new CallError("forbidden", "Tool delegation requires an Agent Run for user confirmation");
   if (!canDelegateTool(resolved.module.name, resolved.tool.name) || !await admitted(ports.db, authorizer, resolved.tool, workspaceId, resolved.module)) {
     throw new CallError("forbidden", "Tool delegation exceeds caller authority");
   }

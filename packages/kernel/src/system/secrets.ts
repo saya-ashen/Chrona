@@ -1,15 +1,15 @@
 import { apiPage } from "../api-page";
 import { publicSystemTools } from "./tool-contract-declarations";
 import { secretNames, moduleManifestSchema, type ModuleManifest } from "@chrona/contracts/steward";
-import { CallError, type Caller, type SystemModule } from "../modules/module-calls";
+import { CallError, type SystemModule } from "../modules/module-calls";
 import { createSecrets } from "../secrets/secrets";
 import { authorizeOAuth, hiddenField, locked, oauthToken } from "../secrets/oauth";
 import { resolveOAuthDefinition } from "../secrets/oauth-definition";
 import { kernelField } from "../secrets/secret-fields";
 import { audit } from "../audit";
 import type { StewardPorts } from "../ports";
-import { entry, json, requireOwner } from "./shared";
-import { isOwnerCaller } from "../modules/module-owner";
+import { entry, json } from "./shared";
+import { currentCallerManifest } from "../modules/module-owner";
 
 /**
  * `secrets` (v2-10, v2-16): `get` reads a credential the calling module lists in `secrets`; checked owners
@@ -25,14 +25,6 @@ async function declaredSecrets(db: StewardPorts["db"], workspaceId: string) {
     for (const secret of secretNames(manifest)) declared.set(secret, [...declared.get(secret) ?? [], module.name]);
   }
   return declared;
-}
-async function approvedCallerManifest(db: StewardPorts["db"], workspaceId: string, caller: Extract<Caller, { kind: "module" }>): Promise<ModuleManifest | null> {
-  const module = await db.module.findFirst({
-    where: { id: caller.moduleId, workspaceId, name: caller.module, status: "active", activeHash: caller.hash },
-    select: { versions: { where: { hash: caller.hash, status: "approved" }, select: { manifest: true } } },
-  });
-  const manifest = moduleManifestSchema.safeParse(module?.versions[0]?.manifest).data;
-  return manifest?.name === caller.module ? manifest : null;
 }
 function secretValue(raw: unknown) {
   const value = raw;
@@ -51,18 +43,17 @@ export const secrets: SystemModule = {
   async handle({ ports, workspaceId, caller }, name, args) {
     const store = createSecrets(ports.dataDir);
     if (name === "set" || name === "remove" || name === "list") {
-      await requireOwner(ports.db, workspaceId, caller);
       return manageSecrets(ports, workspaceId, store, name, args);
     }
     const module = caller.kind === "module" ? caller : null;
-    const manifest = module ? await approvedCallerManifest(ports.db, workspaceId, module) : null;
+    const manifest = module ? await currentCallerManifest(ports.db, workspaceId, module) : null;
     if (name === "get") {
       entry(caller);
       return readSecret(ports, store, manifest, String(args.name));
     }
     if (name === "authorize" || name === "token") {
       const secret = String(args.name), declared = !!manifest && secretNames(manifest).includes(secret);
-      if (!SECRET_NAME.test(secret) || !(declared || (name === "authorize" && await isOwnerCaller(ports.db, workspaceId, caller)))) throw new CallError("forbidden", "Secret not declared");
+      if (!SECRET_NAME.test(secret) || !(declared || (name === "authorize" && (caller.kind === "owner" || manifest?.scopes.includes("secrets:manage"))))) throw new CallError("forbidden", "Secret not declared");
       const approved = await resolveOAuthDefinition(ports, workspaceId, secret, String(args.provider), declared ? module!.moduleId : undefined);
       return json(name === "token" ? await oauthToken(ports, workspaceId, args, approved) : await authorizeOAuth(ports, workspaceId, args, approved));
     }

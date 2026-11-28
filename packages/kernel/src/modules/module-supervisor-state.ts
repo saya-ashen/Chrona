@@ -10,7 +10,7 @@ import { diagnosticText, recordModuleRecovery, type ModuleFailureEvidence } from
 export type Reply = ReturnType<typeof moduleEventReplySchema.parse>;
 /** `chain`/`path`: the routed call path of the event being handled (see module-calls). */
 export type CallScope = { workspaceId: string; moduleId: string; hash: string; receiverActivationId?: string; manifest: ModuleManifest;
-  inboundTool?: import("./module-call-types").InboundTool; moduleRunId?: string; eventKey?: string; chain?: string[]; path?: string[]; deadline?: number; beforeDelivery?: () => Promise<void> };
+  moduleRunId?: string; eventKey?: string; chain?: string[]; path?: string[]; deadline?: number; beforeDelivery?: () => Promise<void> };
 /** Where a failed delivery stopped: never reached the module, the module answered with an error, or lost after sending. */
 export type DeliveryStage = "unavailable" | "handler" | "lost";
 export function staged(error: unknown, stage: DeliveryStage) {
@@ -29,11 +29,6 @@ export type DeliveryOptions = { private?: boolean; /** Observations keep only in
   /** false: record the run, not its result. */ retainOutput?: boolean; chain?: string[]; path?: string[]; timeoutMs?: number; deadline?: number;
   activationId?: string | null; beforeDelivery?: () => Promise<void>; dispatch?: (send: () => void) => Promise<void>;
   validateResult?: (result: unknown) => string | null; callerRunId?: string };
-export function eventCaller(event: ModuleEvent): CallScope["inboundTool"] {
-  const { trigger } = event;
-  if (trigger.kind !== "tool" || !trigger.caller) return undefined;
-  return { caller: trigger.caller, name: trigger.id, args: trigger.args };
-}
 function withRunDeadline(event: ModuleEvent, deadline: number): ModuleEvent {
   const { trigger } = event;
   if (trigger.kind !== "tool" || !trigger.call?.executionRunId) return event;

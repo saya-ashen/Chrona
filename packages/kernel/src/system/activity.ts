@@ -9,10 +9,10 @@ import { runtimeHealth } from "../runtime/runtime-health";
 import { createProviderControl } from "../agent/provider-channel";
 import { activityRecords } from "../activity";
 import { acknowledgeKernelFacts, factConsumer, readKernelFacts, selectFactConsumer, withdrawnKernelKeys } from "../notification-facts";
-import { json, requireOwner } from "./shared";
+import { json, requireScope } from "./shared";
 
 async function consumer(ports: StewardPorts, workspaceId: string, caller: Caller, args: z.infer<typeof consumerInput>) {
-  await requireOwner(ports.db, workspaceId, caller);
+  await requireScope(ports.db, workspaceId, caller, args.moduleId === undefined ? "activity:read" : "activity:manage");
   return args.moduleId === undefined ? factConsumer(ports.db, workspaceId) : selectFactConsumer(ports.db, workspaceId, args.moduleId, ports.now());
 }
 async function usage(ports: StewardPorts, workspaceId: string, args: Record<string, unknown>) {

@@ -13,7 +13,7 @@ function canonicalContractJson(value: unknown): string {
   return JSON.stringify(value, (_key, item: unknown) => item && typeof item === "object" && !Array.isArray(item)
     ? Object.fromEntries(Object.entries(item).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)) : item);
 }
-export type ToolContract = { input: Record<string, unknown>; output: Record<string, unknown> | boolean | null; visibility: string[]; idempotent: boolean };
+export type ToolContract = { input: Record<string, unknown>; output: Record<string, unknown> | boolean | null; visibility: string[]; policy: Tool["policy"]; idempotent: boolean };
 /** JSON artifacts are the public system contract; Zod remains the runtime validator. */
 export function committedToolContract(target: string): ToolContract {
   if (!Object.hasOwn(systemTools, target)) throw new Error(`Missing committed system tool contract: ${target}`);
@@ -24,7 +24,8 @@ export function moduleToolContract(tool: Tool | SystemTool): ToolContract {
   if ("contractTarget" in tool && tool.contractTarget) return committedToolContract(tool.contractTarget);
   // Private synchronous host tools do not expose or persist a public callback contract.
   if ("input" in tool && tool.input || tool.output instanceof z.ZodType) throw new Error(`No committed public contract for system tool: ${tool.name}`);
-  return { input: normalizedToolInputSchema(tool), output: tool.output ?? null, visibility: [...tool.visibility].sort(), idempotent: tool.idempotent };
+  return { input: normalizedToolInputSchema(tool), output: tool.output ?? null, visibility: [...tool.visibility].sort(),
+    policy: tool.policy, idempotent: tool.idempotent };
 }
 /** Exact callback shape, independent of source/version hash and documentation. */
 export function moduleCallbackContractHash(tool: Tool | SystemTool) {

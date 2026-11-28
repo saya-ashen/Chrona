@@ -38,7 +38,7 @@ async function fixture({ effects = [], uses = ["notify.send"] }: { effects?: str
   const root = join(dataDir, "sessions", "test");
   const dir = join(root, "price-watch");
   await mkdir(dir, { recursive: true });
-  await writeFile(join(dir, "module.json"), JSON.stringify({ name: "price-watch", entry: "index.ts", tools: [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "provider", "modules"], output: {}, parameters: { type: "object", properties: {} } }], effects, uses, params: { threshold: { type: "number", value: 42 } }, tests: ["test.ts"] }));
+  await writeFile(join(dir, "module.json"), JSON.stringify({ name: "price-watch", entry: "index.ts", tools: [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "modules"], output: {}, parameters: { type: "object", properties: {} } }], effects, uses, params: { threshold: { type: "number", value: 42 } }, tests: ["test.ts"] }));
   await writeFile(join(dir, "index.ts"), source);
   await writeFile(join(dir, "test.ts"), "process.exit(0)");
   await seedTestModuleRelease(root, "price-watch");

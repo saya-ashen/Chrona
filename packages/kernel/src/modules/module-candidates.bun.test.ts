@@ -17,13 +17,13 @@ import { testDb } from "../__testing__/test-db";
 const closes: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close(); });
 const owner: Caller = { kind: "owner", via: null }, hash = "a".repeat(64);
-const manifest = (name: string, authority?: "owner") => moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], authority });
+const manifest = (name: string, scope?: "modules:submit") => moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], scopes: scope ? [scope] : [] });
 async function fixture() {
   const db = testDb(), dataDir = await mkdtemp(join(tmpdir(), "chrona-candidates-"));
   closes.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "candidate fixture" } });
   const author = await db.module.create({ data: { workspaceId: workspace.id, name: "author", activeHash: hash } });
-  await db.moduleVersion.create({ data: { moduleId: author.id, hash, manifest: manifest("author", "owner"), intent: {}, report: {}, source: "user", status: "approved" } });
+  await db.moduleVersion.create({ data: { moduleId: author.id, hash, manifest: manifest("author", "modules:submit"), intent: {}, report: {}, source: "user", status: "approved" } });
   const caller: Caller = { kind: "module", module: "author", moduleId: author.id, hash };
   const ports = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-08T12:00:00Z") };
   const context = moduleContext(ports, workspace.id), root = join(context.platform, "content", author.id);
@@ -62,7 +62,7 @@ test("one fixed receipt survives a lost reply and removed submitted files", asyn
 
 test("admission and receipt access require current exact caller and owner identities", async () => {
   const f = await fixture();
-  await expect(admitCandidates(f.ports, f.workspace.id, { kind: "provider", runId: "forged" }, { ...f.input, requestKey: "bad" })).rejects.toMatchObject({ code: "forbidden" });
+  await expect(admitCandidates(f.ports, f.workspace.id, { kind: "system" as const, module: "agent" }, { ...f.input, requestKey: "bad" })).rejects.toMatchObject({ code: "forbidden" });
   await expect(admitCandidates(f.ports, f.workspace.id, owner, { ...f.input, requestKey: "agent", target: { ...f.input.target, name: "agent" } })).rejects.toMatchObject({ code: "forbidden" });
   for (const caller of [owner, { ...f.caller, module: "other" }, { ...f.caller, hash: "b".repeat(64) }]) await expect(submitCandidates(f.ports, f.workspace.id, caller as Caller, f.submission)).rejects.toMatchObject({ code: "forbidden" });
   const receipt = await submitCandidates(f.ports, f.workspace.id, f.caller, f.submission);
@@ -96,6 +96,8 @@ test("source exports only the admitted baseline and preserves an occupied destin
   const request = { admissionId: admission.admissionId, moduleId: module.id, hash: hash, to: "baseline" };
   expect(await candidateSource(f.ports, f.workspace.id, f.caller, request)).toMatchObject({ hash: hash, materialDigest: expect.any(String) });
   expect(await readFile(join(f.root, "baseline/index.ts"), "utf8")).toBe("export const existing = true;");
+  await expect(candidateSource(f.ports, f.workspace.id, f.caller, { moduleId: module.id, hash, to: "checkout" }))
+    .rejects.toMatchObject({ code: "invalid" });
   await expect(candidateSource(f.ports, f.workspace.id, f.caller, request)).rejects.toMatchObject({ code: "conflict" });
   await expect(candidateSource(f.ports, f.workspace.id, f.caller, { ...request, hash: "f".repeat(64), to: "other" })).rejects.toMatchObject({ code: "forbidden" });
 });

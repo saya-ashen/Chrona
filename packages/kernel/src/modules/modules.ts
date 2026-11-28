@@ -16,7 +16,7 @@ import { buildPending } from "./module-build";
 import { onApproved, rollback } from "./module-activation";
 import { activateIn } from "./module-generation";
 import { recoverMigrations } from "./module-migration";
-import { readVersionMaterial } from "./module-source";
+import { ensureVersionMaterial, readVersionMaterial } from "./module-source";
 import { callModuleTool, moduleToolsets, moduleToolCatalog } from "./module-tools";
 import { moduleIncidents, moduleOutputMismatches, moduleHealthSummarySchema, moduleOutputContractFailureSchema, incidentSchema,
   kind as moduleIncidentKind, diagnosticText, incidentNextAction, type ModuleIncident } from "./module-diagnostics";
@@ -162,8 +162,9 @@ export function createModules(ports: StewardPorts, workspaceId: string) {
     recoverMigrations: (now = ports.now()) => reconcile(recoverMigrations(context, now)),
     activate: (moduleId: string, hash: string, reason: "activate" | "rollback") => reconcile((async () => {
       await assertExternalModule(ports.db, workspaceId, moduleId, reason);
-      if (!await ports.db.moduleVersion.findFirst({ where: { moduleId, hash, status: "approved" } })) throw new StewardError("conflict",
-        "Module version is not approved");
+      const version = await ports.db.moduleVersion.findFirst({ where: { moduleId, hash, status: "approved" } });
+      if (!version) throw new StewardError("conflict", "Module version is not approved");
+      await ensureVersionMaterial(context, version);
       await fenceAgentVersionChange(ports, workspaceId, moduleId, hash);
       return ports.db.$transaction(tx => activateIn(context, tx, { moduleId, hash, reason }));
     })()),
@@ -213,7 +214,7 @@ export function createModules(ports: StewardPorts, workspaceId: string) {
       return { tools, toolsets: moduleToolsets(catalog) };
     },
     /** `via`: the entry module that relayed the owner's request (recorded, grants nothing). */
-    callTool: (name: string, args: unknown, via: string | null = null) => callModuleTool(ports, { workspaceId, runId: null, via }, name, args),
+    callTool: (name: string, args: unknown, via: string | null = null) => callModuleTool(ports, { workspaceId, via }, name, args),
   };
 }
 

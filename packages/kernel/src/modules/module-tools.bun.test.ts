@@ -38,7 +38,7 @@ async function fixture() {
   await installNotifyTarget(ports, workspaceId, true);
   const api = createModules(ports, workspaceId);
   const module = await db.module.create({ data: { workspaceId, name: "mail-sort", activeHash: "hash" } });
-  const tool: ModuleManifest["tools"][number] = { name: "find-mail", description: "Find matching mail", visibility: ["provider", "owner"], idempotent: false, parameters: { type: "object", properties: { query: { type: "string" }, count: { type: "number" }, unread: { type: "boolean" }, folder: { type: "string", enum: ["inbox", "sent"] } }, required: ["query"] },
+  const tool: ModuleManifest["tools"][number] = { name: "find-mail", description: "Find matching mail", visibility: ["owner"], policy: "allow", idempotent: false, parameters: { type: "object", properties: { query: { type: "string" }, count: { type: "number" }, unread: { type: "boolean" }, folder: { type: "string", enum: ["inbox", "sent"] } }, required: ["query"] },
       output: {}
 };
   const manifest = { name: module.name, entry: "index.ts", tests: ["test.ts"], effects: ["network"], uses: ["notify.send"], params: { limit: { type: "number", value: 3 } }, tools: [tool] };
@@ -49,14 +49,14 @@ async function fixture() {
   const run = await db.run.create({ data: { workspaceId, sessionId: session.id, lane: "foreground", trigger: "message", prompt: "Find mail", provider: "fake", tokenHash: "fixture-provider-token", cwd: dataDir } });
   return { db, ports, api, module, manifest, tool, session, run, calls, workspaceId,
     catalog: () => moduleToolCatalog(ports, { workspaceId }),
-    call: (args: unknown = { query: "hello" }, name = "m_mail_sort_find_mail") => callModuleTool(ports, { workspaceId, sessionId: session.id, runId: run.id }, name, args),
+    call: (args: unknown = { query: "hello" }, name = "m_mail_sort_find_mail") => callModuleTool(ports, { workspaceId }, name, args),
     fail: (message = "public stderr") => { error = message; } };
 }
 test("catalog groups deferred application tools with their schema and description", async () => {
   const f = await fixture(), catalog = await f.catalog();
   expect(catalog.at(-1)).toEqual({ name: "m_mail_sort_find_mail", exposure: "deferred", namespace: { name: "module_mail_sort", description: "Find matching mail" }, description: "Find matching mail",
     inputSchema: { ...f.tool.parameters, additionalProperties: false, description: "[module mail-sort] Find matching mail" }, outputSchema: {}, examples: null, sideEffects: null, errors: null,
-    idempotent: false, retry: "Unknown async outcomes are not redelivered automatically." });
+    idempotent: false, policy: "allow", retry: "Unknown async outcomes are not redelivered automatically." });
 });
 test("deferred tools retain routed caller identity", async () => {
   const f = await fixture();
@@ -64,7 +64,7 @@ test("deferred tools retain routed caller identity", async () => {
   expect((await f.catalog()).at(-1)).toMatchObject({ name: "m_mail_sort_find_mail", exposure: "deferred", namespace: { name: "module_mail_sort", description: "Sort and search work mail" } });
   expect(await f.call()).toMatchObject({ result: { found: 3 } });
   expect(await notice(f.db)).toMatchObject({ moduleId: f.module.id });
-  expect(await f.db.audit.findFirstOrThrow({ where: { kind: "module_tool_call" } })).toMatchObject({ actorKey: "chrona", subjectId: f.module.id, details: { tool: "m_mail_sort_find_mail", callerRunId: f.run.id, callerSessionId: f.session.id } });
+  expect(await f.db.audit.findFirstOrThrow({ where: { kind: "module_tool_call" } })).toMatchObject({ actorKey: "user", subjectId: f.module.id, details: { tool: "m_mail_sort_find_mail" } });
 });
 test("module names are unique within the workspace", async () => {
   const f = await fixture();
@@ -75,14 +75,14 @@ test("owner tools list every toolset and call as the user", async () => {
   const { tools, toolsets } = await api.tools();
   // Chrona's own tools open to the user (v2-13) come first.
   expect(tools.map(tool => tool.name)).toEqual([
-    "m_approvals_list", "m_approvals_resolve",
-    "m_modules_list", "m_modules_describe", "m_modules_tools", "m_modules_health", "m_modules_admit", "m_modules_receipt",
-    "m_modules_enable", "m_modules_disable", "m_modules_rollback", "m_modules_remove", "m_modules_operation", "m_settings_update",
+    "m_approvals_list", "m_approvals_resolve", "m_approvals_withdraw",
+    "m_modules_list", "m_modules_describe", "m_modules_tools", "m_modules_health", "m_modules_admit", "m_modules_source", "m_modules_submit", "m_modules_receipt",
+    "m_modules_enable", "m_modules_disable", "m_modules_rollback", "m_modules_remove", "m_modules_operation", "m_settings_get", "m_settings_update",
     "m_secrets_set", "m_secrets_remove", "m_secrets_list", "m_activity_runtime", "m_activity_runs", "m_activity_records", "m_activity_usage", "m_activity_consumer", "m_agent_providers", "m_mail_sort_find_mail",
   ]);
   expect(toolsets.find(set => set.name === "module_mail_sort")).toEqual({ name: "module_mail_sort", description: "Find matching mail", tools: ["m_mail_sort_find_mail"] });
   expect(await api.callTool("m_mail_sort_find_mail", { query: "hi" })).toMatchObject({ result: { found: 3 } });
-  expect(await f.db.audit.findFirstOrThrow({ where: { kind: "module_tool_call" } })).toMatchObject({ actorKey: "user", details: { callerRunId: null, callerSessionId: null } });
+  expect(await f.db.audit.findFirstOrThrow({ where: { kind: "module_tool_call" } })).toMatchObject({ actorKey: "user", details: { via: null } });
   await expect(api.callTool("m_mail_sort_find_mail", {})).rejects.toMatchObject({ code: "invalid" });
 });
 test.each([
@@ -118,7 +118,7 @@ test("success returns result, runs sandbox with scoped input and deduplicates sh
   expect(await f.call(args)).toEqual({ result: { found: 3 } });
   expect(await f.db.moduleCall.count({ where: { moduleId: f.module.id, method: "call", status: { not: "rejected" } } })).toBe(0);
   expect(f.calls[0]).toMatchObject({ codeDir: join(f.ports.dataDir, "platform/store", f.module.activeHash!), dataDir: join(f.ports.dataDir, "platform/data", f.module.id), entry: "index.ts", network: true, timeoutMs: RUN_LIMITS.jobTimeoutMs, maxOutputBytes: RUN_LIMITS.jobOutputBytes,
-    input: { trigger: { id: "find-mail", kind: "tool", firedAt: f.ports.now().toISOString(), args, caller: { kind: "provider", runId: expect.any(String) }, call: { id: expect.any(String), key: null, attempt: 1, chain: [] } }, now: f.ports.now().toISOString(), params: { limit: 3 } } });
+    input: { trigger: { id: "find-mail", kind: "tool", firedAt: f.ports.now().toISOString(), args, caller: { kind: "owner", via: null }, call: { id: expect.any(String), key: null, attempt: 1, chain: [] } }, now: f.ports.now().toISOString(), params: { limit: 3 } } });
   expect((await notices(f.db)).length).toBe(1);
   expect(await f.db.run.count({ where: { lane: "background" } })).toBe(0);
   expect(await f.db.moduleRun.findFirstOrThrow({ where: { moduleId: f.module.id } })).toMatchObject({ triggerId: "tool:find-mail", firedAt: f.ports.now(), exitCode: 0, error: null });

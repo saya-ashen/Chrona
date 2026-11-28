@@ -1,8 +1,8 @@
-import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { moduleManifestSchema, type KernelScope } from "@chrona/contracts/steward";
 import { CallError } from "../modules/module-call-error";
 import type { Caller, Json } from "../modules/module-call-types";
 import type { StewardPorts } from "../ports";
-import { isOwnerCaller } from "../modules/module-owner";
+import { hasKernelScope } from "../modules/module-owner";
 
 export { tool } from "./tool-declaration";
 /** Module identity for operations scoped to the caller's own resources. */
@@ -10,8 +10,8 @@ export function entry(caller: Caller) {
   if (caller.kind !== "module") throw new CallError("forbidden", "Only an entry module may call this");
   return caller;
 }
-export async function requireOwner(db: Parameters<typeof isOwnerCaller>[0], workspaceId: string, caller: Caller) {
-  if ((caller.kind !== "owner" && caller.kind !== "module") || !await isOwnerCaller(db, workspaceId, caller)) throw new CallError("forbidden", "Only an owner may manage this resource");
+export async function requireScope(db: Parameters<typeof hasKernelScope>[0], workspaceId: string, caller: Caller, scope: KernelScope) {
+  if ((caller.kind !== "owner" && caller.kind !== "module") || !await hasKernelScope(db, workspaceId, caller, scope)) throw new CallError("forbidden", `Required kernel scope: ${scope}`);
   return caller;
 }
 export const json = (value: unknown) => (value === undefined ? null : JSON.parse(JSON.stringify(value))) as Json;

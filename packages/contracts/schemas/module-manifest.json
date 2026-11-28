@@ -144,16 +144,14 @@
           "parameters": {},
           "visibility": {
             "default": [
-              "provider",
               "owner"
             ],
             "minItems": 1,
-            "maxItems": 4,
+            "maxItems": 3,
             "type": "array",
             "items": {
               "type": "string",
               "enum": [
-                "provider",
                 "owner",
                 "modules",
                 "kernel"
@@ -168,11 +166,16 @@
             "type": "boolean",
             "const": true
           },
-          "materialAdmission": {
+          "retainInput": {
+            "type": "boolean",
+            "const": false
+          },
+          "policy": {
+            "default": "allow",
             "type": "string",
             "enum": [
-              "new",
-              "update"
+              "allow",
+              "ask"
             ]
           }
         },
@@ -246,9 +249,23 @@
         ]
       }
     },
-    "authority": {
-      "type": "string",
-      "const": "owner"
+    "scopes": {
+      "default": [],
+      "maxItems": 8,
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "owner:tools",
+          "approvals:resolve",
+          "modules:lifecycle",
+          "modules:submit",
+          "secrets:manage",
+          "settings:manage",
+          "activity:manage",
+          "activity:read"
+        ]
+      }
     },
     "packages": {
       "default": [],
@@ -428,6 +445,7 @@
       "additionalProperties": false
     },
     "effects": {
+      "default": [],
       "maxItems": 1,
       "type": "array",
       "items": {
@@ -510,8 +528,7 @@
   },
   "required": [
     "name",
-    "entry",
-    "effects"
+    "entry"
   ],
   "additionalProperties": false,
   "$defs": {

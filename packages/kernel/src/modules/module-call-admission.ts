@@ -1,33 +1,36 @@
 import type { Prisma } from "@chrona/db";
 import type { StewardPorts } from "../ports";
-import type { Caller, Tool, RoutedTool } from "./module-call-types";
+import type { Caller, RoutedTool } from "./module-call-types";
 import { currentCallerManifest } from "./module-owner";
 
+type Target = { id: string; name: string };
+
 export function canDelegateTool(moduleName: string, toolName: string) {
-  if (moduleName === "modules" && toolName === "tools") return false;
-  if (moduleName === "approvals" && toolName === "request") return false;
+  if (moduleName === "modules" && toolName !== "receipt" && !["list", "describe", "health"].includes(toolName)) return false;
+  if (moduleName === "approvals" && !["list", "status"].includes(toolName)) return false;
+  if (moduleName === "settings" && toolName === "update" || moduleName === "activity" && toolName === "consumer") return false;
   return moduleName !== "secrets" || ["list", "set", "remove"].includes(toolName);
 }
 
-/** One discovery operation may reuse its caller read; never retain this check across requests or use it to invoke tools. */
+/** Reuse the active caller's manifest within one discovery operation. */
 export async function discoveryAdmission(db: StewardPorts["db"] | Prisma.TransactionClient, caller: Caller, workspaceId: string) {
-  if (caller.kind === "system") return (tool: RoutedTool) => tool.visibility.includes("modules");
-  if (caller.kind !== "module") return (tool: RoutedTool) => tool.visibility.includes(caller.kind as Tool["visibility"][number]);
+  if (caller.kind === "system") return (tool: RoutedTool) => !tool.scopes && tool.visibility.includes("modules");
+  if (caller.kind === "kernel") return (tool: RoutedTool) => tool.visibility.includes("kernel");
+  if (caller.kind === "owner") return (tool: RoutedTool) => !!tool.scopes || tool.visibility.includes("owner");
   const manifest = await currentCallerManifest(db, workspaceId, caller);
-  return (tool: RoutedTool) => !!manifest
-    && (tool.visibility.includes("modules") || tool.visibility.includes("owner") && manifest.authority === "owner");
+  return (tool: RoutedTool, target?: Target) => {
+    if (!manifest) return false;
+    if (target && target.id !== caller.moduleId && !target.id.startsWith("system:") && !target.id.startsWith("local:") &&
+      manifest.uses.includes("agent.register") && !manifest.uses.includes(`${target.name}.${tool.name}`)) return false;
+    if (tool.scopes) return tool.scopes.some(scope => manifest.scopes.includes(scope));
+    return tool.visibility.includes("modules") || tool.visibility.includes("owner") && manifest.scopes.includes("owner:tools");
+  };
 }
 
-/** Visibility defines the audience; `uses` declares dependencies; approved explicit authority may reach owner tools. */
-export async function admitted(db: StewardPorts["db"] | Prisma.TransactionClient, caller: Caller, tool: RoutedTool, workspaceId: string, target?: { id: string; name: string }) {
-  if (!(await discoveryAdmission(db, caller, workspaceId))(tool)) return false;
-  if (caller.kind !== "module" || !target || target.id === caller.moduleId || target.id.startsWith("system:") || target.id.startsWith("local:")) return true;
-  const provider = await db.agentProvider.findFirst({ where: { workspaceId, moduleId: caller.moduleId }, select: { id: true } });
-  if (!provider) return true;
-  return target.name === "web" && tool.name === "page-set" && !!(await currentCallerManifest(db, workspaceId, caller))?.uses.includes("web.page-set");
+export async function admitted(db: StewardPorts["db"] | Prisma.TransactionClient, caller: Caller, tool: RoutedTool, workspaceId: string, target?: Target) {
+  return (await discoveryAdmission(db, caller, workspaceId))(tool, target);
 }
 
-export function keylessSystemCall(system: { name: string } | undefined, tool: string, args: Record<string, unknown>, unrecorded: boolean) {
-  return unrecorded || system?.name === "timers" && tool === "set" ||
-    system?.name === "modules" && tool === "admit" && args.operationKey !== undefined;
+export function keylessSystemCall(system: { name: string } | undefined, tool: string, unrecorded: boolean) {
+  return unrecorded || system?.name === "timers" && tool === "set";
 }

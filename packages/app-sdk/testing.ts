@@ -75,7 +75,7 @@ async function callReply(call: Call, { stubs, manifest, receipts, completions, b
  * `stubs["<module>.<tool>"]` (sync: its value is the output), kernel Agent fixtures, or a queued call.
  * `stubs.secret` also supplies secrets.get.
  */
-export async function startModule(entry: string | ExplicitModuleEntry, { stubs = {} }: { stubs?: Record<string, Stub> } = {}) {
+export async function startModule(entry: string | ExplicitModuleEntry, { stubs = {}, self }: { stubs?: Record<string, Stub>; self?: typeof import("./sdk").chrona.self } = {}) {
   const manifest = JSON.parse(await readFile(join(process.env.CHRONA_MODULE ?? process.cwd(), "module.json"), "utf8")) as { name?: string; effects: string[]; uses?: string[]; secrets?: (string | { name: string })[] };
   const bindings = initialBindings(manifest.uses, Object.keys(stubs), manifest.name);
   const calls: Call[] = [], receipts = new Map<string, CallState>(), completions = new Map<string, unknown>();
@@ -115,6 +115,9 @@ export async function startModule(entry: string | ExplicitModuleEntry, { stubs =
     const env: NodeJS.ProcessEnv = {
       ...process.env, CHRONA_IPC_ENDPOINT: channel.endpoint, CHRONA_IPC_TOKEN: channel.token,
       CHRONA_MODULE_BINDINGS: JSON.stringify(bindings),
+      CHRONA_MODULE_ID: self?.moduleId ?? `test-${manifest.name ?? "module"}`,
+      CHRONA_MODULE_NAME: self?.name ?? manifest.name ?? "test-module",
+      CHRONA_MODULE_HASH: self?.hash ?? "test-hash",
     };
     if (loader) env.CHRONA_SDK ??= import.meta.dirname;
     delete env.CHRONA_SOCKET; delete env.CHRONA_HTTP_SOCKET;

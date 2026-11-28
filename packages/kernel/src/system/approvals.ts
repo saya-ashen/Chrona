@@ -1,11 +1,12 @@
 import { apiPage } from "../api-page";
 import { publicSystemTools } from "./tool-contract-declarations";
 import { APPROVAL_STATUSES } from "@chrona/contracts/steward";
-import { createApprovals, isModuleRequest, moduleRequestExpired } from "../approvals";
+import { createApprovals, isModuleRequest, moduleRequestExpired, withdrawModuleRequest } from "../approvals";
 import { createModules, isModuleApproval } from "../modules/modules";
 import { AwaitUser, CallError, type Caller, type SystemModule } from "../modules/module-calls";
 import type { StewardPorts } from "../ports";
-import { entry, json, requireOwner } from "./shared";
+import { hasKernelScope } from "../modules/module-owner";
+import { entry, json, requireScope } from "./shared";
 
 /** `approvals`: owner decisions, plus each module's own requests. */
 /** v2-16: one approval per async call (redeliveries find it); the call waits until the user decides. */
@@ -23,8 +24,7 @@ async function moduleRequest(ports: StewardPorts, workspaceId: string, module: E
 }
 function validateRequestExpiry(expiresAt: string | undefined, now: Date) {
   if (!expiresAt) return;
-  const remaining = Date.parse(expiresAt) - now.getTime();
-  if (!(remaining > 0 && remaining <= 600_000)) throw new CallError('invalid', 'Approval expiry must be within the next ten minutes');
+  if (!(Date.parse(expiresAt) > now.getTime())) throw new CallError('invalid', 'Approval expiry must be in the future');
 }
 async function moduleRequestStatus(ports: StewardPorts, workspaceId: string, module: Extract<Caller, { kind: "module" }>, id: string) {
   const row = await ports.db.approval.findFirst({ where: { workspaceId, id, moduleId: module.moduleId } });
@@ -38,7 +38,12 @@ export const approvals: SystemModule = {
   async handle({ ports, workspaceId, caller, call }, name, args) {
     if (name === "request") return moduleRequest(ports, workspaceId, entry(caller), call, args);
     if (name === "status") return moduleRequestStatus(ports, workspaceId, entry(caller), String(args.approval));
-    const owner = await requireOwner(ports.db, workspaceId, caller);
+    if (name === 'withdraw') {
+      const requester = await hasKernelScope(ports.db, workspaceId, caller, "approvals:resolve") ? null : entry(caller);
+      const row = await withdrawModuleRequest({ db: ports.db, workspaceId, now: ports.now }, requester, String(args.approval), String(args.reason));
+      return json(row);
+    }
+    const owner = await requireScope(ports.db, workspaceId, caller, "approvals:resolve");
     const modules = createModules(ports, workspaceId);
     const service = createApprovals({ db: ports.db, workspaceId, now: ports.now }, async action => {
       // Approved lifecycle actions use the same dispatcher regardless of the application that requested them.

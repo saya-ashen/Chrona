@@ -14,7 +14,7 @@ test("every system tool a module or the owner can call declares its output (v2-2
 });
 
 test("approvals expose exactly four tools and resolve accepts only identity and decision", () => {
-  expect(approvals.tools.map(tool => tool.name)).toEqual(["list", "resolve", "request", "status"]);
+  expect(approvals.tools.map(tool => tool.name)).toEqual(["list", "resolve", "request", "status", "withdraw"]);
   const resolve = approvals.tools.find(tool => tool.name === "resolve")!;
   expect(Object.keys(resolve.parameters.properties)).toEqual(["approval", "decision"]);
   expect(resolve.parameters.required).toEqual(["approval", "decision"]);
@@ -29,7 +29,7 @@ test("approval records have only current actions and private resolution defaults
 });
 
 test("a system tool output that breaks its contract fails under test", () => {
-  const tool = { name: "t", description: "t", parameters: { type: "object" as const, properties: {}, required: [] }, visibility: ["modules" as const], idempotent: true, output: z.object({ n: z.number() }) };
+  const tool = { name: "t", description: "t", parameters: { type: "object" as const, properties: {}, required: [] }, visibility: ["modules" as const], idempotent: true, policy: "allow" as const, output: z.object({ n: z.number() }) };
   expect(() => checkSystemOutput("x.t", tool, { n: 1 })).not.toThrow();
   expect(() => checkSystemOutput("x.t", tool, { n: "1" })).toThrow("x.t output does not match");
 });

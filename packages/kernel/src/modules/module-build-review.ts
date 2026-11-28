@@ -5,7 +5,7 @@ import { requiresCapabilityApproval } from "./module-owner";
 import { activationNotice } from "./module-activation-notice";
 import { fenceAgentVersionChange } from "../agent/module-drain";
 import { StewardError } from "../errors";
-import { readVersionSource, versionSource } from "./module-source";
+import { ensureVersionMaterial, readVersionSource, versionSource } from "./module-source";
 import { assertExternalModule, ModuleIdentityError } from "./module-identity";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
@@ -35,7 +35,7 @@ function reviewPrefix(manifest: ReturnType<typeof moduleManifestSchema.parse>, r
   const exposed = exposedTools(manifest);
   const oauth = manifest.secrets.flatMap(secret => typeof secret === "object" && secret.oauth ? [secret.name] : []);
   const uses = manifest.uses.includes("*") ? "所有对该应用开放的工具（*）" : `${manifest.uses.length} 项`;
-  return `联网：${manifest.effects.includes("network") ? "是" : "否"}\nowner 权限：${manifest.authority ?? "无"}\n凭据：${showList(secretNames(manifest))}；OAuth：${showList(oauth)}\n调用声明：${uses}；对外工具：${exposed.length} 项\n监听路径：${showList(listenPaths(manifest))}\n系统程序：${showList(manifest.packages)}；语言库：${libraries || "无"}\n${diff}\n`;
+  return `内核权限：${showList(manifest.scopes)}\n凭据：${showList(secretNames(manifest))}；OAuth：${showList(oauth)}\n调用声明：${uses}；对外工具：${exposed.length} 项\n监听路径：${showList(listenPaths(manifest))}\n系统程序：${showList(manifest.packages)}；语言库：${libraries || "无"}\n${diff}\n`;
 }
 export function reviewManifest(value: unknown) {
   const digest = (part: unknown) => { const text = JSON.stringify(part);
@@ -70,13 +70,14 @@ async function supersedeCandidates(context: ModuleContext, moduleId: string, has
   }
 }
 /** New credential declarations require the owner's confirmation. */
-function addsCredentials(version: ModuleVersion, active: ModuleVersion | null) {
+function addsCapabilities(version: ModuleVersion, active: ModuleVersion | null) {
   const manifest = moduleManifestSchema.parse(version.manifest), previous = active ? moduleManifestSchema.parse(active.manifest) : null;
   return requiresCapabilityApproval(manifest, previous);
 }
 /** Checks passed and nothing needs the owner: activate now and tell them afterwards. */
 async function activateChecked(context: ModuleContext, { version, module }: Review, update: boolean) {
   const { hash } = version, manifest = moduleManifestSchema.parse(version.manifest);
+  await ensureVersionMaterial(context, version);
   await fenceAgentVersionChange(context.ports, context.workspaceId, module.id, hash,
     async (tx, current) => {
       await assertCandidateVersionIn(context, tx, version);
@@ -107,7 +108,7 @@ export async function requestReview(context: ModuleContext, review: Review): Pro
   await assertCandidateVersionIn(context, db, version);
   const active = module.activeHash ? await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: module.activeHash } } }) : null;
   await assertExternalModule(db, context.workspaceId, module.id, "activate");
-  if (!review.needsMigration && !addsCredentials(version, active)) {
+  if (!review.needsMigration && !addsCapabilities(version, active)) {
     try { await activateChecked(context, review, !!active); }
     catch (error) {
       // Only unresolved execution is a retryable wait; keep this exact checked version.
@@ -129,8 +130,12 @@ export async function requestReview(context: ModuleContext, review: Review): Pro
     return { moduleId: module.id, hash, status: "approved", report };
   }
   const preview = await reviewPreview(context, review, active);
+  const previous = active ? moduleManifestSchema.parse(active.manifest).scopes : [];
+  const added = moduleManifestSchema.parse(version.manifest).scopes.filter(scope => !previous.includes(scope));
+  const reasons = [review.needsMigration ? "此版本需要迁移已有数据" : "此版本需要新的凭据或内核权限",
+    ...(added.length ? [`新增内核权限：${added.join("、")}`] : [])];
   const card = { moduleId: module.id, action: "activate_module" as const, title: `启用模块 ${module.name}`,
-    detail: review.needsMigration ? "此版本需要迁移已有数据" : addsCredentials(version, active) ? "此版本需要新的凭据或 owner 权限" : "启用此固定版本", payload: {
+    detail: reasons.join("。"), payload: {
       kind: "activate_module" as const, moduleId: module.id, hash }, preview };
   await supersedeCandidates(context, module.id, hash);
   const approval = await db.$transaction(async tx => {

@@ -19,7 +19,11 @@ export type StewardPorts = {
   secretConfigured?(name: string): Promise<boolean>;
   /** v2-6 dependency installer: lockfile libraries and host system programs, into a staging module directory. */
   packages?: {
-    install(input: { dir: string; packages: string[] }): Promise<{ errors: string[]; installed: { npm: boolean; python: boolean; packages: Record<string, string[]> } }>;
+    installedNpmDependencies?(dir: string): boolean;
+    collectUnusedNpmDependencies?(restoring: ReadonlySet<string>, now: Date): Promise<number>;
+    install(input: { dir: string; packages: string[]; only?: "npm" }): Promise<{
+      errors: string[]; installed: { npm: boolean; python: boolean; packages: Record<string, string[]> };
+    }>;
   };
   /** The `chrona` SDK package directory (sdk.ts, testing.ts) given to module builds. */
   moduleSdk?: string;
@@ -39,7 +43,7 @@ export type StewardPorts = {
     available: boolean;
     /** Legacy health projection; trusted local execution uses OS permissions. */
     isolated: boolean;
-    startModule?(input: { codeDir: string; dataDir: string; contentDir?: string; env?: Record<string, string>; entry: ModuleEntry; ipcEndpoint: string; ipcToken: string; network?: boolean }): { pid: number; exited: Promise<{ code: number | null; signal: string | null }>; stderr(): string; kill(): void };
+    startModule?(input: { codeDir: string; dataDir: string; contentDir?: string; env?: Record<string, string>; entry: ModuleEntry; ipcEndpoint: string; ipcToken: string; identity: import("@chrona/contracts/steward").ModuleIdentity; network?: boolean }): { pid: number; exited: Promise<{ code: number | null; signal: string | null }>; stderr(): string; kill(): void };
     runModule?(input: { codeDir: string; dataDir: string; contentDir?: string; entry: string; input: unknown; network?: boolean; timeoutMs?: number; maxOutputBytes?: number }): Promise<{ status: "succeeded" | "failed" | "timed_out" | "unavailable"; output: string; error: string | null; exitCode?: number }>;
   };
 

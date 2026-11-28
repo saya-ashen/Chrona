@@ -9,7 +9,7 @@ import type { ChronaCalls } from "./calls";
 export type { ChronaCalls } from "./calls";
 
 /** Who called a tool, as Chrona recorded it. */
-export type Caller = { kind: "module"; module: string; moduleId: string; hash: string } | { kind: "provider"; runId: string } | { kind: "owner"; via: string | null } | { kind: "kernel" };
+export type Caller = { kind: "module"; module: string; moduleId: string; hash: string } | { kind: "owner"; via: string | null } | { kind: "kernel" };
 /** Private wire shape used to settle retained timer receipts. */
 type WireTrigger = { kind: "timer"; id: string; eventId: string; timerId: string; timerRevision: string; scheduledAt: string; firedAt: string; payload: unknown }
   | { kind: "schedule"; id: string; firedAt: string; scheduleId?: string; payload?: Record<string, unknown> }
@@ -112,7 +112,13 @@ export const paths = {
   /** Only for modules declaring `content`. */
   content: process.env.CHRONA_CONTENT ?? "/content",
 };
+const self = Object.freeze({
+  moduleId: process.env.CHRONA_MODULE_ID ?? "testing-module",
+  name: process.env.CHRONA_MODULE_NAME ?? "testing-module",
+  hash: process.env.CHRONA_MODULE_HASH ?? "testing-hash",
+});
 export const chrona = {
+  get self() { return self; },
   paths,
   /** Symbolic build dependencies bind to actual application IDs supplied with each event. */
   get dependencies() {

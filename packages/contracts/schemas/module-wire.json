@@ -200,24 +200,6 @@
                           "properties": {
                             "kind": {
                               "type": "string",
-                              "const": "provider"
-                            },
-                            "runId": {
-                              "type": "string",
-                              "maxLength": 128
-                            }
-                          },
-                          "required": [
-                            "kind",
-                            "runId"
-                          ],
-                          "additionalProperties": false
-                        },
-                        {
-                          "type": "object",
-                          "properties": {
-                            "kind": {
-                              "type": "string",
                               "const": "owner"
                             },
                             "via": {
@@ -329,24 +311,6 @@
                                 "module",
                                 "moduleId",
                                 "hash"
-                              ],
-                              "additionalProperties": false
-                            },
-                            {
-                              "type": "object",
-                              "properties": {
-                                "kind": {
-                                  "type": "string",
-                                  "const": "provider"
-                                },
-                                "runId": {
-                                  "type": "string",
-                                  "maxLength": 128
-                                }
-                              },
-                              "required": [
-                                "kind",
-                                "runId"
                               ],
                               "additionalProperties": false
                             },

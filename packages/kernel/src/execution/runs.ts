@@ -114,7 +114,7 @@ class RunService {
       return null;
     });
   }
-  async finish(runId: string, outcome: RunOutcome, options: { stopEvidence?: "provider_exited" | "never_started" } = {}) {
+  async finish(runId: string, outcome: RunOutcome, options: { stopEvidence?: "provider_exited" | "provider_idle" | "never_started" } = {}) {
     const finalized = await this.ports.db.$transaction(async tx => {
       await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${this.workspaceId}`;
       return this.finishRunIn(tx, runId, outcome, this.ports.now(), options.stopEvidence);
@@ -123,7 +123,7 @@ class RunService {
     liveRuns.delete(runId);
     await this.ports.onRunFinished?.(this.workspaceId, runId);
   }
-  async finishRunIn(tx: Prisma.TransactionClient, runId: string, outcome: RunOutcome, now: Date, evidence?: "provider_exited" |
+  async finishRunIn(tx: Prisma.TransactionClient, runId: string, outcome: RunOutcome, now: Date, evidence?: "provider_exited" | "provider_idle" |
     "never_started"): Promise<boolean> {
     return finishRunIn(tx, this.workspaceId, runId, outcome, { now, evidence });
   }

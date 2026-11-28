@@ -9,11 +9,11 @@ function requiredHostPrograms(manifest: Pick<ModuleManifest, "entry" | "packages
 }
 
 /** Lockfile libraries and system programs go into the staging copy before anything runs it. */
-export async function installDependencies(context: ModuleContext, staging: string, manifest: ModuleManifest) {
-  const packages = requiredHostPrograms(manifest);
+export async function installDependencies(context: ModuleContext, staging: string, manifest: ModuleManifest, only?: "npm") {
+  const packages = only ? [] : requiredHostPrograms(manifest);
   if (!packages.length && !existsSync(join(staging, "package.json")) && !existsSync(join(staging, "pyproject.toml"))) return null;
   if (!context.ports.packages) return { errors: ["Dependency installation is not available on this host"], installed: { npm: false, python: false, packages: {} } };
   assertBuildOwnership(context, staging);
-  try { return await context.ports.packages.install({ dir: staging, packages }); }
+  try { return await context.ports.packages.install({ dir: staging, packages, ...(only ? { only } : {}) }); }
   catch (error) { holdBuildOwnership(context, staging, error); throw error; }
 }

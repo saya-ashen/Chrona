@@ -54,7 +54,14 @@ test("daily collection expires old version records and reclaims both checkout an
   const orphan = await f.material("orphan");
   await mkdir(join(f.store, ".restore-in-progress"));
   await writeFile(join(f.store, "ordinary-file"), "preserve");
-  expect(await collectStore(f.ports, now)).toMatchObject({ versionsRemoved: 2, checkoutsRemoved: 3, indexesRemoved: 3 });
+  f.ports.packages = {
+    install: async () => { throw new Error("Unexpected dependency install during collection"); },
+    collectUnusedNpmDependencies: async () => {
+      expect(await readdir(f.store)).not.toContain(unique.hash);
+      return 1;
+    },
+  };
+  expect(await collectStore(f.ports, now)).toMatchObject({ versionsRemoved: 2, checkoutsRemoved: 3, indexesRemoved: 3, dependenciesRemoved: 1 });
   expect(await f.db.moduleVersion.findMany({ select: { hash: true } })).toEqual([{ hash: kept.hash }]);
   expect((await readdir(f.store)).sort()).toEqual([".restore-in-progress", kept.hash, "ordinary-file"].sort());
   expect(await readdir(join(f.platform, "materials/sha256"))).toEqual([kept.hash]);

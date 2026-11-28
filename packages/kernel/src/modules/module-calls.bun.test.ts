@@ -28,9 +28,9 @@ async function fixture(handlers: { alpha: Handler; beta: Handler }) {
   const workspace = await db.workspace.create({ data: { name: "calls" } });
   const manifests = {
     alpha: { name: "alpha", entry: "index.ts", tests: ["test.ts"], effects: [],
-      uses: ["beta.echo", "beta.look", "beta.private", "beta.hidden", "beta.bounce", "beta.crash", "beta.again", "modules.contributions"], tools: [tool("pong"), tool("start")] },
+      uses: ["beta.echo", "beta.look", "beta.handoff", "beta.private", "beta.hidden", "beta.bounce", "beta.crash", "beta.again", "modules.contributions"], tools: [tool("pong"), tool("start")] },
     beta: { name: "beta", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["alpha.pong"],
-      tools: [tool("echo", { visibility: ["modules", "kernel"] }), tool("look", { idempotent: true, readOnly: true }), tool("private", { visibility: ["kernel"] }), tool("hidden", { visibility: ["owner"] }), tool("bounce", { visibility: ["modules", "kernel"] }), tool("crash", { visibility: ["modules", "kernel"] }), tool("again", { idempotent: true, visibility: ["modules", "kernel"] }), tool("unlisted")],
+      tools: [tool("echo", { visibility: ["modules", "kernel"] }), tool("look", { idempotent: true, readOnly: true }), tool("handoff", { retainInput: false, visibility: ["kernel"] }), tool("private", { visibility: ["kernel"] }), tool("hidden", { visibility: ["owner"] }), tool("bounce", { visibility: ["modules", "kernel"] }), tool("crash", { visibility: ["modules", "kernel"] }), tool("again", { idempotent: true, visibility: ["modules", "kernel"] }), tool("unlisted")],
     },
   };
   const modules: Record<string, { id: string }> = {};
@@ -48,6 +48,21 @@ async function fixture(handlers: { alpha: Handler; beta: Handler }) {
     fire: (id = "pong") => moduleSupervisor(ports).deliver(modules.alpha!.id, hashes.alpha!, { ...startEvent, trigger: { ...startEvent.trigger, id } }) };
 }
 const output = (reply: unknown) => (reply as { result: { result: unknown } }).result.result;
+
+test("synchronous handoff delivers input and stores only its request digest", async () => {
+  let received: unknown;
+  const f = await fixture({ alpha: async () => ({}), beta: async event => {
+    if (event.trigger.kind === "tool") received = event.trigger.args;
+    return { result: { accepted: true } };
+  } });
+  const origin = kernelOrigin(f.workspace.id), args = { text: "conversation body" };
+  const receipt = await callSync(f.ports, origin, "beta.handoff", args, { key: "handoff" });
+  expect(received).toEqual(args);
+  expect(receipt.output).toEqual({ accepted: true });
+  expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: receipt.callId } })).toMatchObject({ args: {}, requestDigest: expect.any(String) });
+  await expect(callSync(f.ports, origin, "beta.handoff", { text: "different" }, { key: "handoff" })).rejects.toMatchObject({ code: "conflict" });
+  await expect(enqueueCall({ tx: f.db, ports: f.ports, origin, target: "beta.handoff", raw: args }, { key: "async-handoff" })).rejects.toMatchObject({ code: "invalid" });
+});
 
 test("keyless unrecorded system reads return results and failures without touching invocation storage", async () => {
   registerSystemModules();
@@ -93,7 +108,7 @@ test("expired application receipt refuses original and changed requests without 
 });
 
 test("routed argument validation rejects non-JSON numbers and preserves open nested object keys", () => {
-  const schema = { name: "input", description: "input", visibility: ["modules"], idempotent: false, parameters: {
+  const schema = { name: "input", description: "input", visibility: ["modules"], policy: "allow", idempotent: false, parameters: {
     type: "object" as const, properties: { value: { type: "number" as const }, metadata: { type: "object" as const, properties: {}, required: [], additionalProperties: true } }, required: ["value", "metadata"],
   },
       output: {}
@@ -437,23 +452,21 @@ test("an incompatible argument shape fails with invalid, not conflict", async ()
   await expect(callSync(f.ports, origin, "beta.echo", { text: "before" }, { expectedTarget })).rejects.toMatchObject({ code: "invalid" });
 });
 
-test("visibility admission is independent of target contracts; only uses star reaches owner-only tools", async () => {
+test("visibility admission requires the approved owner tools scope regardless of uses", async () => {
   const f = await fixture({ alpha: async () => ({}), beta: async () => ({}) });
   const row = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.alpha.id, hash: f.hashes.alpha! } } });
-  for (const uses of [[], ["beta.hidden"], ["*"]]) {
-    const manifest = moduleManifestSchema.parse({ ...row.manifest as object, uses, authority: uses.includes("*") ? "owner" : undefined });
+  for (const [uses, scopes] of [[[], []], [["*"], []], [["beta.hidden"], ["owner:tools"]]] as const) {
+    const manifest = moduleManifestSchema.parse({ ...row.manifest as object, uses, scopes });
     await f.db.moduleVersion.update({ where: { id: row.id }, data: { manifest } });
     const moduleCaller = { kind: "module" as const, module: "alpha", moduleId: f.alpha.id, hash: f.hashes.alpha! };
     for (const [caller, visibility, expected] of [
       [moduleCaller, ["modules"], true],
-      [moduleCaller, ["owner"], uses.includes("*")],
-      [moduleCaller, ["provider"], false],
+      [moduleCaller, ["owner"], scopes.length > 0],
       [moduleCaller, ["kernel"], false],
       [{ kind: "system", module: "chat" }, ["modules"], true],
       [{ kind: "system", module: "chat" }, ["owner"], false],
       [{ kind: "owner", via: null }, ["owner"], true],
       [{ kind: "owner", via: null }, ["modules"], false],
-      [{ kind: "provider", runId: "test" }, ["provider"], true],
       [{ kind: "kernel" }, ["kernel"], true],
     ] as const) {
       const targetTool = moduleManifestSchema.parse({ name: "target", entry: "index.ts", tests: ["test.ts"], effects: [], tools: [tool("echo", { visibility })] }).tools[0]!;
@@ -577,7 +590,7 @@ test("unknown targets and hidden tools are refused; owner requests cannot reach 
   expect(replies).toMatchObject([{ error: { code: "forbidden" } }, { error: { code: "forbidden" } }, { error: { code: "not_found" } }]);
   expect(await f.db.moduleRun.count({ where: { moduleId: f.beta.id } })).toBe(0);
   // Owner requests reach only owner-visible tools: beta.echo is for modules and Chrona.
-  await expect(callModuleTool(f.ports, { workspaceId: f.workspace.id, runId: null, via: "mcp" }, "m_beta_echo", { text: "x" })).rejects.toMatchObject({ code: "not_found" });
+  await expect(callModuleTool(f.ports, { workspaceId: f.workspace.id, via: "mcp" }, "m_beta_echo", { text: "x" })).rejects.toMatchObject({ code: "not_found" });
 });
 
 test("a sync call back into a module that is waiting is refused as a cycle, not left to time out", async () => {
@@ -760,7 +773,7 @@ test("delivery outcomes: never-delivered retries, lost after sending is unknown,
   expect(seen).toEqual(["again"]);
 });
 
-test.each(["owner", "provider"] as const)("%s tool calls preserve unknown delivery outcomes", async audience => {
+test.each(["owner"] as const)("%s tool calls preserve unknown delivery outcomes", async audience => {
   const f = await fixture({ alpha: async () => ({}), beta: async (_event, _call, input) => {
     f.processes.find(process => process.input === input)!.kill();
     await new Promise(() => {});
@@ -769,7 +782,7 @@ test.each(["owner", "provider"] as const)("%s tool calls preserve unknown delive
   const manifest = moduleManifestSchema.parse(version.manifest);
   manifest.tools[0]!.visibility = [audience];
   await f.db.moduleVersion.update({ where: { id: version.id }, data: { manifest } });
-  await expect(callModuleTool(f.ports, { workspaceId: f.workspace.id, runId: audience === "provider" ? "run" : null }, "m_beta_echo", {})).rejects.toMatchObject({ code: "unknown", message: expect.stringContaining("outcome unknown") });
+  await expect(callModuleTool(f.ports, { workspaceId: f.workspace.id }, "m_beta_echo", {})).rejects.toMatchObject({ code: "unknown", message: expect.stringContaining("outcome unknown") });
   expect(await f.db.moduleInvocation.findFirstOrThrow({ where: { target: "beta" } })).toMatchObject({ status: "unknown", attempts: 1 });
   expect(await f.db.moduleRun.count({ where: { moduleId: f.beta.id } })).toBe(1);
 });
@@ -784,7 +797,7 @@ test("approved owner authority reaches owner and modules tools but not kernel-on
     },
     beta: async event => ({ result: { tool: (event.trigger as { id: string }).id } }),
   });
-  const alpha = moduleManifestSchema.parse({ name: "alpha", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["*", "modules.tools"], authority: "owner", tools: [tool("pong")] });
+  const alpha = moduleManifestSchema.parse({ name: "alpha", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["*", "modules.tools"], scopes: ["owner:tools"], tools: [tool("pong")] });
   await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: f.alpha.id, hash: f.hashes.alpha! } }, data: { manifest: alpha } });
   const results = output(await f.fire()) as Record<string, { result?: { output: unknown }; error?: { code: string } }>;
   expect(results["beta.hidden"]).toMatchObject({ result: { output: { tool: "hidden" } } });
@@ -846,10 +859,10 @@ test("paused installed apps stay absent from owner and provider tool catalogs", 
   const f = await fixture({ alpha: async () => ({}), beta: async () => ({}) });
   for (const name of [...pausedNames, "ordinary"]) {
     const module = await f.db.module.create({ data: { workspaceId: f.workspace.id, name, status: name === "ordinary" ? "active" : "paused", activeHash: `${name}-v1` } });
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [tool("echo", { visibility: ["owner", "provider"] })] });
+    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [tool("echo", { visibility: ["owner"] })] });
     await f.db.moduleVersion.create({ data: { moduleId: module.id, hash: `${name}-v1`, manifest, source: "user", status: "approved", intent: {}, report: {} } });
   }
-  for (const audience of ["owner", "provider"] as const) {
+  for (const audience of ["owner"] as const) {
     const catalog = await moduleToolCatalog(f.ports, { workspaceId: f.workspace.id, audience });
     expect(catalog.map(item => item.name)).toContain("m_ordinary_echo");
     expect(catalog.filter(item => pausedNames.some(name => item.namespace.name === `module_${name}`))).toEqual([]);

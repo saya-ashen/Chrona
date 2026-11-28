@@ -29,7 +29,7 @@ export const relativePathSchema = z.string().trim().min(1).max(500)
 
 export const RUN_LANES = ["foreground", "background"] as const;
 export const RUN_TRIGGERS = ["message", "schedule", "source", "edit", "approval", "retry"] as const;
-export const APPROVAL_STATUSES = ["open", "approved", "denied", "expired"] as const;
+export const APPROVAL_STATUSES = ["open", "approved", "denied", "expired", "withdrawn"] as const;
 /** Private approval resolution is once-only. */
 export const APPROVAL_SCOPES = ["once"] as const;
 
@@ -87,6 +87,10 @@ export const secretSpecSchema = z.object({
   }).strict().optional(),
 }).strict();
 export type SecretSpec = z.infer<typeof secretSpecSchema>;
+export const KERNEL_SCOPES = ["owner:tools", "approvals:resolve", "modules:lifecycle", "modules:submit", "secrets:manage", "settings:manage", "activity:manage", "activity:read"] as const;
+export type KernelScope = (typeof KERNEL_SCOPES)[number];
+export type ModuleIdentity = { readonly moduleId: string; readonly name: string; readonly hash: string };
+
 export const moduleManifestSchema = z.object({
   name: slug,
   /** What the module's toolset offers; callers find its tools by this, like an MCP server's description. */
@@ -113,8 +117,8 @@ export const moduleManifestSchema = z.object({
    * `"*"` declares all tools visible to the caller; it never grants owner authority.
    */
   uses: z.array(z.union([interfaceRefSchema, z.literal("*")])).default([]),
-  /** Explicit owner authority, granted only through checked version activation. */
-  authority: z.literal("owner").optional(),
+  /** Privileges granted through checked version activation. */
+  scopes: z.array(z.enum(KERNEL_SCOPES)).max(KERNEL_SCOPES.length).default([]),
   /**
    * System programs already installed on the host, named by their executable names. Language libraries come from lockfiles instead (package.json + bun.lock, pyproject.toml + uv.lock), which
    * Chrona installs at build time; `node_modules`, `.venv` and `.chrona` are never submitted.
@@ -127,7 +131,7 @@ export const moduleManifestSchema = z.object({
   secrets: z.array(z.union([SECRET_NAME_SCHEMA, secretSpecSchema])).max(50).default([]),
   /** Hard per-event limits for completion runs; Provider owns model selection. */
   model: z.object({ tier: modelTier.optional(), maxCalls: z.number().int().min(1).max(20), maxOutputTokens: z.number().int().min(1).max(32_000) }).strict().optional(),
-  effects: z.array(z.enum(MODULE_EFFECTS)).max(MODULE_EFFECTS.length),
+  effects: z.array(z.enum(MODULE_EFFECTS)).max(MODULE_EFFECTS.length).default([]),
   params: z.record(slug, z.object({ type: z.enum(["number", "string", "boolean"]), value: z.union([z.number(), z.string().max(2000), z.boolean()]) }).strict()).default({}),
   data: z.object({ schema: z.number().int().min(1), migrate: z.string().regex(/^[A-Za-z0-9_-]+\.(ts|py|sh)$/).optional() }).strict().default({ schema: 1 }),
   tests: z.array(z.string().regex(/^[A-Za-z0-9_-]+\.(ts|py|sh)$/)).max(10).default([]),
@@ -141,6 +145,7 @@ export const moduleManifestSchema = z.object({
   if (new Set(names).size !== names.length) ctx.addIssue({ code: "custom", path: ["secrets"], message: "Secret names must be unique" });
   if (SYSTEM_MODULES.includes(manifest.name as (typeof SYSTEM_MODULES)[number])) ctx.addIssue({ code: "custom", path: ["name"], message: "Name is reserved for a Chrona system module" });
 }).superRefine((manifest, ctx) => {
+  if (new Set(manifest.scopes).size !== manifest.scopes.length) ctx.addIssue({ code: "custom", path: ["scopes"], message: "Scopes must be unique" });
   if (new Set(manifest.uses).size !== manifest.uses.length) ctx.addIssue({ code: "custom", path: ["uses"], message: "Uses must be unique" });
   if (manifest.listen && !manifest.keepAlive) ctx.addIssue({ code: "custom", path: ["listen"], message: "listen requires keepAlive" });
   if (listenPaths(manifest).some(own => RESERVED_LISTEN_PATHS.some(path => own === path || own.startsWith(`${path}-`)))) ctx.addIssue({ code: "custom", path: ["listen"], message: "Path is reserved by Chrona" });
@@ -155,7 +160,7 @@ export const moduleManifestSchema = z.object({
   });
 });
 /** HTTP hosting is independent of owner authority and dependency declarations. */
-export const isEntryModule = (manifest: { listen?: string | readonly string[]; authority?: "owner" }) =>
+export const isEntryModule = (manifest: { listen?: string | readonly string[] }) =>
   listenPaths(manifest).length > 0;
 /**
  * v2 module channel (`CHRONA_IPC_ENDPOINT` + `CHRONA_IPC_TOKEN`, authenticated TCP loopback, JSON lines; see docs/module-wire.md). Modules import the SDK as
@@ -171,7 +176,6 @@ export const CALL_STATUSES = ["queued", "running", "waiting", "succeeded", "fail
 /** Who made a call, as Chrona recorded it (never supplied by the caller). `via` names the entry module behind an owner call. */
 export const callerSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("module"), module: slug, moduleId: z.string().max(128), hash: z.string().max(64) }).strict(),
-  z.object({ kind: z.literal("provider"), runId: z.string().max(128) }).strict(),
   z.object({ kind: z.literal("owner"), via: slug.nullable() }).strict(),
   z.object({ kind: z.literal("kernel") }).strict(),
   /** A kernel service invoked internally. */
@@ -265,7 +269,7 @@ export const approvalSchema = z.object({
   title: short, detail: z.string().max(4000),
   /** Exactly what will be done, shown to the user (e.g. the email draft). */
   preview: z.string().max(20_000),
-  status: z.enum(APPROVAL_STATUSES), createdAt: iso, resolvedAt: iso.nullable(),
+  status: z.enum(APPROVAL_STATUSES), createdAt: iso, resolvedAt: iso.nullable(), expiresAt: iso.optional(),
 }).strict();
 
 export const moduleModelSettingsSchema = z.object({
@@ -276,7 +280,7 @@ export const moduleModelSettingsSchema = z.object({
 }).strict();
 export const settingsSchema = z.object({
   timezone: z.string().min(1).max(80),
-  wake: wakeBudgetSchema.default({ minIntervalMs: 60_000, dailyLimit: 1000, moduleDailyLimit: 100 }),
+  wake: wakeBudgetSchema.default({ minIntervalMs: 60_000 }),
   /** null: ordinary foreground/background Runs have no total execution deadline. */
   runTimeoutMinutes: z.number().int().min(1).max(525_600).nullable().default(null),
   /** null: modules cannot use the `model` effect (builds declaring it fail). */
@@ -344,7 +348,7 @@ export type ProviderAdapter = {
   /** Read normalized session history without exposing backend file formats to the kernel. */
   transcript?(input: { sessionDir: string; limit: number; runId?: string }): Promise<ProviderTranscriptItem[]>;
   /** Starts a run; returns a handle that can receive messages while running. */
-  start(input: ProviderRunInput): { contextUsage?(): Promise<{ windowTokens: number | null; usedTokens: number | null }>; native?(request: Record<string, unknown>): Promise<Record<string, unknown>>; inject(message: string, images?: { mime: string; base64: string }[]): Promise<void>; abort(): Promise<void>; done: Promise<{ outcome: "finished" | "failed" | "timed_out" | "unavailable"; sessionId: string | null; error: string | null }> };
+  start(input: ProviderRunInput): { contextUsage?(): Promise<{ windowTokens: number | null; usedTokens: number | null }>; native?(request: Record<string, unknown>): Promise<Record<string, unknown>>; inject(message: string, images?: { mime: string; base64: string }[]): Promise<void>; abort(): Promise<void>; done: Promise<{ outcome: "finished" | "failed" | "timed_out" | "unavailable"; sessionId: string | null; error: string | null; stopEvidence?: "provider_idle" }> };
 };
 
 // ---------------------------------------------------------------- types ----

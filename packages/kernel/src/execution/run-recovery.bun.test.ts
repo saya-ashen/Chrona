@@ -149,6 +149,18 @@ test("an explicit application retry claims a fresh Run and capability after fail
   });
 });
 
+test("an idle Provider cannot confirm a cancelled Run until its process stops", async () => {
+  const runs = createRuns(ports, workspaceId);
+  await queueContext("idle-cancelled");
+  const run = (await runs.claimNext("foreground"))!;
+  await db.run.update({ where: { id: run.id }, data: { cancelRequestedAt: ports.now() } });
+  const outcome = { outcome: "finished" as const, sessionId: null, error: null };
+  await runs.finish(run.id, outcome, { stopEvidence: "provider_idle" });
+  expect(view(await ownedRun(db, principal, run.id))).toMatchObject({ status: "unknown", active: true });
+  await runs.finish(run.id, outcome, { stopEvidence: "provider_exited" });
+  expect(view(await ownedRun(db, principal, run.id))).toMatchObject({ status: "cancelled", active: false });
+});
+
 test("cancellation and Provider exit converge when stop observation is interleaved", async () => {
   const runs = createRuns(ports, workspaceId);
   await assertInterleavedSettlementConverges({

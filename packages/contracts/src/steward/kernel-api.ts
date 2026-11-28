@@ -9,7 +9,7 @@ export type RoutedTarget = z.infer<typeof routedTargetSchema>;
 
 export const pageInput = z.object({ cursor: z.string().max(1000).optional(), limit: z.number().int().min(1).max(100).default(50) }).strict();
 export const pageOutput = <T extends z.ZodType>(item: T) => z.object({ items: z.array(item).max(100), nextCursor: z.string().nullable() }).strict();
-export const wakeBudgetSchema = z.object({ minIntervalMs: z.number().int().min(1000).max(86_400_000).default(60_000), dailyLimit: z.number().int().min(0).max(100_000).default(1000), moduleDailyLimit: z.number().int().min(0).max(10_000).default(100) }).strict();
+export const wakeBudgetSchema = z.object({ minIntervalMs: z.number().int().min(1000).max(86_400_000).default(60_000) }).strict();
 export const timerScheduleSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("at"), at: z.string().datetime({ offset: true }) }).strict(),
   z.object({ kind: z.literal("every"), milliseconds: z.number().int().min(1000).max(31_536_000_000) }).strict(),

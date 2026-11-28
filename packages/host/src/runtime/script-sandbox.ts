@@ -19,7 +19,7 @@ function confirmedExit(exit: Awaited<ReturnType<typeof spawnSupervised>["exited"
   return { code, signal };
 }
 type ModuleTransport = { ipcEndpoint: string; ipcToken: string };
-type ModuleDirs = { codeDir: string; dataDir: string; contentDir?: string; env?: Record<string, string> } & Partial<ModuleTransport>;
+type ModuleDirs = { identity?: import("@chrona/contracts/steward").ModuleIdentity; codeDir: string; dataDir: string; contentDir?: string; env?: Record<string, string> } & Partial<ModuleTransport>;
 function executable(path: string | null | undefined): string | null {
   try { if (!path) return null; accessSync(path, constants.X_OK); return resolve(path); } catch (error) {
     console.error(JSON.stringify({ component: "script-sandbox", event: "operation.failed", error: String(error) }));
@@ -66,7 +66,7 @@ function moduleCommand(code: string, entry: ModuleEntry, sdk: string): { program
 }
 function moduleEnvironment(dirs: ModuleDirs, sdkEnabled: boolean, interpreter: string, sdk: string, helper: string): Record<string, string> {
   const excluded = new Set(["CHRONA_SOCKET", "CHRONA_HTTP_SOCKET", "CHRONA_IPC_ENDPOINT", "CHRONA_IPC_TOKEN", "CHRONA_HOST_GENERATION",
-    "CHRONA_HOST_STOP_RECEIPT"]);
+    "CHRONA_HOST_STOP_RECEIPT", "CHRONA_MODULE_ID", "CHRONA_MODULE_NAME", "CHRONA_MODULE_HASH"]);
   const extra = Object.fromEntries(Object.entries(dirs.env ?? {}).filter(([key]) => /^CHRONA_[A-Z_]+$/.test(key) && !excluded.has(key)));
   // Desktop connection paths come only from the host session, never module extras.
   const hostKeys = ["HOME", ...(process.platform === "win32" ? ["SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "PATHEXT"]
@@ -74,6 +74,7 @@ function moduleEnvironment(dirs: ModuleDirs, sdkEnabled: boolean, interpreter: s
   const host = Object.fromEntries(hostKeys.flatMap(key => process.env[key] ? [[key, process.env[key]!]] : []));
   return { ...extra, ...host, PATH: [dirname(interpreter), process.env.PATH ?? ""].join(delimiter), LANG: "C.UTF-8",
     CHRONA_PROCESS_HELPER: helper, CHRONA_MODULE: dirs.codeDir, CHRONA_DATA: dirs.dataDir,
+    ...(dirs.identity ? { CHRONA_MODULE_ID: dirs.identity.moduleId, CHRONA_MODULE_NAME: dirs.identity.name, CHRONA_MODULE_HASH: dirs.identity.hash } : {}),
     ...(dirs.contentDir ? { CHRONA_CONTENT: dirs.contentDir } : {}),
     ...(dirs.ipcEndpoint ? { CHRONA_IPC_ENDPOINT: dirs.ipcEndpoint, CHRONA_IPC_TOKEN: dirs.ipcToken! } : {}),
     ...(sdkEnabled ? { CHRONA_SDK: sdk } : {}) };
@@ -118,11 +119,11 @@ export function createScriptSandbox({ executionMode = "trusted-local", dataDir, 
   return {
     health: { available: supervision.available && supervision.scope === "descendants", isolated: false },
     supervision,
-    startModule({ codeDir, dataDir: moduleData, contentDir, env, entry, ipcEndpoint, ipcToken }: { codeDir: string; dataDir: string;
-      contentDir?: string; env?: Record<string, string>; entry: ModuleEntry; network?: boolean } & ModuleTransport) {
+    startModule({ codeDir, dataDir: moduleData, contentDir, env, entry, ipcEndpoint, ipcToken, identity }: { codeDir: string; dataDir: string;
+      contentDir?: string; env?: Record<string, string>; entry: ModuleEntry; identity?: ModuleDirs["identity"]; network?: boolean } & ModuleTransport) {
       const endpoint = /^tcp:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(ipcEndpoint);
       if (!endpoint || Number(endpoint[1]) > 65535 || !/^[0-9a-f]{64}$/.test(ipcToken)) throw new Error("Invalid module transport credentials");
-      const task = spawnModule({ codeDir, dataDir: moduleData, contentDir, ipcEndpoint, ipcToken, env }, entry), child = task.process;
+      const task = spawnModule({ codeDir, dataDir: moduleData, contentDir, ipcEndpoint, ipcToken, env, identity }, entry), child = task.process;
       child.stdin!.end();
       child.stdout!.resume();
       let errors = Buffer.alloc(0), line = "", dropping = false;

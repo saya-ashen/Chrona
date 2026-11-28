@@ -22,7 +22,7 @@ async function fixture() {
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-13T00:00:00Z") };
   async function install(name: string, tools: unknown[] = []) {
     const module = await db.module.create({ data: { workspaceId, name, status: "active", activeHash: `${name}-v1` } });
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], uses: [], keepAlive: true, tools });
+    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], uses: tools.length ? ["agent.register"] : [], keepAlive: true, tools });
     await db.moduleVersion.create({ data: { moduleId: module.id, hash: module.activeHash!, manifest, source: "user", status: "approved", intent: {}, report: {} } });
     return module;
   }

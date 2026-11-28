@@ -38,7 +38,7 @@ async function fixture() {
   cleanups.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); await rm(dirname(databases.find(row => row.name === "main")!.file), { recursive: true, force: true }); });
   async function install(name: string, visibility: "kernel" | "modules" = "kernel") {
     const module = await db.module.create({ data: { workspaceId, name, status: "active", activeHash: `${name}-v1` } });
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.run"], tools: Object.values(declaration().endpoints).map(endpoint => ({ name: endpoint, description: endpoint, visibility: [visibility], parameters: { type: "object", properties: endpoint === "start" ? { token: { type: "string" }, prompt: { type: "string" } } : {} }, output: {} })) });
+    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.register"], tools: Object.values(declaration().endpoints).map(endpoint => ({ name: endpoint, description: endpoint, visibility: [visibility], parameters: { type: "object", properties: endpoint === "start" ? { token: { type: "string" }, prompt: { type: "string" } } : {} }, output: {} })) });
     module.activeHash = await installTestModuleVersion(ports, module, manifest);
     return { module, manifest, caller: { kind: "module" as const, module: module.name, moduleId: module.id, hash: module.activeHash! } };
   }

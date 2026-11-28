@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { moduleContext } from "../modules/module-context";
 import { switchActiveIn } from "../modules/module-generation";
+import { ensureVersionMaterial } from "../modules/module-source";
 import { installTestModuleVersion, storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
 import { afterEach, expect, test } from "bun:test";
 import "../modules/module-effects";
@@ -26,9 +27,9 @@ async function fixture(handler?: Parameters<typeof testModuleProcess>[0]) {
   const peer = testModuleProcess(async (event, call, input) => { received.push(event.trigger); return handler ? handler(event, call, input) : { result: { ok: true } }; });
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(time), sandbox: { available: true, isolated: true, startModule: peer.startModule } };
   cleanup.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
-  async function app(name: string, authority?: "owner") {
+  async function app(name: string, scope?: "owner:tools") {
     const row = await db.module.create({ data: { workspaceId: workspace.id, name, activeHash: `${name}-v1` } });
-    const manifest = moduleManifestSchema.parse({ name, authority, uses: ["*"], keepAlive: true, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "observe", description: "Observe", visibility: ["modules", "owner"], parameters: { type: "object", properties: {} }, output: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } }] });
+    const manifest = moduleManifestSchema.parse({ name, scopes: scope ? [scope] : [], uses: ["*"], keepAlive: true, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "observe", description: "Observe", visibility: ["modules", "owner"], parameters: { type: "object", properties: {} }, output: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } }] });
     row.activeHash = await installTestModuleVersion(ports, row, manifest);
     const origin = { ...kernelOrigin(workspace.id), caller: { kind: "module" as const, module: name, moduleId: row.id, hash: row.activeHash! } };
     return { row, origin, manifest };
@@ -138,8 +139,10 @@ test("switching versions removes obsolete schedules before the replacement regis
   await f.db.timer.updateMany({ where: { moduleId: app.row.id, timerId: "uncertain" }, data: { status: "unknown", nextAt: null } });
   await callSync(f.ports, other.origin, "timers.set", { ...args, schedule: { ...args.schedule, milliseconds: 300_000 } }, { key: "set-other" });
   const hash = await storeTestModuleMaterial(join(f.ports.dataDir, "platform"), app.manifest, "v2");
-  await f.db.moduleVersion.create({ data: { moduleId: app.row.id, hash, manifest: app.manifest, source: "user", status: "approved", intent: {}, report: {} } });
+  const version = await f.db.moduleVersion.create({ data: { moduleId: app.row.id, hash, manifest: app.manifest, source: "user", status: "approved", intent: {}, report: {} } });
   const context = moduleContext(f.ports, f.workspace.id);
+  await ensureVersionMaterial(context, version);
+  await ensureVersionMaterial(context, await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: app.row.id, hash: app.origin.caller.hash } } }));
   await f.db.$transaction(tx => switchActiveIn(context, tx, app.row.id, hash));
   expect(await f.db.timer.count({ where: { moduleId: app.row.id, timerId: "check" } })).toBe(0);
   const v2Origin = { ...app.origin, caller: { ...app.origin.caller, hash } };
@@ -194,7 +197,8 @@ test("an in-flight delivery cannot re-arm its timer after upgrade and rollback",
   });
   const app = await f.app("running-clock"), context = moduleContext(f.ports, f.workspace.id);
   const hash = await storeTestModuleMaterial(context.platform, app.manifest, "v2");
-  await f.db.moduleVersion.create({ data: { moduleId: app.row.id, hash, manifest: app.manifest, source: "user", status: "approved", intent: {}, report: {} } });
+  const version = await f.db.moduleVersion.create({ data: { moduleId: app.row.id, hash, manifest: app.manifest, source: "user", status: "approved", intent: {}, report: {} } });
+  await ensureVersionMaterial(context, version);
   await callSync(f.ports, app.origin, "timers.set", { id: "check", schedule: { kind: "every", milliseconds: 60_000 } }, { key: "set-v1" });
   f.advance(60_000);
   const delivery = drainTimers(f.ports, f.workspace.id);

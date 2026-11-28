@@ -144,10 +144,10 @@ test("HTTP Agent Runs retain auth, actual SDK caller identity, private fences, q
   expect(await db.agentContext.findUniqueOrThrow({ where: { id: view.contextId } })).toMatchObject({ workspaceId, moduleId: entry.id, hash: entry.hash, providerId: fake.provider.name });
   const providerModule = await db.module.findUniqueOrThrow({ where: { workspaceId_name: { workspaceId, name: "test-provider" } } });
   expect(await db.agentRunProvider.findUniqueOrThrow({ where: { runId: view.runId } })).toMatchObject({ moduleId: providerModule.id, hash: providerModule.activeHash });
-  for (const who of [{ kind: "owner" as const, via: null }, { kind: "provider" as const, runId: view.runId }, { kind: "kernel" as const }]) {
+  for (const who of [{ kind: "owner" as const, via: null }, { kind: "kernel" as const }]) {
     await expect(direct(who, "agent.read", target(view))).rejects.toMatchObject({ code: "forbidden" });
   }
-  await expect(direct({ kind: "provider", runId: view.runId }, "execution-test.dispatch", { tool: "read", input: JSON.stringify(target(view)) })).rejects.toMatchObject({ code: "forbidden" });
+  await expect(direct({ kind: "system", module: "agent" }, "execution-test.dispatch", { tool: "read", input: JSON.stringify(target(view)) })).rejects.toMatchObject({ code: "forbidden" });
   expect((await direct({ kind: "owner", via: null }, "execution-test.dispatch", { tool: "read", input: JSON.stringify(target(view)) })).output).toMatchObject({ run: { runId: view.runId } });
   // Owner and module callers cannot reach the Provider's kernel-only operation endpoints.
   for (const who of [{ kind: "owner" as const, via: null }, caller()]) {

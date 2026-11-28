@@ -44,11 +44,11 @@ export function createModuleRuntimePorts(db: PrismaClient, options: { dataDir?: 
   sandbox?: StewardPorts["sandbox"] } = {}): StewardPorts {
   const moduleSdk = resourcePath("module-sdk", "packages/app-sdk");
   const processHelper = processHelperPath();
-  const scriptSandbox = createScriptSandbox({ executionMode: executionMode(), dataDir: resolve(options.dataDir ?? stewardDataDir()),
-    moduleSdk, processHelper });
+  const dataDir = resolve(options.dataDir ?? stewardDataDir());
+  const scriptSandbox = createScriptSandbox({ executionMode: executionMode(), dataDir, moduleSdk, processHelper });
   const ports: StewardPorts = {
-    db, now: options.now ?? (() => new Date()), dataDir: options.dataDir ?? stewardDataDir(), publicUrl: publicOrigin(),
-    packages: createModulePackages({ processHelper }), moduleSdk,
+    db, now: options.now ?? (() => new Date()), dataDir, publicUrl: publicOrigin(),
+    packages: createModulePackages({ processHelper, dataDir }), moduleSdk,
     processHelper,
     moduleExternalResources: process.env.CHRONA_MODULE_RESOURCES ? resolve(process.env.CHRONA_MODULE_RESOURCES) : undefined,
     sandbox: options.sandbox ?? { ...scriptSandbox.health, executionMode: executionMode(),

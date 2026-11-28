@@ -5,6 +5,7 @@ import { Prisma } from "@chrona/db/generated/prisma/client";
 import { listenPaths, moduleManifestSchema } from "@chrona/contracts/steward";
 import { redactSensitiveText } from "@chrona/logging/redaction";
 import { audit } from "../audit";
+import { withdrawApplicationRequests } from "../approvals";
 import { latestModuleEvolution, recordModuleActivation, updateModuleEvolution } from "./module-evolution";
 import { StewardError } from "../errors";
 import type { ModuleContext } from "./module-context";
@@ -49,8 +50,11 @@ export async function switchActiveIn(context: ModuleContext, tx: Prisma.Transact
   if (!version || version.status !== "approved") throw new StewardError("conflict", "Module version is not approved");
   const manifest = moduleManifestSchema.parse(version.manifest);
   await assertListenAvailable(tx, moduleId, manifest);
-  await ensureVersionMaterial(context, version);
-  if (module.activeHash !== hash) await removeObsoleteTimers(tx, workspaceId, moduleId, hash);
+  await ensureVersionMaterial(context, version, { prepare: false });
+  if (module.activeHash !== hash) {
+    await withdrawApplicationRequests(tx, module, 'Requesting application version changed', context.ports.now());
+    await removeObsoleteTimers(tx, workspaceId, moduleId, hash);
+  }
   await tx.module.update({ where: { id: moduleId }, data: { activeHash: hash, status: "active", ...(module.activeHash !== hash ? {
     activationId: randomUUID(), executionFenceAt: null } : {}) } });
   if (preservePause && module.status === "paused") await pauseIn(context, tx, moduleId, { source: "chrona", reason: "版本切换保留原停用状态" });
@@ -112,9 +116,20 @@ export async function rollbackFailedStart(context: ModuleContext, moduleId: stri
     if (target.reason) return;
     if (await automaticRollbackEligibility({ tx, workspaceId, moduleId, hash, previousHash: target.previousHash!,
       moduleSchema: target.moduleSchema!, current })) return;
-    return fenceAgentModuleIn(ports, tx, workspaceId, moduleId);
+    return { ...await fenceAgentModuleIn(ports, tx, workspaceId, moduleId), previousHash: target.previousHash! };
   });
-  if (drained) await abortDrainedAgentRuns(ports, workspaceId, drained.runIds);
+  try {
+    if (drained) {
+      await abortDrainedAgentRuns(ports, workspaceId, drained.runIds);
+      const previous = await ports.db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash: drained.previousHash } } });
+      if (previous?.status === "approved") await ensureVersionMaterial(context, previous);
+    }
+    return await commitAutomaticRollback(context, moduleId, hash, activationId, now);
+  } catch (error) { return recordAutomaticRollbackFailure(context, moduleId, hash, activationId, error); }
+}
+
+function commitAutomaticRollback(context: ModuleContext, moduleId: string, hash: string, activationId: string, now: Date) {
+  const { workspaceId, ports } = context;
   return ports.db.$transaction(async tx => {
     const current = await latestModuleEvolution(tx, workspaceId, moduleId, hash);
     const deny = async (reason: string) => {
@@ -146,18 +161,21 @@ export async function rollbackFailedStart(context: ModuleContext, moduleId: stri
     await audit(tx, { workspaceId, actor: "chrona", kind: "module_rollback", subjectId: moduleId, details: { hash: previousHash,
       failedHash: hash, activationId, restoredActivationId: restored.activationId, automatic: true } });
     return { rolledBack: true, reason: "Automatic code rollback succeeded; current data and delivery evidence were preserved." };
-  }).catch(async error => {
-    const reason = `Rollback attempt failed without changing data: ${redactSensitiveText(String(error), 300)}`;
-    console.error(JSON.stringify({ component: "module-generation", event: "rollback.failed", moduleId, activationId, error: reason }));
-    try {
-      await ports.db.$transaction(tx => updateModuleEvolution(tx, { workspaceId, moduleId, activationId, hash, status: "failed",
-        now: ports.now(), rollback: { attempted: true, result: "blocked", reason }, nextAction: "自动代码切换失败；候选版本仍为当前版本，请人工检查诊断并恢复。" }));
-    } catch (recordError) {
-      console.error(JSON.stringify({ component: "module-generation", event: "rollback.failure_record_failed", moduleId, activationId,
-        error: redactSensitiveText(String(recordError), 300) }));
-    }
-    return { rolledBack: false, reason };
   });
+}
+
+async function recordAutomaticRollbackFailure(context: ModuleContext, moduleId: string, hash: string, activationId: string, error: unknown) {
+  const { workspaceId, ports } = context;
+  const reason = `Rollback attempt failed without changing data: ${redactSensitiveText(String(error), 300)}`;
+  console.error(JSON.stringify({ component: "module-generation", event: "rollback.failed", moduleId, activationId, error: reason }));
+  try {
+    await ports.db.$transaction(tx => updateModuleEvolution(tx, { workspaceId, moduleId, activationId, hash, status: "failed",
+      now: ports.now(), rollback: { attempted: true, result: "blocked", reason }, nextAction: "自动代码切换失败；候选版本仍为当前版本，请人工检查诊断并恢复。" }));
+  } catch (recordError) {
+    console.error(JSON.stringify({ component: "module-generation", event: "rollback.failure_record_failed", moduleId, activationId,
+      error: redactSensitiveText(String(recordError), 300) }));
+  }
+  return { rolledBack: false, reason };
 }
 
 export async function startMigration(context: ModuleContext, tx: Prisma.TransactionClient, moduleId: string, hash: string, schema: {

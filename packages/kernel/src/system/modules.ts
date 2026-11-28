@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { moduleHealthSummarySchema } from "../modules/module-diagnostics";
 import { apiPage, pagePosition } from "../api-page";
 import { moduleOperation } from "../modules/module-operation";
@@ -10,7 +9,6 @@ import { modulesToolIndex } from "./system-outputs";
 import { createModules } from "../modules/modules";
 import { runToolEntries } from "../modules/module-tools";
 import { canDelegateTool, discoveryAdmission } from "../modules/module-call-admission";
-import { currentCallerManifest } from "../modules/module-owner";
 import { CallError } from "../modules/module-call-error";
 import { listSystemModules } from "../modules/module-registry";
 import { normalizedToolInputSchema } from "../modules/module-tool-contract";
@@ -22,19 +20,19 @@ import { activeModuleReferences, interfaceReference } from "../modules/module-re
 import type { StewardPorts } from "../ports";
 import { moduleContext } from "../modules/module-context";
 import { readVersionMaterial } from "../modules/module-source";
-import { json, requireOwner } from "./shared";
+import { json } from "./shared";
 
-type ToolSearchOptions = { workspaceId: string; canRead: (tool: SystemTool | Tool) => boolean; words: string[]; userTools: boolean };
-const searchMatch = ({ canRead, words, userTools }: ToolSearchOptions, target: string, candidate: SystemTool | Tool) => (!userTools || candidate.visibility.some(audience => audience === "owner" || audience === "provider")) && words.every(word => `${target} ${candidate.description}`.toLowerCase().includes(word)) && canRead(candidate);
+type ToolSearchOptions = { workspaceId: string; canRead: Awaited<ReturnType<typeof discoveryAdmission>>; words: string[]; userTools: boolean };
+const searchMatch = ({ canRead, words, userTools }: ToolSearchOptions, target: string, candidate: SystemTool | Tool, moduleId?: string) => (!userTools || candidate.visibility.some(audience => audience === "owner" || audience === "modules")) && words.every(word => `${target} ${candidate.description}`.toLowerCase().includes(word)) && canRead(candidate, { id: moduleId ?? `system:${target.split(".")[0]}`, name: target.split(".")[0]! });
 type ToolSearchResult = {
-  moduleId?: string; hash?: string; target: string; description: string; inputSchema: Record<string, unknown>;
+  moduleId?: string; hash?: string; target: string; description: string; policy?: "allow" | "ask"; inputSchema: Record<string, unknown>;
   outputSchema: Json | null; examples: Json[] | null; sideEffects: string[] | null; errors: Json[] | null; retry: string; idempotent: boolean;
 };
 function searchSystemResult(target: string, candidate: SystemTool): ToolSearchResult { return { target, description: candidate.description, inputSchema: moduleToolContract(candidate).input, outputSchema: moduleToolContract(candidate).output as Json | null, examples: (candidate as { examples?: Json[] }).examples ?? null, sideEffects: "sideEffects" in candidate ? (candidate as { sideEffects?: string[] }).sideEffects ?? null : null, errors: "errors" in candidate ? (candidate as { errors?: Json[] }).errors ?? null : null, retry: candidate.idempotent ? "May be redelivered after an unknown async outcome; target declares idempotent." : "Unknown async outcomes are not redelivered automatically.", idempotent: candidate.idempotent }; }
 function searchModuleResult(target: string, candidate: Tool): ToolSearchResult { return { target, description: candidate.description, inputSchema: normalizedToolInputSchema(candidate), outputSchema: candidate.output, examples: candidate.examples ? candidate.examples as unknown as Json[] : null, sideEffects: candidate.sideEffects ?? null, errors: candidate.errors ? candidate.errors as unknown as Json[] : null, retry: candidate.idempotent ? "May be redelivered after an unknown async outcome; target declares idempotent." : "Unknown async outcomes are not redelivered automatically.", idempotent: candidate.idempotent }; }
 async function searchActiveModuleTools(ports: StewardPorts, options: ToolSearchOptions, found: ToolSearchResult[]) {
   for (const { target, tool, moduleId, source } of await activeModuleReferences(ports, options.workspaceId)) {
-    if (searchMatch(options, target, tool)) found.push({ ...searchModuleResult(target, tool), moduleId, hash: source.hash });
+    if (searchMatch(options, target, tool, moduleId)) found.push({ ...searchModuleResult(target, tool), moduleId, hash: source.hash, policy: tool.policy });
   }
 }
 async function toolSearch(ports: StewardPorts, workspaceId: string, caller: Caller, query: unknown, userTools = false) {
@@ -43,14 +41,15 @@ async function toolSearch(ports: StewardPorts, workspaceId: string, caller: Call
   for (const system of listSystemModules()) for (const candidate of system.tools) {
     if (userTools && !canDelegateTool(system.name, candidate.name)) continue;
     const target = `${system.name}.${candidate.name}`;
-    if (searchMatch(options, target, candidate)) found.push(searchSystemResult(target, candidate));
+    if (searchMatch(options, target, candidate)) found.push({ ...searchSystemResult(target, candidate), policy: candidate.policy });
   }
   await searchActiveModuleTools(ports, options, found);
   if (!userTools) return found;
   const entries = await runToolEntries(ports, workspaceId);
-  const selectable = new Set(entries.map(entry => `${entry.module.id}.${entry.tool.name}`));
-  return found.filter(item => selectable.has(item.moduleId
-    ? `${item.moduleId}.${item.target.split(".")[1]}` : `system:${item.target}`));
+  const selectable = new Set(entries.map(({ module, tool, system }) => JSON.stringify([
+    `${module.name}.${tool.name}`, system ? null : module.id, system ? null : module.activeHash,
+  ])));
+  return found.filter(item => selectable.has(JSON.stringify([item.target, item.moduleId ?? null, item.hash ?? null])));
 }
 async function describe(ports: StewardPorts, workspaceId: string, moduleId: string, inventory?: boolean) {
   const module = await ports.db.module.findFirst({ where: { id: moduleId, workspaceId },
@@ -99,44 +98,11 @@ async function list(ports: StewardPorts, workspaceId: string, args: Record<strin
   if (args.detail) return json(apiPage(await api.list(position), input, scope, row => row.id));
   return json(apiPage(await api.directory(position), input, scope, row => row.id));
 }
-function inboundMaterialTarget(mode: NonNullable<Tool["materialAdmission"]>, args: Record<string, unknown>) {
-  const input = args.input;
-  if (!input || typeof input !== "object" || !("requestKey" in input) || typeof input.requestKey !== "string") {
-    throw new CallError("invalid", "The inbound material request requires a stable requestKey");
-  }
-  const fields = input as Record<string, unknown>;
-  const item = fields.item as Record<string, unknown> | undefined;
-  const target = mode === "new" ? { name: item?.name ?? fields.name, moduleId: null, expectedActiveHash: null }
-    : { name: fields.name, moduleId: fields.moduleId, expectedActiveHash: fields.hash };
-  return { target, operationKey: createHash("sha256").update(input.requestKey).digest("hex") };
-}
-function matchInboundMaterial(mode: NonNullable<Tool["materialAdmission"]>, inboundArgs: Record<string, unknown>, args: Record<string, unknown>) {
-  const { target, operationKey } = inboundMaterialTarget(mode, inboundArgs);
-  const requested = args.target as Record<string, unknown>;
-  if (operationKey !== args.operationKey || target.name !== requested.name || target.moduleId !== requested.moduleId ||
-    target.expectedActiveHash !== requested.expectedActiveHash) throw new CallError("forbidden", "Admission differs from the inbound material request");
-  return { target, operationKey };
-}
-async function admitInbound({ ports, workspaceId, caller, inboundTool, call }: Parameters<SystemModule["handle"]>[0], args: Record<string, unknown>) {
-  if (call?.mode !== "sync" || call.key || caller.kind !== "module" || !inboundTool) throw new CallError("forbidden",
-    "Admission requires a current inbound owner call");
-  const manifest = await currentCallerManifest(ports.db, workspaceId, caller);
-  const tool = manifest?.tools.find(t => t.name === inboundTool.name && !t.readOnly && t.visibility.includes("owner"));
-  if (!manifest?.uses.includes("modules.admit") || !tool?.materialAdmission) {
-    throw new CallError("forbidden", "The inbound tool cannot authorize material admission");
-  }
-  const { target, operationKey } = matchInboundMaterial(tool.materialAdmission, inboundTool.args, args);
-  return admitCandidates(ports, workspaceId, inboundTool.caller, {
-    target, requestKey: `inbound:${caller.moduleId}:${operationKey}`, submitter: { moduleId: caller.moduleId, hash: caller.hash },
-  });
-}
-async function writeCandidates(context: Parameters<SystemModule["handle"]>[0], name: "admit" | "submit", args: Record<string, unknown>) {
-  const { ports, workspaceId, caller, call } = context;
-  if (name === "admit" && args.operationKey !== undefined) return json(await admitInbound(context, args));
+async function writeCandidates({ ports, workspaceId, caller, call }: Parameters<SystemModule["handle"]>[0], name: "admit" | "submit", args: Record<string, unknown>) {
   if (!call?.key) throw new CallError("invalid", "Material writes require a call key");
   const input = { ...args, requestKey: call.key };
-  // The sync invocation owns publication for this key, including competing direct calls.
-  return json(name === "admit" ? await admitCandidates(ports, workspaceId, caller, input) : await submitCandidates(ports, workspaceId, caller, input, { invocationId: call.mode === "sync" ? call.id : undefined }));
+  if (name === "admit") return json(await admitCandidates(ports, workspaceId, caller, input));
+  return json(await submitCandidates(ports, workspaceId, caller, input, { invocationId: call.mode === "sync" ? call.id : undefined }));
 }
 function receiptSelector(args: Record<string, unknown>) {
   if (args.receiptId) return { receiptId: args.receiptId };
@@ -159,7 +125,6 @@ export const modules: SystemModule = {
     if (name === "source") return json(await candidateSource(ports, workspaceId, caller, args));
     if (name === "receipt") return json(await checkCandidates(ports, workspaceId, caller, receiptSelector(args)));
     if (["operation", "rollback", "disable", "enable", "remove"].includes(name)) {
-      await requireOwner(ports.db, workspaceId, caller);
       return json(await moduleOperation({ ports, workspaceId, caller, call }, name, args));
     }
     throw new CallError("not_found", `modules.${name} not found`);
