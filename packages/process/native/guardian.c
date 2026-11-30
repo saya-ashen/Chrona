@@ -21,6 +21,17 @@
 #include <sys/prctl.h>
 #endif
 
+#ifdef __linux__
+static int join_accounting_group(const char *procs) {
+  int fd = open(procs, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return 0;
+  /* The kernel interprets 0 as the writing process. Forked tasks inherit it. */
+  int joined = write(fd, "0\n", 2) == 2;
+  close(fd);
+  return joined;
+}
+#endif
+
 static void pause_ms(void) {
   struct timespec delay = {0, 10000000};
   nanosleep(&delay, NULL);
@@ -51,6 +62,13 @@ int main(int argc, char **argv) {
     argv += 4; argc -= 4;
 #endif
   }
+  int accounting = 0;
+#ifdef __linux__
+  if (argc >= 5 && strcmp(argv[1], "--accounting") == 0 && strcmp(argv[3], "--") == 0) {
+    accounting = join_accounting_group(argv[2]);
+    argv += 3; argc -= 3;
+  }
+#endif
   signal(SIGPIPE, SIG_IGN);
   /* An ignored SIGCHLD can survive exec and would invalidate WNOWAIT/PID pinning. */
   signal(SIGCHLD, SIG_DFL);
@@ -92,7 +110,8 @@ int main(int argc, char **argv) {
     waitpid(task, NULL, 0);
     return 125;
   }
-  dprintf(4, "{\"event\":\"ready\",\"version\":1,\"pid\":%ld,\"groupId\":%ld}\n", (long)task, (long)task);
+  dprintf(4, "{\"event\":\"ready\",\"version\":1,\"pid\":%ld,\"groupId\":%ld,\"accounting\":%s}\n",
+    (long)task, (long)task, accounting ? "true" : "false");
   const char *reason = "exit";
   int observed = 0;
   for (;;) {

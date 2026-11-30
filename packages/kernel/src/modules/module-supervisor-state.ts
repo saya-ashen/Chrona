@@ -7,6 +7,12 @@ import type { createModuleChannel } from "./module-channel";
 import type { moduleHttpReady } from "./module-http-ready";
 import { diagnosticText, recordModuleRecovery, type ModuleFailureEvidence } from "./module-diagnostics";
 
+// Services wrap ports to add callbacks; process ownership belongs to the runtime's DB/data pair.
+export const moduleSupervisors = new WeakMap<StewardPorts["db"], Map<string, { hasProcessUsing(hash: string): boolean }>>();
+export function processUsesModule(ports: StewardPorts, hash: string) {
+  return moduleSupervisors.get(ports.db)?.get(ports.dataDir)?.hasProcessUsing(hash) ?? false;
+}
+
 export type Reply = ReturnType<typeof moduleEventReplySchema.parse>;
 /** `chain`/`path`: the routed call path of the event being handled (see module-calls). */
 export type CallScope = { workspaceId: string; moduleId: string; hash: string; receiverActivationId?: string; manifest: ModuleManifest;

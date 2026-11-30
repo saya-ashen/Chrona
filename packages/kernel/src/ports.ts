@@ -10,6 +10,11 @@ export type ApprovedAction = { workspaceId: string; approvalId: string; payload:
 export type OnApproved = (action: ApprovedAction) => Promise<void>;
 
 export type StewardPorts = {
+  resources?: {
+    serviceReaderModuleId?: string;
+    list(workspaceId: string): import("./system/resource-contract").ResourceInstance[];
+    sample(items: import("./system/resource-contract").ResourceInstance[], includeService: boolean): import("./system/resource-contract").ResourceSnapshot;
+  };
   db: PrismaClient; now(): Date; dataDir: string; publicUrl: string | null;
   /** Loopback kernel HTTP origin for application-owned Provider tool bridges. */
   kernelUrl?: string;
@@ -43,7 +48,7 @@ export type StewardPorts = {
     available: boolean;
     /** Legacy health projection; trusted local execution uses OS permissions. */
     isolated: boolean;
-    startModule?(input: { codeDir: string; dataDir: string; contentDir?: string; env?: Record<string, string>; entry: ModuleEntry; ipcEndpoint: string; ipcToken: string; identity: import("@chrona/contracts/steward").ModuleIdentity; network?: boolean }): { pid: number; exited: Promise<{ code: number | null; signal: string | null }>; stderr(): string; kill(): void };
+    startModule?(input: { workspaceId?: string; codeDir: string; dataDir: string; contentDir?: string; env?: Record<string, string>; entry: ModuleEntry; ipcEndpoint: string; ipcToken: string; identity: import("@chrona/contracts/steward").ModuleIdentity; network?: boolean }): { pid: number; exited: Promise<{ code: number | null; signal: string | null }>; stderr(): string; kill(): void };
     runModule?(input: { codeDir: string; dataDir: string; contentDir?: string; entry: string; input: unknown; network?: boolean; timeoutMs?: number; maxOutputBytes?: number }): Promise<{ status: "succeeded" | "failed" | "timed_out" | "unavailable"; output: string; error: string | null; exitCode?: number }>;
   };
 

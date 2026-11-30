@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { resourceOutput, resourceState } from "./resource-contract";
 import { kernelAgentInputs, kernelAgentOutputs, APPROVAL_STATUSES, settingsSchema as kernelSettingsSchema, candidateAdmissionInputSchema, candidateAdmissionOutputSchema, candidateSourceInputSchema, candidateSourceOutputSchema, candidateSubmitInputSchema, fixedCandidateSubmitInputSchema, candidateSubmitOutputSchema, candidateCheckOutputSchema, modulesToolInputSchemas, pageInput, pageOutput, timerSetInput, timerViewSchema, lifecycleOperationSchema, updateSettingsSchema } from "@chrona/contracts/steward";
 import * as outputs from "./system-outputs";
 import { moduleDiagnosticsOutputSchema, moduleHealthSummarySchema } from "../modules/module-diagnostics";
@@ -34,6 +35,11 @@ export const publicSystemTools = {
     });
   })),
   activity: declaredSystemTools("activity", [
+    tool("resources", "Read Linux service and application cgroup resource counters. Service-wide counters require owner or explicitly configured instance-wide access.", {}, [], {
+      idempotent: true, scopes: ["activity:read"], visibility: ["modules", "owner"], output: resourceOutput,
+      input: pageInput.extend({ moduleId: z.string().min(1).max(128).optional(), state: resourceState.optional(),
+        limit: z.number().int().min(1).max(50).default(25) }),
+    }),
     tool("runtime", "Runtime health facts without application presentation.", {}, [], { idempotent: true, visibility: ["modules", "owner"], output: z.lazy(() => outputs.runtimeOutput) }),
     tool("runs", "Bounded execution status, progress, usage and pending interactions. Includes the persisted initiating application ID and Provider ID, or null when the corresponding binding is absent. Read-only runtime facts; no transcript or execution authority.", { session: text("Optional exact session id") }, [], { scopes: ["activity:read"], idempotent: true, visibility: ["modules", "owner"], input: pageInput.extend({ sessionId: z.string().optional() }), output: z.lazy(() => pageOutput(outputs.runsOutput.element)) }),
     tool("records", "Bounded workspace audit facts, ordered by timestamp and identity. Only allowlisted metadata; never raw details or credential values.", { before: text("ISO time from the previous page") }, [], { scopes: ["activity:read"], idempotent: true, visibility: ["modules", "owner"], input: pageInput, output: pageOutput(activityRecordsOutput.shape.rows.element) }),

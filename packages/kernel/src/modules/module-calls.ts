@@ -165,7 +165,8 @@ async function invokeModuleSync({ ports, origin, resolved, target, args, chain, 
   return { callId: rowId, output: output as Json };
 }
 async function validateSyncRoute(ports: StewardPorts, origin: CallOrigin, target: string, expectedTarget?: ExpectedModuleTarget, key?: string) {
-  if (key && target === "agent.recover") throw new CallError("invalid", "Agent recovery does not accept a call key");
+  const canonical = target.split(".", 2).join(".");
+  if (key && ["agent.recover", "activity.resources"].includes(canonical)) throw new CallError("invalid", "This tool does not accept a call key");
   const resolved = await resolveTarget(ports.db, origin.workspaceId, target);
   if (expectedTarget?.hash !== undefined) assertExpectedTarget(resolved, expectedTarget);
   if (resolved instanceof CallError) throw resolved;

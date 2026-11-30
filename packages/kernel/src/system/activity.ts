@@ -51,14 +51,26 @@ async function records(ports: StewardPorts, workspaceId: string, args: Record<st
   if (after && (Number.isNaN(after.at.getTime()) || !after.id)) throw new CallError("invalid", "Invalid record cursor");
   return json(apiPage((await activityRecords(ports, workspaceId, { after, ascending: true, limit: position.limit + 1 })).rows, args, scope, row => `${row.at}:${row.id}`));
 }
+function resourcesView(ports: StewardPorts, workspaceId: string, caller: Caller, args: Record<string, unknown>) {
+  const { cursor, limit, moduleId = "", state = "" } = args;
+  const input = { cursor, limit };
+  const scope = `resources:${workspaceId}:${moduleId}:${state}`;
+  const resources = ports.resources;
+  const items = resources?.list(workspaceId).filter(item => (!moduleId || item.moduleId === moduleId) && (!state || item.state === state)) ?? [];
+  const page = apiPage(items, input, scope, item => `${String(9_999_999_999_999 - Date.parse(item.startedAt)).padStart(13, "0")}:${item.generation}`);
+  if (!resources) return json({ sampledAt: ports.now().toISOString(), service: null, ...page });
+  const serviceReader = caller.kind === "owner" || (caller.kind === "module" && caller.moduleId === resources.serviceReaderModuleId);
+  return json({ ...resources.sample(page.items, serviceReader), nextCursor: page.nextCursor });
+}
 /** Governed audit and finite facts only. Applications own wording, aggregation and delivery. */
 export const activity: SystemModule = {
   name: "activity",
   description: "活动事实：受控审计记录和单个选定应用消费的内核事实；不组织页面或投递通知。",
-  unrecorded: ["facts", "ack", "withdrawals"],
+  unrecorded: ["facts", "ack", "withdrawals", "resources"],
   tools: publicSystemTools.activity,
   async handle({ ports, workspaceId, caller }, name, args) {
     if (name === "runtime") return json(await runtimeHealth(ports, workspaceId));
+    if (name === "resources") return resourcesView(ports, workspaceId, caller, args);
     if (name === "runs") return runs(ports, workspaceId, args);
     if (name === "records") return records(ports, workspaceId, args);
     if (name === "usage") return usage(ports, workspaceId, args);

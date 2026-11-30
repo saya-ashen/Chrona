@@ -23,7 +23,7 @@ async function fixture(handler?: Parameters<typeof testModuleProcess>[0]) {
   const peer = testModuleProcess(async (event, call, input) => { received.push(event.trigger); return handler ? handler(event, call, input) : { result: { ok: true } }; });
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(time), sandbox: { available: true, isolated: true, startModule: peer.startModule } };
   cleanup.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
-  async function app(name: string, scope?: "settings:manage") {
+  async function app(name: string, scope?: "settings:manage" | "activity:read") {
     const row = await db.module.create({ data: { workspaceId: workspace.id, name, activeHash: `${name}-v1` } });
     const manifest = moduleManifestSchema.parse({ name, scopes: scope ? [scope] : [], uses: ["*"], keepAlive: true, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "observe", description: "Observe", visibility: ["modules", "owner"], parameters: { type: "object", properties: {} }, output: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } }] });
     row.activeHash = await installTestModuleVersion(ports, row, manifest);
@@ -33,10 +33,10 @@ async function fixture(handler?: Parameters<typeof testModuleProcess>[0]) {
   return { db, ports, workspace, app, received, advance: (ms: number) => { time += ms; }, owner: { ...kernelOrigin(workspace.id), caller: { kind: "owner" as const, via: null } } };
 }
 
-test("seven public namespaces expose exactly the target 46 tools; old names are rejected", async () => {
+test("seven public namespaces expose exactly 47 tools; old names are rejected", async () => {
   const f = await fixture();
   expect(listSystemModules().map(row => row.name).sort()).toEqual(["activity", "agent", "approvals", "modules", "secrets", "settings", "timers"]);
-  expect(listSystemModules().flatMap(row => row.tools)).toHaveLength(46);
+  expect(listSystemModules().flatMap(row => row.tools)).toHaveLength(47);
   expect(listSystemModules().find(row => row.name === "agent")?.tools.map(tool => tool.name).sort()).toEqual(["inspect", "native", "providers", "read", "recover", "register", "run", "stop", "write"]);
   for (const target of ["modules.reference", "modules.diagnostics", "modules.admit-candidates", "modules.candidate-check"]) await expect(callSync(f.ports, f.owner, target, {})).rejects.toMatchObject({ code: "not_found" });
   const page = await callSync(f.ports, f.owner, "modules.list", { limit: 1 });
@@ -51,6 +51,38 @@ test("wildcard dependencies grant no owner authority; approved explicit authorit
     await f.db.module.update({ where: { id: entry.row.id }, data: { status: "disabled" } });
   } }, "settings.update", { timezone: "Asia/Tokyo" })).rejects.toMatchObject({ code: "forbidden" });
   expect((await callSync(f.ports, f.owner, "settings.get", {})).output).toMatchObject({ timezone: "UTC" });
+});
+
+test("resource query scopes service access and paginates module generations", async () => {
+  const f = await fixture();
+  const at = f.ports.now().toISOString();
+  const sample = { sampledAt: at, cpuUsageUsec: 17, memoryCurrentBytes: 1024, memoryPeakBytes: 2048 };
+  f.ports.resources = { list(workspaceId) {
+    return workspaceId === f.workspace.id ? ["a", "b"].map(generation => ({ ...sample, moduleId: "module", hash: "v1", generation,
+        state: generation === "a" ? "running" : "finalized", startedAt: at, endedAt: generation === "a" ? null : at,
+        memoryCurrentBytes: null, memoryPeakBytes: null })) : [];
+  }, sample(items, includeService) {
+    return { sampledAt: at, service: includeService ? { ...sample, instanceId: "test" } : null, items };
+  } };
+  const result = await callSync(f.ports, f.owner, "activity.resources", { limit: 1 });
+  const cursor = (result.output as { nextCursor: string }).nextCursor;
+  expect(typeof cursor).toBe("string");
+  expect(result.output).toMatchObject({ service: { cpuUsageUsec: 17 }, items: [{ generation: "a" }] });
+  expect((await callSync(f.ports, f.owner, "activity.resources", { limit: 1, cursor })).output).toMatchObject({
+    items: [{ generation: "b", state: "finalized", memoryCurrentBytes: null, memoryPeakBytes: null }], nextCursor: null });
+  const other = await f.db.workspace.create({ data: { name: "Isolated resources workspace" } });
+  const otherOwner = { ...f.owner, workspaceId: other.id };
+  expect((await callSync(f.ports, otherOwner, "activity.resources", {})).output).toMatchObject({ items: [] });
+  await expect(callSync(f.ports, otherOwner, "activity.resources", { cursor })).rejects.toMatchObject({ code: "invalid" });
+  await expect(callSync(f.ports, f.owner, "activity.resources", { cursor, state: "finalized" })).rejects.toMatchObject({ code: "invalid" });
+  await expect(callSync(f.ports, f.owner, "activity.resources", {}, { key: "sample" })).rejects.toMatchObject({ code: "invalid" });
+  const monitor = await f.app("resource-monitor", "activity:read");
+  expect((await callSync(f.ports, monitor.origin, "activity.resources", {})).output).toMatchObject({ service: null });
+  f.ports.resources.serviceReaderModuleId = monitor.row.id;
+  expect((await callSync(f.ports, monitor.origin, "activity.resources", {})).output).toMatchObject({ service: { instanceId: "test" } });
+  await expect(callSync(f.ports, (await f.app("no-resource-scope")).origin, "activity.resources", {})).rejects.toMatchObject({ code: "forbidden" });
+  delete f.ports.resources;
+  expect((await callSync(f.ports, f.owner, "activity.resources", {})).output).toMatchObject({ service: null, items: [], nextCursor: null });
 });
 
 test("public wire requires application IDs and rejects JSON-text settings", async () => {

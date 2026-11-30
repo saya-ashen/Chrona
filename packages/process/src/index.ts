@@ -30,6 +30,7 @@ export type SupervisedExit = {
 };
 export type SupervisedProcessOptions = {
   stopReceipt?: { path: string; generation: string };
+  accountingProcs?: string;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   helperPath?: string;
@@ -81,9 +82,12 @@ export function spawnSupervised(command: string, args: readonly string[] = [], o
   const receipt = options.stopReceipt;
   if (receipt && (process.platform !== "linux" || !isAbsolute(receipt.path) || !/^[a-f0-9]{64}$/.test(receipt.generation))) throw new Error("Durable stop receipts require Linux, an absolute path and a unique generation");
   const receiptArgs = receipt ? ["--receipt", receipt.path, receipt.generation, "--"] : [];
+  const accounting = options.accountingProcs;
+  if (accounting && (process.platform !== "linux" || !isAbsolute(accounting))) throw new Error("Cgroup accounting requires Linux and an absolute path");
+  const accountingArgs = accounting ? ["--accounting", accounting, "--"] : [];
   const spawnOptions = { cwd: options.cwd, env: options.env, detached: true };
   const windows = process.platform === "win32" ? spawnWindowsGuardian(helperLocation(options.helperPath), command, args, spawnOptions) : undefined;
-  const child = windows?.child ?? spawn(helperLocation(options.helperPath), [...receiptArgs, command, ...args], {
+  const child = windows?.child ?? spawn(helperLocation(options.helperPath), [...receiptArgs, ...accountingArgs, command, ...args], {
     ...spawnOptions, stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
   }) as ChildProcessWithoutNullStreams;
   const control = windows?.control ?? child.stdio[3] as Writable | null;
@@ -95,9 +99,10 @@ export function spawnSupervised(command: string, args: readonly string[] = [], o
     // Owner EOF also requests stop; the private channel is never inherited by tasks.
     control?.end("K");
   };
-  let resolveReady!: (ready: { pid: number; groupId: number }) => void;
+  type Ready = { pid: number; groupId: number; accounting?: boolean };
+  let resolveReady!: (ready: Ready) => void;
   let rejectReady!: (error: Error) => void;
-  const ready = new Promise<{ pid: number; groupId: number }>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+  const ready = new Promise<Ready>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
   // Callers that only wait for exited should not receive an unhandled rejection.
   void ready.catch(() => {});
   let record: { code: number; signal: number; reason: string; groupStopped: boolean; descendantsStopped: boolean } | undefined;
@@ -114,7 +119,7 @@ export function spawnSupervised(command: string, args: readonly string[] = [], o
         const value = JSON.parse(line);
         if (value.event === "ready" && !readySeen && value.version === 1 && Number.isSafeInteger(value.pid) && value.pid > 0 && value.pid === value.groupId) {
           readySeen = true;
-          resolveReady({ pid: value.pid, groupId: value.groupId });
+          resolveReady({ pid: value.pid, groupId: value.groupId, ...(accounting ? { accounting: value.accounting === true } : {}) });
         } else if (value.event === "exit" && readySeen && !record && Number.isSafeInteger(value.code) && Number.isSafeInteger(value.signal) && typeof value.reason === "string" && typeof value.groupStopped === "boolean" && typeof value.descendantsStopped === "boolean") record = value;
         else { invalid = true; stop(); }
       } catch { invalid = true; stop(); }

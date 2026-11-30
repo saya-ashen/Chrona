@@ -8,7 +8,7 @@ import { readStoredVersionMaterial, moduleMaterialDigest, moduleSourceFiles, sna
 import { checkoutModule, openModuleDirectory, publishModuleDirectory } from "./module-files";
 import { installDependencies } from "./checks/module-dependencies";
 import { buildOwnershipError } from "./checks/module-build-ownership";
-import { moduleSupervisor } from "./module-supervisor";
+import { processUsesModule } from "./module-supervisor-state";
 
 export async function versionSource(context: ModuleContext, version: ModuleVersion) {
   const files = moduleSourceFiles(await readStoredVersionMaterial(context.platform, version.hash));
@@ -68,7 +68,7 @@ async function prepareVersionCheckout(context: ModuleContext, version: ModuleVer
     await verify(stagingPath);
     if (existing) {
       if (!context.ports.packages?.installedNpmDependencies?.(existing)) {
-        if (moduleSupervisor(context.ports).hasProcessUsing(version.hash)) throw new StewardError("conflict", "Cannot replace npm dependencies while a module process is using this version");
+        if (processUsesModule(context.ports, version.hash)) throw new StewardError("conflict", "Cannot replace npm dependencies while a module process is using this version");
         publishNpmDependencies(staging, existing);
       }
       return;

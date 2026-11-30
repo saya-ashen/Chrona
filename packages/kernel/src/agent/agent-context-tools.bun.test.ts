@@ -91,7 +91,7 @@ async function fixture(selectedTargets: AgentRunTool[] | ((moduleId: string) => 
   return { db, ports, workspaceId, origin, other, run, context, principal, invoke };
 }
 
-test.each(["new", "registered", "active", "owner approval"])("one user confirmation submits fixed material (%s)", async kind => {
+test.each(["new", "registered", "active"])("a tool explicitly marked ask still confirms submission (%s)", async kind => {
   const f = await fixture([], undefined, ["owner:tools"]);
   const runs = createRuns(f.ports, f.workspaceId);
   await runs.finish(f.run.id, { outcome: "finished", sessionId: null, error: null }, { stopEvidence: "provider_exited" });
@@ -112,7 +112,7 @@ test.each(["new", "registered", "active", "owner approval"])("one user confirmat
   const content = join(f.ports.dataDir, "platform", "content", submitter.id), dir = "mail";
   await mkdir(join(content, dir), { recursive: true });
   await writeFile(join(content, dir, "module.json"), JSON.stringify({ name: "mail", entry: "index.ts", effects: [], tools: [], keepAlive: true,
-    scopes: kind === "owner approval" ? ["owner:tools"] : [] }));
+    scopes: [] }));
   await writeFile(join(content, dir, "index.ts"), "export {};");
   await writeFile(join(content, dir, "chrona-material.json"), JSON.stringify({ schema: 1, source: ["module.json", "index.ts"], artifacts: [],
     build: { commands: [], toolchain: "bun", target: "test" } }));
@@ -151,12 +151,9 @@ test.each(["new", "registered", "active", "owner approval"])("one user confirmat
   const receipt = await checkCandidates(f.ports, f.workspaceId, {
     kind: "module", moduleId: submitter.id, module: submitter.name, hash: submitterHash,
   }, { requestKey: args.requestKey });
-  if (kind === "owner approval") {
-    expect(receipt.approvalId).toEqual(expect.any(String));
-    expect((await f.db.module.findUniqueOrThrow({ where: { id: receipt.member.moduleId } })).activeHash).toBeNull();
-  } else {
-    expect(receipt).toMatchObject({ state: "approved", member: { materialDigest, selected: true } });
-  }
+  expect(receipt).toMatchObject(baseline
+    ? { state: "approved", approvalId: null, member: { materialDigest, selected: true } }
+    : { state: "pending_approval", approvalId: expect.any(String), member: { materialDigest, selected: false } });
 });
 
 test("delegated tool confirmation holds delivery, replays decisions, and revokes conversation allowance", async () => {

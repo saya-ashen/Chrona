@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { StringDecoder } from "node:string_decoder";
 import { redactSensitiveText } from "@chrona/logging/redaction";
 import runtimeTable from "../runtimes.json";
+import type { createModuleResources } from "./module-resources";
 import { moduleEntrySchema, type ModuleEntry } from "@chrona/contracts/steward";
 import { explicitModuleCommand, moduleEntryFile } from "../../../app-sdk/module-entry";
 
@@ -19,7 +20,7 @@ function confirmedExit(exit: Awaited<ReturnType<typeof spawnSupervised>["exited"
   return { code, signal };
 }
 type ModuleTransport = { ipcEndpoint: string; ipcToken: string };
-type ModuleDirs = { identity?: import("@chrona/contracts/steward").ModuleIdentity; codeDir: string; dataDir: string; contentDir?: string; env?: Record<string, string> } & Partial<ModuleTransport>;
+type ModuleDirs = { workspaceId?: string; identity?: import("@chrona/contracts/steward").ModuleIdentity; codeDir: string; dataDir: string; contentDir?: string; env?: Record<string, string> } & Partial<ModuleTransport>;
 function executable(path: string | null | undefined): string | null {
   try { if (!path) return null; accessSync(path, constants.X_OK); return resolve(path); } catch (error) {
     console.error(JSON.stringify({ component: "script-sandbox", event: "operation.failed", error: String(error) }));
@@ -91,10 +92,33 @@ function moduleHostReceipt(hostData: string, env: Record<string, string>) {
   return { path, generation };
 }
 /** Trusted local processes retain OS permissions; routed declarations govern only Chrona calls. */
+function spawnAccounted(program: string, argv: string[], options: NonNullable<Parameters<typeof spawnSupervised>[2]>,
+  dirs: ModuleDirs, resources: ReturnType<typeof createModuleResources> | undefined) {
+  const { stopReceipt } = options;
+  const { identity, workspaceId } = dirs;
+  const accounting = stopReceipt && identity && workspaceId
+    ? resources?.start({ ...identity, workspaceId, generation: stopReceipt.generation }) : undefined;
+  try {
+    const task = spawnSupervised(program, argv, { ...options, accountingProcs: accounting?.procs });
+    if (accounting) {
+      void task.ready.then(value => accounting.ready(value.accounting === true), error => {
+        console.error(JSON.stringify({ component: "script-sandbox", event: "accounting_readiness_failed", error: String(error) }));
+      });
+      void task.exited.then(accounting.closed, error => {
+        console.error(JSON.stringify({ component: "script-sandbox", event: "accounting_exit_failed", error: String(error) }));
+        accounting.closed();
+      });
+    }
+    return task;
+  } catch (error) {
+    accounting?.closed();
+    throw error;
+  }
+}
 export function createScriptSandbox({ executionMode = "trusted-local", dataDir, timeoutMs = 60_000, maxOutputBytes = 64 * 1024,
-  moduleSdk = fileURLToPath(new URL("../../../app-sdk", import.meta.url)), processHelper }: {
+  moduleSdk = fileURLToPath(new URL("../../../app-sdk", import.meta.url)), processHelper, resources }: {
   executionMode?: "trusted-local"; dataDir?: string; timeoutMs?: number; maxOutputBytes?: number;
-  moduleSdk?: string; processHelper?: string;
+  moduleSdk?: string; processHelper?: string; resources?: ReturnType<typeof createModuleResources>;
 } = {}) {
   assertExecutionMode(executionMode);
   limits(timeoutMs, maxOutputBytes);
@@ -113,17 +137,18 @@ export function createScriptSandbox({ executionMode = "trusted-local", dataDir, 
     if (!supervision.available ||
       supervision.scope !== "descendants") throw new Error(supervision.reason ?? "Full descendant supervision is not verified for this platform");
     const stopReceipt = dirs.ipcEndpoint ? moduleHostReceipt(dataDir ?? dirname(data), env) : undefined;
-    return spawnSupervised(interpreter, command.argv, { cwd: code, env, helperPath: processHelper, stopReceipt });
+    return spawnAccounted(interpreter, command.argv, { cwd: code, env, helperPath: processHelper, stopReceipt }, dirs, resources);
   }
   const supervision = processCapability({ helperPath: processHelper });
   return {
     health: { available: supervision.available && supervision.scope === "descendants", isolated: false },
     supervision,
-    startModule({ codeDir, dataDir: moduleData, contentDir, env, entry, ipcEndpoint, ipcToken, identity }: { codeDir: string; dataDir: string;
+    startModule({ codeDir, dataDir: moduleData, contentDir, env, entry, ipcEndpoint, ipcToken, identity, workspaceId }: {
+      codeDir: string; dataDir: string; workspaceId?: string;
       contentDir?: string; env?: Record<string, string>; entry: ModuleEntry; identity?: ModuleDirs["identity"]; network?: boolean } & ModuleTransport) {
       const endpoint = /^tcp:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(ipcEndpoint);
       if (!endpoint || Number(endpoint[1]) > 65535 || !/^[0-9a-f]{64}$/.test(ipcToken)) throw new Error("Invalid module transport credentials");
-      const task = spawnModule({ codeDir, dataDir: moduleData, contentDir, ipcEndpoint, ipcToken, env, identity }, entry), child = task.process;
+      const task = spawnModule({ codeDir, dataDir: moduleData, contentDir, ipcEndpoint, ipcToken, env, identity, workspaceId }, entry), child = task.process;
       child.stdin!.end();
       child.stdout!.resume();
       let errors = Buffer.alloc(0), line = "", dropping = false;

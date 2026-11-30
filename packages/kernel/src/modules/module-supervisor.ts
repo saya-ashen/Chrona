@@ -15,16 +15,14 @@ import { assertModuleOperation } from "./module-identity";
 import { recordEventResult, validateTrigger, trackDelivery, eventLimits, sendModuleEvent, activationChanged, availableInstance, evidence,
   failureDetail, deliveryFailure, handlerFailureData, isClosing,
   instanceStatus, isHandlerRejection, keyOf, moduleEffects, restartDelay, staged, triggerKey, type CallScope, type Delivery,
-  type DeliveryOptions, type DeliveryStage, type Instance, type Options, type Process, type Reply, type Timers } from "./module-supervisor-state";
+  moduleSupervisors, type DeliveryOptions, type DeliveryStage, type Instance, type Options, type Process, type Reply, type Timers } from "./module-supervisor-state";
 export { registerModuleEffects, type CallScope, type DeliveryStage } from "./module-supervisor-state";
 
 const RETIRE_GRACE_MS = 1000;
-// Services wrap ports to add callbacks; process ownership belongs to the runtime's DB/data pair.
-const supervisors = new WeakMap<StewardPorts["db"], Map<string, ReturnType<typeof createModuleSupervisor>>>();
 export function moduleSupervisor(ports: StewardPorts) {
-  let runtimes = supervisors.get(ports.db);
-  if (!runtimes) { runtimes = new Map(); supervisors.set(ports.db, runtimes); }
-  let supervisor = runtimes.get(ports.dataDir);
+  let runtimes = moduleSupervisors.get(ports.db);
+  if (!runtimes) { runtimes = new Map(); moduleSupervisors.set(ports.db, runtimes); }
+  let supervisor = runtimes.get(ports.dataDir) as ReturnType<typeof createModuleSupervisor> | undefined;
   if (!supervisor) { supervisor = createModuleSupervisor(ports); runtimes.set(ports.dataDir, supervisor); }
   return supervisor;
 }
@@ -226,7 +224,7 @@ class ModuleSupervisor {
     if (isClosing(instance)) throw new Error("Module instance closed before start");
     const process = sandbox.startModule!({ codeDir, dataDir, contentDir, env: { CHRONA_PUBLIC_URL: ports.publicUrl ?? "",
       CHRONA_KERNEL_URL: ports.kernelUrl ?? "", CHRONA_MODULE_BINDINGS: bindings }, entry: instance.manifest.entry,
-      ipcEndpoint: instance.channel.endpoint, ipcToken: instance.channel.token,
+      ipcEndpoint: instance.channel.endpoint, ipcToken: instance.channel.token, workspaceId: instance.scope.workspaceId,
       identity: { moduleId: instance.moduleId, name: instance.manifest.name, hash: instance.hash }, network: instance.manifest.effects.includes("network") });
     instance.process = process;
     // Install exit observers before yielding after startModule returns.
