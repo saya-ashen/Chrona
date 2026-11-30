@@ -107,7 +107,9 @@ test("fixed candidates use installation startup checks without running applicati
   let applicationRuns = 0;
   const ports = { ...f.ports, sandbox: testModuleSandbox(async () => { applicationRuns++; throw new Error("application tests must stay in the application repository"); }) };
   await buildPending(moduleContext(ports, f.workspace.id));
-  expect(await checkCandidates(ports, f.workspace.id, f.caller, { receiptId: receipt.receiptId })).toMatchObject({ state: "approved", member: { selected: true } });
+  expect(await checkCandidates(ports, f.workspace.id, f.caller, { receiptId: receipt.receiptId })).toMatchObject({
+    state: "pending_approval", approvalId: expect.any(String), member: { selected: false },
+  });
   expect(applicationRuns).toBe(0);
 });
 

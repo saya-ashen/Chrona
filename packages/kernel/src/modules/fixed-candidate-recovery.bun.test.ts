@@ -20,7 +20,7 @@ const closes: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close(); });
 const authorHash = "a".repeat(64);
 const manifest = (name: string, scope?: "modules:submit", migration = false) => moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], scopes: scope ? [scope] : [], data: { schema: migration ? 2 : 1, ...(migration ? { migrate: "migrate.ts" } : {}) } });
-async function fixture(migration = false, capability = true) {
+async function fixture(migration = false, capability = true, hasData = migration) {
   const db = testDb(), dataDir = await mkdtemp(join(tmpdir(), "chrona-fixed-recovery-"));
   closes.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "fixed recovery" } });
@@ -40,8 +40,8 @@ async function fixture(migration = false, capability = true) {
   await writeFile(join(dir, "module.json"), JSON.stringify(manifest("alpha", capability ? "modules:submit" : undefined, migration)));
   await writeFile(join(dir, "index.ts"), "export const candidate = true;");
   await writeFile(join(dir, "test.ts"), "throw new Error('application test must not run');");
-  if (migration) {
-    await writeFile(join(dir, "migrate.ts"), "export {};");
+  if (migration) await writeFile(join(dir, "migrate.ts"), "export {};");
+  if (hasData) {
     await mkdir(join(context.platform, "data", module.id), { recursive: true });
     await writeFile(join(context.platform, "data", module.id, "state"), "original");
   }
@@ -110,6 +110,27 @@ test("fixed migration runs only after approval and retains original data until t
   expect(await readFile(live, "utf8")).toBe("original");
   await f.approvals.resolve(f.approval.id, { decision: "approve" }, "test");
   await buildPending(f.context);
+  expect(entries).toEqual(["migrate.ts"]);
+  expect(await f.check()).toMatchObject({ state: "approved", member: { selected: true } });
+});
+
+test("a fixed data schema upgrade is reviewed even when the old version has not written data yet", async () => {
+  const f = await fixture(true, false, false);
+  const entries: string[] = [];
+  f.ports.sandbox = { ...f.ports.sandbox!, runModule: async input => {
+    entries.push(String(input.entry));
+    return { status: "succeeded", exitCode: 0, output: "{}", error: null };
+  } };
+  await buildPending(f.context);
+  const receipt = await f.check();
+  expect(receipt).toMatchObject({ state: "pending_approval", member: { selected: false } });
+  expect(typeof receipt.approvalId).toBe("string");
+  const approvals = createApprovals(f.context, action => onApproved(f.context, action));
+  const data = join(f.context.platform, "data", f.module.id);
+  await mkdir(data, { recursive: true });
+  await writeFile(join(data, "state"), "written while awaiting approval");
+  expect(entries).toEqual([]);
+  await approvals.resolve(receipt.approvalId!, { decision: "approve" }, "test");
   expect(entries).toEqual(["migrate.ts"]);
   expect(await f.check()).toMatchObject({ state: "approved", member: { selected: true } });
 });

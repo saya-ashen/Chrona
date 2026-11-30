@@ -73,10 +73,6 @@ async function supersedeCandidates(context: ModuleContext, moduleId: string, has
 // Compare historical capability fields without reopening the old tool contract.
 const previousCapabilities = z.object({ scopes: moduleManifestSchema.shape.scopes, secrets: moduleManifestSchema.shape.secrets });
 
-function addsCapabilities(version: ModuleVersion, active: ModuleVersion | null) {
-  const manifest = moduleManifestSchema.parse(version.manifest);
-  return requiresCapabilityApproval(manifest, active ? previousCapabilities.parse(active.manifest) : null);
-}
 /** Checks passed and nothing needs the owner: activate now and tell them afterwards. */
 async function activateChecked(context: ModuleContext, { version, module }: Review, update: boolean) {
   const { hash } = version, manifest = moduleManifestSchema.parse(version.manifest);
@@ -108,10 +104,11 @@ async function activateChecked(context: ModuleContext, { version, module }: Revi
 export async function requestReview(context: ModuleContext, review: Review): Promise<Proposal> {
   const { db } = context, { version, module, report } = review, { hash } = version;
   await assertExactReleaseUpdateIn(context, db, module.id, report);
-  await assertCandidateVersionIn(context, db, version);
+  const receipt = await assertCandidateVersionIn(context, db, version);
   const active = module.activeHash ? await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: module.activeHash } } }) : null;
   await assertExternalModule(db, context.workspaceId, module.id, "activate");
-  if (!review.needsMigration && !addsCapabilities(version, active)) {
+  const reasons = activationApprovalReasons(review, active, !!receipt);
+  if (!reasons.length) {
     try { await activateChecked(context, review, !!active); }
     catch (error) {
       // Only unresolved execution is a retryable wait; keep this exact checked version.
@@ -132,16 +129,31 @@ export async function requestReview(context: ModuleContext, review: Review): Pro
     }
     return { moduleId: module.id, hash, status: "approved", report };
   }
+  return createActivationReview(context, review, active, reasons);
+}
+
+function activationApprovalReasons({ version, module, needsMigration }: Review, active: ModuleVersion | null, fixed: boolean) {
+  const manifest = moduleManifestSchema.parse(version.manifest);
+  const previous = active ? previousCapabilities.parse(active.manifest) : null;
+  const added = manifest.scopes.filter(scope => !previous?.scopes.includes(scope));
+  // The current application can write data after the build's empty-directory check.
+  const schemaChanges = fixed && module.dataSchema !== null && manifest.data.schema > module.dataSchema;
+  return [
+    ...(fixed && !module.activeHash ? ["此应用尚未启用"] : []),
+    ...(needsMigration ? ["此版本需要迁移已有数据"] : schemaChanges ? ["此版本将升级数据格式，启用时可能需要迁移数据"] : []),
+    ...(requiresCapabilityApproval(manifest, previous) ? ["此版本需要新的凭据或内核权限"] : []),
+    ...(added.length ? [`新增内核权限：${added.join("、")}`] : []),
+  ];
+}
+
+async function createActivationReview(context: ModuleContext, review: Review, active: ModuleVersion | null, reasons: string[]): Promise<Proposal> {
+  const { version, module, report } = review, { hash } = version;
   const preview = await reviewPreview(context, review, active);
-  const previous = active ? previousCapabilities.parse(active.manifest).scopes : [];
-  const added = moduleManifestSchema.parse(version.manifest).scopes.filter(scope => !previous.includes(scope));
-  const reasons = [review.needsMigration ? "此版本需要迁移已有数据" : "此版本需要新的凭据或内核权限",
-    ...(added.length ? [`新增内核权限：${added.join("、")}`] : [])];
   const card = { moduleId: module.id, action: "activate_module" as const, title: `启用模块 ${module.name}`,
     detail: reasons.join("。"), payload: {
       kind: "activate_module" as const, moduleId: module.id, hash }, preview };
   await supersedeCandidates(context, module.id, hash);
-  const approval = await db.$transaction(async tx => {
+  const approval = await context.db.$transaction(async tx => {
     const receipt = await assertCandidateVersionIn(context, tx, version);
     await assertExactReleaseUpdateIn(context, tx, module.id, report);
     const candidate = await tx.moduleVersion.findUnique({ where: { id: version.id } });
