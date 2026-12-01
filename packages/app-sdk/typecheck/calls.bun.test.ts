@@ -48,7 +48,7 @@ const schemas: [string, JsonSchema | null | undefined, string][] = [
   ["boolean fields", { type: "object", properties: { impossible: false, anything: true }, required: ["impossible"] }, '{ "impossible": never; "anything"?: unknown }'],
   ["schema index", { type: "object", additionalProperties: { type: "boolean" } }, "{ [key: string]: boolean }"],
   ["open object", { type: "object", additionalProperties: true }, "{ [key: string]: unknown }"],
-  ["closed object", { type: "object", additionalProperties: false }, "{  }"],
+  ["closed object", { type: "object", additionalProperties: false }, "Record<string, never>"],
   ["nested false index values", { type: "object", additionalProperties: { type: "array", items: false } }, "{ [key: string]: Array<never> }"],
 ];
 test.each(schemas)("JSON Schema rendering: %s", (_name, schema, expected) => {

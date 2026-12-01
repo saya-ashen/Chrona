@@ -221,6 +221,7 @@ const eslintConfig = defineConfig([
     ".understand-anything/**",
     ".tmp/**",
     "packages/db/src/generated/prisma/**",
+    "packages/app-sdk/*.d.ts",
     ".dependency-cruiser.cjs",
   ]),
 ]);

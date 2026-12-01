@@ -5,7 +5,10 @@ import { join } from "node:path";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { connectLoopbackChannel } from "./transport";
+import { createApplicationCall, ModelError, readItems, type CallOptions, type CallState, type CallTarget, type KernelTarget } from "./helpers";
 import type { ChronaCalls } from "./calls";
+export { ModelError, readItems };
+export type { CallOptions, CallState, CallTarget, KernelTarget };
 export type { ChronaCalls } from "./calls";
 
 /** Who called a tool, as Chrona recorded it. */
@@ -19,10 +22,6 @@ type WireTrigger = { kind: "timer"; id: string; eventId: string; timerId: string
   | { kind: "activated"; id: "activated"; firedAt: string };
 export type Trigger = Exclude<WireTrigger, { kind: "schedule" }>;
 type EventResult = { result?: unknown };
-export type CallState = { callId: string; status: "queued" | "running" | "waiting" | "succeeded" | "failed" | "unknown"; duplicate?: boolean; output?: unknown; error?: string };
-export type CallOptions = { mode?: "sync" | "async"; key?: string; reply?: boolean; timeoutMs?: number; expectedTarget?: { moduleId: string; hash?: string }; delegations?: Record<string, CallTarget> };
-export type KernelTarget = `${"modules" | "approvals" | "settings" | "secrets" | "activity" | "timers" | "agent" | "runtime-callback" | "tool-delegation" | "workspace-local"}.${string}`;
-export type CallTarget = KernelTarget | { moduleId: string; tool: string };
 const initialBindings: unknown = JSON.parse(process.env.CHRONA_MODULE_BINDINGS ?? "{}");
 if (!initialBindings || typeof initialBindings !== "object" || Array.isArray(initialBindings) || Object.values(initialBindings).some(id => typeof id !== "string" || !id.length || id.length > 128)) throw new Error("Invalid module bindings");
 const dependencies: Record<string, string> = Object.assign(Object.create(null), initialBindings);
@@ -42,9 +41,6 @@ type Call = {
 };
 type Handler = (event: WireTrigger & { now: string; params: Record<string, string | number | boolean> }) => EventResult | void | Promise<EventResult | void>;
 const handlers = new Map<WireTrigger["kind"], Handler>();
-export class ModelError extends Error {
-  constructor(public readonly code: string, message: string, public readonly reason?: string) { super(message); this.name = "ModelError"; }
-}
 const pending = new Map<string, { resolve(result: unknown): void; reject(error: Error): void }>();
 let stopped = false;
 const eventContext = new AsyncLocalStorage<{ id: string; active: boolean; bindings: Record<string, string> }>();
@@ -59,9 +55,17 @@ function fail() {
   for (const handler of disconnectHandlers) handler();
 }
 const endpoint = process.env.CHRONA_IPC_ENDPOINT, token = process.env.CHRONA_IPC_TOKEN;
-if (!endpoint || !token) throw new Error("CHRONA_IPC_ENDPOINT and CHRONA_IPC_TOKEN are required");
-const channel = connectLoopbackChannel({ endpoint, token, onMessage: receive, onDisconnect: fail });
-function send(message: unknown) { channel.send(message); }
+let channel: ReturnType<typeof connectLoopbackChannel> | null = endpoint && token
+  ? connectLoopbackChannel({ endpoint, token, onMessage: receive, onDisconnect: fail })
+  : null;
+function ensureChannel() {
+  if (channel) return channel;
+  const currentEndpoint = process.env.CHRONA_IPC_ENDPOINT, currentToken = process.env.CHRONA_IPC_TOKEN;
+  if (!currentEndpoint || !currentToken) throw new Error("CHRONA_IPC_ENDPOINT and CHRONA_IPC_TOKEN are required");
+  channel = connectLoopbackChannel({ endpoint: currentEndpoint, token: currentToken, onMessage: receive, onDisconnect: fail });
+  return channel;
+}
+function send(message: unknown) { ensureChannel().send(message); }
 async function event(message: { id: string; event: { trigger: WireTrigger; now: string; bindings?: Record<string, string>; params: Record<string, string | number | boolean> } }) {
   try {
     for (const key of Object.keys(dependencies)) delete dependencies[key];
@@ -83,7 +87,7 @@ function receive(value: unknown) {
   if (message.ping === true) send({ id: message.id, result: {} });
   else if (message.event) void event({ id: message.id, event: message.event }).catch(error => {
     console.error(JSON.stringify({ component: "module-sdk", event: "event_reply_failed", error: String(error) }));
-    void channel.close();
+    void channel?.close();
   });
   else {
     const call = pending.get(message.id);
@@ -94,6 +98,7 @@ function receive(value: unknown) {
   }
 }
 export function on<K extends Trigger["kind"]>(kind: K, handler: (event: Extract<Trigger, { kind: K }> & { now: string; params: Record<string, string | number | boolean> }) => EventResult | void | Promise<EventResult | void>) {
+  ensureChannel();
   handlers.set(kind, handler as Handler);
 }
 function call<T = unknown>(method: string, params: unknown): Promise<T> {
@@ -231,7 +236,10 @@ export const chrona = {
   /** Serves the manifest's `listen` path through the authenticated kernel proxy. */
   serve: (fetch: (request: Request) => Response | Promise<Response>, options: { idleTimeout?: number } = {}) => {
     if (stopped) throw new Error("Chrona disconnected");
-    const expected = Buffer.from(token);
+    ensureChannel();
+    const currentToken = token ?? process.env.CHRONA_IPC_TOKEN;
+    if (!currentToken) throw new Error("CHRONA_IPC_ENDPOINT and CHRONA_IPC_TOKEN are required");
+    const expected = Buffer.from(currentToken);
     const server = Bun.serve({ ...options, hostname: "127.0.0.1", port: 0, fetch(request) {
       const supplied = Buffer.from(request.headers.get("x-chrona-module-token") ?? "");
       if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) return new Response("Unauthorized", { status: 401 });
@@ -244,3 +252,8 @@ export const chrona = {
     return server;
   },
 };
+/** One call resolving symbolic `<module>.<tool>` targets against `chrona.dependencies` while preserving explicit options. */
+export const applicationCall = createApplicationCall(
+  <T = unknown>(target: CallTarget, args?: Record<string, unknown>, options?: CallOptions) => chrona.call<T>(target as CallTarget, args, options),
+  () => chrona.dependencies,
+);

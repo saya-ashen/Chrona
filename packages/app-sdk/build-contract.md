@@ -1,8 +1,10 @@
-## Standalone SDK package
+## Platform SDK injection and authoring workspaces
 
-From the Chrona checkout, run `bun run pack:sdk` to create `dist/chrona-org-sdk-<version>.tgz`. In an application checkout, try the artifact with `bun add chrona@file:./vendor/chrona-org-sdk-<version>.tgz` after copying it into `vendor/`. Keep the tarball in application source materials when the lockfile refers to it so installation can reproduce the dependency. After publication, use `bun add chrona@npm:@chrona-org/sdk@<version>` to keep existing `from "chrona"` imports.
+Chrona injects `chrona`, `chrona/testing`, `chrona/preview`, `chrona/process` and `chrona/transport` directly from the running host runtime (`--preload chrona-sdk-loader.ts` with `CHRONA_SDK` and `CHRONA_PROCESS_HELPER`). Platform SDKs (`chrona` and `@chrona/web-ui`) are local to the active Chrona host and `web` module rather than fetched from public npm.
 
-Use an explicit manifest entry such as `"entry": { "path": "index.ts", "runtime": "bun", "args": ["--no-install"] }` to load the installed package through normal Bun resolution. The host supplies `CHRONA_PROCESS_HELPER` for supervised subprocesses. For standalone `chrona/testing` or preview runs outside the host, set it to the absolute path to a built `chrona-process-guardian`.
+Do not add `chrona` or `@chrona/web-ui` to an application's `package.json` or `bun.lock`; declare only external third-party npm packages there. When creating or checking out an application workspace through `chrona-module-author`, local workspace shims under `.chrona/`, `bunfig.toml` and `tsconfig.json` wire the host SDK, generated `ChronaCalls` declarations and Web page builder automatically while staying excluded from submitted source materials.
+
+`chrona` exports `{ chrona, on, onDisconnect, ModelError, applicationCall, readItems }`. Use `chrona.call` for typed kernel contracts and explicit `{ moduleId, tool }` targets, `applicationCall` when resolving symbolic `<module>.<tool>` targets against `chrona.dependencies`, and `readItems` when paging whole directory cursors.
 
 ## Application process
 

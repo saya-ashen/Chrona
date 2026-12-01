@@ -127,12 +127,12 @@ export function createScriptSandbox({ executionMode = "trusted-local", dataDir, 
     const validated = moduleEntrySchema.parse(entry);
     const code = directory(dirs.codeDir), data = directory(dirs.dataDir);
     const content = dirs.contentDir ? directory(dirs.contentDir) : undefined;
-    const command = moduleCommand(code, validated, moduleSdk);
-    const interpreter = command.program;
     const sdk = dataDir ? join(resolve(dataDir), "platform/node_modules/chrona") : resolve(moduleSdk);
+    const command = moduleCommand(code, validated, sdk);
+    const interpreter = command.program;
     const helper = processHelper ?? process.env.CHRONA_PROCESS_HELPER ?? fileURLToPath(new URL(`../../../process/bin/${process.platform}-${process.arch}/chrona-process-guardian${process.platform === "win32" ? ".exe" : ""}`, import.meta.url));
     const env = moduleEnvironment({ ...dirs, codeDir: code, dataDir: data, contentDir: content }, command.sdk === true, interpreter, sdk, helper);
-    if (command.sdk) env.CHRONA_SDK_LOADER = join(moduleSdk, "chrona-sdk-loader.ts");
+    if (command.sdk) env.CHRONA_SDK_LOADER = join(sdk, "chrona-sdk-loader.ts");
     const supervision = processCapability({ helperPath: processHelper });
     if (!supervision.available ||
       supervision.scope !== "descendants") throw new Error(supervision.reason ?? "Full descendant supervision is not verified for this platform");

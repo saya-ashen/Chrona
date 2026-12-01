@@ -136,7 +136,12 @@ test("a local start reinstalls a read-only SDK copy left by the previous start",
   const root = await mkdtemp(join(tmpdir(), "chrona-sdk-reinstall-"));
   try {
     const sdk = join(root, "sdk");
-    await mkdir(sdk); await writeFile(join(sdk, "sdk.ts"), "export {}"); await chmod(join(sdk, "sdk.ts"), 0o444); await chmod(sdk, 0o555);
+    await mkdir(sdk);
+    await writeFile(join(sdk, "sdk.ts"), "export {}");
+    await writeFile(join(sdk, "chrona-sdk-loader.ts"), "export {}");
+    await chmod(join(sdk, "sdk.ts"), 0o444);
+    await chmod(join(sdk, "chrona-sdk-loader.ts"), 0o444);
+    await chmod(sdk, 0o555);
     createScriptSandbox({ executionMode: "trusted-local", dataDir: root, moduleSdk: sdk });
     createScriptSandbox({ executionMode: "trusted-local", dataDir: root, moduleSdk: sdk });
     expect(await readFile(join(root, "platform/node_modules/chrona/sdk.ts"), "utf8")).toBe("export {}");

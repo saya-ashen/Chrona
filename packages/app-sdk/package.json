@@ -2,10 +2,27 @@
   "name": "chrona",
   "private": true,
   "type": "module",
+  "types": "./sdk.d.ts",
   "exports": {
-    ".": "./sdk.ts",
-    "./testing": "./testing.ts",
-    "./process": "./process.ts",
-    "./transport": "./transport.ts"
+    ".": {
+      "types": "./sdk.d.ts",
+      "default": "./sdk.ts"
+    },
+    "./testing": {
+      "types": "./testing.d.ts",
+      "default": "./testing.ts"
+    },
+    "./preview": {
+      "types": "./preview.d.ts",
+      "default": "./preview.ts"
+    },
+    "./process": {
+      "types": "./process.d.ts",
+      "default": "./process.ts"
+    },
+    "./transport": {
+      "types": "./transport.d.ts",
+      "default": "./transport.ts"
+    }
   }
 }

@@ -25,7 +25,7 @@ function objectType(schema: SchemaObject, depth: number): string {
   const fields = Object.entries(schema.properties ?? {}).map(([key, value]) => `${JSON.stringify(key)}${schema.required?.includes(key) ? "" : "?"}: ${tsType(value, depth + 1)}`);
   const extra = schema.additionalProperties;
   if (extra) fields.push(`[key: string]: ${extra === true ? "unknown" : tsType(extra, depth + 1)}`);
-  return `{ ${fields.join("; ")} }`;
+  return fields.length ? `{ ${fields.join("; ")} }` : "Record<string, never>";
 }
 function compositeType(schema: SchemaObject, depth: number): string | undefined {
   const union = schema.anyOf ?? schema.oneOf;

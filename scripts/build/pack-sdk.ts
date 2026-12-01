@@ -9,10 +9,10 @@ mkdirSync(output, { recursive: true });
 const staging = mkdtempSync(join(output, "sdk-pack-"));
 
 try {
-  const exports = { ...sdkExports, "./preview": "./preview.ts" };
+  const exportPaths = Object.values(sdkExports).flatMap(entry => typeof entry === "string" ? [entry] : Object.values(entry));
   const files = [...new Set([
-    ...Object.values(exports).map(path => path.slice(2)),
-    "calls.d.ts", "module-entry.ts", "windows-transport.ts", "build-contract.md",
+    ...exportPaths.map(path => path.slice(2)),
+    "helpers.ts", "helpers.d.ts", "chrona-sdk-loader.ts", "calls.d.ts", "module-entry.ts", "module-entry.d.ts", "windows-transport.ts", "build-contract.md",
   ])];
   for (const file of files) copyFileSync(join(root, "packages/app-sdk", file), join(staging, file));
   copyFileSync(join(root, "LICENSE"), join(staging, "LICENSE"));
@@ -22,7 +22,8 @@ try {
     description: "Application SDK for Chrona (Bun)",
     license: "MIT",
     type: "module",
-    exports,
+    types: "./sdk.d.ts",
+    exports: sdkExports,
     files,
     publishConfig: { access: "public" },
   }, null, 2) + "\n");
