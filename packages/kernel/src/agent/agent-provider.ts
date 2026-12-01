@@ -123,7 +123,7 @@ export async function providerView(ports: StewardPorts, workspaceId: string, bin
     // An installed registration remains discoverable while its module is unavailable.
     if (observeHealth) error = String(failure instanceof Error ? failure.message : failure).slice(0, 300);
   }
-  logAvailabilityChange(`${workspaceId}:${binding.moduleId}`, snapshot.id, error);
+  logAvailabilityChange(`${workspaceId}:${binding.moduleId}:${binding.providerId}`, snapshot.id, error);
   const { contracts: _contracts, ...declaration } = snapshot;
   return { ...declaration, moduleId: binding.moduleId, hash: binding.hash, revision: binding.revision, available };
 }
@@ -154,21 +154,26 @@ async function boundProviderControl(tx: Prisma.TransactionClient, workspaceId: s
     moduleId: binding.moduleId, hash: binding.hash, revision: binding.revision, run: { workspaceId, providerLaunch: { isNot: null } } } });
   return admitted !== null && providerDigest(admitted.declaration) === providerDigest(binding.declaration);
 }
+const providerIdEndpoints = new Set<keyof ProviderDeclaration["endpoints"]>(["health", "start", "inspect", "transcript"]);
+function assertTranscriptPagination(declaration: ReturnType<typeof moduleManifestSchema.parse>["tools"][number] | undefined) {
+  const fields: Partial<Record<string, ModuleToolParameter>> = declaration?.parameters.properties ?? {};
+  if (!declaration?.readOnly || fields.page?.type !== "boolean" || fields.cursor?.type !== "string") {
+    // Only an approved read-only endpoint can serve history without persisting Provider replies.
+    throw new CallError("unavailable", "Provider transcript pagination is unsupported", "unsupported");
+  }
+}
 export async function callProviderEndpoint<T>(ports: StewardPorts, workspaceId: string, binding: ProviderBinding & { requestKey?: string },
   endpoint: keyof ProviderDeclaration["endpoints"], args: Record<string, unknown>): Promise<T> {
   const allowFenced = await boundProviderControl(ports.db, workspaceId, binding, endpoint, args);
   const { snapshot, manifest } = await checkProviderBinding(ports.db, workspaceId, binding, allowFenced);
   const tool = snapshot.endpoints[endpoint];
   if (!tool) throw new CallError("unavailable", `Provider ${endpoint} is unsupported`, "unsupported");
-  if (endpoint === "transcript" && args.page === true) {
-    const declaration = manifest.tools.find(candidate => candidate.name === tool);
-    const fields: Partial<Record<string, ModuleToolParameter>> = declaration?.parameters.properties ?? {};
-    // Only an approved read-only endpoint can serve history without persisting Provider replies.
-    if (!declaration?.readOnly || fields.page?.type !== "boolean" || fields.cursor?.type !== "string") {
-      throw new CallError("unavailable", "Provider transcript pagination is unsupported", "unsupported");
-    }
-  }
-  return (await callSync(ports, kernelOrigin(workspaceId), { moduleId: binding.moduleId, tool }, args, { key: binding.requestKey, private: true,
+  const declaration = manifest.tools.find(candidate => candidate.name === tool);
+  if (endpoint === "transcript" && args.page === true) assertTranscriptPagination(declaration);
+  const fields: Partial<Record<string, ModuleToolParameter>> | undefined = declaration?.parameters.properties;
+  const input = providerIdEndpoints.has(endpoint) && fields?.providerId?.type === "string"
+    ? { ...args, providerId: binding.providerId } : args;
+  return (await callSync(ports, kernelOrigin(workspaceId), { moduleId: binding.moduleId, tool }, input, { key: binding.requestKey, private: true,
     expectedHash: binding.hash, expectedTarget: { moduleId: binding.moduleId } })).output as T;
 }
 export async function runProviderBinding(ports: StewardPorts, workspaceId: string, runId: string) {
