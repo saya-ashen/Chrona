@@ -199,8 +199,8 @@ test("record pagination crosses the old 200-row window without dropping equal ti
   expect(new Set(ids).size).toBe(215); expect(ids).toHaveLength(215);
 });
 
-test("run pagination includes runs older than the old 15-row window", async () => {
-  const f = await fixture();
+test("run pagination includes older runs without persisting keyless read receipts", async () => {
+  const f = await fixture(), web = await f.app("web", "activity:read");
   await f.db.run.createMany({ data: Array.from({ length: 24 }, (_, i) => ({ id: `run-${String(i).padStart(3, "0")}`, workspaceId: f.workspace.id, lane: "background", trigger: "message", status: "queued", provider: "offline", tokenHash: `token-${i}`, cwd: f.ports.dataDir, prompt: "" })) });
   await f.db.agentRunAdmission.create({ data: {
     runId: "run-012", moduleId: "origin-app", hash: "origin-hash", targets: [], content: [],
@@ -209,11 +209,20 @@ test("run pagination includes runs older than the old 15-row window", async () =
     runId: "run-012", providerId: "bound-provider", moduleId: "provider-app", hash: "provider-hash",
     revision: "bound-revision", declaration: {}, providerOptions: {},
   } });
-  const first = (await callSync(f.ports, f.owner, "activity.runs", { limit: 12 })).output as { items: { id: string }[]; nextCursor: string };
-  const second = (await callSync(f.ports, f.owner, "activity.runs", { limit: 12, cursor: first.nextCursor })).output as { items: { id: string }[]; nextCursor: string | null };
+  const args = { limit: 12 };
+  const first = (await callSync(f.ports, web.origin, "activity.runs", args)).output as { items: { id: string }[]; nextCursor: string };
+  const second = (await callSync(f.ports, web.origin, "activity.runs", { ...args, cursor: first.nextCursor })).output as { items: { id: string }[]; nextCursor: string | null };
   expect(new Set([...first.items, ...second.items].map(row => row.id)).size).toBe(24); expect(second.nextCursor).toBeNull();
   expect(first.items[0]).toMatchObject({ id: "run-000", moduleId: null, providerId: null });
   expect(second.items[0]).toMatchObject({ id: "run-012", moduleId: "origin-app", providerId: "bound-provider" });
+  const receipts = { workspaceId: f.workspace.id, target: "activity", tool: "runs" };
+  expect(await f.db.moduleInvocation.count({ where: receipts })).toBe(0);
+
+  const options = { key: "run-page" };
+  const keyed = await callSync(f.ports, web.origin, "activity.runs", args, options);
+  expect(keyed.output).toEqual(first);
+  expect(await callSync(f.ports, web.origin, "activity.runs", args, options)).toEqual(keyed);
+  expect(await f.db.moduleInvocation.count({ where: receipts })).toBe(1);
 });
 
 test("interrupted timer claims become unknown before any delivery and are never replayed", async () => {
