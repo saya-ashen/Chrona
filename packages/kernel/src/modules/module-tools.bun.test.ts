@@ -54,6 +54,9 @@ async function fixture() {
 }
 test("catalog groups deferred application tools with their schema and description", async () => {
   const f = await fixture(), catalog = await f.catalog();
+  expect(catalog.find(tool => tool.name === "m_modules_list")?.namespace).toEqual({
+    name: "module_modules", description: "Installed identity, reachable contracts, fixed candidate receipts and governed lifecycle.",
+  });
   expect(catalog.at(-1)).toEqual({ name: "m_mail_sort_find_mail", exposure: "deferred", namespace: { name: "module_mail_sort", description: "Find matching mail" }, description: "Find matching mail",
     inputSchema: { ...f.tool.parameters, additionalProperties: false, description: "[module mail-sort] Find matching mail" }, outputSchema: {}, examples: null, sideEffects: null, errors: null,
     idempotent: false, policy: "allow", retry: "Unknown async outcomes are not redelivered automatically." });
@@ -78,7 +81,7 @@ test("owner tools list every toolset and call as the user", async () => {
     "m_approvals_list", "m_approvals_resolve", "m_approvals_withdraw",
     "m_modules_list", "m_modules_describe", "m_modules_tools", "m_modules_health", "m_modules_admit", "m_modules_source", "m_modules_submit", "m_modules_receipt",
     "m_modules_enable", "m_modules_disable", "m_modules_rollback", "m_modules_remove", "m_modules_operation", "m_settings_get", "m_settings_update",
-    "m_secrets_set", "m_secrets_remove", "m_secrets_list", "m_activity_runtime", "m_activity_runs", "m_activity_records", "m_activity_usage", "m_activity_consumer", "m_agent_providers", "m_mail_sort_find_mail",
+    "m_secrets_set", "m_secrets_remove", "m_secrets_list", "m_activity_resources", "m_activity_runtime", "m_activity_runs", "m_activity_records", "m_activity_usage", "m_activity_consumer", "m_agent_providers", "m_mail_sort_find_mail",
   ]);
   expect(toolsets.find(set => set.name === "module_mail_sort")).toEqual({ name: "module_mail_sort", description: "Find matching mail", tools: ["m_mail_sort_find_mail"] });
   expect(await api.callTool("m_mail_sort_find_mail", { query: "hi" })).toMatchObject({ result: { found: 3 } });

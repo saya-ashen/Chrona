@@ -16,7 +16,7 @@ function systemEntries(audience: "owner" | "modules"): Entry[] {
     const visible = system.tools.filter(tool => tool.visibility.includes(audience) || audience === "owner" && tool.scopes);
     return visible.map(tool => ({ name: `m_${system.name}_${tool.name.replaceAll("-", "_")}`, module: { id: `system:${system.name}`,
       name: system.name, activeHash: "system" },
-      manifest: { tools: visible }, tool, direct: true, system: true as const }));
+      manifest: { description: system.description, tools: visible }, tool, direct: true, system: true as const }));
   });
 }
 async function addModuleTools(ports: StewardPorts, modules: Awaited<ReturnType<StewardPorts["db"]["module"]["findMany"]>>,
