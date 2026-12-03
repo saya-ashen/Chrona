@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { appendRunEventIn, retainedToolOutput } from "./run-events";
+import { appendRunEventIn, appendRunToolResultIn, retainedToolOutput } from "./run-events";
 import { testDb } from "../__testing__/test-db";
 
 let db: ReturnType<typeof testDb> | undefined;
@@ -9,7 +9,8 @@ test.each([
   ["ordinary", { receiptId: "receipt", members: [{ hash: "abc" }] }, false, "complete"],
   ["credential field", { password: "private" }, false, "filtered"],
   ["credential text", { text: "Bearer private-token" }, false, "filtered"],
-  ["oversized text", { result: "x".repeat(40000) }, false, "filtered"],
+  ["large result", { result: "x".repeat(40000), items: Array.from({ length: 30 }, (_, index) => index) }, false, "complete"],
+  ["oversized text", { result: "x".repeat(140000) }, false, "omitted"],
   ["sensitive tool", { receiptId: "receipt" }, true, "omitted"],
 ] as const)("%s retains an explicit completeness marker", (_name, output, sensitive, state) => {
   const result = retainedToolOutput(output, sensitive);
@@ -29,6 +30,23 @@ test("telemetry and tool results share a transactional cursor, with no gaps afte
   expect((await db.runEvent.findMany({ where: { runId: run.id }, orderBy: { sequence: "asc" } })).map(row => [row.sequence, row.kind])).toEqual([[1, "progress"], [2, "tool-result"]]);
 });
 
+test("an oversized display result retains a complete independent receipt only for a public successful call", async () => {
+  const store = testDb(); db = store;
+  const workspace = await store.workspace.create({ data: { name: "large events" } });
+  const run = await store.run.create({ data: { workspaceId: workspace.id, lane: "foreground", trigger: "source", provider: "fake", tokenHash: "receipt", prompt: "", cwd: "/tmp" } });
+  const receipt = { receiptId: "delivery" };
+  const result = { id: "large-call", runId: run.id, target: "author", tool: "stage", targetModuleId: "app", targetHash: "version",
+    targetContractHash: null, status: "succeeded", output: { diagnostics: "x".repeat(140000), receipt } };
+  const at = new Date();
+  const publicEvent = await store.$transaction(async tx => appendRunToolResultIn(tx, result, at, false));
+  expect(publicEvent?.payload).toMatchObject({ value: { callId: "large-call", outputState: "omitted", output: null, receipt } });
+  const privateEvent = await store.$transaction(async tx => appendRunToolResultIn(tx, result, at, true));
+  expect(privateEvent?.payload).not.toHaveProperty("value.receipt");
+  const filtered = { ...result, output: { ...result.output, receipt: { password: "private" } } };
+  const filteredEvent = await store.$transaction(async tx => appendRunToolResultIn(tx, filtered, at, false));
+  expect(filteredEvent?.payload).not.toHaveProperty("value.receipt");
+});
+
 test("Run finalization retains outstanding tool identity as unknown and a late actual receipt can reconcile it", async () => {
   db = testDb();
   const workspace = await db.workspace.create({ data: { name: "interrupted tool" } });
@@ -41,7 +59,6 @@ test("Run finalization retains outstanding tool identity as unknown and a late a
   const uncertain = await db.runEvent.findFirstOrThrow({ where: { runId: run.id, kind: "tool-result" } });
   expect(uncertain.payload).toMatchObject({ value: { callId: call.id, runId: run.id, moduleId: "exact-application", hash: "old-version", status: "unknown", outputState: "omitted", output: null } });
   expect(JSON.stringify(uncertain.payload)).not.toContain("not part of result evidence");
-  const { appendRunToolResultIn } = await import("./run-events");
   await db.$transaction(async tx => {
     const actual = await tx.moduleInvocation.update({ where: { id: call.id }, data: { status: "succeeded", output: { receiptId: "original-call" } } });
     await appendRunToolResultIn(tx, actual, ports.now(), false);
