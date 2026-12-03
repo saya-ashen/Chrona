@@ -50,7 +50,8 @@ export function createSettings({ db, workspaceId, now, caller }: RecordContext) 
   async function get() {
     const row = await db.workspace.findUnique({ where: { id: workspaceId } });
     if (!row) throw new StewardError("not_found", "Workspace not found");
-    return { wake: timerWakeSettings(row.settings), timezone: budgetTimezone(row.settings), runTimeoutMinutes: runTimeoutMinutes(row.settings), moduleModel: moduleModelSettings(row.settings) };
+    return { wake: timerWakeSettings(row.settings), timezone: budgetTimezone(row.settings),
+      runTimeoutMinutes: runTimeoutMinutes(row.settings), moduleModel: moduleModelSettings(row.settings) };
   }
   return { get, update: async (raw: unknown) => {
     const input = parseInput(kernelUpdateSettingsSchema, raw);
@@ -63,7 +64,7 @@ export function createSettings({ db, workspaceId, now, caller }: RecordContext) 
       const timezone = input.timezone ?? budgetTimezone(row.settings);
       validateTimezone(timezone, now());
       const previous = row.settings && typeof row.settings === "object" && !Array.isArray(row.settings) ? row.settings : {};
-      await tx.workspace.update({ where: { id: workspaceId }, data: { settings: { ...previous, timezone, ...(input.wake ? { wake: input.wake } : {}), runTimeoutMinutes: input.runTimeoutMinutes === undefined ? runTimeoutMinutes(row.settings) : input.runTimeoutMinutes, moduleModel: input.moduleModel === undefined ? moduleModelSettings(row.settings) : input.moduleModel } } });
+      await tx.workspace.update({ where: { id: workspaceId }, data: { settings: { ...previous, ...input, timezone } } });
       await audit(tx, { workspaceId, kind: "settings_updated", actor: "user", subjectId: workspaceId, details: input });
     });
     return get();
