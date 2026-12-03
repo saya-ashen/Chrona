@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { RUN_LIMITS } from "@chrona/contracts/steward";
 import type { Prisma } from "@chrona/db";
 import type { StewardPorts } from "./ports";
 import { authenticateRun } from "./execution/runs";
@@ -43,17 +42,12 @@ export function createTools(ports: StewardPorts) {
         if (calls[prior]!.requestDigest !== digest) throw new CallError("conflict", "Tool call key was already used with different arguments");
         return { ...auth, index: prior, duplicate: true };
       }
-      if (calls.length >= RUN_LIMITS.maxChronaToolCalls) {
-        await audit(tx, { workspaceId: auth.workspaceId, actor: "chrona", kind: "tool_limit_rejected", subjectId: auth.run.id, details: { tool: name.slice(0, 200) } });
-        return null;
-      }
       const index = calls.length;
       calls.push({ tool: name.slice(0, 200), at: now().toISOString(), ok: false, ...(requestKey ? { requestKey, requestDigest: digest } : {}) });
       await tx.run.update({ where: { id: auth.run.id }, data: { toolCalls: calls } });
       await audit(tx, { workspaceId: auth.workspaceId, actor: "chrona", kind: "tool_started", subjectId: auth.run.id, details: { tool: name.slice(0, 200), index } });
       return { ...auth, index, duplicate: false };
     });
-    if (!claim) throw new StewardError("forbidden", "Chrona tool call limit reached");
     const { workspaceId, run, index } = claim;
     const waitUntil = now().getTime() + timeoutSeconds * 1000;
     const deadline = run.deadlineAt ? Math.min(waitUntil, run.deadlineAt.getTime()) : waitUntil;

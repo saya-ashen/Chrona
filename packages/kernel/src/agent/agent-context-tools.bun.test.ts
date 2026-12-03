@@ -9,7 +9,7 @@ import { moduleContext } from "../modules/module-context";
 import { checkCandidates } from "../modules/module-candidates";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fixedCandidateSubmitInputSchema, moduleManifestSchema, runToolResultSchema, RUN_LIMITS, type AgentRunTool } from "@chrona/contracts/steward";
+import { fixedCandidateSubmitInputSchema, moduleManifestSchema, runToolResultSchema, type AgentRunTool } from "@chrona/contracts/steward";
 import { admitContextPrimitive } from "./agent-context";
 import { callContextTool, contextRunTools, selectContextTools } from "./agent-context-tools";
 import { callSync, kernelOrigin } from "../modules/module-calls";
@@ -436,14 +436,17 @@ test("the Provider manifest restricts direct calls before registration while the
     const request = { reference: grant.reference, args: {}, key: "one" };
     const invoke = (candidate = origin) => callSync(f.ports, candidate, "tool-delegation.invoke", request);
     await expect(invoke({ ...origin, caller: f.context.caller })).rejects.toMatchObject({ code: "forbidden" });
-    await f.db.run.update({ where: { id: f.run.id }, data: { toolCalls: Array.from({ length: RUN_LIMITS.maxChronaToolCalls - 1 }, () => ({ tool: "prior", ok: true })) } });
+    await f.db.workspace.update({ where: { id: f.run.workspaceId }, data: { settings: { runLimits: { maxChronaToolCalls: 240 } } } });
+    await f.db.run.update({ where: { id: f.run.id }, data: { toolCalls: Array.from({ length: 240 }, () => ({ tool: "prior", ok: true })) } });
     const concurrent = await Promise.allSettled([invoke(), invoke()]);
     expect(concurrent.flatMap(reply => reply.status === "fulfilled" ? [reply.value.output] : [])).toContainEqual({ caller: f.context.caller, delegate: provider });
     for (const reply of concurrent) if (reply.status === "rejected") expect(reply.reason).toMatchObject({ code: "unknown" });
     expect((await invoke()).output).toEqual({ caller: f.context.caller, delegate: provider });
     await expect(callSync(f.ports, origin, "tool-delegation.invoke", { ...request, args: { different: true } })).rejects.toMatchObject({ code: "conflict" });
-    await expect(callSync(f.ports, origin, "tool-delegation.invoke", { ...request, key: "over-quota" })).rejects.toMatchObject({ code: "forbidden" });
     expect(await f.db.moduleInvocation.count({ where: { tool: "capture" } })).toBe(1);
+    expect((await callSync(f.ports, origin, "tool-delegation.invoke", { ...request, key: "next-call" })).output)
+      .toEqual({ caller: f.context.caller, delegate: provider });
+    expect(await f.db.moduleInvocation.count({ where: { tool: "capture" } })).toBe(2);
     await f.db.run.update({ where: { id: f.run.id }, data: { cancelRequestedAt: new Date() } });
     await expect(invoke()).rejects.toMatchObject({ code: "forbidden" });
   } finally { grant.release(); }

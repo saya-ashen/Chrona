@@ -176,7 +176,7 @@ async function validateSyncRoute(ports: StewardPorts, origin: CallOrigin, target
   const route = isAgentContextEntry(ports, origin) ? { chain: [], path: [] } : nextPath(origin);
   if (route.chain.includes(resolved.module.name)) throw new CallError("cycle",
     `${target}: ${resolved.module.name} is waiting on this call path (${route.chain.join(" → ")})`);
-  if (route.path.length >= MAX_CALL_DEPTH) throw new CallError("cycle", `Call path too deep (${route.path.join(" → ")})`);
+  if (route.path.length > MAX_CALL_DEPTH) throw new CallError("invalid", `Call path too deep (${route.path.join(" → ")})`);
   return { resolved, route };
 }
 function privateInvocationFinish(ports: StewardPorts, id: string, resolved: Target, privateTransport = false) {
@@ -319,7 +319,7 @@ async function enqueueIn({ tx, ports, origin, target: requestedTarget, raw }: En
   assertExpectedTarget(resolved, expectedTarget);
   assertRoutedIdentity(requestedTarget, resolved);
   const { path } = nextPath(origin);
-  if (path.length >= MAX_CALL_DEPTH) throw new CallError("cycle", `Call path too deep (${path.join(" → ")})`);
+  if (path.length > MAX_CALL_DEPTH) throw new CallError("invalid", `Call path too deep (${path.join(" → ")})`);
   const args = resolved instanceof CallError ? raw : validArgs(resolved.tool, raw), now = ports.now();
   const row = await tx.moduleInvocation.create({ data: { workspaceId: origin.workspaceId, caller, ...callerIdentity(origin.caller),
     target: name.module, targetIdentity: resolved instanceof CallError ? name.module : resolved.module.id,

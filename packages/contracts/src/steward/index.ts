@@ -37,7 +37,6 @@ export const APPROVAL_SCOPES = ["once"] as const;
 export const ACTIONS = ["activate_module", "delete_data", "modify_external"] as const;
 
 export const RUN_LIMITS = {
-  maxChronaToolCalls: 60, maxRunsPerSessionPerDay: 24, maxRunsPerDay: 200, maxFailures: 3,
   jobTimeoutMs: 60_000, jobOutputBytes: 64 * 1024,
 } as const;
 
@@ -222,7 +221,7 @@ export function grantedUses(manifest: { uses?: readonly string[]; secrets?: read
 /** Chrona's in-process system modules: reached by routed calls like modules, but part of Chrona (not proposable, not sandboxed). */
 export const SYSTEM_MODULES = ["approvals", "modules", "settings", "secrets", "activity", "timers", "agent"] as const;
 /** Longest call path; synchronous calls are refused when the target is already on their path (it is waiting). */
-export const MAX_CALL_DEPTH = 6;
+export const MAX_CALL_DEPTH = 16;
 /** A saved registration may bind an exact app version as well as identity; this grants no access. */
 export const expectedModuleTargetSchema = z.object({ moduleId: z.string().min(1), hash: z.string().min(1).optional() }).strict();
 export type ExpectedModuleTarget = z.infer<typeof expectedModuleTargetSchema>;

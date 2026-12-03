@@ -3,7 +3,6 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RUN_LIMITS } from "@chrona/contracts/steward";
 import { assertPoisonedHeadDoesNotStarveTail } from "../__testing__/state-machine-invariants";
 import { createRuns } from "./runs";
 import { testDb } from "../__testing__/test-db";
@@ -66,14 +65,15 @@ test("one session never runs two lanes concurrently; other sessions remain indep
   await runs.enqueue({ sessionId: other.id, lane: "background", trigger: "schedule", prompt: "Separate" });
   expect((await runs.claimNext("background"))?.sessionId).toBe(other.id);
 });
-for (const scope of ["session", "global"] as const) test(`${scope} daily run limit defers until local midnight`, async () => {
+test("old daily quotas and a deferred queued lease do not delay a Run", async () => {
   const runs = createRuns(ports, workspaceId);
-  const other = await createTestAgentContext(db, workspaceId);
-  const count = scope === "session" ? RUN_LIMITS.maxRunsPerSessionPerDay : RUN_LIMITS.maxRunsPerDay;
-  await db.run.createMany({ data: Array.from({ length: count }, (_, index) => ({ workspaceId, sessionId: scope === "session" ? sessionId : other.id, lane: "foreground", trigger: "message", status: "finished", provider: "fixture", tokenHash: `history-${index}`, cwd: "unused", prompt: "", startedAt: ports.now(), endedAt: ports.now() })) });
-  const queued = await runs.enqueue({ sessionId, lane: "foreground", trigger: "message", prompt: "Limited" });
-  expect(await runs.claimNext("foreground")).toBeNull();
-  expect((await db.run.findUniqueOrThrow({ where: { id: queued.id } })).leaseUntil?.toISOString()).toBe("2026-10-15T16:00:00.000Z");
+  const startedAt = ports.now();
+  await db.workspace.update({ where: { id: workspaceId }, data: { settings: { runLimits: { maxRunsPerSessionPerDay: 24, maxRunsPerDay: 200 } } } });
+  await db.run.createMany({ data: Array.from({ length: 201 }, (_, index) => ({ workspaceId, sessionId, lane: "foreground",
+    trigger: "message", status: "finished", provider: "fixture", tokenHash: `history-${index}`, cwd: "unused", prompt: "", startedAt, endedAt: startedAt })) });
+  const queued = await runs.enqueue({ sessionId, lane: "foreground", trigger: "message", prompt: "Continue" });
+  await db.run.update({ where: { id: queued.id }, data: { leaseUntil: new Date(startedAt.getTime() + 86_400_000) } });
+  expect(await runs.claimNext("foreground")).toMatchObject({ id: queued.id, startedAt, leaseUntil: null });
 });
 
 for (const cwd of [undefined, "prepared"] as const) test(`Run binds ${cwd ?? "default session"} cwd independently of Provider options`, async () => {
@@ -86,15 +86,16 @@ for (const cwd of [undefined, "prepared"] as const) test(`Run binds ${cwd ?? "de
   expect((await runs.authenticate(claimed.token)).run.cwd).toBe(claimed.cwd);
 });
 
-test("a session-limited head does not starve another session in the generic queue", async () => {
+test("a head blocked by an active session does not starve another session in the generic queue", async () => {
   const runs = createRuns(ports, workspaceId);
   let healthyId = "", claimedId: string | undefined;
   await assertPoisonedHeadDoesNotStarveTail({
     windowSize: 2,
     async seedBlockedHead(count) {
-      await db.run.createMany({ data: Array.from({ length: RUN_LIMITS.maxRunsPerSessionPerDay }, (_, index) => ({ workspaceId, sessionId, lane: "background", trigger: "source", status: "finished", provider: "fixture", tokenHash: `limited-${index}`, cwd: "unused", prompt: "", startedAt: ports.now(), endedAt: ports.now() })) });
+      await runs.enqueue({ sessionId, lane: "background", trigger: "source", prompt: "Active" });
+      expect((await runs.claimNext("background"))?.sessionId).toBe(sessionId);
       for (let index = 0; index < count; index++) {
-        const run = await runs.enqueue({ sessionId, lane: "background", trigger: "source", prompt: "Limited" });
+        const run = await runs.enqueue({ sessionId, lane: "background", trigger: "source", prompt: "Queued behind active Run" });
         await db.run.update({ where: { id: run.id }, data: { createdAt: new Date(ports.now().getTime() - 1000) } });
       }
     },

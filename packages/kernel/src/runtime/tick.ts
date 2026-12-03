@@ -70,6 +70,16 @@ function startInstallCheck(ports: StewardPorts, installChecks: Map<string, Promi
     installChecks.set(workspaceId, createModules(ports, workspaceId).buildPending(now).then(() => undefined, error => {
       checkFailures.set(workspaceId, error); }).finally(() => { installChecks.delete(workspaceId); }));
   }
+async function claimRuns(runs: ReturnType<typeof createRuns>, now: Date, queued: number, start: (run: ClaimedRun, lane: "foreground" | "background") => void) {
+  const lanes = new Set(["foreground", "background"] as const);
+  // Process the observed backlog without chasing producers indefinitely.
+  while (lanes.size && queued > 0) for (const lane of lanes) {
+    if (queued === 0) break;
+    const run = await runs.claimNext(lane, now);
+    if (run) { queued--; start(run, lane); }
+    else lanes.delete(lane);
+  }
+}
 export function createTick(ports: StewardPorts) {
   const installChecks = new Map<string, Promise<void>>(), checkFailures = new Map<string, unknown>();
   const finalizers = new Set<Promise<unknown>>();
@@ -79,6 +89,7 @@ export function createTick(ports: StewardPorts) {
     const failures: { workspaceId: string; stage: string; error: unknown }[] = [...checkFailures].map(([workspaceId, error]) => ({
       workspaceId, stage: "modules", error }));
     checkFailures.clear();
+    const launches: Promise<void>[] = [];
     // A backlog pass can take ~100 s on a large DB (measured); never hold up runs and timers for it.
     void pruneHistory(ports.db, now).catch(error => console.error(JSON.stringify({ component: "retention", event: "prune_failed",
       error: String(error).slice(0, 300) })));
@@ -133,10 +144,10 @@ export function createTick(ports: StewardPorts) {
           }
       }
       async function launch() {
-        for (const lane of ["foreground", "background"] as const) {
-          const run = await runs.claimNext(lane, now);
-          if (run) await launchLocal(run, lane);
-        }
+        const queued = await ports.db.run.count({ where: { workspaceId, status: "queued" } });
+        await claimRuns(runs, now, queued, (run, lane) => {
+          launches.push(launchLocal(run, lane).catch(error => { failures.push({ workspaceId, stage: "launch", error }); }));
+        });
       }
       for (const [stage, action] of [
         // Keep unrelated startup stages running even if one shipped app fails registration.
@@ -161,6 +172,7 @@ export function createTick(ports: StewardPorts) {
       try { await ports.db.stewardState.upsert({ where: { workspaceId }, create: { workspaceId, lastTickAt: now }, update: { lastTickAt: now } }); }
       catch (error) { failures.push({ workspaceId, stage: "lastTickAt", error }); }
     }
+    await Promise.all(launches);
     return { failures };
   }
   return Object.assign(tick, { settled: async ({ includeRuns = false } = {}) => {

@@ -3,7 +3,7 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { admitContextPrimitive, ownedRun, view, type ModulePrincipal } from "../agent/agent-context";
-import { createRuns, liveRuns, nextLocalMidnight } from "./runs";
+import { createRuns, liveRuns } from "./runs";
 import { testDb } from "../__testing__/test-db";
 import type { StewardPorts } from "../ports";
 import { notices } from "../__testing__/test-notices";
@@ -83,13 +83,6 @@ test("expired Agent lease aborts and revokes capability but retains unknown stop
   expect(await runs.expireLeases()).toBe(0);
   expect(await db.run.count({ where: { status: "queued" } })).toBe(0);
 });
-for (const [zone, at, expected] of [
-  ["Asia/Shanghai", "2026-10-15T04:00:00Z", "2026-10-15T16:00:00.000Z"],
-  ["America/New_York", "2026-11-01T04:00:00Z", "2026-11-02T05:00:00.000Z"],
-]) test(`daily reset respects local midnight and DST: ${zone}`, () => {
-  expect(nextLocalMidnight(new Date(at!), zone!).toISOString()).toBe(expected!);
-});
-
 test("stop authority survives diagnostic edits and audit deletion; error wording alone never occupies capacity", async () => {
   const runs = createRuns(ports, workspaceId);
   await queueContext();
