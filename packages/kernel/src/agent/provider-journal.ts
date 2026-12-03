@@ -6,6 +6,15 @@ import { appendRunEventIn } from "../execution/run-events";
 import type { StewardPorts } from "../ports";
 type RecordContext = Pick<StewardPorts, "db" | "now"> & { workspaceId: string };
 
+export async function visibleRunInteractions(db: PrismaClient, runId: string) {
+  const orderBy = [{ createdAt: "desc" }, { id: "desc" }] as const;
+  const [pending, recent] = await db.$transaction([
+    db.runInteraction.findMany({ where: { runId, status: "pending" }, orderBy: [...orderBy], take: 12 }),
+    db.runInteraction.findMany({ where: { runId, status: { not: "pending" } }, orderBy: [...orderBy], take: 12 }),
+  ]);
+  return [...pending, ...recent].slice(0, 12).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
+}
+
 export async function providerReceipt(db: Prisma.TransactionClient, _workspaceId: string, id: string, status: ProviderInteraction["status"], now: Date) {
   return db.runInteraction.updateMany({ where: { id, status: "pending" }, data: { status, settledAt: now } });
 }
@@ -39,7 +48,7 @@ export async function providerRuns(ctx: RecordContext, { sessionId, ids }: { ses
   return Promise.all(runs.map(async run => {
     const [latest, requested] = await Promise.all([
       Promise.all(["progress", "usage", "resources"].map(kind => db.runEvent.findFirst({ where: { runId: run.id, kind }, orderBy: { sequence: "desc" } }))),
-      db.runInteraction.findMany({ where: { runId: run.id }, orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 12 }),
+      visibleRunInteractions(db, run.id),
     ]);
     const records = latest.filter(row => row !== null);
     const questions = requested.flatMap(row => { const parsed = providerInteractionSchema.safeParse(row.request);

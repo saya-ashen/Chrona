@@ -2,6 +2,7 @@ import { providerInteractionSchema } from "@chrona/contracts/steward";
 import { providerRequestStatus, providerRunActive } from "@chrona/domain/steward/provider";
 import type { StewardPorts } from "../ports";
 import { hasLiveProviderInteraction } from "./provider-channel";
+import { visibleRunInteractions } from "./provider-journal";
 import { liveRuns } from "../execution/runs";
 import { z } from "zod";
 import { readRunContent } from "../execution/run-content";
@@ -23,7 +24,7 @@ export async function contextRunImages(ports: StewardPorts, run: { id: string; w
 export async function contextInteractions(ports: StewardPorts, run: { id: string; workspaceId: string; status: string; deadlineAt: Date |
   null; leaseUntil: Date | null; cancelRequestedAt: Date | null }) {
   const { workspaceId } = run;
-  const requested = await ports.db.runInteraction.findMany({ where: { runId: run.id }, orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 12 });
+  const requested = await visibleRunInteractions(ports.db, run.id);
   const alive = providerRunActive(run, liveRuns.has(run.id) && !run.cancelRequestedAt, ports.now());
   return requested.map(row => {
     const question = providerInteractionSchema.parse(row.request);

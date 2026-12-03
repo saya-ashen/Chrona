@@ -171,17 +171,24 @@ test("a durable queued cancel is never claimed after restart", async () => {
   expect(await db.run.findUniqueOrThrow({ where: { id: run.id } })).toMatchObject({ status: "cancelled", stopStatus: "confirmed", startedAt: null });
 });
 
-test("invalid questions never consume the accepted question budget", async () => {
+test("a pending question after twelve resolved questions stays visible and answerable", async () => {
   const f = await fixture();
-  for (let i = 0; i < 20; i++) {
-    await expect(f.channel.events.question({ ...question(), method: "invalid" } as unknown as ProviderQuestion, f.controller.signal)).rejects.toMatchObject({ code: "invalid" });
-  }
+  await db.workspace.update({ where: { id: workspaceId }, data: { settings: { runLimits: { maxQuestionsPerRun: 12 } } } });
   for (let i = 0; i < 12; i++) {
     const answer = f.channel.events.question(question("confirm", 60_000), f.controller.signal), request = await waiting();
     await api.provider.answer(request.id, { decision: "cancel" });
-    expect(await answer).toEqual({ decision: "cancel" });
+    await answer;
   }
-  await expect(f.channel.events.question(question(), f.controller.signal)).rejects.toMatchObject({
-    code: "conflict", message: "Provider interaction budget exhausted (12 accepted questions)",
-  });
+  const answer = f.channel.events.question(question("confirm", 60_000), f.controller.signal), request = await waiting();
+  try {
+    const { contextInteractions } = await import("./agent-context-read");
+    const { visibleRunInteractions } = await import("./provider-journal");
+    const rows = await visibleRunInteractions(db, f.run.id);
+    expect(rows).toHaveLength(12);
+    expect(rows).toContainEqual(expect.objectContaining({ id: request.id, status: "pending" }));
+    expect((await contextInteractions(ports, f.run)).map(row => row.id)).toContain(request.id);
+  } finally {
+    await api.provider.answer(request.id, { decision: "cancel" });
+    await answer;
+  }
 });

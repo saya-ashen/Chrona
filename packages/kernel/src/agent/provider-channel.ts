@@ -64,7 +64,7 @@ function prepareQuestion(run: RunIdentity, raw: Parameters<ProviderEvents["quest
 export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onInteraction?: (request: ProviderInteraction) => Promise<void>) {
   const { db, now } = ports, write = providerJournal(db, run.id, now);
   const withdraw = () => withdrawNotice(db, ports, run.workspaceId, `provider-input:${run.id}`);
-  let closed = false, questions = 0, previous = "", observerFailure: unknown;
+  let closed = false, previous = "", observerFailure: unknown;
   async function observe(request: ProviderInteraction) {
     if (!onInteraction) return;
     const { method, title, message, options, timeoutMs } = request.question;
@@ -75,7 +75,6 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
   const owned = new Set<string>();
   function checkQuestionCapacity(signal?: AbortSignal) {
     if (closed || signal?.aborted) throw new StewardError("conflict", "Provider interaction is closed or cancelled");
-    if (questions >= 12) throw new StewardError("conflict", "Provider interaction budget exhausted (12 accepted questions)");
     if (owned.size >= 3) throw new StewardError("conflict", "Provider interaction has 3 pending questions; wait for an answer");
   }
   async function question(raw: Parameters<ProviderEvents["question"]>[0], signal?: AbortSignal, source?: ProviderInteraction["source"], deadline = Infinity): Promise<ProviderAnswer> {
@@ -102,9 +101,8 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
     const timer = setTimeout(() => { void entry.settle({ decision: "cancel" }, "expired").catch(error => console.error(JSON.stringify({
       component: "provider-channel", event: "interaction.settle_failed", runId: run.id, requestId: request.id, status: "expired",
       error: String(error).slice(0, 2000) }))); }, expires.getTime() - at.getTime());
-    pending.set(request.id, entry); owned.add(request.id); questions++;
+    pending.set(request.id, entry); owned.add(request.id);
     signal?.addEventListener("abort", abort, { once: true });
-    let admitted = false;
     try {
       await db.$transaction(async tx => {
         const { method, title, message, options, timeoutMs } = safe;
@@ -113,7 +111,6 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
         if (!signal?.aborted && !closed && !entry.closed) await notifyUser(tx, ports, run.workspaceId, { kind: "provider-input-required",
           run: run.id, ...(run.sessionId ? { session: run.sessionId } : {}), key: `provider-input:${run.id}` });
       });
-      admitted = true;
       if (!entry.closed) await observe(request);
       if (signal?.aborted || closed) abort();
       void drainCalls(ports, run.workspaceId).catch(error => console.error(JSON.stringify({ component: "provider-channel",
@@ -121,7 +118,6 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
       if (entry.closed && !owned.size) await withdraw();
       return await answer;
     } catch (error) {
-      if (!admitted) questions--;
       await entry.settle({ decision: "cancel" }, "interrupted");
       throw error;
     }
