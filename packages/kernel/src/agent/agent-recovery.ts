@@ -10,10 +10,27 @@ function hasIdleEvidence(status: unknown) {
     status.outcome.stopEvidence === "provider_idle";
 }
 
+const stopCursors = new WeakMap<StewardPorts["db"], Map<string, { createdAt: Date; id: string }>>();
+
+async function nextStopBatch(db: StewardPorts["db"], workspaceId: string) {
+  let cursors = stopCursors.get(db);
+  if (!cursors) stopCursors.set(db, cursors = new Map());
+  const cursor = cursors.get(workspaceId);
+  const query = { where: { workspaceId, stopStatus: "unknown", providerLaunch: { isNot: null } },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 10 } as const;
+  let rows = await db.run.findMany({ ...query, orderBy: [...query.orderBy], where: { ...query.where, ...(cursor ? {
+    OR: [{ createdAt: { gt: cursor.createdAt } }, { createdAt: cursor.createdAt, id: { gt: cursor.id } }],
+  } : {}) } });
+  if (cursor && !rows.length) rows = await db.run.findMany({ ...query, orderBy: [...query.orderBy] });
+  if (!rows.length) cursors.delete(workspaceId);
+  return { rows, cursors };
+}
+
 /** Reconnect only to a previously admitted operation; this never launches a Provider. */
 export async function reconcileAgentStops(ports: StewardPorts, workspaceId: string) {
-  const rows = await ports.db.run.findMany({ where: { workspaceId, stopStatus: "unknown", providerLaunch: { isNot: null } }, orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 10 });
+  const { rows, cursors } = await nextStopBatch(ports.db, workspaceId);
   for (const run of rows) {
+    cursors.set(workspaceId, { createdAt: run.createdAt, id: run.id });
     if (liveRuns.has(run.id)) continue;
     let status: unknown;
     let wasIdle: boolean;

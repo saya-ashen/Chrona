@@ -16,6 +16,7 @@ beforeAll(() => {
   writeFileSync(helper, `#!/usr/bin/env node
 import { writeSync } from 'node:fs';
 import { createConnection } from 'node:net';
+import { spawn } from 'node:child_process';
 import process from 'node:process';
 const ready = JSON.stringify({event:'ready',version:1,pid:123,groupId:123})+'\\n';
 const exit = JSON.stringify({event:'exit',code:0,signal:0,reason:'synthetic',groupStopped:true,descendantsStopped:true})+'\\n';
@@ -31,6 +32,9 @@ if (process.argv[2] === '--pipe') {
   const frames = { valid: ready+exit.replace('"code":0','"code":7'), missing: ready, malformed: ready+'no json\\n', duplicate: ready+exit+exit,
     truncated: ready+exit.slice(0,-1), premature: exit, overflow: ready+'x'.repeat(5000),
     false: ready+exit.replace('"descendantsStopped":true','"descendantsStopped":false') };
+  if (process.argv[3] === '--hold-stdout') {
+    spawn(process.execPath, ['-e', 'setTimeout(() => {}, 750)'], { stdio: ['ignore', 1, 'ignore'] }).unref();
+  }
   if (process.argv[3] === '--wait-for-input') {
     writeSync(4, ready);
     process.stdin.once('data', () => { writeSync(4, frames[mode].slice(ready.length)); process.stdin.destroy(); });
@@ -98,6 +102,11 @@ describe.skipIf(!posix)("host protocol contracts, not native Windows evidence", 
       }
     });
   }
+  test("a delayed stdout close keeps the complete private stop record", async () => {
+    const task = spawnSupervised("valid", ["--hold-stdout"], { helperPath: helper });
+    task.process.stdin.end(); task.process.stdout.resume(); task.process.stderr.resume();
+    expect(await task.exited).toMatchObject({ code: 7, stop: { state: "stopped", reason: "synthetic" } });
+  });
   for (const mode of ["missing", "malformed", "duplicate", "truncated", "premature", "overflow", "false"]) {
     test(`${mode} cleanup evidence cannot release descendant capacity`, async () => {
       const task = spawnSupervised(mode, [], { helperPath: helper });

@@ -140,7 +140,8 @@ export function spawnSupervised(command: string, args: readonly string[] = [], o
       // A failed guardian or an escaped descendant can retain stdout/stderr.
       // Bound waiting for inherited pipes; missing evidence stays unknown.
       drainTimer = setTimeout(() => {
-        invalid = true;
+        // A complete record on the private status pipe is independent of inherited output pipes.
+        if (!status?.readableEnded) invalid = true;
         child.stdout.destroy(); child.stderr.destroy(); child.stdin.destroy();
         status?.destroy(); control?.destroy();
       }, 250);
