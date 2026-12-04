@@ -787,6 +787,35 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
+        "turnSource": {
+          "type": "object",
+          "properties": {
+            "conversationId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "messageId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "channelModuleId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "admission": {
+              "type": "string",
+              "maxLength": 512
+            }
+          },
+          "required": [
+            "conversationId",
+            "messageId"
+          ],
+          "additionalProperties": false
+        },
         "providerId": {
           "type": "string",
           "minLength": 1,
@@ -799,7 +828,6 @@
         },
         "prompt": {
           "type": "string",
-          "minLength": 1,
           "maxLength": 200000
         },
         "cwd": {
@@ -1633,7 +1661,6 @@
                     },
                     "text": {
                       "type": "string",
-                      "minLength": 1,
                       "maxLength": 20000
                     }
                   },

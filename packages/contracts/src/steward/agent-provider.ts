@@ -49,14 +49,24 @@ export const agentProviderViewSchema = z.object({
   configuration: z.object({ tool, page: z.string().optional(), revision: z.string().min(1).max(128).optional() }).strict().optional(), available: z.boolean(),
 }).strict();
 export const agentRunViewSchema = z.object({ runId: id, contextId: id, status: z.string(), active: z.boolean() }).strict();
+export const agentTurnSource = z.object({
+  conversationId: z.string().min(1).max(128), messageId: z.string().min(1).max(128),
+  channelModuleId: id.optional(), admission: z.string().max(512).optional(),
+}).strict();
+export const agentHookContribution = z.object({
+  system: z.string().max(4000).optional(), reference: z.string().max(8000).optional(),
+}).strict();
 export const agentRunInput = z.object({
-  providerId: z.string().min(1).max(64).optional(), contextId: id.optional(), prompt: z.string().trim().min(1).max(200_000),
+  turnSource: agentTurnSource.optional(),
+  providerId: z.string().min(1).max(64).optional(), contextId: id.optional(), prompt: z.string().max(200_000),
   cwd: z.string().min(1).max(8192).optional(),
   content: z.array(z.string().min(1).max(1000)).max(10).default([]), lane: z.enum(["foreground", "background"]).default("background"),
   tools: z.array(agentRunToolSchema).default([]),
   confirmationTimeoutSeconds: confirmationTimeoutSecondsSchema.optional(),
   providerOptions: providerOptionsSchema.default({}), kind: z.enum(["conversation", "completion"]).default("conversation"),
-}).strict();
+}).strict().refine(input => input.prompt.trim().length > 0 || input.kind === "conversation" && input.content.length > 0, {
+  path: ["prompt"], message: "A prompt or conversation attachment is required",
+});
 const agentEventReadInput = z.object({ runId: id, cursor: z.string().max(1000).optional(), limit: z.number().int().min(1).max(100).default(50), waitMs: z.number().int().min(0).max(30_000).default(0), view: z.enum(["normalized", "native"]).default("normalized"), live: z.literal(true).optional() }).strict();
 const transcriptPageInput = z.object({ runId: id, transcriptPage: z.object({
   cursor: z.string().min(1).max(17_000).optional(), limit: z.number().int().min(1).max(100).default(50),
@@ -64,7 +74,7 @@ const transcriptPageInput = z.object({ runId: id, transcriptPage: z.object({
 export const agentReadInput = z.union([agentEventReadInput, transcriptPageInput]);
 export const agentWriteInput = z.union([z.object({ contextId: id, input: z.object({ kind: z.literal("clear-tool-allowances") }).strict() }).strict(),
   z.object({ runId: id, input: z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("message"), text: z.string().trim().min(1).max(20_000) }).strict(),
+  z.object({ kind: z.literal("message"), text: z.string().max(20_000).refine(text => text.trim().length > 0, "A message is required") }).strict(),
   z.object({ kind: z.literal("answer"), questionId: id, answer: providerAnswerSchema }).strict(),
 ]) }).strict()]);
 const agentEventReadOutput = z.object({ run: agentRunViewSchema.extend({ error: z.string().optional() }), items: z.array(z.object({ sequence: z.number().int().nonnegative(), at: z.string(), kind: z.string(), payload: z.json() }).strict()).max(100), nextCursor: z.string().nullable(), ended: z.boolean(), interactions: z.array(providerInteractionSchema).max(12), transcript: runtimeTranscriptSchema.optional(), transcriptState: z.object({ status: z.enum(["available", "pending", "unavailable"]), reason: z.string().optional() }).strict().optional() }).strict();

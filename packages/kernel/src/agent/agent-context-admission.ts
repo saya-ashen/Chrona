@@ -1,3 +1,4 @@
+import { agentTurnSource } from "@chrona/contracts/steward";
 import { join } from "node:path";
 import { Prisma } from "@chrona/db";
 import { moduleManifestSchema, type providerAnswerSchema } from "@chrona/contracts/steward";
@@ -99,9 +100,15 @@ async function bindProviderRun(ports: StewardPorts, tx: Prisma.TransactionClient
   const { binding, args } = command;
   if (!binding) return;
   const completion = await reserveCompletion(ports, tx, command);
+  const { __chronaTurnSource: _reserved, ...providerOptions } = (args.providerOptions ?? {}) as Record<string, unknown>;
+  if (args.turnSource && !completion) {
+    const source = agentTurnSource.parse(args.turnSource);
+    if (source.messageId !== args.requestKey) throw new CallError("invalid", "Turn source must match the request key");
+    providerOptions.__chronaTurnSource = source;
+  }
   await tx.agentRunProvider.create({ data: { runId, providerId: binding.providerId, moduleId: binding.moduleId, hash: binding.hash,
-    revision: binding.revision, declaration: binding.declaration as Prisma.InputJsonValue, providerOptions: (args.providerOptions ?? {
-    }) as Prisma.InputJsonValue, kind: args.kind === "completion" ? "completion" : "conversation", ...(completion ? { completion } : {}) } });
+    revision: binding.revision, declaration: binding.declaration as Prisma.InputJsonValue, providerOptions: providerOptions as Prisma.InputJsonValue,
+    kind: args.kind === "completion" ? "completion" : "conversation", ...(completion ? { completion } : {}) } });
   await tx.run.update({ where: { id: runId }, data: { provider: providerSnapshot(binding.declaration).id } });
 }
 

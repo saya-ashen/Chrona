@@ -5,7 +5,7 @@ import { ModuleActivationAnnouncements } from "./module-supervisor-activation";
 import { moduleHttpReady } from "./module-http-ready";
 import { listenPaths, moduleManifestSchema, RUN_LIMITS, type ModuleEvent } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
-import { createModuleChannel } from "./module-channel";
+import { createModuleChannel, ModuleEventTimeout } from "./module-channel";
 import { diagnosticText, recordModuleFailure, recordModuleRecovery, type ModuleFailureEvidence } from "./module-diagnostics";
 import { currentModuleEvolution } from "./module-evolution";
 import { moduleFailurePolicy } from "./module-failure-policy";
@@ -420,6 +420,8 @@ class ModuleSupervisor {
     instance: Instance; event: ModuleEvent; runId: string; error: unknown; retainHistory?: boolean; privateTransport?: boolean;
   }) {
       if ((error as { staleActivation?: boolean }).staleActivation) throw error;
+      // A bounded private observation may abandon a result while the application serves other work.
+      if (retainHistory === false && privateTransport && error instanceof ModuleEventTimeout) return;
       if (isHandlerRejection(error) || (error as { deliveryRejected?: boolean }).deliveryRejected) {
         // A validated application rejection (invalid input, conflict, permission, capacity)
         // completes this call; the SDK process remains healthy and can serve the next one.

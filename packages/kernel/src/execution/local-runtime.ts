@@ -1,4 +1,5 @@
 import type { ProviderAdapter, ProviderRunInput, RoutedTarget } from "@chrona/contracts/steward";
+import { beforeAgentStart } from "../agent/before-agent-start";
 import { runtimeOutcomeSchema, runtimeToolSchema } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { callSync, kernelOrigin, CallError } from "../modules/module-calls";
@@ -61,10 +62,24 @@ export async function startLocalProvider(ports: StewardPorts, workspaceId: strin
   let settle!: (outcome: import("@chrona/contracts/steward").RuntimeEvent & { kind: "settled" }) => void;
   const completion = new Promise<import("@chrona/contracts/steward").RuntimeEvent & { kind: "settled" }>(resolve => { settle = resolve; });
   const { tools, grants } = await retainRunTools(ports, workspaceId, input, binding, declaration.startToolFields);
-  const callback = retainProviderCallbacks(ports, workspaceId, { provider: binding, events: input.events, operationId, settled: settle });
+  const { __chronaTurnSource, ...providerOptions } = binding.providerOptions as Record<string, unknown>;
+  let contributions: ReturnType<typeof beforeAgentStart> | undefined;
+  const assertActive = async () => {
+    const authenticated = await authenticateRun(ports.db, input.token, ports.now());
+    if (authenticated.workspaceId !== workspaceId || authenticated.run.id !== operationId) throw new CallError("forbidden", "Run callback binding changed");
+  };
+  const callback = retainProviderCallbacks(ports, workspaceId, { provider: binding, events: input.events, operationId, settled: settle,
+    async beforeAgentStart() {
+      await assertActive();
+      const output = await (contributions ??= beforeAgentStart(ports, {
+        workspaceId, runId: operationId, rawSource: __chronaTurnSource, text: input.prompt, assertActive,
+      }));
+      await assertActive();
+      return output;
+    } });
   const release = () => { callback.release(); for (const grant of grants) grant.release(); };
-  const { events: _events, callTool: _callTool, token: _token, deadline, tools: _tools, ...request } = input;
-  const start = { ...request, ...(tools?.length ? { tools } : {}), providerOptions: binding.providerOptions, ...(declaration.configuration?.revision ? {
+  const { events: _events, callTool: _callTool, beforeAgentStart: _hook, token: _token, deadline, tools: _tools, ...request } = input;
+  const start = { ...request, ...(tools?.length ? { tools } : {}), providerOptions, ...(declaration.configuration?.revision ? {
     configurationRevision: declaration.configuration.revision } : {}), operationId, deadline: deadline?.toISOString() ?? null,
     callbacks: callback.id };
   try { await ports.db.$transaction(async tx => {

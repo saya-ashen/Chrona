@@ -39,19 +39,23 @@ function latch() {
   const promise = new Promise<void>(done => { resolve = done; });
   return { promise, resolve };
 }
-async function fixture(onControl?: (name: string) => Promise<void>, registration = declaration, toolExposure = false, transcriptPages = false) {
+async function fixture(onControl?: (name: string) => Promise<void>, registration = declaration, toolExposure = false, transcriptPages = false,
+  hookSource = false) {
   registerSystemModules();
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp(join(tmpdir(), "chrona-provider-kernel-"));
   const databases = await db.$queryRawUnsafe<{ name: string; file: string }[]>("PRAGMA database_list");
   const workspaceId = (await db.workspace.create({ data: { name: "kernel launch tests" } })).id;
   const requests: { name: string; args: Record<string, unknown> }[] = [];
   let nativeFails = false, stopped = false, confirmStop = true;
+  let contextModuleId: string | undefined;
   let transcript: ProviderTranscriptItem[] = [];
   const peer = testModuleProcess(async event => {
     if (event.trigger.kind !== "tool") return {};
     const { id: name, args } = event.trigger;
     requests.push({ name, args });
-    if (name === "native" || name === "inject") await onControl?.(name);
+    if (name === "native" || name === "inject" || name === "before-agent-start") await onControl?.(name);
+    if (name === "agent-hook-scope") return { result: contextModuleId ? { contextModuleId, epoch: "test", scopeRevision: 1 } : {} };
+    if (name === "before-agent-start") return { result: { reference: "Approved fixture reference" } };
     if (name === "health") return { result: { name: "offline", supportsRunModel: true, complete: true, available: true, sandboxed: false, error: null } };
     if (name === "native") {
       if (nativeFails) throw new CallError("unknown", "Backend operation response lost");
@@ -79,18 +83,23 @@ async function fixture(onControl?: (name: string) => Promise<void>, registration
     ...(toolExposure ? { direct: { type: "boolean" }, namespace: { type: "object", properties: { name: string, description: string } } } : {}),
   }, required: ["name", "description", "parameters", "reference"] } } });
   const backend = await db.module.create({ data: { workspaceId, name: "test-backend", status: "active", activeHash: "backend-v1" } });
-  const manifest = moduleManifestSchema.parse({ name: backend.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.register", "runtime-callback.event"], tools: Object.values(registration.endpoints).map(name => ({ name, description: name, visibility: ["kernel"], ...(transcriptPages && name === "transcript" ? { readOnly: true } : {}), parameters: { type: "object", properties: name === "health" ? {} : name === "start" ? startProperties : name === "native" ? { operationId: string, request: object } : name === "inspect" ? { operationId: string, configurationRevision: string, query: string, version: { type: "number" }, args: object } : name === "transcript" ? { sessionDir: string, runId: string, limit: { type: "number" },
+  const manifest = moduleManifestSchema.parse({ name: backend.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.register", "runtime-callback.event", "runtime-callback.before-agent-start"], tools: Object.values(registration.endpoints).map(name => ({ name, description: name, visibility: ["kernel"], ...(transcriptPages && name === "transcript" ? { readOnly: true } : {}), parameters: { type: "object", properties: name === "health" ? {} : name === "start" ? startProperties : name === "native" ? { operationId: string, request: object } : name === "inspect" ? { operationId: string, configurationRevision: string, query: string, version: { type: "number" }, args: object } : name === "transcript" ? { sessionDir: string, runId: string, limit: { type: "number" },
     ...(transcriptPages ? { page: { type: "boolean" }, cursor: string } : {}) } : name === "complete" ? { commandKey: string, prompt: string, system: string, model: string, thinking: string, configurationRevision: string, maxOutputTokens: { type: "number" }, timeoutMs: { type: "number" } } : { operationId: string, message: string } }, output: {} })).concat([{ name: "configure", description: "Provider configuration", visibility: ["owner"], parameters: { type: "object", properties: {} }, output: {} }]) });
   backend.activeHash = await installTestModuleVersion(ports, backend, manifest);
   const backendCaller = { kind: "module" as const, module: backend.name, moduleId: backend.id, hash: backend.activeHash! };
-  async function installCaller(name: string) {
+  async function installCaller(name: string, hook?: "source" | "context") {
     const row = await db.module.create({ data: { workspaceId, name, status: "active", activeHash: "caller-v1" } });
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.run", "agent.inspect", "agent.native", "agent.read", "agent.write", "agent.stop", "agent.recover", `${name}.echo`], model: { tier: "any", maxCalls: 2, maxOutputTokens: 20 },
-      tools: [{ name: "echo", description: "Echo", visibility: ["modules"], parameters: { type: "object", properties: {} }, output: {} }] });
+    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.run", "agent.inspect", "agent.native", "agent.read", "agent.write", "agent.stop", "agent.recover", `${name}.echo`, ...(hook === "source" ? ["context-fixture.before-agent-start"] : [])],
+      ...(hook ? {} : { model: { tier: "any", maxCalls: 2, maxOutputTokens: 20 } }),
+      ...(hook === "context" ? { beforeAgentStart: { tool: "before-agent-start", scope: "conversation" } } : {}),
+      tools: [{ name: "echo", description: "Echo", visibility: ["modules"], parameters: { type: "object", properties: {} }, output: {} },
+        ...(hook ? [{ name: hook === "source" ? "agent-hook-scope" : "before-agent-start", description: "Fixture hook", visibility: ["kernel"],
+          readOnly: true, retainInput: false, parameters: { type: "object", properties: { conversationId: string, messageId: string,
+            ...(hook === "source" ? { admission: string } : { runId: string, sourceModuleId: string, text: string, epoch: string, scopeRevision: { type: "integer" } }) } }, output: {} }] : [])] });
     row.activeHash = await installTestModuleVersion(ports, row, manifest);
     return { kind: "module" as const, module: name, moduleId: row.id, hash: row.activeHash! };
   }
-  const caller = await installCaller("entry-app");
+  const caller = await installCaller("entry-app", hookSource ? "source" : undefined);
   async function invoke(name: string, args: Record<string, unknown>, key = name) { return agent.handle({ ports, workspaceId, caller, call: { id: key, key }, run: { eventKey: "execution:offline" } }, name, args); }
   async function run(key: string, extra: Record<string, unknown> = {}) { return await invoke("run", { prompt: "private-prompt", ...extra }, key) as { runId: string; contextId: string }; }
   async function claim(runId: string) {
@@ -107,8 +116,51 @@ async function fixture(onControl?: (name: string) => Promise<void>, registration
     });
   }
   const principal: ModulePrincipal = { workspaceId, ownerId: "owner", caller };
-  return { db, ports, workspaceId, backendCaller, caller, principal, installCaller, invoke, run, claim, fence, requests, setTranscript: (value: ProviderTranscriptItem[]) => { transcript = value; }, failNative: () => { nativeFails = true; }, unconfirmedStop: () => { confirmStop = false; } };
+  return { db, ports, workspaceId, backendCaller, caller, principal, installCaller, invoke, run, claim, fence, requests,
+    setContextModule: (id: string | undefined) => { contextModuleId = id; }, setTranscript: (value: ProviderTranscriptItem[]) => { transcript = value; }, failNative: () => { nativeFails = true; }, unconfirmedStop: () => { confirmStop = false; } };
 }
+
+test("bound Provider receives a hook contribution without changing the Run or write text", async () => {
+  const f = await fixture(undefined, declaration, false, false, true);
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  f.setContextModule((await f.installCaller("context-fixture", "context")).moduleId);
+  const prompt = " /native  two words \n";
+  const { runId } = await f.run("hook-run", { prompt, turnSource: { conversationId: "c", messageId: "hook-run", admission: "allowed" } });
+  const handle = await startLocalProvider(f.ports, f.workspaceId, await f.claim(runId));
+  const start = f.requests.find(request => request.name === "start")!.args;
+  expect(start.prompt).toBe(prompt);
+  expect(start.providerOptions).toEqual({});
+  const origin = { ...kernelOrigin(f.workspaceId), caller: f.backendCaller };
+  const response = await callSync(f.ports, origin, "runtime-callback.before-agent-start", { callbackId: start.callbacks });
+  expect(response.output).toEqual([{ reference: "Approved fixture reference" }]);
+  expect(f.requests.find(request => request.name === "before-agent-start")?.args).toMatchObject({ text: prompt, runId });
+  const supplement = "  extra words  \n";
+  liveRuns.set(runId, handle);
+  try { await f.invoke("write", { runId, input: { kind: "message", text: supplement } }, "hook-write"); }
+  finally { liveRuns.delete(runId); }
+  expect(f.requests.find(request => request.name === "inject")?.args.message).toBe(supplement);
+  await f.db.run.update({ where: { id: runId }, data: { cancelRequestedAt: new Date() } });
+  await expect(callSync(f.ports, origin, "runtime-callback.before-agent-start", { callbackId: start.callbacks })).rejects.toMatchObject({ code: "forbidden" });
+});
+
+test("a slow hook returns no contribution and keeps the original Run usable", async () => {
+  const blocked = Promise.withResolvers<void>();
+  const f = await fixture(name => name === "before-agent-start" ? blocked.promise : Promise.resolve(), declaration, false, false, true);
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  f.setContextModule((await f.installCaller("context-fixture", "context")).moduleId);
+  const prompt = "  original prompt  \n";
+  const { runId } = await f.run("slow-hook", { prompt, turnSource: { conversationId: "c", messageId: "slow-hook" } });
+  const handle = await startLocalProvider(f.ports, f.workspaceId, await f.claim(runId));
+  const start = f.requests.find(request => request.name === "start")!.args;
+  const origin = { ...kernelOrigin(f.workspaceId), caller: f.backendCaller };
+  try {
+    expect(await callSync(f.ports, origin, "runtime-callback.before-agent-start", { callbackId: start.callbacks })).toMatchObject({ output: [] });
+    expect(f.requests.some(request => request.name === "before-agent-start")).toBe(true);
+    expect(start.prompt).toBe(prompt);
+  } finally { blocked.resolve(); }
+  await f.invoke("stop", { runId }, "stop-after-slow-hook");
+  await handle.done;
+}, 10000);
 
 test("kernel boots without a provider and reports explicit unavailability", async () => {
   const f = await fixture();
@@ -428,7 +480,7 @@ test("stop confirms only the bound backend outcome receipt", async () => {
 }, 10000);
 
 
-test("unconfirmed stop retains Run capacity and cannot masquerade as a stop receipt", async () => {
+test("unconfirmed stop blocks only its own context and cannot masquerade as a stop receipt", async () => {
   const f = await fixture();
   f.unconfirmedStop();
   await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
@@ -437,9 +489,8 @@ test("unconfirmed stop retains Run capacity and cannot masquerade as a stop rece
   await createRuns(f.ports, f.workspaceId).finish(admitted.runId, { outcome: "unavailable", sessionId: null, error: "Lost connection" });
   expect(await f.invoke("stop", { runId: admitted.runId }, "uncertain-stop-control")).toMatchObject({ active: true, status: "unknown", stopConfirmed: false });
   await expect(f.run("blocked-context", { contextId: admitted.contextId })).rejects.toMatchObject({ code: "conflict" });
-  const waiting = await f.run("waiting-other-context");
-  expect(await createRuns(f.ports, f.workspaceId).claimNext("background")).toBeNull();
-  expect((await f.db.run.findUniqueOrThrow({ where: { id: waiting.runId } })).status).toBe("queued");
+  const independent = await f.run("independent-context");
+  expect(await createRuns(f.ports, f.workspaceId).claimNext("background")).toMatchObject({ runId: independent.runId });
   const callbackId = String(f.requests.find(row => row.name === "start")!.args.callbacks);
   await callSync(f.ports, { ...kernelOrigin(f.workspaceId), caller: f.backendCaller }, "runtime-callback.event", { callbackId, event: { kind: "settled", operationId: admitted.runId, outcome: { outcome: "finished", sessionId: null, error: null } } });
   await handle.done;

@@ -5,6 +5,9 @@ import { moduleEventMessageSchema, moduleEventReplySchema, moduleCallSchema, mod
 
 type EventReply = ReturnType<typeof moduleEventReplySchema.parse>;
 type CallReply = ReturnType<typeof moduleCallReplySchema.parse>;
+export class ModuleEventTimeout extends Error {
+  constructor() { super("Module event timeout"); }
+}
 export async function createModuleChannel<Scope = unknown>({ onCall, timers = globalThis }: { onCall(call: ModuleCall,
   scope?: Scope): Promise<CallReply>; timers?: Pick<typeof globalThis, "setTimeout" | "clearTimeout"> }) {
   let closed = false;
@@ -70,7 +73,7 @@ export async function createModuleChannel<Scope = unknown>({ onCall, timers = gl
       let expired = false, written = false;
       let dispatched: Promise<void> = Promise.resolve();
       const fail = (error: Error) => reject(Object.assign(error, { written }));
-      const timer = timers.setTimeout(() => { expired = true; pending.delete(message.id); fail(new Error("Module event timeout")); }, timeoutMs);
+      const timer = timers.setTimeout(() => { expired = true; pending.delete(message.id); fail(new ModuleEventTimeout()); }, timeoutMs);
       const send = () => {
         if (expired) throw new Error("Module event timeout");
         if (closed || !transport.connected()) throw new Error("Module channel closed");

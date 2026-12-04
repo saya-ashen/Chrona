@@ -3,7 +3,7 @@ import { moduleModelSettings } from "../settings";
 import { CallError } from "./module-call-error";
 import type { ModuleCall, moduleCallReplySchema, ModuleEvent, ModuleManifest, moduleEventReplySchema } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
-import type { createModuleChannel } from "./module-channel";
+import { ModuleEventTimeout, type createModuleChannel } from "./module-channel";
 import type { moduleHttpReady } from "./module-http-ready";
 import { diagnosticText, recordModuleRecovery, type ModuleFailureEvidence } from "./module-diagnostics";
 
@@ -43,10 +43,11 @@ function withRunDeadline(event: ModuleEvent, deadline: number): ModuleEvent {
 export async function sendModuleEvent(ports: StewardPorts, instance: Instance, event: ModuleEvent, timeoutMs: number,
   { deadline, beforeDelivery, dispatch, scope }: Pick<DeliveryOptions, "deadline" | "beforeDelivery" | "dispatch"> & { scope?: CallScope }) {
   const remaining = deadline === undefined ? timeoutMs : Math.min(timeoutMs, deadline - ports.now().getTime());
-  if (remaining <= 0) throw staged(new Error("Tool delivery deadline ended"), "unavailable");
+  if (remaining <= 0) throw staged(new ModuleEventTimeout(), "unavailable");
   const fenced = deadline === undefined ? dispatch : async (send: () => void) => {
-    await beforeDelivery?.();
-    if (deadline <= ports.now().getTime()) throw new Error("Tool delivery deadline ended");
+    try { await beforeDelivery?.(); }
+    catch (error) { throw Object.assign(staged(error, "unavailable"), { deliveryRejected: true }); }
+    if (deadline <= ports.now().getTime()) throw new ModuleEventTimeout();
     if (dispatch) await dispatch(send);
     else send();
   };

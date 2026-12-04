@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { runtimeEventSchema, providerAnswerSchema, type ProviderRunInput, type RuntimeEvent } from "@chrona/contracts/steward";
+import { agentHookContribution, runtimeEventSchema, providerAnswerSchema, type ProviderRunInput, type RuntimeEvent } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { CallError, registerLocalModule, type Json } from "../modules/module-calls";
 import { tool, json } from "../system/shared";
 import { assertApprovedAgentPrincipal } from "./agent-context-state";
 
-type CallbackTarget = Pick<ProviderRunInput, "events"> & { provider?: { moduleId: string; hash: string }; operationId?: string; settled?: (outcome: import("@chrona/contracts/steward").RuntimeEvent & { kind: "settled" }) => void };
-type Callback = { target: Pick<ProviderRunInput, "events">; settle(value: RuntimeEvent & { kind: "settled" }): void; workspaceId: string; provider?: { moduleId: string; hash: string }; controllers: Map<string, AbortController>; interrupted: Set<string> };
+type CallbackTarget = Pick<ProviderRunInput, "events" | "beforeAgentStart"> & { provider?: { moduleId: string; hash: string }; operationId?: string; settled?: (outcome: import("@chrona/contracts/steward").RuntimeEvent & { kind: "settled" }) => void };
+type Callback = { target: Pick<ProviderRunInput, "events" | "beforeAgentStart">; settle(value: RuntimeEvent & { kind: "settled" }): void; workspaceId: string; provider?: { moduleId: string; hash: string }; controllers: Map<string, AbortController>; interrupted: Set<string> };
 // Match moduleSupervisor's scope: service-derived ports share its original ports' callbacks.
 const callbacks = new WeakMap<StewardPorts["db"], Map<string, Map<string, Callback>>>();
 
@@ -46,15 +46,22 @@ async function dispatchCallback(target: Pick<ProviderRunInput, "events">, owner:
   await target.events?.[value.kind]?.(value.value as never);
   return null;
 }
+async function runHook(registry: Map<string, Callback> | undefined, key: string, callback: Callback) {
+  const output = await callback.target.beforeAgentStart?.() ?? [];
+  if (registry?.get(key) !== callback) throw new CallError("not_found", "Run callback ended");
+  return json(output);
+}
 export function registerProviderCallbacks() {
-  registerLocalModule({ name: "runtime-callback", description: "Run-bound event delivery", unrecorded: ["event"],
-    tools: [tool("event", "Run-bound Provider event", {}, [], { input: z.object({ callbackId: z.string().uuid(), event: runtimeEventSchema }).strict(), output: providerAnswerSchema.nullable(), visibility: ["kernel", "modules"] })],
+  registerLocalModule({ name: "runtime-callback", description: "Run-bound event delivery", unrecorded: ["event", "before-agent-start"],
+    tools: [tool("event", "Run-bound Provider event", {}, [], { input: z.object({ callbackId: z.string().uuid(), event: runtimeEventSchema }).strict(), output: providerAnswerSchema.nullable(), visibility: ["kernel", "modules"] }),
+      tool("before-agent-start", "Read contributions for the bound Run", {}, [], { input: z.object({ callbackId: z.string().uuid() }).strict(), output: z.array(agentHookContribution).max(4), visibility: ["modules"] })],
     async handle({ ports, workspaceId, caller }, name, args): Promise<Json> {
-      if (name !== "event") throw new CallError("not_found", "Unknown provider callback");
-      const callback = callbacks.get(ports.db)?.get(ports.dataDir)?.get(String(args.callbackId));
+      const registry = callbacks.get(ports.db)?.get(ports.dataDir), key = String(args.callbackId);
+      const callback = registry?.get(key);
       if (!callback || callback.workspaceId !== workspaceId) throw new CallError("not_found", "Run callback ended");
       if (caller.kind !== "module" || caller.moduleId !== callback.provider?.moduleId || caller.hash !== callback.provider.hash) throw new CallError("forbidden", "Callback requires the Run's admitted provider module");
       await assertApprovedAgentPrincipal(ports.db, { workspaceId, ownerId: "owner", caller });
+      if (name === "before-agent-start") return runHook(registry, key, callback);
       return dispatchCallback(callback.target, callback, runtimeEventSchema.parse(args.event));
     },
   });

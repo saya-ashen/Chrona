@@ -188,6 +188,27 @@
         "additionalProperties": false
       }
     },
+    "beforeAgentStart": {
+      "type": "object",
+      "properties": {
+        "tool": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{1,40}$"
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "channel",
+            "conversation"
+          ]
+        }
+      },
+      "required": [
+        "tool",
+        "scope"
+      ],
+      "additionalProperties": false
+    },
     "keepAlive": {
       "default": false,
       "type": "boolean"

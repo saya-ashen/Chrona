@@ -98,6 +98,7 @@ export const moduleManifestSchema = z.object({
   entry: moduleEntrySchema,
   tools: z.array(moduleToolSchema).max(30).default([]),
   /** Run from activation and restart on exit (long connections); otherwise started per event and stopped when idle. */
+  beforeAgentStart: z.object({ tool: slug, scope: z.enum(["channel", "conversation"]) }).strict().optional(),
   keepAlive: z.boolean().default(false),
   /** Receive activation once per active version and when a declared dependency changes version. */
   activated: z.boolean().default(false),
@@ -139,6 +140,10 @@ export const moduleManifestSchema = z.object({
     if (typeof param.value !== param.type) ctx.addIssue({ code: "custom", path: ["params", key, "value"], message: "Value must match parameter type" });
   }
   if (!manifest.tools.length && !manifest.keepAlive) ctx.addIssue({ code: "custom", path: ["tools"], message: "A module needs a tool or keepAlive" });
+  const hookTool = manifest.beforeAgentStart?.tool;
+  if (hookTool && !manifest.tools.some(tool => tool.name === hookTool && tool.readOnly && tool.visibility.includes("kernel"))) {
+    ctx.addIssue({ code: "custom", path: ["beforeAgentStart"], message: "Hook must declare a kernel-visible read-only tool" });
+  }
   if (new Set(manifest.effects).size !== manifest.effects.length) ctx.addIssue({ code: "custom", path: ["effects"], message: "Effects must be unique" });
   const names = secretNames(manifest);
   if (new Set(names).size !== names.length) ctx.addIssue({ code: "custom", path: ["secrets"], message: "Secret names must be unique" });
@@ -319,6 +324,7 @@ export type ProviderRunInput = {
   resources: "configured" | "minimal";
   /** Backend-specific options; cannot change kernel-bound Run identity or authority. */
   providerOptions?: Record<string, unknown>;
+  beforeAgentStart?(): Promise<{ system?: string; reference?: string }[]>;
   /** Exact provider/model for an owner-authorized build; must be verified before any prompt. */
   model?: string;
   /** Module tool names (m_*) declared up front; Providers with tool allowlists must admit them. */
