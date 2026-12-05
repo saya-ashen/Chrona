@@ -13,6 +13,25 @@ test("Chrona retains its local commands and explicit start options", async () =>
   expect(starts).toEqual([{ host: "0.0.0.0", port: "4310", open: false }]);
 });
 
+test("start parser enables browser opening by default", async () => {
+  const starts: StartCommandOptions[] = [];
+  const program = createProgram({ startServer: async options => { starts.push(options); } });
+  await program.parseAsync(["start"], { from: "user" });
+  expect(starts).toEqual([expect.objectContaining({ open: true })]);
+});
+
+test.each([
+  ["--port", "commander.optionMissingArgument"],
+  ["--unknown", "commander.unknownOption"],
+])("start parser rejects %s before invoking startup", async (option, code) => {
+  const starts: StartCommandOptions[] = [];
+  const program = createProgram({ startServer: async options => { starts.push(options); } });
+  const start = program.commands.find(command => command.name() === "start")!;
+  start.exitOverride().configureOutput({ writeErr: () => undefined });
+  await expect(program.parseAsync(["start", option], { from: "user" })).rejects.toMatchObject({ code, exitCode: 1 });
+  expect(starts).toEqual([]);
+});
+
 for (const entry of ["index.ts", "bun-entry.ts"]) {
   test(`${entry} help and removed commands never initialize private server state or execute a child`, () => {
     const root = mkdtempSync(join(tmpdir(), "chrona-cli-help-"));

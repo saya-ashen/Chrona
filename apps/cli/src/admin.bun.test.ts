@@ -1,13 +1,14 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PrismaClient } from "@chrona/db/generated/prisma/client";
 import { ensureSqliteDatabase } from "@chrona/db/sqlite-migrations";
-import { acquireSqliteRuntimeLock } from "@chrona/db/sqlite-runtime-lock";
+import { acquireSqliteRuntimeLock, inspectSqliteRuntimeLock } from "@chrona/db/sqlite-runtime-lock";
 import { PrismaBunSqlite } from "prisma-adapter-bun-sqlite";
 import { createStewardService } from "@chrona/kernel";
 import { removeSecret, runAdmin, setSecret } from "./admin";
+import { cliMigrationsDir, cliTestEnv, spawnCli } from "./cli-process.fixture";
 import { createProgram } from "./program";
 import { moduleContext } from "../../../packages/kernel/src/modules/module-context";
 import { propose } from "../../../packages/kernel/src/modules/module-proposal";
@@ -80,6 +81,34 @@ test("admin reads while runtime locked but refuses writes; approval audit source
     expect(log.mock.calls.some(call => String(call[0]).includes("Restart Chrona"))).toBe(true);
   } finally { log.mockRestore(); }
 });
+test("admin CLI allows reads while another process owns SQLite and releases its lock after a rejected write", async () => {
+  const root = mkdtempSync(join(tmpdir(), "chrona-admin-cli-"));
+  const env = cliTestEnv(root);
+  const databasePath = join(env.CHRONA_DATA_DIR!, "chrona.db");
+  const databaseUrl = `file:${databasePath}`;
+  const admin = (...args: string[]) => spawnCli(root, env, "bun-entry.ts", "admin", ...args).result;
+  try {
+    ensureSqliteDatabase({ databaseUrl, migrationsDir: cliMigrationsDir });
+    const lock = acquireSqliteRuntimeLock(databaseUrl);
+    try {
+      const list = await admin("modules");
+      expect(list.code, list.stderr).toBe(0);
+      expect(JSON.parse(list.stdout)).toEqual([]);
+      const blocked = await admin("remove", "missing");
+      expect(blocked.code).toBe(1);
+      expect(blocked.stderr).toContain("database is already in use by another running process");
+      expect(inspectSqliteRuntimeLock(databaseUrl)).toMatchObject({ state: "live", pid: process.pid });
+    } finally { lock.release(); }
+
+    const before = readFileSync(databasePath);
+    const missing = await admin("remove", "missing");
+    expect(missing.code).toBe(1);
+    expect(missing.stderr).toContain("Module not found");
+    expect(inspectSqliteRuntimeLock(databaseUrl).state).toBe("missing");
+    expect(readFileSync(databasePath)).toEqual(before);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 40_000);
+
 test("admin remove requires a target in the default workspace and retains the runtime lock", async () => {
   const f = await fixture();
   const workspace = await f.db.workspace.create({ data: { name: "Other" } });
