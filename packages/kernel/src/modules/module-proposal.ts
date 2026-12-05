@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { Prisma } from "@chrona/db";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { parseInput, StewardError } from "../errors";
-import { intentSchema, json, type ModuleContext, type BuildReport, type Proposal, type ModuleSource } from "./module-context";
+import { intentSchema, json, publicBuildReport, type ModuleContext, type BuildReport, type Proposal, type ModuleSource } from "./module-context";
 import { storeVersionMaterial, moduleMaterialDigest, snapshotModuleMaterial, withMaterialPublication } from "./module-artifacts";
 import { moduleMaterialEntryPath } from "../../../contracts/src/steward/module-material";
 import type { ModuleFile } from "./module-files";
@@ -130,13 +130,13 @@ async function submitStaging(context: ModuleContext, submission: Omit<Submission
   if (input.retryInitialInstall) assertInitialRetryMaterial(existing);
   const hasEntry = files.some(file => file.path === moduleMaterialEntryPath(manifest.entry));
   const hasMigrate = hasMigration(manifest, files);
-  if (existing?.status === "approved") return { moduleId: module.id, hash, status: "approved", report: existing.report as BuildReport };
+  if (existing?.status === "approved") return { moduleId: module.id, hash, status: "approved", report: publicBuildReport(existing.report as BuildReport) };
   if (!hasEntry || !hasMigrate) return { moduleId: module.id, hash, status: "rejected", report: { ...report,
     errors: submissionErrors(manifest, hasEntry, hasMigrate) } };
   if (existing && ["building", "testing", "pending_review"].includes(existing.status)) return { moduleId: module.id, hash,
-    status: existing.status as Proposal["status"], report: existing.report as BuildReport };
+    status: existing.status as Proposal["status"], report: publicBuildReport(existing.report as BuildReport) };
   const queued = await queueVersion(context, { ...submission, hash, moduleId: module.id, manifest }, input.retryInitialInstall);
-  if (queued.id !== versionId) return { moduleId: module.id, hash, status: queued.status as Proposal["status"], report: queued.report as BuildReport };
+  if (queued.id !== versionId) return { moduleId: module.id, hash, status: queued.status as Proposal["status"], report: publicBuildReport(queued.report as BuildReport) };
   return { moduleId: module.id, hash, status: "building", report, retained: true };
 }
 /** Proposals are read only from an explicitly supplied build or session directory. */

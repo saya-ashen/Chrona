@@ -1,5 +1,6 @@
 import { spyOn } from "bun:test";
-import * as filesystem from "node:fs/promises";
+import * as filesystem from "node:fs";
+import * as asyncFilesystem from "node:fs/promises";
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -11,6 +12,7 @@ import { storeTestModuleMaterial } from "../__testing__/module-release-test-fixt
 import { createStewardService } from "../runtime/service";
 import type { StewardPorts } from "../ports";
 import { callSync, kernelOrigin } from "./module-calls";
+import { migrationDirectory } from "./module-data";
 
 const initialTime = "2026-11-05T12:00:00.000Z";
 const databaseUrl = (dataDir: string) => `file:${join(dataDir, "test.db")}`;
@@ -45,8 +47,8 @@ function migrationSandbox(journal: string, interruption?: "script partial"): Non
 function migrationPaths(dataDir: string, moduleId: string) {
   const platform = join(dataDir, "platform");
   return {
-    platform, live: join(platform, "data", moduleId), next: join(platform, "data-next", moduleId),
-    old: join(platform, "data-old", moduleId), snapshots: join(platform, "snapshots", moduleId),
+    platform, live: join(platform, "data", moduleId), next: (startedAt: Date) => join(migrationDirectory(platform, moduleId, startedAt), "data"),
+    old: (startedAt: Date) => join(migrationDirectory(platform, moduleId, startedAt), "old"), snapshots: join(platform, "snapshots", moduleId),
   };
 }
 
@@ -108,19 +110,20 @@ export async function migrationFixture(onClose: (close: () => Promise<void>) => 
 if (import.meta.main) {
   const [dataDir, workspaceId, moduleId, approvalId, now, stage] = process.argv.slice(2) as [string, string, string, string, string, MigrationCrashStage];
   const paths = migrationPaths(dataDir, moduleId);
-  const rename = filesystem.rename, remove = filesystem.rm;
+  const rename = filesystem.renameSync, remove = asyncFilesystem.rm;
+  const startedAt = new Date(now);
   let swapped = false;
-  spyOn(filesystem, "rename").mockImplementation(async (from, to) => {
-    if (from === paths.live && to === paths.old && stage === "prepared") process.exit(migrationCrashExit);
-    await rename(from, to);
-    if (from === paths.live && to === paths.old && stage === "live moved") process.exit(migrationCrashExit);
-    if (from === paths.next && to === paths.live) {
+  spyOn(filesystem, "renameSync").mockImplementation((from, to) => {
+    if (from === paths.live && to === paths.old(startedAt) && stage === "prepared") process.exit(migrationCrashExit);
+    rename(from, to);
+    if (from === paths.live && to === paths.old(startedAt) && stage === "live moved") process.exit(migrationCrashExit);
+    if (from === paths.next(startedAt) && to === paths.live) {
       swapped = true;
       if (stage === "new live") process.exit(migrationCrashExit);
     }
   });
-  spyOn(filesystem, "rm").mockImplementation(async (path, options) => {
-    if (swapped && path === paths.old && stage === "committed") process.exit(migrationCrashExit);
+  spyOn(asyncFilesystem, "rm").mockImplementation(async (path, options) => {
+    if (swapped && path === migrationDirectory(paths.platform, moduleId, startedAt) && stage === "committed") process.exit(migrationCrashExit);
     return remove(path, options);
   });
   const db = connect(dataDir);

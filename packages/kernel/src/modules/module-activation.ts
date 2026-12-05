@@ -47,11 +47,11 @@ async function prepareApproved(context: ModuleContext, tx: Prisma.TransactionCli
   const receipt = await approvedCandidate(context, tx, action, { module, version, restore });
   await assertDynamicModuleActivation(tx, context.workspaceId, moduleId);
   const manifest = moduleManifestSchema.parse(version.manifest), from = module.dataSchema, to = manifest.data.schema;
-  if (restore && (restore.schema !== to || await snapshotAt(context, moduleId,
+  if (restore && (restore.schema !== to || snapshotAt(context, moduleId,
     to) !== restore.snapshotAt)) throw new StewardError("conflict", "Module restore snapshot is missing or changed");
   if (restore || (from !== null && to > from && !await dataEmpty(join(context.platform, "data", moduleId)))) {
-    await startMigration(context, tx, moduleId, hash, { from, to });
-    return { module, version, manifest, from, to };
+    const startedAt = await startMigration(context, tx, moduleId, hash, { from, to });
+    return { module, version, manifest, from, to, startedAt };
   }
   await tx.moduleVersion.update({ where: { id: version.id }, data: { status: "approved" } });
   await tx.module.update({ where: { id: moduleId }, data: { dataSchema: to } });
@@ -115,12 +115,12 @@ async function prepareRollback(context: ModuleContext, tx: Prisma.TransactionCli
     return { activation: await activateIn(context, tx, { moduleId, hash, reason: "rollback" }) };
   }
   if (from !== null && to < from) {
-    const at = await snapshotAt(context, moduleId, to);
+    const at = snapshotAt(context, moduleId, to);
     if (!at) throw new StewardError("conflict", `没有 schema ${to} 的数据快照，无法回滚到该版本`);
     return { restore: { schema: to, snapshotAt: at }, module };
   }
-  await startMigration(context, tx, moduleId, hash, { from, to });
-  return { migration: { module, version, manifest, from, to } };
+  const startedAt = await startMigration(context, tx, moduleId, hash, { from, to });
+  return { migration: { module, version, manifest, from, to, startedAt } };
 }
 async function prepareRollbackRequest(context: ModuleContext, moduleId: string, hash: string) {
   await assertExternalModule(context.db, context.workspaceId, moduleId, "rollback");

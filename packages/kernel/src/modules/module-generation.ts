@@ -196,4 +196,5 @@ export async function startMigration(context: ModuleContext, tx: Prisma.Transact
   await tx.moduleMigration.upsert({ where: { moduleId }, create: { moduleId, ...admission }, update: admission });
   await tx.audit.create({ data: { workspaceId: context.workspaceId, actorKey: "chrona", kind: "module_migration_started",
     subjectId: moduleId, details: { hash, from, to, previousStatus: module.status }, createdAt } });
+  return createdAt;
 }

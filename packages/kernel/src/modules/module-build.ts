@@ -104,6 +104,7 @@ async function finishBuild(input: { context: ModuleContext; module: Awaited<Retu
   const { passed } = checks;
   const { needsMigration } = checks;
   const status = passed ? "pending_review" : "rejected";
+  if (passed) report.checkedActivation = { activeHash: module.activeHash, activationId: module.activationId };
   await db.moduleVersion.update({ where: { id: version.id }, data: { report: json(report), status } });
   if (!passed) return { moduleId: module.id, hash, status, report };
   return requestReview(context, { version, module, report, files, needsMigration });

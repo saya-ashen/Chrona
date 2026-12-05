@@ -33,8 +33,8 @@ test("a leftover data-old from a committed migration never replaces current data
   const live = join(context.platform, "data", module.id), old = join(context.platform, "data-old", module.id);
   await mkdir(live, { recursive: true });
   await writeFile(join(live, "value.txt"), "original");
-  await db.$transaction(tx => startMigration(context, tx, module.id, version.hash, { from: 1, to: 2 }));
-  await migrateData(context, { module, version, manifest, from: 1, to: 2 }, "activate");
+  const startedAt = await db.$transaction(tx => startMigration(context, tx, module.id, version.hash, { from: 1, to: 2 }));
+  await migrateData(context, { module, version, manifest, from: 1, to: 2, startedAt }, "activate");
   expect(await readFile(join(live, "value.txt"), "utf8")).toBe("migrated");
 
   // Simulate a committed migration's cleanup being interrupted, then new user writes.
@@ -69,8 +69,8 @@ test.each([false, true])("paused app migration preserves state and data (failure
   const timer = await db.timer.create({ data: { workspaceId: workspace.id, moduleId: module.id, timerId: "retained legacy timer", rule: { kind: "every", minutes: 60 }, status: "cancelled", nextAt: null } });
   const data = join(context.platform, "data", module.id);
   await mkdir(data, { recursive: true }); await writeFile(join(data, "value.txt"), "original");
-  await db.$transaction(tx => startMigration(context, tx, module.id, version.hash, { from: 1, to: 2 }));
-  await migrateData(context, { module, version, manifest, from: 1, to: 2 }, "activate");
+  const startedAt = await db.$transaction(tx => startMigration(context, tx, module.id, version.hash, { from: 1, to: 2 }));
+  await migrateData(context, { module, version, manifest, from: 1, to: 2, startedAt }, "activate");
   expect(await db.module.findUniqueOrThrow({ where: { id: module.id } })).toMatchObject({ status: "paused", activeHash: failure ? "old" : version.hash, dataSchema: failure ? 1 : 2 });
   expect(await readFile(join(data, "value.txt"), "utf8")).toBe(failure ? "original" : "migrated");
   expect(await db.moduleVersion.findUniqueOrThrow({ where: { id: version.id } })).toMatchObject({ status: failure ? "rejected" : "approved" });
@@ -98,9 +98,9 @@ test.each([false, true])("migration completion shares the activation transaction
   const completed = { ...receipt, status: "done", result: { moduleId: module.id, status: "active", activeHash: version.hash } };
   const live = join(context.platform, "data", module.id);
   await mkdir(live, { recursive: true }); await writeFile(join(live, "value.txt"), "original");
-  await db.$transaction(tx => startMigration(context, tx, module.id, version.hash, { from: 1, to: 2 }));
+  const startedAt = await db.$transaction(tx => startMigration(context, tx, module.id, version.hash, { from: 1, to: 2 }));
   const observations: unknown[] = [];
-  const migration = migrateData(context, { module, version, manifest, from: 1, to: 2 }, "rollback", undefined, async tx => {
+  const migration = migrateData(context, { module, version, manifest, from: 1, to: 2, startedAt }, "rollback", undefined, async tx => {
     await completeApprovedOperationsIn(tx, workspace.id, approval.id);
     // Assert these observations outside migrateData, which handles callback exceptions as migration failures.
     observations.push({
@@ -128,7 +128,7 @@ test.each([false, true])("migration completion shares the activation transaction
   expect(await db.audit.count({ where: { workspaceId: workspace.id, subjectId: module.id, kind: "module_rollback" } })).toBe(failure ? 0 : 1);
   expect(await db.moduleVersion.findUniqueOrThrow({ where: { id: version.id } })).toMatchObject({ status: "approved" });
   await expect(readFile(join(context.platform, "data-old", module.id, "value.txt"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
-  await expect(readFile(join(context.platform, "data-next", module.id, "value.txt"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(readFile(join(context.platform, "data-next", `${module.id}.${startedAt.getTime()}`), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
 });
 
 async function upgradedApp() {
@@ -173,13 +173,14 @@ test("reopens and recovers an upgrade interrupted after the migration script cha
   const f = await migrationFixture(close => closes.push(close), stage);
   const approval = await f.requestUpgrade();
   expect(await f.processRuns()).toBe("");
+  const startedAt = new Date(f.now);
   await interruptMigration(f, approval.id, stage);
 
   expect(await f.api().modules.list()).toMatchObject([{ id: f.moduleId, activeHash: f.originalHash, status: "migrating" }]);
   await expectState(f.live, "original");
-  await expectState(f.next, "partial");
-  await expectState(f.old, null);
-  await expect(stat(join(f.next, "migration-effects"))).rejects.toMatchObject({ code: "ENOENT" });
+  await expectState(f.next(startedAt), "partial");
+  await expectState(f.old(startedAt), null);
+  await expect(stat(join(f.next(startedAt), "migration-effects"))).rejects.toMatchObject({ code: "ENOENT" });
   expect(await f.processRuns()).toBe("index.ts\n");
 
   f.now.setTime(f.now.getTime() + 15 * 60_000 + 1);
@@ -188,8 +189,8 @@ test("reopens and recovers an upgrade interrupted after the migration script cha
     expect(await f.api().modules.list()).toMatchObject([{ id: f.moduleId, activeHash: f.originalHash, status: "active" }]);
     await expectState(f.live, "original");
     expect(await readFile(join(f.live, "nested", "bytes"))).toEqual(f.originalBytes);
-    await expectState(f.next, null);
-    await expectState(f.old, null);
+    await expectState(f.next(startedAt), null);
+    await expectState(f.old(startedAt), null);
     expect(await f.processRuns()).toBe("index.ts\n");
   }
 });
@@ -202,6 +203,7 @@ test.each(rollbackCrashes)("reopens and recovers a snapshot rollback interrupted
   expect(await f.readOperation()).toEqual(submitted);
   expect(await f.api().approvals.list("open")).toMatchObject([{ id: submitted.approvalId }]);
   await expectState(f.live, "user write after upgrade");
+  const startedAt = new Date(f.now);
   await interruptMigration(f, submitted.approvalId!, interruption.stage);
 
   const committed = interruption.stage === "committed";
@@ -210,8 +212,8 @@ test.each(rollbackCrashes)("reopens and recovers a snapshot rollback interrupted
   for (const elapsed of [deadline - 1, deadline]) {
     await recover(elapsed);
     await expectState(f.live, interruption.live);
-    await expectState(f.next, interruption.next);
-    await expectState(f.old, interruption.old);
+    await expectState(f.next(startedAt), interruption.next);
+    await expectState(f.old(startedAt), interruption.old);
     expect(await f.api().modules.list()).toMatchObject([{ id: f.moduleId, activeHash: committed ? f.originalHash : f.upgradeHash,
       status: committed ? "active" : "migrating" }]);
   }
@@ -227,8 +229,8 @@ test.each(rollbackCrashes)("reopens and recovers a snapshot rollback interrupted
     expect(await f.api().modules.list()).toMatchObject([{ id: f.moduleId, activeHash, status: "active" }]);
     await expectState(f.live, committed ? "original" : "user write after upgrade");
     expect(await readFile(join(f.live, "nested", "bytes"))).toEqual(f.originalBytes);
-    await expectState(f.next, null);
-    await expectState(f.old, committed ? "user write after upgrade" : null);
+    await expectState(f.next(startedAt), null);
+    await expectState(f.old(startedAt), committed ? "user write after upgrade" : null);
   }
   const backups = `before-rollback-${f.now.toISOString()}`;
   expect((await readdir(f.snapshots)).sort()).toEqual([backups, "schema-1"]);
@@ -271,8 +273,8 @@ test.each(["missing", "changed after request"] as const)("rejects a %s rollback 
   expect(await f.api().modules.list()).toMatchObject([{ id: f.moduleId, activeHash: f.upgradeHash, status: "active" }]);
   await expectState(f.live, "user write after upgrade");
   expect(await readFile(join(f.live, "nested", "bytes"))).toEqual(f.originalBytes);
-  await expectState(f.next, null);
-  await expectState(f.old, null);
+  await expectState(f.next(f.now), null);
+  await expectState(f.old(f.now), null);
   expect(await readdir(f.snapshots)).toEqual(fault === "missing" ? [] : ["schema-1"]);
   expect(await f.processRuns()).toBe("index.ts\n");
 });

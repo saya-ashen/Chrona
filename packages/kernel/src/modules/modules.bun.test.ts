@@ -10,7 +10,7 @@ import { buildPending } from "./module-build";
 import { reviewManifest } from "./module-build-review";
 import { readStoredVersionMaterial, moduleSourceFiles, snapshotModuleMaterial, moduleMaterialDigest } from "./module-artifacts";
 import { snapshotModule } from "./module-files";
-import { moduleContext } from "./module-context";
+import { moduleContext, publicBuildReport, type BuildReport } from "./module-context";
 import { moduleEvolutionOutcomes } from "./module-evolution";
 import { createTick } from "../runtime/tick";
 import type { StewardPorts } from "../ports";
@@ -74,7 +74,7 @@ async function fixture(credentials = true) {
     await service.modules.buildPending();
     const version = await db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: result.moduleId!, hash: result.hash } } });
     const approval = await db.approval.findFirst({ where: { workspaceId: workspace.id, status: "open" } });
-    return { ...result, status: version.status, report: version.report, approvalId: approval?.id };
+    return { ...result, status: version.status, report: publicBuildReport(version.report as BuildReport), approvalId: approval?.id };
   };
   const approve = (id: string) => service.approvals.resolve(id, { decision: "approve", scope: "once" }, "web");
   return { db, dataDir, workspace, ports, service, root, dir, calls, starts, forwarded, write, material, submit, propose, approve, fail: (value = true) => { fail = value; } };
@@ -492,7 +492,8 @@ test.each(["failed", "timeout", "unavailable", "throw", "output", "bytes", "syml
   if (["failed", "timeout", "output"].includes(kind)) expect(version.report).toMatchObject({ migration: { stdout: expect.stringContaining(""), stderr: "public migration stderr" } });
   expect(await f.db.approval.findUniqueOrThrow({ where: { id: result.approvalId! } })).toMatchObject({ status: "approved" });
   expect(await notice(f.db)).toMatchObject({ kind: "module-migration-failed", fact: { app: "price-watch", restore: false }, idempotencyKey: `module-migration-failed:${version.id}` });
-  await expect(stat(join(f.dataDir, "platform/data-next", f.first.moduleId!))).rejects.toMatchObject({ code: "ENOENT" });
+  const started = await f.db.moduleMigration.findUniqueOrThrow({ where: { moduleId: f.first.moduleId! } });
+  await expect(stat(join(f.dataDir, "platform/data-next", `${started.moduleId}.${started.createdAt.getTime()}`))).rejects.toMatchObject({ code: "ENOENT" });
   f.ports.sandbox!.available = true;
   let oldRan = false;
   f.ports.sandbox!.runModule = async input => {
@@ -507,10 +508,11 @@ test.each(["failed", "timeout", "unavailable", "throw", "output", "bytes", "syml
 
 test.each(["live", "rename-back", "swapped", "recent"])("tick skips migrating modules and recovers stale migrations: %s", async kind => {
   const f = await dataFixture(), moduleId = f.first.moduleId!;
-  const now = new Date("2026-10-22T01:00:00Z"), next = join(f.dataDir, "platform/data-next", moduleId), old = join(f.dataDir, "platform/data-old", moduleId);
+  const now = new Date("2026-10-22T01:00:00Z"), old = join(f.dataDir, "platform/data-old", moduleId);
+  const startedAt = new Date(now.getTime() - (kind === "recent" ? 14 : 30) * 60_000);
+  const next = join(f.dataDir, "platform/data-next", `${moduleId}.${startedAt.getTime()}`);
   await f.db.module.update({ where: { id: moduleId }, data: { status: "migrating" } });
-  const record = (minutes: number) => f.db.moduleMigration.upsert({ where: { moduleId }, create: { moduleId, hash: "new", fromSchema: 1, toSchema: 2, previousStatus: "active", createdAt: new Date(now.getTime() - minutes * 60_000) }, update: { createdAt: new Date(now.getTime() - minutes * 60_000) } });
-  await record(30); if (kind === "recent") await record(14);
+  await f.db.moduleMigration.create({ data: { moduleId, hash: "new", fromSchema: 1, toSchema: 2, previousStatus: "active", createdAt: startedAt } });
   await mkdir(next, { recursive: true }); await writeFile(join(next, "partial"), "incomplete");
   if (kind === "rename-back" || kind === "swapped") { await mkdir(join(f.dataDir, "platform/data-old"), { recursive: true }); await rename(f.live, old); }
   // Crash after the swap but before the activation commit: live holds uncommitted migrated data.
@@ -996,21 +998,25 @@ test("application summaries bound actual SQLite history rows for every parent", 
 
 test("tick starts builds without waiting for them and reports build errors on the next tick", async () => {
   const f = await fixture();
-  let release!: () => void;
-  const gate = new Promise<void>(resolve => { release = resolve; });
+  const started = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>();
   const start = f.ports.sandbox!.startModule!;
   f.ports.sandbox!.startModule = input => {
     const process = start(input), exited = process.exited;
-    process.exited = exited.then(async result => { await gate; return result; });
+    process.exited = exited.then(async result => { await gate.promise; return result; });
+    started.resolve();
     return process;
   };
   const tick = createStewardService(f.ports).tick;
   const proposal = await f.submit();
-  expect((await tick()).failures).toEqual([]);
-  expect((await f.db.moduleVersion.findFirstOrThrow({ where: { hash: proposal.hash } })).status).toBe("testing");
-  await tick(); // a second tick while the build runs does not start another one
-  release();
-  await tick.settled();
+  try {
+    expect((await tick()).failures).toEqual([]);
+    await Promise.race([started.promise, tick.settled().then(() => { throw new Error("Build settled before starting"); })]);
+    expect((await f.db.moduleVersion.findFirstOrThrow({ where: { hash: proposal.hash } })).status).toBe("testing");
+    await tick(); // a second tick while the build runs does not start another one
+  } finally {
+    gate.resolve();
+    await tick.settled();
+  }
   expect((await f.db.moduleVersion.findFirstOrThrow({ where: { hash: proposal.hash } })).status).toBe("pending_review");
   expect(f.starts).toHaveLength(1);
   f.ports.sandbox = { available: true, isolated: true, runModule: async () => { throw new Error("sandbox crashed"); } };
