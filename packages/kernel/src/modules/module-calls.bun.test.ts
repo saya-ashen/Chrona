@@ -888,6 +888,92 @@ test("paused installed callers cannot invoke active tools or receive deferred re
   expect(await f.db.moduleRun.count()).toBe(0);
 });
 
+test("only the current approved caller version confers discovery and dispatch permissions", async () => {
+  registerSystemModules();
+  const deliveries: string[] = [];
+  const f = await fixture({ alpha: async () => ({}), beta: async event => {
+    if (event.trigger.kind === "tool") deliveries.push(event.trigger.id);
+    return { result: { ok: true } };
+  } });
+  const workspaceId = f.workspace.id;
+  const origin = { ...kernelOrigin(workspaceId), caller: { kind: "module" as const, module: "alpha", moduleId: f.alpha.id, hash: f.hashes.alpha! } };
+  const owner = { ...kernelOrigin(workspaceId), caller: { kind: "owner" as const, via: null } };
+  const target = { moduleId: f.beta.id, tool: "hidden" };
+  const manifest = (scopes: string[]) => moduleManifestSchema.parse({ name: "alpha", entry: "index.ts", tests: ["test.ts"],
+    effects: [], uses: ["beta.hidden"], scopes, tools: [tool("pong")] });
+  await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: f.alpha.id, hash: origin.caller.hash } },
+    data: { manifest: manifest(["owner:tools"]) } });
+  const discover = async (caller: typeof origin | typeof owner) =>
+    (await callSync(f.ports, caller, "modules.tools", { query: "  BETA.HIDDEN  " })).output;
+  expect(await discover(origin)).toMatchObject({ items: [{ target }], nextCursor: null });
+  expect(await discover(owner)).toMatchObject({ items: [{ target }], nextCursor: null });
+  const receipt = await callSync(f.ports, origin, target, {}, { key: "visible-before-upgrade" });
+  const command = { tx: f.db, ports: f.ports, origin, target, raw: {} };
+  const queued = await enqueueCall(command, { key: "before-upgrade" });
+  expect(await callStatus(f.ports, origin, queued.callId)).toMatchObject({ status: "queued" });
+
+  const hash = await installTestModuleVersion(f.ports, { ...f.alpha, activeHash: null }, manifest([]), "alpha-v2");
+  const current = { ...origin, caller: { ...origin.caller, hash } };
+  await runDueCalls(f.ports, workspaceId);
+  expect(await callStatus(f.ports, origin, queued.callId)).toMatchObject({ status: "failed", error: expect.stringContaining("forbidden") });
+  await expect(callStatus(f.ports, current, receipt.callId)).rejects.toMatchObject({ code: "forbidden" });
+  await expect(callStatus(f.ports, owner, receipt.callId)).rejects.toMatchObject({ code: "not_found" });
+  expect(await discover(current)).toEqual({ items: [], nextCursor: null });
+  await expect(callSync(f.ports, current, "modules.tools", { target })).rejects.toMatchObject({ code: "not_found" });
+  await expect(callSync(f.ports, current, target, {})).rejects.toMatchObject({ code: "forbidden" });
+  await expect(callSync(f.ports, origin, "modules.tools", { query: "beta.hidden" })).rejects.toMatchObject({ code: "forbidden" });
+  expect(await discover(owner)).toMatchObject({ items: [{ target }], nextCursor: null });
+  await runDueCalls(f.ports, workspaceId);
+  expect(deliveries).toEqual(["hidden"]);
+});
+
+// I04: expected zero callbacks after the caller upgrade. Observed one call_result in the replacement version.
+test.skip("an async reply to a superseded caller is withheld from its replacement", async () => {
+  const entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const replies: string[] = [];
+  const f = await fixture({ alpha: async (event, _call, input) => {
+    if (event.trigger.kind === "call_result") replies.push(input.codeDir.split("/").at(-1)!);
+    return {};
+  }, beta: async () => {
+    entered.resolve();
+    await finish.promise;
+    return { result: { original: true } };
+  } });
+  const workspaceId = f.workspace.id;
+  const origin = { ...kernelOrigin(workspaceId), caller: { kind: "module" as const, module: "alpha", moduleId: f.alpha.id, hash: f.hashes.alpha! } };
+  const queued = await enqueueCall({ tx: f.db, ports: f.ports, origin, target: "beta.echo", raw: {} }, { key: "late-result", reply: true });
+  const running = runDueCalls(f.ports, workspaceId);
+  try {
+    await Promise.race([entered.promise, running.then(() => { throw new Error("Call settled before reaching its handler"); })]);
+    const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.alpha.id, hash: origin.caller.hash } } });
+    f.hashes.alpha = await installTestModuleVersion(f.ports, { ...f.alpha, activeHash: null }, moduleManifestSchema.parse(version.manifest), "alpha-v2");
+  } finally {
+    finish.resolve();
+    await running;
+  }
+  await runDueCalls(f.ports, workspaceId);
+  expect(await callStatus(f.ports, origin, queued.callId)).toMatchObject({ status: "succeeded", output: { original: true } });
+  expect(replies).toEqual([]);
+});
+
+test("a target ID and its keyed receipt are scoped to the caller's workspace", async () => {
+  registerSystemModules();
+  let deliveries = 0;
+  const f = await fixture({ alpha: async () => ({}), beta: async () => { deliveries++; return { result: { original: true } }; } });
+  const foreign = await f.db.workspace.create({ data: { name: "other calls workspace" } });
+  const owner = { ...kernelOrigin(f.workspace.id), caller: { kind: "owner" as const, via: null } };
+  const origin = { ...owner, workspaceId: foreign.id };
+  const target = { moduleId: f.beta.id, tool: "hidden" }, key = "foreign";
+  const receipt = await callSync(f.ports, owner, target, {}, { key });
+  expect(receipt.output).toEqual({ original: true });
+  await expect(callSync(f.ports, origin, "modules.tools", { target })).rejects.toMatchObject({ code: "not_found" });
+  await expect(callSync(f.ports, origin, target, {}, { key })).rejects.toMatchObject({ code: "not_found" });
+  await expect(callStatus(f.ports, origin, { target, key })).rejects.toMatchObject({ code: "not_found" });
+  await expect(callStatus(f.ports, origin, receipt.callId)).rejects.toMatchObject({ code: "not_found" });
+  await expect(enqueueCall({ tx: f.db, ports: f.ports, origin, target, raw: {} }, { key })).rejects.toMatchObject({ code: "not_found" });
+  expect(deliveries).toBe(1);
+});
+
 test("ordinary async calls reject absent Notify and other absent apps before queuing", async () => {
   const f = await fixture({ alpha: async (_event, call) => {
     const errors = [];

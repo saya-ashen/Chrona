@@ -75,6 +75,20 @@ describe("apiKeyAuth", () => {
     });
   }
 
+  it("allows requests without a configured key and allows preflight with a configured key", async () => {
+    resetEnvCache();
+    expect((await app().request("/api/protected")).status).toBe(200);
+
+    process.env.API_KEY = "test-key";
+    resetEnvCacheForTests();
+    const server = app();
+    server.options("/api/protected", c => c.body(null, 204));
+    expect((await server.request("/api/protected", { method: "OPTIONS" })).status).toBe(204);
+    for (const authorization of ["Bearer test-keY", "Bearer", "Basic test-key"]) {
+      expect((await server.request("/api/protected", { headers: { authorization } })).status).toBe(401);
+    }
+  });
+
   it("requires a bearer token when API_KEY is set", async () => {
     resetEnvCache();
     process.env.API_KEY = "test-key";

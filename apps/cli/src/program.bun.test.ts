@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createProgram, type StartCommandOptions } from "./program";
+import { cliTestEnv } from "./cli-process.fixture";
 
 test("Chrona retains its local commands and explicit start options", async () => {
   const starts: StartCommandOptions[] = [];
@@ -30,6 +31,43 @@ test.each([
   start.exitOverride().configureOutput({ writeErr: () => undefined });
   await expect(program.parseAsync(["start", option], { from: "user" })).rejects.toMatchObject({ code, exitCode: 1 });
   expect(starts).toEqual([]);
+});
+
+test.each(["start", "setup"])("[CLI-003] unpackaged %s exits with packaged-binary guidance", async command => {
+  const root = mkdtempSync(join(tmpdir(), "chrona-cli-unpackaged-"));
+  const env = cliTestEnv(root);
+  try {
+    const result = spawnSync(process.execPath, ["--no-env-file", resolve(import.meta.dir, "index.ts"), command], {
+      cwd: root, env, encoding: "utf8", timeout: 10_000,
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(`chrona ${command} is only available in packaged Chrona binaries.`);
+    expect(existsSync(env.CHRONA_CONFIG_DIR!)).toBe(false);
+    expect(existsSync(env.CHRONA_DATA_DIR!)).toBe(false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("[CLI-009] packaged Setup reports missing resources and requires Bun before opening the workspace", () => {
+  const root = mkdtempSync(join(tmpdir(), "chrona-cli-setup-resources-"));
+  const env: NodeJS.ProcessEnv = { ...cliTestEnv(root), PATH: root, CHRONA_RESOURCE_DIR: root };
+  const run = (...args: string[]) => spawnSync(process.execPath, ["--no-env-file", resolve(import.meta.dir, "bun-entry.ts"), "setup", ...args], {
+    cwd: root, env, encoding: "utf8", timeout: 10_000,
+  });
+  try {
+    mkdirSync(join(root, "prisma", "migrations"), { recursive: true });
+    const missing = run();
+    expect(missing.status).toBe(1);
+    expect(missing.stderr).toContain("当前发行包没有内附 Setup");
+    mkdirSync(join(root, "setup"));
+    writeFileSync(join(root, "setup", "setup.mjs"), `throw new Error("Setup should not load before Bun is confirmed");\n`);
+    for (const option of ["--retry", "--login-link"]) {
+      const noBun = run(option);
+      expect(noBun.status).toBe(1);
+      expect(noBun.stderr).toContain("确认 bun --version 可运行后");
+      expect(noBun.stderr).not.toContain("Setup should not load");
+      expect(existsSync(env.CHRONA_DATA_DIR!)).toBe(false);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 for (const entry of ["index.ts", "bun-entry.ts"]) {

@@ -47,6 +47,20 @@ test("catalog lists only explicitly configured application sources", async () =>
   expect(await f.db.module.count()).toBe(0);
 });
 
+test("catalog sorts valid directory names and marks incomplete releases unavailable", async () => {
+  const f = await fixture();
+  await f.resource("aaa-entry");
+  await mkdir(join(f.ports.moduleExternalResources!, "zzz-incomplete"));
+  await mkdir(join(f.ports.moduleExternalResources!, "Invalid Name"));
+  await writeFile(join(f.ports.moduleExternalResources!, "ordinary-file"), "fixture");
+  const catalog = await externalPackageCatalog(f.ports, f.workspaceId);
+  expect(catalog.map(item => item.name)).toEqual(["aaa-entry", "files", "zzz-incomplete"]);
+  expect(catalog[2]).toMatchObject({ available: false, releaseHash: null, moduleId: null, error: expect.any(String) });
+  expect(catalog.slice(0, 2).every(item => item.available)).toBe(true);
+  expect(await externalPackageCatalog({ ...f.ports, moduleExternalResources: undefined }, f.workspaceId)).toEqual([]);
+  expect(f.executions()).toBe(0);
+});
+
 test.each(["custom-entry", "custom-backend"])("offline %s installation keeps an unspecified upstream unset", async name => {
   const f = await fixture(); await f.resource(name);
   const result = await installExternal(f.ports, f.workspaceId, { package: name, mode: "install", requestKey: "offline-upstream" });

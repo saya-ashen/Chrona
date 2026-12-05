@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, rmdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomBytes } from "node:crypto";
@@ -7,6 +7,33 @@ import { spawnSupervised } from "@chrona/process";
 import { createModuleResources } from "./module-resources";
 
 const delegated = process.platform === "linux" && readFileSync("/proc/self/cgroup", "utf8").trimEnd().endsWith("/chrona-host");
+test("disabled accounting leaves no records and exposes an empty service sample", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chrona-resources-disabled-"));
+  try {
+    const resources = createModuleResources(dir, false);
+    expect(resources.start({ generation: "a".repeat(64), workspaceId: "a", moduleId: "app", name: "example", hash: "v1" })).toBeUndefined();
+    resources.maintain();
+    expect(resources.list("a")).toEqual([]);
+    expect(resources.sample(resources.list("a"), true)).toMatchObject({ service: null, items: [] });
+    expect(readdirSync(dir)).toEqual([]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test.skipIf(delegated)("unavailable cgroup is reported and survives reopening without crossing workspaces", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chrona-resources-unavailable-"));
+  try {
+    const generation = "b".repeat(64);
+    const resources = createModuleResources(dir, true);
+    expect(resources.start({ generation, workspaceId: "a", moduleId: "app", name: "example", hash: "v1" })).toBeUndefined();
+    const items = resources.list("a");
+    expect(items).toMatchObject([{ generation, state: "unavailable", reason: "cgroup_unavailable", cpuUsageUsec: null }]);
+    const reopened = createModuleResources(dir, false);
+    reopened.maintain();
+    expect(reopened.sample(reopened.list("a"), true)).toMatchObject({ service: null, items });
+    expect(reopened.list("b")).toEqual([]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test.skipIf(!delegated)("guardian accounts for an exited child and settles each module generation once", async () => {
   const dir = mkdtempSync(join(tmpdir(), "chrona-resources-"));
   try {

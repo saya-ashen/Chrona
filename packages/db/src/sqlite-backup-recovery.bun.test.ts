@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
 import { backupSqliteDatabase, recoverInterruptedSqliteRestore, restoreSqliteDatabase } from "./sqlite-backup";
 import { backupDataRoots } from "./sqlite-backup-files";
@@ -90,13 +90,104 @@ test("backup refuses an uncommitted restore instead of archiving a mixed state",
   });
 });
 
-test("a committed whole restore finishes cleanup with the restored DB and roots", () => {
+test("a committed whole restore with no reply keeps the restored generation on repeated recovery", () => {
   fixture((db, backup, data) => {
     interrupt(db, backup, data, "replaced");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      recoverInterruptedSqliteRestore(`file:${db}`);
+      expect(readValue(db)).toBe("saved");
+      for (const root of backupDataRoots) expect(readFileSync(join(data, root, "value"), "utf8")).toBe("saved");
+      expect(existsSync(`${db}.restore.json`)).toBe(false);
+    }
+  });
+});
+
+test.each([
+  ["truncated JSON", "{", "unreadable"],
+  ["empty object", "{}", "invalid"],
+  ["unsupported version", null, "invalid"],
+] as const)("%s recovery marker blocks replay without touching the generation on disk", (_kind, contents, diagnostic) => {
+  fixture((db, backup, data) => {
+    interrupt(db, backup, data, "database_replaced");
+    const markerPath = `${db}.restore.json`;
+    const validMarker = readFileSync(markerPath, "utf8");
+    const corruptMarker = contents ?? JSON.stringify({ ...JSON.parse(validMarker), version: -1 });
+    writeFileSync(markerPath, corruptMarker);
+    const activeDatabase = readFileSync(db);
+    expect(() => recoverInterruptedSqliteRestore(`file:${db}`)).toThrow(`${diagnostic} restore recovery marker`);
+    expect(readFileSync(db)).toEqual(activeDatabase);
+    for (const root of backupDataRoots) expect(readFileSync(join(data, root, "value"), "utf8")).toBe("saved");
+    expect(readFileSync(markerPath, "utf8")).toBe(corruptMarker);
+    writeFileSync(markerPath, validMarker);
     recoverInterruptedSqliteRestore(`file:${db}`);
+    expectCurrent(db, data);
+  });
+});
+
+test("a missing verified snapshot blocks rollback and permits retry when the snapshot returns", () => {
+  fixture((db, backup, data) => {
+    interrupt(db, backup, data, "database_replaced");
+    const markerPath = `${db}.restore.json`;
+    const marker = readFileSync(markerPath, "utf8");
+    const snapshots = readdirSync(dirname(db)).filter(name => name.endsWith(".sqlite"));
+    expect(snapshots).toHaveLength(1);
+    const path = join(dirname(db), snapshots[0]!);
+    const snapshot = readFileSync(path);
+    rmSync(path);
+    expect(() => recoverInterruptedSqliteRestore(`file:${db}`)).toThrow("cannot find the verified pre-restore database");
+    expect(readFileSync(markerPath, "utf8")).toBe(marker);
     expect(readValue(db)).toBe("saved");
     for (const root of backupDataRoots) expect(readFileSync(join(data, root, "value"), "utf8")).toBe("saved");
-    expect(existsSync(`${db}.restore.json`)).toBe(false);
+    writeFileSync(path, snapshot, { mode: 0o600 });
+    recoverInterruptedSqliteRestore(`file:${db}`);
+    expectCurrent(db, data);
+  });
+});
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("denied staging leaves the current snapshot intact and releases the lock", () => {
+  fixture((db, backup, data) => {
+    chmodSync(data, 0o500);
+    try {
+      expect(() => restoreSqliteDatabase(`file:${db}`, backup, { force: true, dataDir: data })).toThrow("EACCES");
+      expectCurrent(db, data);
+      expect(readdirSync(data).sort()).toEqual([...backupDataRoots].sort());
+    } finally { chmodSync(data, 0o700); }
+    restoreSqliteDatabase(`file:${db}`, backup, { force: true, dataDir: data });
+    expect(readValue(db)).toBe("saved");
+  });
+});
+
+test("a competing process cannot back up or restore while a whole restore holds the lock", () => {
+  fixture((db, backup, data) => {
+    const output = `${backup}.competing`;
+    const urls = JSON.stringify([`file:${db}`, backup, data, output]);
+    const contender = `
+      import { backupSqliteDatabase, restoreSqliteDatabase } from ${JSON.stringify(join(import.meta.dir, "sqlite-backup.ts"))};
+      const [url, backup, dataDir, output] = ${urls};
+      for (const run of [() => backupSqliteDatabase(url, output, dataDir), () => restoreSqliteDatabase(url, backup, { force: true, dataDir })]) {
+        try { run(); console.log("unexpected success"); }
+        catch (error) { console.log(error.message); }
+      }
+    `;
+    let attempts = 0;
+    restoreSqliteDatabase(`file:${db}`, backup, {
+      force: true, dataDir: data,
+      onRestoreStep(step) {
+        if (step !== "staged") return;
+        attempts++;
+        const result = spawnSync(process.execPath, ["--no-install", "-e", contender], { encoding: "utf8", timeout: 5000 });
+        expect(result.status).toBe(0);
+        const outcomes = result.stdout.trim().split("\n");
+        expect(outcomes).toHaveLength(2);
+        for (const outcome of outcomes) expect(outcome).toBe("Chrona database is already in use by another running process.");
+        expect(existsSync(output)).toBe(false);
+        expect(existsSync(`${output}.tar`)).toBe(false);
+      },
+    });
+    expect(attempts).toBe(1);
+    backupSqliteDatabase(`file:${db}`, output, data);
+    expect(readValue(output)).toBe("saved");
+    expect(existsSync(`${output}.tar`)).toBe(true);
   });
 });
 

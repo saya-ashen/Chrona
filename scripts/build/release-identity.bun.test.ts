@@ -1,7 +1,9 @@
 import { expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import fc from "fast-check";
 import { RELEASE_IDENTITY_FILE, verifyReleaseIdentity, writeReleaseIdentity } from "./release-identity";
 
 test("release combination rejects changed payload bytes, modes and file sets", async () => {
@@ -38,5 +40,41 @@ test("release combination rejects changed payload bytes, modes and file sets", a
       await writeFile(join(payload, RELEASE_IDENTITY_FILE), original);
       await verifyReleaseIdentity(payload);
     }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("release identity normalizes a synthetic manifest independent of file creation order", async () => {
+  const root = await mkdtemp(join(tmpdir(), "chrona-release-order-"));
+  const sourceRoot = resolve(import.meta.dirname, "../..");
+  const file = fc.record({
+    name: fc.stringMatching(/^[a-z0-9]{1,10}$/u).map(name => `file-${name}`),
+    bytes: fc.uint8Array({ maxLength: 40 }),
+    executable: fc.boolean(),
+  });
+  const files = fc.uniqueArray(file, { selector: entry => entry.name, minLength: 2, maxLength: 6 });
+  try {
+    await fc.assert(fc.asyncProperty(files, async entries => {
+      const left = await mkdtemp(join(root, "left-"));
+      const right = await mkdtemp(join(root, "right-"));
+      for (const [directory, order] of [[left, entries], [right, [...entries].reverse()]] as const) {
+        const resources = join(directory, "resources");
+        await mkdir(resources);
+        for (const { name, bytes, executable } of order) {
+          const path = join(resources, name);
+          await writeFile(path, bytes);
+          if (process.platform !== "win32") await chmod(path, executable ? 0o755 : 0o644);
+        }
+      }
+      const record = await writeReleaseIdentity(left, sourceRoot);
+      await writeReleaseIdentity(right, sourceRoot);
+      await verifyReleaseIdentity(right);
+      expect(await readFile(join(left, RELEASE_IDENTITY_FILE))).toEqual(await readFile(join(right, RELEASE_IDENTITY_FILE)));
+      expect(record.files.map(entry => entry.path)).toEqual(entries.map(entry => `resources/${entry.name}`).sort());
+      for (const { name, bytes, executable } of entries) {
+        const entry = record.files.find(item => item.path === `resources/${name}`);
+        expect(entry?.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+        if (process.platform !== "win32") expect(entry?.mode).toBe(executable ? 0o755 : 0o644);
+      }
+    }), { numRuns: 24 });
   } finally { await rm(root, { recursive: true, force: true }); }
 });

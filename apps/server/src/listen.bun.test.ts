@@ -8,10 +8,12 @@ import { resetEnvCacheForTests } from "./config/env";
 import { createScriptSandbox } from "../../../packages/host/src/runtime/script-sandbox";
 import { db, resetTestDb, seedWorkspace } from "./__tests__/bun-test-helpers";
 
-let saved: string | undefined, dataDir: string, stop: (() => Promise<void>) | undefined;
+const httpEnv = { API_KEY: "listen-test", HOST: "127.0.0.1", ALLOWED_ORIGINS: "https://allowed.example" };
+const httpEnvKeys = Object.keys(httpEnv);
+let saved: Record<string, string | undefined>, dataDir: string, stop: (() => Promise<void>) | undefined;
 beforeEach(async () => {
-  saved = process.env.API_KEY;
-  process.env.API_KEY = "listen-test";
+  saved = Object.fromEntries(httpEnvKeys.map(key => [key, process.env[key]]));
+  Object.assign(process.env, httpEnv);
   resetEnvCacheForTests();
   await resetTestDb();
   dataDir = await mkdtemp("/tmp/chrona-listen-");
@@ -20,7 +22,10 @@ afterEach(async () => {
   await stop?.(); stop = undefined;
   await db.$disconnect();
   await rm(dataDir, { recursive: true, force: true });
-  if (saved === undefined) delete process.env.API_KEY; else process.env.API_KEY = saved;
+  for (const [key, value] of Object.entries(saved)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
   resetEnvCacheForTests();
 });
 
@@ -58,3 +63,230 @@ chrona.serve(async request => {
   expect((await (await app.request("/api/echo", { headers: { authorization: "Bearer listen-test" } })).json()).path).toBe("/api/echo");
   expect((await app.request("/api/nothing/x", { headers: { authorization: "Bearer listen-test" } })).status).toBe(404);
 }, 30_000);
+
+async function openProxy(source: string) {
+  const { workspaceId } = await seedWorkspace("HTTP proxy");
+  const manifest = moduleManifestSchema.parse({
+    name: "relay", entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, listen: ["/", "/api/relay"],
+  });
+  const module = await db.module.create({ data: { workspaceId, name: manifest.name, status: "active" } });
+  await installTestModuleVersion({ db, dataDir }, module, manifest, "http-proxy", source);
+  const sandbox = createScriptSandbox({ dataDir, executionMode: "trusted-local" });
+  const steward = createStewardRuntime(db, { dataDir, sandbox: { ...sandbox.health, startModule: sandbox.startModule } });
+  stop = () => steward.stop();
+  const app = await createServerApp({ steward });
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: app.fetch });
+  stop = async () => {
+    try { await server.stop(true); }
+    finally { await steward.stop(); }
+  };
+  return (path: string, init: RequestInit = {}) => fetch(new URL(path, server.url), {
+    redirect: "manual", signal: AbortSignal.timeout(5_000), ...init,
+  });
+}
+
+const sessionCookies = [
+  "relay=session; Path=/; HttpOnly; SameSite=Lax",
+  "legacy=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+];
+const routingFixture = `import { chrona } from "chrona";
+let visits = 0;
+chrona.serve(async request => {
+  const { pathname } = new URL(request.url);
+  if (pathname === "/api/relay/stats") return Response.json({ visits });
+  visits++;
+  if (pathname === "/api/relay/login") {
+    const headers = new Headers({ location: "/signed-in", "x-chrona-module-token": "fixture-internal" });
+    for (const cookie of ${JSON.stringify(sessionCookies)}) headers.append("set-cookie", cookie);
+    return new Response(null, { status: 302, headers });
+  }
+  if (pathname === "/api/relay/session" && request.headers.get("cookie") !== "relay=session") {
+    return Response.json({ code: "APP_UNAUTHORIZED" }, { status: 401 });
+  }
+  if (request.method === "POST") return Response.json({ bytes: (await request.arrayBuffer()).byteLength });
+  return Response.json({ pathname });
+});`;
+
+test("routes application paths and preserves the app's redirect and distinct session cookies", async () => {
+  const request = await openProxy(routingFixture);
+  for (const pathname of ["/", "/signed-in", "/api/relay", "/api/relay/child"]) {
+    expect(await (await request(pathname)).json()).toEqual({ pathname });
+  }
+  const head = await request("/signed-in", { method: "HEAD" });
+  expect(head.status).toBe(200);
+  expect(await head.text()).toBe("");
+  expect(await (await request("/health")).json()).toMatchObject({ status: "ok" });
+  expect(await (await request("/api/relay-other/child")).json()).toEqual({ code: "NOT_FOUND" });
+  expect((await request("/signed-in", { method: "POST" })).status).toBe(404);
+
+  const login = await request("/api/relay/login");
+  expect(login.status).toBe(302);
+  expect(login.headers.get("location")).toBe("/signed-in");
+  expect(login.headers.getSetCookie()).toEqual(sessionCookies);
+  expect(login.headers.has("x-chrona-module-token")).toBe(false);
+  const session = "/api/relay/session";
+  for (const headers of [new Headers({ authorization: "Bearer listen-test" }), new Headers({ cookie: "relay=expired" })]) {
+    const denied = await request(session, { headers });
+    expect(denied.status).toBe(401);
+    expect(await denied.json()).toEqual({ code: "APP_UNAUTHORIZED" });
+  }
+  const cookie = login.headers.getSetCookie()[0]!.split(";", 1)[0]!;
+  expect(await (await request(session, { headers: { cookie } })).json()).toEqual({ pathname: session });
+  expect(await (await request("/api/relay/stats")).json()).toEqual({ visits: 9 });
+});
+
+test("rejects disallowed origin and oversized API requests before invoking the listener", async () => {
+  const request = await openProxy(routingFixture);
+  const path = "/api/relay/upload";
+  const rejectedHost = await request(path, { headers: { host: "unlisted.example" } });
+  expect(rejectedHost.status).toBe(421);
+  expect(await rejectedHost.json()).toEqual({ error: "Unknown Host" });
+  const origin = "https://allowed.example";
+  const preflight = await request(path, { method: "OPTIONS", headers: { origin, "access-control-request-method": "POST" } });
+  expect(preflight.status).toBe(204);
+  expect(preflight.headers.get("access-control-allow-origin")).toBe(origin);
+  expect(preflight.headers.get("vary")).toBe("Origin");
+  const blocked = await request(path, { method: "POST", headers: { origin: "https://other.example" }, body: "x" });
+  expect(blocked.status).toBe(403);
+  expect(blocked.headers.has("access-control-allow-origin")).toBe(false);
+  const limit = 21 * 1024 * 1024;
+  const oversized = await request(path, { method: "POST", body: new Uint8Array(limit + 1) });
+  expect(oversized.status).toBe(413);
+  expect(await oversized.json()).toEqual({ error: "Request body exceeds the 21 MiB limit." });
+  expect(await (await request("/api/relay/stats")).json()).toEqual({ visits: 0 });
+  const accepted = await request(path, { method: "POST", headers: { origin }, body: new Uint8Array(limit) });
+  expect(accepted.status).toBe(200);
+  expect(await accepted.json()).toEqual({ bytes: limit });
+  expect(await (await request("/api/relay/stats")).json()).toEqual({ visits: 1 });
+});
+
+// I08: allowlisted preflight returns CORS headers, but the proxied response omits them.
+// Expect both responses to authorize the same origin so a browser can read the result.
+test.skip("an allowed cross-origin listener response retains the preflight CORS policy", async () => {
+  const request = await openProxy(routingFixture);
+  const headers = { origin: "https://allowed.example" };
+  expect((await request("/api/relay", { method: "OPTIONS", headers })).headers.get("access-control-allow-origin")).toBe(headers.origin);
+  const response = await request("/api/relay", { headers });
+  expect(response.status).toBe(200);
+  expect(response.headers.get("access-control-allow-origin")).toBe(headers.origin);
+  expect(response.headers.get("vary")).toBe("Origin");
+});
+
+const streamFixture = `import { chrona } from "chrona";
+const streams = new Map();
+const encoder = new TextEncoder();
+const frame = (event, id) => encoder.encode("event: " + event + "\\ndata: " + id + "\\n\\n");
+const counts = { opened: 0, cancelled: 0, finished: 0, failed: 0 };
+const server = chrona.serve(request => {
+  const [, , , action, id] = new URL(request.url).pathname.split("/");
+  if (action === "stats") return Response.json({ ...counts, active: [...streams.keys()] });
+  if (action === "disconnect") {
+    void server.stop(true);
+    return new Promise(() => {});
+  }
+  if (action === "stream") {
+    const stream = new ReadableStream({
+      start(controller) {
+        counts.opened++;
+        streams.set(id, controller);
+        controller.enqueue(frame("open", id));
+      },
+      cancel() {
+        counts.cancelled++;
+        streams.delete(id);
+      },
+    });
+    return new Response(stream, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
+  }
+  const controller = streams.get(id);
+  if (!controller) return new Response(null, { status: 404 });
+  streams.delete(id);
+  if (action === "fail") {
+    counts.failed++;
+    controller.error(new Error("fixture stream failed"));
+  } else {
+    counts.finished++;
+    controller.enqueue(frame("finish", id));
+    controller.close();
+  }
+  return new Response(null, { status: 204 });
+}, { idleTimeout: 0 });`;
+
+async function readEvents(reader: ReadableStreamDefaultReader<string>, expected: string) {
+  let received = "";
+  while (received.length < expected.length) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    received += value;
+  }
+  expect(received).toBe(expected);
+}
+
+test("SSE flushes first frames, cleans up one disconnected client, and allows a fresh connection", async () => {
+  const request = await openProxy(streamFixture);
+  const abort = new AbortController();
+  try {
+    const [first, second] = await Promise.all([
+      request("/api/relay/stream/first", { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(5_000)]) }),
+      request("/api/relay/stream/second"),
+    ]);
+    for (const response of [first, second]) {
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toBe("text/event-stream");
+      expect(response.headers.get("cache-control")).toBe("no-cache");
+    }
+    const firstReader = first.body!.pipeThrough(new TextDecoderStream()).getReader();
+    const secondReader = second.body!.pipeThrough(new TextDecoderStream()).getReader();
+    await readEvents(firstReader, "event: open\ndata: first\n\n");
+    await readEvents(secondReader, "event: open\ndata: second\n\n");
+    const pending = firstReader.read();
+    abort.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    const stats = async () => (await request("/api/relay/stats")).json();
+    const deadline = performance.now() + 2_000;
+    let afterAbort = await stats();
+    while (afterAbort.cancelled === 0 && performance.now() < deadline) {
+      await Bun.sleep(20);
+      afterAbort = await stats();
+    }
+    expect(afterAbort).toEqual({ opened: 2, cancelled: 1, finished: 0, failed: 0, active: ["second"] });
+    expect((await request("/api/relay/finish/first", { method: "POST" })).status).toBe(404);
+    expect((await request("/api/relay/finish/second", { method: "POST" })).status).toBe(204);
+    await readEvents(secondReader, "event: finish\ndata: second\n\n");
+    expect((await secondReader.read()).done).toBe(true);
+
+    const reconnect = await request("/api/relay/stream/first");
+    const reader = reconnect.body!.pipeThrough(new TextDecoderStream()).getReader();
+    await readEvents(reader, "event: open\ndata: first\n\n");
+    expect((await request("/api/relay/finish/first", { method: "POST" })).status).toBe(204);
+    await readEvents(reader, "event: finish\ndata: first\n\n");
+    expect((await reader.read()).done).toBe(true);
+    expect(await stats()).toEqual({ opened: 3, cancelled: 1, finished: 2, failed: 0, active: [] });
+  } finally {
+    abort.abort();
+  }
+});
+
+test("a listener socket failure before headers returns MODULE_UNAVAILABLE", async () => {
+  const request = await openProxy(streamFixture);
+  const response = await request("/api/relay/disconnect", { method: "POST" });
+  expect(response.status).toBe(503);
+  expect(await response.json()).toEqual({ code: "MODULE_UNAVAILABLE" });
+  expect(await (await request("/health")).json()).toMatchObject({ status: "ok" });
+});
+
+test("an upstream SSE error after the first frame ends the stream without a replacement response", async () => {
+  const request = await openProxy(streamFixture);
+  const response = await request("/api/relay/stream/failed");
+  expect(response.status).toBe(200);
+  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+  await readEvents(reader, "event: open\ndata: failed\n\n");
+  const pending = reader.read().then(result => ({ result }), error => ({ error }));
+  expect((await request("/api/relay/fail/failed", { method: "POST" })).status).toBe(204);
+  // A transport may surface an errored upstream as premature EOF or a read error.
+  // Either outcome must arrive before the test client's deadline and carry no SSE data.
+  const terminal = await pending;
+  if ("error" in terminal) expect(terminal.error).not.toMatchObject({ name: "TimeoutError" });
+  else expect(terminal.result).toEqual({ done: true, value: undefined });
+  expect(await (await request("/api/relay/stats")).json()).toEqual({ opened: 1, cancelled: 0, finished: 0, failed: 1, active: [] });
+});

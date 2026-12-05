@@ -419,6 +419,19 @@ test("an ordinary module can delegate its own tool for one synchronous call", as
   expect((await callSync(f.ports, origin, target, { moduleId: f.origin.id, recipientId: f.other.id })).output).toMatchObject({ result: { output: { reference } } });
 });
 
+test("provider discovery honors exact declared uses and Run catalogs stay bound to selected tools", async () => {
+  const f = await fixture(["context-origin.capture"], undefined, [], true);
+  const origin = { ...kernelOrigin(f.workspaceId), caller: { kind: "module" as const, module: f.other.name, moduleId: f.other.id, hash: f.other.activeHash! } };
+  const list = (await callSync(f.ports, origin, "modules.tools", { query: "context-origin", limit: 100 })).output as { items: { target: unknown }[] };
+  expect(list.items.map(item => item.target)).toEqual([{ moduleId: f.origin.id, tool: "observe" }]);
+  await expect(callSync(f.ports, origin, "modules.tools", { target: { moduleId: f.origin.id, tool: "capture" } }))
+    .rejects.toMatchObject({ code: "not_found" });
+  const gateway = createTools(f.ports);
+  expect((await gateway.catalog(f.run.token)).map(item => item.name)).toEqual(["m_context_origin_capture"]);
+  await expect(gateway.call(f.run.token, "m_context_origin_observe", {})).rejects.toMatchObject({ code: "forbidden" });
+  expect(await gateway.call(f.run.token, "m_context_origin_capture", {})).toMatchObject({ result: { caller: f.context.caller } });
+});
+
 test("the Provider manifest restricts direct calls before registration while the Run grants a bound reference", async () => {
   registerToolDelegations();
   const f = await fixture(["context-origin.capture"], undefined, [], true);

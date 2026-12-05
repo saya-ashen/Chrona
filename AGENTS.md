@@ -10,7 +10,7 @@ Next.js。
 - 先检查当前目录及更具体的 `AGENTS.md`、`git status` 和相关
   diff，保留用户未提交改动。
 - 产品依据：[设计目标](docs/zh/steward-goals.md)。设计 API
-  时再读[目标规范](docs/zh/kernel-api-design.md)。
+  时再读[目标规范](docs/zh/kernel-api-design.md)。新增或变更外部可观测行为前，按[预期表现表规范](docs/specs/README.md)先更新对应预期表现表，并在测试标题引用行为 ID（`[<PREFIX>-NNN]`）。
 - 当前实现：[架构](docs/zh/architecture.md)及
   `packages/contracts/src/steward`。目标不等于实现，当前边界 **UNFROZEN**。
 - 按任务从[文档索引](docs/README.md)读取专题；不要求通读历史方案、部署记录或工具手册。

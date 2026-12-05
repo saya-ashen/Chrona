@@ -125,6 +125,46 @@ test("shared framing preserves large attachments and rejects overflow before lat
   expect(() => host.send({ attachment: "a".repeat(32 * 1024 * 1024) })).toThrow("oversized");
 });
 
+test("a real peer can split UTF-8 across writes and disconnect with a partial frame", async () => {
+  const messages: unknown[] = [];
+  const failures: Error[] = [];
+  const host = await channel({
+    onMessage(value) {
+      messages.push(value);
+      if (messages.length === 1) host.send({ continue: true });
+    },
+    onDisconnect: error => failures.push(error),
+  });
+  const child = Bun.spawn([process.execPath, "-e", `
+import { createConnection } from "node:net";
+const [endpoint, token] = process.argv.slice(1);
+const url = new URL(endpoint);
+const socket = createConnection({ host: url.hostname, port: Number(url.port) });
+const frame = Buffer.from('{"value":"雪"}\\n');
+const split = frame.indexOf(Buffer.from("雪")) + 1;
+const sendPrefix = () => socket.write(Buffer.concat([Buffer.from('{}\\n'), frame.subarray(0, split)]));
+let buffer = "";
+socket.setEncoding("utf8");
+socket.on("connect", () => socket.write(JSON.stringify({ type: "auth", version: 1, token }) + "\\n"));
+socket.on("data", chunk => {
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf("\\n")) !== -1) {
+    const value = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    if (value.type === "ready" && value.version === 1) sendPrefix();
+    if (value.continue) socket.end(Buffer.concat([frame.subarray(split), Buffer.from('{"incomplete":true}')]));
+  }
+});`, host.endpoint, host.token], { stdout: "ignore", stderr: "inherit" });
+  cleanups.push(async () => { child.kill(); await child.exited; });
+  await host.ready;
+  expect(await child.exited).toBe(0);
+  expect(await host.closedWithError).toMatchObject({ message: "Module disconnected" });
+  expect(messages).toEqual([{}, { value: "雪" }]);
+  expect(failures).toHaveLength(1);
+  expect(host.connected()).toBe(false);
+});
+
 test("authenticated disconnect settles readiness and notifies once", async () => {
   const failures: Error[] = [];
   const host = await channel({ onDisconnect: error => failures.push(error) });

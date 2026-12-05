@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { providerRequestStatus, providerRunActive, providerText, validProviderAnswer } from "./provider";
+import fc from "fast-check";
+import { providerRequestStatus, providerRunActive, providerText, safeProviderQuestion, validProviderAnswer } from "./provider";
 import type { ProviderAnswer, ProviderQuestion } from "@chrona/contracts/steward";
 const question = (method: ProviderQuestion["method"]): ProviderQuestion => ({ method, title: "Fixture", message: "", options: ["A", "B"], timeoutMs: 1000 });
 test.each<[ProviderQuestion["method"], ProviderAnswer, boolean]>([
@@ -7,6 +8,12 @@ test.each<[ProviderQuestion["method"], ProviderAnswer, boolean]>([
   ["select", { decision: "submit", value: 1 }, true], ["select", { decision: "submit", value: 2 }, false], ["select", { decision: "submit", value: -1 }, false], ["select", { decision: "submit", value: 0.5 }, false],
   ["input", { decision: "submit", value: "text" }, true], ["editor", { decision: "submit", value: false }, false],
   ["editor", { decision: "cancel" }, true],
+  ["confirm", { decision: "submit", value: false }, true],
+  ["select", { decision: "submit", value: "0" }, false],
+  ["select", { decision: "submit", value: 0 }, true],
+  ["input", { decision: "submit", value: "" }, true],
+  ["editor", { decision: "submit", value: " ".repeat(8000) }, true],
+  ["editor", { decision: "submit", value: "a".repeat(8001) }, false],
 ])("%s validates response %j", (method, answer, valid) => expect(validProviderAnswer(question(method), answer)).toBe(valid));
 test("secret and control text never crosses", () => {
   const text = providerText("\u001b[31mhello\u202e known-token password=hunter2 Bearer a-secret", ["known-token"]);
@@ -34,4 +41,47 @@ test.each([
   const run = { status: "running", deadlineAt: deadline === null ? null : new Date(now.getTime() + deadline), leaseUntil: lease === null ? null : new Date(now.getTime() + lease) };
   expect(providerRunActive(run, true, now)).toBe(active);
   expect(providerRunActive(run, false, now)).toBe(false);
+});
+
+
+test("question fields preserve allowed formatting and reject every secret-bearing field", () => {
+  const editor = { ...question("editor"), title: "a\tb", message: "line\r\nline", prefill: "a\r\nb\tc", options: ["\u001b[31mplain"] };
+  expect(safeProviderQuestion(editor)).toEqual({ ...editor, title: "a b", message: "line line", prefill: "a\nb\tc", options: ["plain"] });
+  expect(safeProviderQuestion({ ...question("input"), title: " ", options: [] })).toEqual({ ...question("input"), title: " ", options: [] });
+  for (const override of [{ title: "fixture-private" }, { message: "fixture-private" }, { prefill: "fixture-private" }, { options: ["ok", "fixture-private"] }]) {
+    expect(safeProviderQuestion({ ...editor, ...override }, ["fixture", "fixture-private"])).toBeNull();
+  }
+  expect(providerText(null)).toBe("");
+  expect(providerText("abcdefgh", ["", "abc", "abcdef"], 10)).toBe("[redacted]");
+  expect(validProviderAnswer({ ...question("select"), options: [] }, { decision: "submit", value: 0 })).toBe(false);
+});
+
+const offset = fc.option(fc.integer({ min: -10000, max: 10000 }), { nil: null });
+const epoch = Date.parse("2026-10-17T04:00:00Z");
+const time = (ms: number) => new Date(epoch + ms);
+
+test("advancing time can only close a connected running window", () => {
+  fc.assert(fc.property(offset, offset, fc.integer({ min: -10000, max: 10000 }), fc.nat(20000), fc.boolean(), (deadline, lease, start, advance, connected) => {
+    const run = { status: "running", deadlineAt: deadline === null ? null : time(deadline), leaseUntil: lease === null ? null : time(lease) };
+    const end = Math.min(deadline ?? Infinity, lease ?? Infinity);
+    const before = providerRunActive(run, connected, time(start));
+    const after = providerRunActive(run, connected, time(start + advance));
+    expect(before).toBe(connected && start < end);
+    expect(after).toBe(connected && start + advance < end);
+    if (after) expect(before).toBe(true);
+    if (Number.isFinite(end)) expect(providerRunActive(run, true, time(end))).toBe(false);
+  }));
+});
+
+test("request projection gives receipt first priority and expiry second", () => {
+  const statuses = ["pending", "answered", "cancelled", "expired", "interrupted"] as const;
+  fc.assert(fc.property(fc.integer({ min: 1, max: 10000 }), fc.boolean(), fc.boolean(), fc.constantFrom(...statuses), (expiry, alive, waiting, receipt) => {
+    const request = { id: "id", runId: "run", sessionId: null, question: question("confirm"), status: "pending" as const, createdAt: time(0).toISOString(), expiresAt: time(expiry).toISOString() };
+    for (const now of [time(expiry - 1), time(expiry), time(expiry + 1)]) {
+      expect(providerRequestStatus(request, receipt, alive, waiting, now)).toBe(receipt);
+    }
+    expect(providerRequestStatus(request, undefined, alive, waiting, time(expiry - 1))).toBe(alive && waiting ? "pending" : "interrupted");
+    expect(providerRequestStatus(request, undefined, alive, waiting, time(expiry))).toBe("expired");
+    expect(providerRequestStatus(request, undefined, alive, waiting, time(expiry + 1))).toBe("expired");
+  }));
 });

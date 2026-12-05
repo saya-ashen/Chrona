@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { handleModuleCall } from "./modules/module-effects";
 import { createApprovals } from "./approvals";
 import { mkdtemp, rm } from "node:fs/promises";
-import { moduleCallSchema, moduleManifestSchema } from "@chrona/contracts/steward";
+import { APPROVAL_STATUSES, moduleCallSchema, moduleManifestSchema } from "@chrona/contracts/steward";
 import { testDb } from "./__testing__/test-db";
 import { registerSystemModules } from "./system/system-modules";
 import { callSync, enqueueCall, kernelOrigin, listSystemModules, callStatus, runDueCalls } from "./modules/module-calls";
@@ -178,6 +178,51 @@ test("same-name reinstall cannot inherit the old target's call receipt", async (
   expect(await callStatus(f.ports, f.owner, { target: { moduleId: app.row.id, tool: "observe" }, key: "same-key" })).toMatchObject({ callId: original.callId });
 });
 
+test("[KERNEL-178] approval lists default to open, paginate by status, and reject cursors from another scope", async () => {
+  const f = await fixture();
+  const other = await f.db.workspace.create({ data: { name: "Other approvals workspace" } });
+  const otherOwner = { ...f.owner, workspaceId: other.id };
+  type Status = (typeof APPROVAL_STATUSES)[number];
+  const list = async (owner: typeof f.owner, args: { status?: Status; cursor?: string | null }) =>
+    (await callSync(f.ports, owner, "approvals.list", { limit: 1, ...args })).output as {
+      items: { id: string; status: Status }[];
+      nextCursor: string | null;
+    };
+
+  await f.db.approval.createMany({ data: APPROVAL_STATUSES.flatMap(status =>
+    [f.workspace.id, other.id].flatMap(workspaceId => [1, 2].map(number => ({
+      id: `${workspaceId}-${status}-${number}`,
+      workspaceId,
+      status,
+      action: "modify_external",
+      title: `Approval ${number}`,
+      detail: "",
+      preview: "",
+      payload: { kind: "fixture" },
+      createdAt: f.ports.now(),
+    }))),
+  ) });
+
+  for (const requestedStatus of [undefined, ...APPROVAL_STATUSES]) {
+    const status = requestedStatus ?? "open";
+    const args = requestedStatus ? { status: requestedStatus } : {};
+    const first = await list(f.owner, args);
+    expect(first.nextCursor).toEqual(expect.any(String));
+    const second = await list(f.owner, { ...args, cursor: first.nextCursor });
+    expect(first.items).toHaveLength(1);
+    expect(second.items).toHaveLength(1);
+    expect([...first.items, ...second.items].map(item => item.id).sort()).toEqual([
+      `${f.workspace.id}-${status}-1`, `${f.workspace.id}-${status}-2`,
+    ]);
+    expect([...first.items, ...second.items].map(item => item.status)).toEqual([status, status]);
+    expect(second.nextCursor).toBeNull();
+
+    await expect(list(otherOwner, { ...args, cursor: first.nextCursor })).rejects.toMatchObject({ code: "invalid" });
+    await expect(list(f.owner, { status: status === "open" ? "approved" : "open", cursor: first.nextCursor }))
+      .rejects.toMatchObject({ code: "invalid" });
+  }
+});
+
 test("repeating an approval decision returns the original; reversing it is a conflict", async () => {
   const f = await fixture();
   const approval = await f.db.approval.create({ data: { workspaceId: f.workspace.id, action: "modify_external", title: "Decide", detail: "", preview: "", payload: { kind: "fixture" } } });
@@ -297,6 +342,24 @@ test("a paused caller cannot replay a previously successful keyed wire call", as
   expect(await handleModuleCall(f.ports, scope, request)).toHaveProperty("result");
   await f.db.module.update({ where: { id: app.row.id }, data: { status: "paused" } });
   expect(await handleModuleCall(f.ports, scope, request)).toMatchObject({ error: { code: "forbidden" } });
+});
+
+test("a superseded caller cannot replay a keyed call or read its receipt through the module wire", async () => {
+  const f = await fixture();
+  const sender = await f.app("superseded-sender"), receiver = await f.app("superseded-receiver");
+  const scope = { workspaceId: f.workspace.id, moduleId: sender.row.id, hash: sender.row.activeHash!, manifest: sender.manifest };
+  const target = { moduleId: receiver.row.id, tool: "observe" };
+  const key = "before-upgrade";
+  const request = moduleCallSchema.parse({ id: "wire", method: "call", params: { target, args: {}, key } });
+  const status = moduleCallSchema.parse({ id: "status", method: "callStatus", params: { target, key } });
+  expect(await handleModuleCall(f.ports, scope, request)).toMatchObject({ result: { output: { ok: true } } });
+  expect(await handleModuleCall(f.ports, scope, status)).toMatchObject({ result: { status: "succeeded", output: { ok: true } } });
+  const hash = await installTestModuleVersion(f.ports, { ...sender.row, activeHash: null }, sender.manifest, "sender-v2");
+  for (const call of [request, status]) {
+    expect(await handleModuleCall(f.ports, scope, call)).toMatchObject({ error: { code: "forbidden" } });
+    expect(await handleModuleCall(f.ports, { ...scope, hash }, call)).toMatchObject({ error: { code: "forbidden" } });
+  }
+  expect(f.received).toHaveLength(1);
 });
 
 test("repeating an approved decision does not repeat its external callback", async () => {

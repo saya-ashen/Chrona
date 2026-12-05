@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { moduleManifestSchema } from "./index";
+import fc from "fast-check";
+import { z } from "zod";
+import manifestJson from "../../schemas/module-manifest.json";
+import { grantedUses, isEntryModule, listenPaths, moduleManifestSchema, moduleRuntimeParams, secretSpecSchema } from "./index";
 import { moduleToolSchema } from "./module-tool";
 
 const current = { name: "sample-app", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: ["network"], uses: ["notify.send"] };
@@ -23,4 +26,63 @@ test("scope, audience and confirmation policy are independently validated", () =
   expect(moduleManifestSchema.parse({ name: current.name, entry: current.entry, keepAlive: true })).toMatchObject({ scopes: [], effects: [] });
   expect(moduleManifestSchema.safeParse({ ...current, scopes: ["owner:tools", "owner:tools"] }).success).toBe(false);
   expect(moduleManifestSchema.safeParse({ ...current, scopes: ["owner:all"] }).success).toBe(false);
+});
+
+test("manifest secret declarations accept bare HTTPS endpoints and preserve optional fields", () => {
+  const oauth = { provider: "google" as const, scopes: ["fixture"], authorizationUrl: "https://example.test/auth", tokenUrl: "https://example.test/token" };
+  const secret = { name: "fixture_key", oauth };
+  expect(secretSpecSchema.parse(secret)).toEqual({ ...secret, fields: [] });
+  for (const authorizationUrl of ["not a URL", "http://example.test/", "https://fixture@example.test/", "https://example.test/?q=1", "https://example.test/#state"]) {
+    expect(secretSpecSchema.safeParse({ ...secret, oauth: { ...oauth, authorizationUrl } }).success).toBe(false);
+  }
+  expect(secretSpecSchema.safeParse({ ...secret, oauth: { ...oauth, authorizationParams: { state: "synthetic" } } }).success).toBe(false);
+});
+
+const hook = { name: "observe", description: "Observe a turn", parameters: { type: "object" }, output: {} };
+
+test("before-agent-start declarations require a named kernel-visible read-only tool", () => {
+  const denied = fc.constantFrom({ name: "another" }, { visibility: ["owner"] }, { visibility: ["modules"] }, { readOnly: undefined });
+  fc.assert(fc.property(fc.constantFrom("channel" as const, "conversation" as const), denied, (scope, change) => {
+    const readOnly = { ...hook, visibility: ["owner", "kernel"], readOnly: true };
+    const manifest = { ...current, tools: [readOnly], beforeAgentStart: { tool: "observe", scope } };
+    const parsed = moduleManifestSchema.parse(manifest);
+    expect(parsed.beforeAgentStart).toEqual(manifest.beforeAgentStart);
+    expect(moduleManifestSchema.parse(JSON.parse(JSON.stringify(parsed)))).toEqual(parsed);
+    const invalid = moduleManifestSchema.safeParse({ ...manifest, tools: [{ ...readOnly, ...change }] });
+    expect(invalid.error?.issues).toContainEqual(expect.objectContaining({ path: ["beforeAgentStart"] }));
+  }));
+  expect(moduleManifestSchema.safeParse({ ...current, beforeAgentStart: { tool: "observe", scope: "global" } }).success).toBe(false);
+});
+
+// Expected: both public validators reject a hook whose tool is missing.
+// Actual: generation omits the cross-field rule, so the committed schema accepts the manifest.
+test.skip("published manifest requires the declared before-agent-start tool", () => {
+  const raw = { ...current, beforeAgentStart: { tool: "observe", scope: "channel" } };
+  const committed = z.fromJSONSchema(manifestJson as unknown as Parameters<typeof z.fromJSONSchema>[0]);
+  expect(moduleManifestSchema.safeParse(raw).success).toBe(false);
+  expect(committed.safeParse(raw).success).toBe(false);
+});
+
+test("manifest listener, parameter, model and tool metadata constraints are independent", () => {
+  const parameters = { type: "object" as const, properties: {}, required: [] };
+  const parsed = moduleToolSchema.parse(hook);
+  expect(parsed).toEqual({ ...hook, parameters, visibility: ["owner"], idempotent: false, policy: "allow" });
+  expect(moduleToolSchema.parse({ ...hook, examples: [], sideEffects: [], errors: [], retainInput: false }).retainInput).toBe(false);
+  const description = "a".repeat(500);
+  expect(moduleToolSchema.parse({ ...hook, description }).description).toBe(description);
+  for (const override of [{ description: "" }, { description: `${description}a` }, { examples: Array(4).fill({ args: {} }) },
+    { examples: [{ args: {}, extra: true }] }, { visibility: [] }, { retainInput: true }, { errors: [{ code: "failure", description: "Failed" }] }]) {
+    expect(moduleToolSchema.safeParse({ ...hook, ...override }).success).toBe(false);
+  }
+  const manifest = moduleManifestSchema.parse({ ...current, listen: ["/", "/api/example"], params: { enabled: { type: "boolean", value: false } }, uses: ["agent.run"], secrets: ["sample_key"], model: { maxCalls: 1, maxOutputTokens: 32000 } });
+  expect(isEntryModule(manifest)).toBe(true);
+  expect(listenPaths(manifest)).toEqual(["/", "/api/example"]);
+  expect(listenPaths({ listen: "/" })).toEqual(["/"]);
+  expect(moduleRuntimeParams(manifest)).toEqual({ enabled: false });
+  expect(grantedUses(manifest)).toEqual(["agent.run", "secrets.get", "secrets.authorize", "secrets.token"]);
+  for (const override of [{ keepAlive: false, listen: "/" }, { listen: ["/", "/"] }, { listen: "/api/steward-sub" },
+    { model: manifest.model }, { params: { enabled: { type: "boolean", value: "true" } } },
+    { tools: [hook, hook] }, { tools: [{ ...hook, visibility: ["kernel", "kernel"] }] }, { secrets: ["sample_key", { name: "sample_key" }] }, { uses: ["agent.run", "agent.run"] }]) {
+    expect(moduleManifestSchema.safeParse({ ...current, ...override }).success).toBe(false);
+  }
 });

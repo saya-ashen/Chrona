@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { chmod, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
@@ -110,4 +110,90 @@ test("host failure is sanitized and unsafe saved files cannot fall through to ho
     expect(JSON.stringify(errors)).not.toContain("saved-private");
     expect(JSON.stringify(errors)).not.toContain("host-private");
   }
+});
+
+test("owner merges and replaces saved fields, then removes the last field", async () => {
+  const name = "other_service", f = await fixture(name);
+  const owner: Caller = { kind: "owner", via: null };
+  const set = (value: Record<string, string>, merge?: boolean) => f.routed("set", { name, value, ...(merge === undefined ? {} : { merge }) }, owner);
+  const remove = (field: string) => f.routed("remove", { name, field }, owner);
+  const list = async () => (await f.routed("list", {}, owner)).output;
+  const configured = { name, configured: true };
+  const unconfigured = { name, configured: false };
+  await expect(f.routed()).rejects.toMatchObject({ code: "unavailable", message: "Secret not configured" });
+  expect((await set({ login: "synthetic-login", password: "synthetic-password" })).output).toEqual(configured);
+  expect((await set({ login: "updated-login" }, true)).output).toEqual(configured);
+  expect((await f.routed()).output).toEqual({ value: { login: "updated-login", password: "synthetic-password" } });
+  const items = await list();
+  expect(items).toEqual({ items: [{ ...configured, updatedAt: expect.any(String), modules: ["consumer"] }], nextCursor: null });
+  await expect(remove("missing")).rejects.toMatchObject({ code: "not_found" });
+  expect((await remove("login")).output).toEqual(configured);
+  expect((await set({ account: "synthetic-account" }, false)).output).toEqual(configured);
+  expect((await f.routed()).output).toEqual({ value: { account: "synthetic-account" } });
+  expect((await remove("account")).output).toEqual(unconfigured);
+  expect(await list()).toEqual({ items: [{ ...unconfigured, updatedAt: null, modules: ["consumer"] }], nextCursor: null });
+  await expect(f.routed()).rejects.toMatchObject({ code: "unavailable" });
+  const audit = await f.db.audit.findMany({ where: { kind: { in: ["secret_set", "secret_removed"] } } });
+  expect(audit.filter(row => row.kind === "secret_set")).toHaveLength(4);
+  expect(audit.filter(row => row.kind === "secret_removed")).toHaveLength(1);
+  const visible = JSON.stringify([items, audit]);
+  for (const value of ["synthetic-login", "updated-login", "synthetic-password", "synthetic-account"]) expect(visible).not.toContain(value);
+});
+
+test("owner input and merged capacity boundaries reject invalid writes without changing the credential", async () => {
+  const name = "other_service", f = await fixture(name);
+  const owner: Caller = { kind: "owner", via: null };
+  const set = (value: unknown, merge = false, target = name) => f.routed("set", { name: target, value, merge }, owner);
+  const fields = (start: number, count: number) => Object.fromEntries(Array.from({ length: count }, (_, index) => [`field${start + index}`, "synthetic"]));
+  const boundary = { ...fields(0, 19), ["k".repeat(41)]: "x".repeat(8192) };
+  await set(boundary);
+  for (const invalid of [null, [], {}, { key: "" }, { key: 1 }, { _key: "value" }, { ["k".repeat(42)]: "value" },
+    { key: "x".repeat(8193) }, fields(0, 21)]) await expect(set(invalid)).rejects.toMatchObject({ code: "invalid" });
+  for (const invalid of ["a", "a".repeat(42), "Bad"]) await expect(set({ key: "value" }, false, invalid)).rejects.toMatchObject({ code: "invalid" });
+  expect((await f.routed()).output).toEqual({ value: boundary });
+  await set(fields(20, 20), true);
+  await set(fields(40, 10), true);
+  await expect(set(fields(50, 1), true)).rejects.toMatchObject({ code: "invalid" });
+  expect((await f.routed()).output).toEqual({ value: { ...boundary, ...fields(20, 30) } });
+  expect(await f.db.audit.count({ where: { kind: "secret_set" } })).toBe(3);
+});
+
+// Expected: reject oversized serialized data before replacing the file. Currently the third
+// write reports success and audits it, while subsequent reads fail as unsafe.
+test.skip("a merge exceeding the storage byte limit preserves the previous credential", async () => {
+  const name = "other_service", f = await fixture(name);
+  const owner: Caller = { kind: "owner", via: null };
+  const fields = (start: number, count: number) => Object.fromEntries(Array.from({ length: count }, (_, index) => [
+    `field${start + index}`, "汉".repeat(8192),
+  ]));
+  const set = (value: Record<string, string>) => f.routed("set", { name, value, merge: true }, owner);
+  const existing = { ...fields(0, 20), ...fields(20, 20) };
+  await set(fields(0, 20));
+  await set(fields(20, 20));
+  expect((await f.routed()).output).toEqual({ value: existing });
+  const [write] = await Promise.allSettled([set(fields(40, 3))]);
+  const [read] = await Promise.allSettled([f.routed()]);
+  expect({ write: write!.status, read: read!.status, audits: await f.db.audit.count({ where: { kind: "secret_set" } }) })
+    .toEqual({ write: "rejected", read: "fulfilled", audits: 2 });
+  expect(write).toMatchObject({ reason: { code: "invalid" } });
+  expect(read).toMatchObject({ value: { output: { value: existing } } });
+});
+
+test("filesystem write failure leaves no configured credential or success audit and allows retry", async () => {
+  const name = "other_service", f = await fixture(name);
+  const owner: Caller = { kind: "owner", via: null };
+  const target = join(f.dataDir, "secrets", `${name}.json`);
+  await mkdir(target, { recursive: true });
+  const set = () => f.routed("set", { name, value: { key: "synthetic-write" } }, owner);
+  try {
+    await expect(set()).rejects.toThrow();
+    expect(await f.db.audit.count({ where: { kind: "secret_set" } })).toBe(0);
+  } finally {
+    await rmdir(target);
+  }
+  expect(await f.store.list()).toEqual([]);
+  await expect(f.routed()).rejects.toMatchObject({ code: "unavailable" });
+  expect((await set()).output).toEqual({ name, configured: true });
+  expect((await f.routed()).output).toEqual({ value: { key: "synthetic-write" } });
+  expect(await f.db.audit.count({ where: { kind: "secret_set" } })).toBe(1);
 });

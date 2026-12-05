@@ -1,15 +1,18 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "bun:test";
+import fc from "fast-check";
 
 import {
   assertSafeTestDatabaseUrl,
+  assertSqliteFileUrl,
   ensureSqliteParentDir,
   isInMemorySqliteUrl,
   isSafeTestDatabaseUrl,
   resolveRuntimeDatabaseUrl,
   resolveSqliteAdapterUrl,
+  secureGeneratedSqliteSidecars,
   sqlitePathFromFileUrl,
 } from "./sqlite-url";
 import {
@@ -76,6 +79,54 @@ describe("sqlite url helpers", () => {
     expect(resolveSqliteAdapterUrl("file::memory:")).toBe("file::memory:");
   });
 
+  it("preserves Windows drive paths, spaces, and Unicode while stripping the query", () => {
+    const path = "C:\\Chrona 数据\\work space\\chrona.db";
+    const url = `file:${path}?mode=rwc&connection_limit=1`;
+    expect(sqlitePathFromFileUrl(url)).toBe(path);
+    expect(resolveSqliteAdapterUrl(url)).toBe(`file:${path}`);
+    expect(sqlitePathFromFileUrl(":memory:")).toBe(":memory:");
+    expect(() => assertSqliteFileUrl("file:?mode=rwc")).toThrow("requires a SQLite file URL");
+  });
+
+  it("round-trips legal paths and normalizes query parameters idempotently", () => {
+    const segment = fc.array(fc.constantFrom("a", "0", "_", "-", " ", "雪", "é", "😀"), { minLength: 1, maxLength: 12 })
+      .map((parts) => `p${parts.join("")}`);
+    const layout = fc.constantFrom({ root: "/", separator: "/" }, { root: "./", separator: "/" }, { root: "D:\\", separator: "\\" });
+    const path = fc.tuple(layout, fc.array(segment, { minLength: 1, maxLength: 4 }))
+      .map(([{ root, separator }, segments]) => `${root}${segments.join(separator)}.db`);
+
+    fc.assert(fc.property(path, fc.nat(), (file, limit) => {
+      const url = `file:${file}?connection_limit=${limit}`;
+      expect(sqlitePathFromFileUrl(url)).toBe(file);
+      expect(() => assertSqliteFileUrl(url)).not.toThrow();
+      const normalized = resolveSqliteAdapterUrl(url);
+      expect(normalized).toBe(`file:${file}`);
+      expect(resolveSqliteAdapterUrl(normalized)).toBe(normalized);
+      expect(sqlitePathFromFileUrl(normalized)).toBe(file);
+    }));
+  });
+
+  it("rejects generated non-SQLite schemes and missing file paths", () => {
+    const foreignUrl = fc.tuple(fc.constantFrom("postgres", "http", "https", "sqlite"), fc.nat())
+      .map(([scheme, id]) => `${scheme}://localhost/test-${id}.db`);
+    const emptyFileUrl = fc.option(fc.nat(), { nil: undefined })
+      .map((limit) => limit === undefined ? "file:" : `file:?connection_limit=${limit}`);
+
+    fc.assert(fc.property(fc.oneof(foreignUrl, emptyFileUrl), (url) => {
+      expect(isSafeTestDatabaseUrl(url)).toBe(false);
+      expect(() => assertSqliteFileUrl(url)).toThrow("requires a SQLite file URL");
+      expect(() => assertSafeTestDatabaseUrl(url)).toThrow("isolated test SQLite database");
+    }));
+  });
+
+  it("classifies isolated files by exact directory segment or test filename", () => {
+    expect(isSafeTestDatabaseUrl("file:./.TMP/db.sqlite")).toBe(true);
+    expect(isSafeTestDatabaseUrl("file:./.tmp/../prod/db.sqlite")).toBe(false);
+    expect(isSafeTestDatabaseUrl("file:./.tmp-other/db.sqlite")).toBe(false);
+    expect(isSafeTestDatabaseUrl("file:./testing/db.sqlite?label=test")).toBe(false);
+    expect(isSafeTestDatabaseUrl("file:./data/Chrona-TEST.db")).toBe(true);
+  });
+
   posixIt("does not chmod an existing selected SQLite parent", () => {
     const directory = mkdtempSync(join(tmpdir(), "chrona-sqlite-parent-"));
     const selectedParent = join(directory, "existing");
@@ -88,6 +139,30 @@ describe("sqlite url helpers", () => {
       if (process.platform !== "win32") expect(statSync(selectedParent).mode & 0o777).toBe(0o755);
     } finally {
       rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  posixIt("secures only generated SQLite sidecars that exist", () => {
+    const directory = mkdtempSync(join(tmpdir(), "chrona-sqlite-sidecars-test-"));
+    const path = join(directory, "测试 db.sqlite");
+    try {
+      for (const file of [path, `${path}-wal`]) {
+        writeFileSync(file, "fixture");
+        chmodSync(file, 0o644);
+      }
+      secureGeneratedSqliteSidecars(`file:${path}?mode=rwc`);
+      expect(statSync(`${path}-wal`).mode & 0o777).toBe(0o600);
+      expect(statSync(path).mode & 0o777).toBe(0o644);
+      expect(statSync(`${path}-shm`, { throwIfNoEntry: false })).toBeUndefined();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("treats memory and non-file URLs as having no filesystem artifacts", () => {
+    for (const url of [":memory:", "file::memory:", "postgres://localhost/db"]) {
+      expect(() => ensureSqliteParentDir(url)).not.toThrow();
+      expect(() => secureGeneratedSqliteSidecars(url)).not.toThrow();
     }
   });
 
@@ -120,6 +195,45 @@ describe("sqlite url helpers", () => {
     expect(windowsAclIsPrivate({ ...audit, rules: audit.rules.map((rule) => rule.sid === "S-1-5-18" ? { ...rule, rights: 1 } : rule) })).toBe(false);
     expect(windowsAclIsPrivate({ ...audit, rules: audit.rules.map((rule) => rule.sid === "S-1-5-21-100" ? { ...rule, rights: 1 } : rule) })).toBe(false);
     expect(windowsAclIsPrivate({ ...audit, rules: [...audit.rules, { sid: "S-1-1-0", accessType: "Allow", rights: 1, inherited: false }] })).toBe(false);
+  });
+
+  it("uses the final JSON audit record and rejects missing or malformed records", () => {
+    const valid = { owner: "S-1-5-21-100", currentUser: "S-1-5-21-100", rules: [] };
+    expect(parseWindowsAclAudit(`notice\r\n{}\r\n  ${JSON.stringify(valid)}\r\n`)).toEqual(valid);
+    expect(() => parseWindowsAclAudit("notice\r\n")).toThrow("no JSON result");
+    expect(() => parseWindowsAclAudit("{broken}")).toThrow(SyntaxError);
+    for (const record of [
+      { ...valid, owner: 1 },
+      { ...valid, currentUser: null },
+      { ...valid, rules: {} },
+      { ...valid, rules: [null] },
+      { ...valid, rules: [{ sid: 18, accessType: "Allow", rights: 2032127, inherited: false }] },
+      { ...valid, rules: [{ sid: "S-1-5-18", accessType: 0, rights: 2032127, inherited: false }] },
+      { ...valid, rules: [{ sid: "S-1-5-18", accessType: "Allow", rights: "2032127", inherited: false }] },
+      { ...valid, rules: [{ sid: "S-1-5-18", accessType: "Allow", rights: 2032127, inherited: "false" }] },
+    ]) {
+      expect(() => parseWindowsAclAudit(JSON.stringify(record))).toThrow("invalid result");
+    }
+  });
+
+  it("rejects mismatched ownership, empty grants, and deny rules", () => {
+    const currentUser = "S-1-5-21-100";
+    const grant = { sid: currentUser, accessType: "Allow", rights: 2032127, inherited: false };
+    const audit = { owner: currentUser, currentUser, rules: [grant] };
+    expect(windowsAclIsPrivate(audit)).toBe(true);
+    expect(windowsAclIsPrivate({ ...audit, owner: "S-1-5-18" })).toBe(false);
+    expect(windowsAclIsPrivate({ ...audit, rules: [] })).toBe(false);
+    expect(windowsAclIsPrivate({ ...audit, rules: [grant, { ...grant, accessType: "Deny" }] })).toBe(false);
+  });
+
+  it("passes a quoted Unicode path as literal command data", () => {
+    const path = "C:\\用户资料\\it's $data & more";
+    const audit = buildWindowsAclAuditCommand(path);
+    expect(audit.args.join(" ")).not.toContain(path);
+    expect(audit.env).toEqual({ CHRONA_WINDOWS_ACL_AUDIT_PATH: path });
+    expect(buildWindowsPrivateAclCommand(path, "S-1-5-21-100", false).args).toEqual([
+      path, "/inheritance:r", "/grant:r", "*S-1-5-21-100:(F)", "*S-1-5-18:(F)",
+    ]);
   });
 
   windowsIt("creates and audits a generated private Windows directory", () => {

@@ -158,6 +158,18 @@ test("retained delivery preserves the original Run and caller after a newer Run 
   expect(settled).toMatchObject({ runId: f.run.id, callerModuleId: f.caller.moduleId, callerHash: f.caller.hash, attempts: 2, status: "succeeded" });
 });
 
+test("the same tool key dispatches once per authenticated Run", async () => {
+  const f = await fixture();
+  const invoke = (token: string) => f.gateway.call(token, "m_provenance_target_observe", {}, { key: "same-key" });
+  const first = await invoke(f.run.token);
+  expect(await invoke(f.run.token)).toEqual(first);
+  await f.runs.finish(f.run.id, { outcome: "finished", sessionId: null, error: null }, { stopEvidence: "never_started" });
+  const newer = await f.start("second-key-scope", f.contextId);
+  const second = await invoke(newer.run.token);
+  expect(await invoke(newer.run.token)).toEqual(second);
+  expect(f.received.map(trigger => trigger.call?.executionRunId)).toEqual([f.run.id, newer.run.id]);
+});
+
 test("wire schema and SDK call type support an optional bounded executionRunId", () => {
   const call = { id: "call", key: null, attempt: 1, chain: [] } satisfies SdkCall;
   const trusted = { ...call, executionRunId: "original-run" } satisfies SdkCall;

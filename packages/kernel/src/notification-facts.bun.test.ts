@@ -1,6 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
+import fc from "fast-check";
 import { testDb } from "./__testing__/test-db";
+import { createApprovals } from "./approvals";
+import { CallError, callStatus, callSync, runDueCalls } from "./modules/module-calls";
 import { acknowledgeKernelFacts, factConsumer, readKernelFacts, recordApprovalFact, recordKernelFact, recordWithdrawal, selectFactConsumer } from "./notification-facts";
+import { factIntegrationFixture, privateFacts } from "./__testing__/notification-facts.fixture";
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
@@ -134,4 +138,315 @@ test("bounded facts page and workspace identity do not expose other audits or ar
   expect(JSON.stringify(page)).not.toContain("password");
   const other = (await db.workspace.create({ data: { name: "other" } })).id;
   await expect(readKernelFacts(db, other, first)).rejects.toThrow("Only the selected");
+});
+
+test("activity validates batch bounds and keeps foreign or unknown fact ids out of acknowledgements", async () => {
+  const f = await factIntegrationFixture(cleanups), consumer = await f.app("consumer");
+  const other = await f.app("other"), reader = await f.app("reader", ["activity:read"]);
+  expect((await callSync(f.ports, reader.origin, "activity.consumer", {})).output).toEqual({ moduleId: null, revision: "unselected" });
+  await expect(callSync(f.ports, reader.origin, "activity.consumer", { moduleId: consumer.row.id })).rejects.toMatchObject({ code: "forbidden" });
+  await expect(f.select("missing")).rejects.toMatchObject({ code: "not_found" });
+  const { revision } = await f.select(consumer.row.id);
+  const foreignWorkspace = await f.db.workspace.create({ data: { name: "foreign notifications" } });
+  const foreign = await recordWithdrawal(f.db, foreignWorkspace.id, "foreign", f.ports.now());
+  const local = await recordWithdrawal(f.db, f.workspaceId, "local", f.ports.now());
+  await expect(f.facts(f.owner)).rejects.toMatchObject({ code: "forbidden" });
+  await expect(f.ack(other.origin, revision, [local.id])).rejects.toMatchObject({ code: "forbidden" });
+  await expect(f.withdrawals(other.origin, revision, ["local"])).rejects.toMatchObject({ code: "forbidden" });
+  for (const size of [0, 101]) {
+    await expect(f.ack(consumer.origin, revision, Array<string>(size).fill(local.id))).rejects.toMatchObject({ code: "invalid" });
+    await expect(f.withdrawals(consumer.origin, revision, Array<string>(size).fill("local"))).rejects.toMatchObject({ code: "invalid" });
+  }
+  await expect(f.ack(consumer.origin, "", [local.id])).rejects.toMatchObject({ code: "invalid" });
+  await expect(f.ack(consumer.origin, revision, [""])).rejects.toMatchObject({ code: "invalid" });
+  await expect(f.withdrawals(consumer.origin, revision, ["x".repeat(4001)])).rejects.toMatchObject({ code: "invalid" });
+  expect((await f.facts(consumer.origin)).facts.map(fact => fact.id)).toEqual([local.id]);
+  const unknown = Array.from({ length: 97 }, (_, n) => `missing-${n}`);
+  expect(await f.ack(consumer.origin, revision, [local.id, local.id, foreign.id, ...unknown])).toEqual({ acknowledged: [local.id] });
+  expect(await f.withdrawals(consumer.origin, revision, ["local", "local", "foreign", ...unknown])).toEqual({ withdrawn: ["local"] });
+  expect((await f.facts(consumer.origin)).facts).toEqual([]);
+});
+
+test("a fact insert failure rolls back approval creation and resolution before any external effect", async () => {
+  const f = await factIntegrationFixture(cleanups), consumer = await f.app("consumer");
+  await f.select(consumer.row.id);
+  const effects: string[] = [];
+  const approvals = createApprovals({ db: f.db, workspaceId: f.workspaceId, now: f.ports.now }, async action => { effects.push(action.approvalId); });
+  const create = () => approvals.create({ action: "modify_external", title: "Commit together", detail: "", preview: "", payload: { privateInput: "hidden" } });
+  const abortFactInsert = () => f.db.$executeRawUnsafe(`CREATE TRIGGER fail_fact_insert BEFORE INSERT ON "KernelFact"
+    BEGIN SELECT RAISE(ABORT, 'synthetic fact write failure'); END`);
+  const restoreFactInsert = () => f.db.$executeRawUnsafe("DROP TRIGGER fail_fact_insert");
+  await abortFactInsert();
+  await expect(create()).rejects.toThrow();
+  expect(await approvals.list("open")).toEqual([]);
+  expect((await f.facts(consumer.origin)).facts).toEqual([]);
+  await restoreFactInsert();
+
+  const approval = await create();
+  const resolve = () => approvals.resolve(approval.id, { decision: "approve" });
+  const page = await f.facts(consumer.origin);
+  expect(page.facts).toEqual([expect.objectContaining({ type: "approval", data: expect.objectContaining({ approval: approval.id }) })]);
+  await abortFactInsert();
+  await expect(resolve()).rejects.toThrow();
+  expect(await approvals.list("open")).toEqual([approval]);
+  expect(await f.facts(consumer.origin)).toEqual(page);
+  expect(effects).toEqual([]);
+  await restoreFactInsert();
+
+  expect((await resolve()).approval.status).toBe("approved");
+  await resolve();
+  expect(await approvals.list("open")).toEqual([]);
+  expect((await f.facts(consumer.origin)).facts).toEqual(expect.arrayContaining([
+    page.facts[0]!, expect.objectContaining({ type: "withdraw", data: { key: `approval:${approval.id}` } }),
+  ]));
+  expect((await f.facts(consumer.origin)).facts).toHaveLength(2);
+  expect(effects).toEqual([approval.id]);
+});
+
+async function reconcileAckAfterRestart(interruption: "lost reply" | "interrupted receipt") {
+  const f = await factIntegrationFixture(cleanups), consumer = await f.app("consumer");
+  const { target, received } = await f.channel();
+  await f.select(consumer.row.id);
+  const saved = await recordKernelFact(f.db, f.workspaceId, providerNotice.data.key, providerNotice, f.ports.now());
+  const local = { id: saved.id, key: providerNotice.data.key };
+  const spool = () => privateFacts(f.dataDir);
+  expect(() => spool().persist(local, () => { throw new Error("private commit interrupted"); })).toThrow("private commit interrupted");
+  expect(spool().pending()).toEqual([]);
+  const { revision, facts } = await f.facts(consumer.origin);
+  expect(facts.map(fact => fact.id)).toEqual([local.id]);
+  expect(received).toEqual([]);
+
+  spool().persist(local);
+  await f.reopen();
+  expect(spool().pending()).toEqual([local]);
+  expect((await f.facts(consumer.origin)).facts).toEqual(facts);
+  expect(received).toEqual([]);
+
+  const request = { target: "activity.ack", key: "original-ack" };
+  if (interruption === "interrupted receipt") await f.crashDuringAck(consumer.origin, revision, [local.id], request.key);
+  else {
+    await f.ack(consumer.origin, revision, [local.id], request.key);
+    await f.reopen();
+  }
+  expect(await runDueCalls(f.ports, f.workspaceId)).toBe(0);
+  expect(spool().pending()).toEqual([local]);
+  expect(await f.facts(consumer.origin)).toEqual({ revision, facts: [] });
+  const receipt = await callStatus(f.ports, consumer.origin, request);
+  expect(typeof receipt.callId).toBe("string");
+  expect(receipt).not.toHaveProperty("output");
+  await expect(f.ack(consumer.origin, revision, [local.id], request.key)).rejects.toMatchObject({ code: "unknown" });
+  expect(received).toEqual([]);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    expect(await f.ack(consumer.origin, revision, [local.id])).toEqual({ acknowledged: [local.id] });
+  }
+  expect(await f.facts(consumer.origin)).toEqual({ revision, facts: [] });
+  expect(await f.withdrawals(consumer.origin, revision, [local.key])).toEqual({ withdrawn: [] });
+
+  const send = () => callSync(f.ports, consumer.origin, target, { key: local.key }, { key: local.id });
+  const sent = await send();
+  expect(sent.output).toEqual({ key: local.key, status: "sent" });
+  await f.reopen();
+  expect(await send()).toEqual(sent);
+  expect(await callStatus(f.ports, consumer.origin, request)).toEqual(receipt);
+  expect(await callStatus(f.ports, consumer.origin, { callId: receipt.callId })).toEqual(receipt);
+  expect(received).toEqual([local.key]);
+  return receipt;
+}
+
+test("ack with a lost reply reconciles private persistence and delivery after restart", async () => {
+  expect(await reconcileAckAfterRestart("lost reply")).toMatchObject({ status: "succeeded" });
+});
+
+test("ack with an interrupted receipt reconciles private persistence and delivery after restart", async () => {
+  const receipt = await reconcileAckAfterRestart("interrupted receipt");
+  expect(["running", "unknown"]).toContain(receipt.status);
+});
+
+test.todo("the original interrupted ack receipt settles as unknown after restart", async () => {
+  expect(await reconcileAckAfterRestart("interrupted receipt")).toMatchObject({ status: "unknown" });
+});
+
+test.each(["paused", "replacement", "reselected"] as const)("in-flight ack after %s cannot confirm pending facts", async change => {
+  const f = await factIntegrationFixture(cleanups), consumer = await f.app("consumer");
+  await f.select(consumer.row.id);
+  const pending = await recordWithdrawal(f.db, f.workspaceId, "pending", f.ports.now());
+  const { revision } = await f.facts(consumer.origin);
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const delayed = callSync(f.ports, { ...consumer.origin, async beforeDelivery() { entered.resolve(); await release.promise; } },
+    "activity.ack", { revision, ids: [pending.id] });
+  try {
+    await Promise.race([entered.promise, delayed.then(() => { throw new Error("Ack missed the pre-commit barrier"); })]);
+    let current = consumer.origin;
+    if (change === "replacement") current = await consumer.replaceVersion();
+    else {
+      await f.db.module.update({ where: { id: consumer.row.id }, data: { status: "paused" } });
+      if (change === "reselected") {
+        await f.select(null);
+        await f.db.module.update({ where: { id: consumer.row.id }, data: { status: "active" } });
+        await f.select(consumer.row.id);
+      }
+    }
+    release.resolve();
+    await expect(delayed).rejects.toMatchObject({ code: change === "reselected" ? "conflict" : "forbidden" });
+    if (change === "paused") await f.db.module.update({ where: { id: consumer.row.id }, data: { status: "active" } });
+    if (change === "replacement") {
+      await expect(f.facts(consumer.origin)).rejects.toMatchObject({ code: "forbidden" });
+      await expect(f.withdrawals(consumer.origin, revision, ["pending"])).rejects.toMatchObject({ code: "forbidden" });
+    }
+    const page = await f.facts(current);
+    expect(page.facts.map(fact => fact.id)).toEqual([pending.id]);
+    expect(page.revision === revision).toBe(change !== "reselected");
+    expect(await f.ack(current, page.revision, [pending.id])).toEqual({ acknowledged: [pending.id] });
+  } finally {
+    release.resolve();
+    await Promise.allSettled([delayed]);
+  }
+});
+
+test("withdrawal reconciles across a consumer switch and survives a late channel receipt", async () => {
+  const f = await factIntegrationFixture(cleanups), original = await f.app("consumer"), successor = await f.app("successor");
+  const arrived = Promise.withResolvers<void>(), respond = Promise.withResolvers<void>();
+  const { target, received } = await f.channel({ async onReceive() { arrived.resolve(); await respond.promise; } });
+  const approvals = createApprovals({ db: f.db, workspaceId: f.workspaceId, now: f.ports.now });
+  const approval = await approvals.create({ action: "modify_external", title: "Confirm operation", detail: "", preview: "", payload: { privateInput: "hidden" } });
+  const { revision } = await f.select(original.row.id);
+  const key = `approval:${approval.id}`;
+  const page = await f.facts(original.origin);
+  expect(page.facts).toEqual([expect.objectContaining({ type: "approval", data: {
+    approval: approval.id, action: "modify_external", title: "Confirm operation", detail: "", preview: "",
+  } })]);
+  const id = page.facts[0]!.id;
+  const spool = () => privateFacts(f.dataDir);
+  const saved = await recordKernelFact(f.db, f.workspaceId, providerNotice.data.key, providerNotice, f.ports.now());
+  const unwithdrawn = { id: saved.id, key: providerNotice.data.key };
+  spool().persist({ id, key });
+  spool().persist(unwithdrawn);
+  const accepted = await f.ack(original.origin, revision, [id, unwithdrawn.id]) as { acknowledged: string[] };
+  expect(accepted.acknowledged.sort()).toEqual([id, unwithdrawn.id].sort());
+  expect(await f.withdrawals(original.origin, revision, [key, unwithdrawn.key])).toEqual({ withdrawn: [] });
+  const send = (notificationKey: string, attempt: string) => callSync(f.ports, original.origin, target, { key: notificationKey }, { key: attempt });
+  const status = (attempt: string) => callStatus(f.ports, original.origin, { target, key: attempt });
+  const delivery = send(key, "before-withdrawal");
+  try {
+    await Promise.race([arrived.promise, delivery.then(() => { throw new Error("Delivery missed the local channel barrier"); })]);
+    expect(received).toEqual([key]);
+    const originalReceipt = await status("before-withdrawal");
+    expect(originalReceipt).toMatchObject({ status: "running" });
+    expect(originalReceipt).not.toHaveProperty("output");
+    await approvals.resolve(approval.id, { decision: "deny" });
+    await f.db.module.update({ where: { id: original.row.id }, data: { status: "paused" } });
+    const next = await f.select(successor.row.id);
+    const withdrawn = await f.facts(successor.origin);
+    expect(withdrawn.facts).toEqual([expect.objectContaining({ type: "withdraw", data: { key } })]);
+    expect(await f.ack(successor.origin, next.revision, [id, withdrawn.facts[0]!.id])).toEqual({ acknowledged: [withdrawn.facts[0]!.id] });
+    respond.resolve();
+    const late = await delivery;
+    expect(late).toEqual({ callId: originalReceipt.callId, output: { key, status: "sent" } });
+
+    await f.reopen();
+    await f.db.module.update({ where: { id: successor.row.id }, data: { status: "paused" } });
+    await f.db.module.update({ where: { id: original.row.id }, data: { status: "active" } });
+    const current = await f.select(original.row.id);
+    await expect(f.withdrawals(original.origin, revision, [key])).rejects.toMatchObject({ code: "conflict" });
+    expect(await f.facts(original.origin)).toEqual({ revision: current.revision, facts: [] });
+    const pending = spool().pending();
+    expect(pending).toHaveLength(2);
+    expect(pending).toEqual(expect.arrayContaining([{ id, key }, unwithdrawn]));
+    const tombstone = await f.withdrawals(original.origin, current.revision, pending.map(fact => fact.key)) as { withdrawn: string[] };
+    expect(tombstone).toEqual({ withdrawn: [key] });
+    for (const local of pending.filter(fact => !tombstone.withdrawn.includes(fact.key))) {
+      await send(local.key, `recovered:${local.id}`);
+    }
+    await expect(status(`recovered:${id}`)).rejects.toMatchObject({ code: "not_found" });
+    expect(await status(`recovered:${unwithdrawn.id}`)).toMatchObject({ status: "succeeded", output: { key: unwithdrawn.key, status: "sent" } });
+    expect<unknown>(await status("before-withdrawal")).toEqual({ ...late, status: "succeeded" });
+    expect(received).toEqual([key, unwithdrawn.key]);
+  } finally {
+    respond.resolve();
+    await Promise.allSettled([delivery]);
+  }
+});
+
+test("explicit channel retry with the same arguments preserves the original unknown receipt", async () => {
+  const f = await factIntegrationFixture(cleanups), consumer = await f.app("consumer");
+  const { target, received } = await f.channel({ loseFirstReply: true });
+  await f.select(consumer.row.id);
+  const saved = await recordKernelFact(f.db, f.workspaceId, providerNotice.data.key, providerNotice, f.ports.now());
+  const key = providerNotice.data.key;
+  privateFacts(f.dataDir).persist({ id: saved.id, key });
+  const { revision } = await f.facts(consumer.origin);
+  expect(await f.ack(consumer.origin, revision, [saved.id])).toEqual({ acknowledged: [saved.id] });
+  const args = { key };
+  const send = (attempt: string) => callSync(f.ports, consumer.origin, target, args, { key: attempt });
+  const status = (attempt: string) => callStatus(f.ports, consumer.origin, { target, key: attempt });
+  const beforeWrite = { ...consumer.origin, async beforeDelivery() { throw new CallError("unavailable", "Channel write interrupted"); } };
+  await expect(callSync(f.ports, beforeWrite, target, args, { key: "never-sent" }))
+    .rejects.toMatchObject({ code: "unavailable", reason: "not_dispatched" });
+  expect(await status("never-sent")).toMatchObject({ status: "failed" });
+  expect(received).toEqual([]);
+  await expect(send("first")).rejects.toMatchObject({ code: "unknown" });
+  expect(received).toEqual([key]);
+  const lost = await status("first");
+  expect(lost).toMatchObject({ status: "unknown" });
+  expect(lost).not.toHaveProperty("output");
+
+  await f.reopen();
+  expect(await runDueCalls(f.ports, f.workspaceId)).toBe(0);
+  expect((await f.facts(consumer.origin)).facts).toEqual([]);
+  expect(await f.ack(consumer.origin, revision, [saved.id])).toEqual({ acknowledged: [saved.id] });
+  expect(await f.withdrawals(consumer.origin, revision, [key])).toEqual({ withdrawn: [] });
+  expect(await status("first")).toEqual(lost);
+  await expect(send("first")).rejects.toMatchObject({ code: "unknown" });
+  expect(received).toEqual([key]);
+
+  const retry = await send("explicit-retry");
+  expect(retry.callId).not.toBe(lost.callId);
+  expect<unknown>(await status("explicit-retry")).toEqual({ ...retry, status: "succeeded" });
+  expect(retry.output).toEqual({ key, status: "sent" });
+  expect(await send("explicit-retry")).toEqual(retry);
+  expect(await status("first")).toEqual(lost);
+  expect(received).toEqual([key, key]);
+});
+
+test("duplicate writes and acknowledgements preserve original projection and drain the stable 50-fact page", async () => {
+  const { db, workspaceId, first, now } = await fixture();
+  const base = Array.from({ length: 51 }, (_, n) => n);
+  const batch = fc.tuple(fc.array(fc.nat(58), { minLength: 1, maxLength: 15 }), fc.array(fc.nat(50), { minLength: 1, maxLength: 8 }));
+  await fc.assert(fc.asyncProperty(batch, async ([writes, repeats]) => {
+    const workspace = await db.workspace.create({ data: { name: workspaceId } });
+    try {
+      const consumer = await db.module.create({ data: { workspaceId: workspace.id, name: first.module, activeHash: first.hash } });
+      const caller = { ...first, moduleId: consumer.id };
+      const { revision } = await selectFactConsumer(db, workspace.id, caller.moduleId, now);
+      const write = (value: number, run: string) => recordKernelFact(db, workspace.id, `key:${value}`,
+        { type: "notice", data: { key: `key:${value}`, kind: "provider-input-required", run } }, now);
+      const originals = new Map<string, number>();
+      for (const [index, value] of [...base, ...writes].entries()) {
+        const { id } = await write(value, `run:${index}`);
+        if (!originals.has(id)) originals.set(id, index);
+      }
+      expect(originals.size).toBe(new Set([...base, ...writes]).size);
+      const read = () => readKernelFacts(db, workspace.id, caller);
+      const ack = (ids: string[]) => acknowledgeKernelFacts(db, workspace.id, caller, revision, ids);
+      const order = [...originals.keys()].sort();
+      const page = await read();
+      expect(page.facts.map(fact => fact.id)).toEqual(order.slice(0, 50));
+      for (const fact of page.facts) expect(fact).toMatchObject({ data: { run: `run:${originals.get(fact.id)}` } });
+      const acknowledged = page.facts.map(fact => fact.id);
+      for (const accepted of await Promise.all([ack(acknowledged), ack([...acknowledged, ...acknowledged.slice(0, 5)])])) {
+        expect([...accepted.acknowledged].sort()).toEqual(acknowledged);
+      }
+      for (const value of [...writes, ...repeats]) await write(value, "later");
+      const settled = page.facts[0]!;
+      if (settled.type !== "notice") throw new Error("Expected a generated notice");
+      expect((await write(Number(settled.data.key.slice(4)), "later")).id).toBe(settled.id);
+      const next = await read();
+      expect(next.facts.map(fact => fact.id)).toEqual(order.slice(50));
+      for (const fact of next.facts) expect(fact).toMatchObject({ data: { run: `run:${originals.get(fact.id)}` } });
+      expect([...(await ack(next.facts.map(fact => fact.id))).acknowledged].sort()).toEqual(order.slice(50));
+      expect(await read()).toEqual({ revision, facts: [] });
+    } finally {
+      await db.workspace.delete({ where: { id: workspace.id } });
+    }
+  }), { numRuns: 10 });
 });

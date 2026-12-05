@@ -20,6 +20,42 @@ async function runLoggerSnippet(code: string, env: Record<string, string> = {}) 
   return stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
+it("[HTTP-002] readiness returns 503 and logs the database failure reason", async () => {
+  const output = await runLoggerSnippet(`
+    const { createServerApp } = await import("./apps/server/src/app.ts");
+    const db = { async $queryRawUnsafe() { throw new Error("fixture database disconnected"); } };
+    const app = await createServerApp({ steward: { ports: { db } } });
+    const response = await app.request("/ready");
+    console.log(JSON.stringify({ status: response.status, body: await response.json() }));
+  `, { CHRONA_LOG_LEVEL: "info", HOST: "127.0.0.1" });
+  expect(output).toContainEqual({ status: 503, body: { status: "not_ready" } });
+  expect(output).toContainEqual(expect.objectContaining({
+    level: "error", event: "database readiness failed", data: { error: "Error: fixture database disconnected" },
+  }));
+});
+
+it("[HTTP-030] route errors preserve diagnostic reasons and return only the public message", async () => {
+  const output = await runLoggerSnippet(`
+    const { createServerApp } = await import("./apps/server/src/app.ts");
+    const app = await createServerApp({ steward: { async listener(path) {
+      if (path === "/api/syntax") JSON.parse("{");
+      throw new Error("fixture listener failure");
+    } } });
+    for (const path of ["/api/syntax/parse", "/api/other/fail"]) {
+      const response = await app.request(path);
+      console.log(JSON.stringify({ status: response.status, body: await response.json() }));
+    }
+  `, { CHRONA_LOG_LEVEL: "info", HOST: "127.0.0.1" });
+  expect(output).toContainEqual({ status: 400, body: { error: "Malformed JSON request body" } });
+  expect(output).toContainEqual({ status: 500, body: { error: "Internal server error" } });
+  expect(output).toContainEqual(expect.objectContaining({
+    level: "warn", event: "malformed request body", data: { error: expect.stringMatching(/\S/u) },
+  }));
+  expect(output).toContainEqual(expect.objectContaining({
+    level: "error", event: "unhandled error", data: { error: "fixture listener failure" },
+  }));
+});
+
 describe("createLogger", () => {
   it("emits pino json logs with Chrona scope and event", async () => {
     const logs = await runLoggerSnippet(`
@@ -85,7 +121,7 @@ describe("createLogger", () => {
     });
   });
 
-  it("redacts nested errors, provider wire bodies, URLs, and bearer credentials from stdout", async () => {
+  it("[INV-001] redacts nested errors, provider wire bodies, URLs, and bearer credentials from stdout", async () => {
     const logs = await runLoggerSnippet(`
       const { createLogger } = await import("./apps/server/src/logger.ts");
       const secret = "sk-" + "live-" + "example-" + "secret-" + "value";

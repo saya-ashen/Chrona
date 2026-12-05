@@ -288,14 +288,12 @@ test("a new activation fence cannot resume a fixed candidate waiting on the old 
   expect(receipt).toMatchObject({ receiptId: pending.receiptId, member: { hash: pending.member.hash, selected: false } });
 });
 
-// Recovery leaves the invalidated receipt submitted/pending_review.
-test.skip("a fixed candidate waiting for stop becomes terminal after a switch away and back", async () => {
+test("[KERNEL-180] a fixed candidate waiting for stop becomes terminal after a switch away and back", async () => {
   const { pending, receipt } = await recoverWithNewFence();
   expect(receipt).toEqual({ ...pending, state: "rejected", member: { ...pending.member, status: "rejected" } });
 });
 
-// The second idle check finds no blockers, so no activationWait is recorded and recovery selects the old candidate.
-test.skip("Provider exit between idle checks cannot let an old fixed candidate replace a newer activation", async () => {
+test("[KERNEL-180] Provider exit after the first idle check cannot let an old fixed candidate replace a newer activation", async () => {
   const f = await rollbackFixture();
   const provider = await localProvider(f);
   let switchConflict: StewardError | undefined;

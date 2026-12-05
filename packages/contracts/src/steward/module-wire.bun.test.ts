@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import fc from "fast-check";
 import { z } from "zod";
 import wire from "../../schemas/module-wire.json";
 import { moduleWireMessageSchema, moduleWireTransport } from "./module-wire";
@@ -57,4 +58,42 @@ test("committed wire JSON validates handshakes, HTTP origins and application mes
 test("wire JSON publishes mandatory transport limits and credential environment", () => {
   expect(wire["x-chrona-transport"]).toEqual(moduleWireTransport);
   expect(moduleWireTransport).toMatchObject({ version: 1, tokenBytes: 32, maxLineBytes: 33554432, maxHandshakeBytes: 1024, handshakeDeadlineMs: 5000, maxPendingConnections: 16 });
+});
+
+test("JSON message round trips agree with committed wire on valid and invalid selectors", () => {
+  fc.assert(fc.property(fc.uuid(), fc.string(), fc.boolean(), (id, message, duplicate) => {
+    const frames: z.output<typeof moduleWireMessageSchema>[] = [
+      { id, method: "call", params: { target: "modules.list", args: { message }, mode: "async", key: id, reply: true } },
+      { id, result: { callId: id, status: "unknown", duplicate } },
+      { id, result: { output: [message, null] } },
+    ];
+    for (const frame of frames) {
+      const raw = JSON.parse(JSON.stringify(frame));
+      expect(committed.safeParse(raw).success).toBe(true);
+      expect(moduleWireMessageSchema.parse(raw)).toEqual(frame);
+    }
+    const invalid = { id, method: "callStatus", params: { callId: id, target: "modules.list", key: id } };
+    expect(committed.safeParse(invalid).success).toBe(false);
+    expect(moduleWireMessageSchema.safeParse(invalid).success).toBe(false);
+  }));
+});
+
+// Expected: the published wire contract rejects a keyless asynchronous call like the runtime schema.
+// Actual: the generated JSON Schema accepts it because the source refinement is absent.
+test.skip("published wire rejects async calls with no request key", () => {
+  const raw = { id: "x", method: "call", params: { target: "modules.list", mode: "async" } };
+  expect(moduleWireMessageSchema.safeParse(raw).success).toBe(false);
+  expect(committed.safeParse(raw).success).toBe(false);
+});
+
+test("wire call defaults and asynchronous dispatch constraints apply before delivery", () => {
+  const target = "modules.list";
+  const call = { id: "a".repeat(64), method: "call" as const, params: { target, timeoutMs: 1000 } };
+  expect(moduleWireMessageSchema.parse(call)).toEqual({ ...call, params: { ...call.params, args: {}, mode: "sync", reply: false } });
+  expect(moduleWireMessageSchema.safeParse({ ...call, id: `${call.id}a` }).success).toBe(false);
+  expect(moduleWireMessageSchema.safeParse({ id: "empty", result: {} }).success).toBe(true);
+  for (const params of [{ target, mode: "async" }, { target, mode: "async", key: "", reply: true },
+    { target, mode: "async", key: "dispatch", delegations: {} }, { target, timeoutMs: 999 }, { target, timeoutMs: 600001 }]) {
+    expect(moduleWireMessageSchema.safeParse({ ...call, params }).success).toBe(false);
+  }
 });

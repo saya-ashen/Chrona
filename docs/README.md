@@ -7,6 +7,7 @@
 | 任务 | 入口 |
 | --- | --- |
 | 产品目标与公开合同 | [设计目标](zh/steward-goals.md)、[API 规范](zh/kernel-api-design.md) |
+| 预期表现规范与模板 | [预期表现表规范](specs/README.md)（系统不变量、旅程与模块行为表模板） |
 | 当前代码与开发规则 | [架构](zh/architecture.md)、[开发指引](../AGENTS.md)、[贡献说明](../CONTRIBUTING.md) |
 | 安装与运维 | [中文 README](../README.zh.md)、[English README](../README.md)、[运维](zh/operations.md) |
 | 通用 Agent 与 Provider | [Agent 边界](zh/agent-builtin-application.md)、[Provider 运行](zh/provider-runtime.md)、[任务时限](zh/task-timeout.md) |

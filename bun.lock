@@ -17,6 +17,7 @@
         "enhanced-resolve": "^5.24.5",
         "eslint": "^10.8.0",
         "eslint-plugin-unused-imports": "^4.4.1",
+        "fast-check": "3.23.2",
         "globals": "^17.11.0",
         "knip": "^6.32.0",
         "lefthook": "^2.1.10",

@@ -22,6 +22,90 @@ describe("SQLite runtime lock", () => {
     }
   });
 
+  it("excludes another process until the owner releases after a failure", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "chrona-process-lock-test-"));
+    const databaseUrl = `file:${join(directory, "chrona.db")}`;
+    const code = `
+      import { withSqliteRuntimeLock } from ${JSON.stringify(join(import.meta.dir, "sqlite-runtime-lock.ts"))};
+      const databaseUrl = ${JSON.stringify(databaseUrl)};
+      process.on('message', () => {
+        let entered = 0;
+        try {
+          withSqliteRuntimeLock(databaseUrl, () => { entered++; throw new Error('injected owner failure'); });
+        } catch (error) {
+          process.send({ entered, message: error.message });
+        }
+      });
+    `;
+    let response = Promise.withResolvers<unknown>();
+    const child = Bun.spawn([process.execPath, "-e", code], {
+      ipc: (message) => response.resolve(message), stdout: "ignore", stderr: "pipe",
+    });
+    const exited = child.exited.then(async (status) => { throw new Error(`Lock contender exited (${status}): ${await new Response(child.stderr).text()}`); });
+    const attempt = () => {
+      response = Promise.withResolvers<unknown>();
+      child.send("acquire");
+      return Promise.race([response.promise, exited]);
+    };
+    try {
+      const owner = acquireSqliteRuntimeLock(databaseUrl);
+      try {
+        expect(await attempt()).toEqual({ entered: 0, message: expect.stringContaining("already in use") });
+        expect(inspectSqliteRuntimeLock(databaseUrl)).toMatchObject({ state: "live", pid: process.pid });
+      } finally {
+        owner.release();
+      }
+      expect(await attempt()).toEqual({ entered: 1, message: "injected owner failure" });
+      expect(inspectSqliteRuntimeLock(databaseUrl)).toMatchObject({ state: "missing" });
+      acquireSqliteRuntimeLock(databaseUrl).release();
+    } finally {
+      child.kill();
+      await child.exited;
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("allows exactly one contender to publish an initially absent lock", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "chrona-lock-race-test-"));
+    const databaseUrl = `file:${join(directory, "chrona.db")}`;
+    const code = `
+      import { acquireSqliteRuntimeLock } from ${JSON.stringify(join(import.meta.dir, "sqlite-runtime-lock.ts"))};
+      process.once('message', () => {
+        let lock;
+        try { lock = acquireSqliteRuntimeLock(${JSON.stringify(databaseUrl)}); }
+        catch (error) { process.send({ blocked: error.message }); process.disconnect(); return; }
+        process.once('message', () => { lock.release(); process.disconnect(); });
+        process.send({ owner: process.pid });
+      });
+    `;
+    const children = Array.from({ length: 2 }, () => {
+      const result = Promise.withResolvers<unknown>();
+      const child = Bun.spawn([process.execPath, "-e", code], {
+        ipc: (message) => result.resolve(message), stdout: "ignore", stderr: "inherit",
+      });
+      return { child, result: Promise.race([result.promise, child.exited.then((code) => ({ code }))]) };
+    });
+    try {
+      expect(inspectSqliteRuntimeLock(databaseUrl)).toMatchObject({ state: "missing" });
+      for (const { child } of children) child.send("acquire");
+      const results = await Promise.all(children.map(({ result }) => result));
+      const inspection = inspectSqliteRuntimeLock(databaseUrl);
+      expect(inspection.state).toBe("live");
+      if (inspection.state !== "live") throw new Error("Expected a live lock owner");
+      const winner = children.findIndex(({ child }) => child.pid === inspection.pid);
+      expect(winner).toBeGreaterThanOrEqual(0);
+      expect(results[winner]).toEqual({ owner: inspection.pid });
+      expect(results[1 - winner]).toEqual({ blocked: expect.stringContaining("already in use") });
+      children[winner]!.child.send("release");
+      expect(await Promise.all(children.map(({ child }) => child.exited))).toEqual([0, 0]);
+      expect(inspectSqliteRuntimeLock(databaseUrl)).toMatchObject({ state: "missing" });
+    } finally {
+      for (const { child } of children) if (child.exitCode === null) child.kill();
+      await Promise.all(children.map(({ child }) => child.exited));
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("does not steal a stale lock automatically", () => {
     const directory = mkdtempSync(join(tmpdir(), "chrona-stale-lock-test-"));
     const databaseUrl = `file:${join(directory, "chrona.db")}`;

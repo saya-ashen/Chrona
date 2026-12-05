@@ -56,4 +56,31 @@ test("applicationCall resolves symbolic dependencies, preserves receipt query ke
   }
   await expect(applicationCall("missing.tool", {})).rejects.toBeInstanceOf(ModelError);
   await expect(applicationCall("missing.tool", {})).rejects.toMatchObject({ code: "not_found" });
+  expect(recorded).toHaveLength(6);
+
+  const options = { expectedTarget: { moduleId: "pinned-id", hash: "pinned-version" }, key: "command" };
+  await applicationCall("web.catalog.more", {}, options);
+  await applicationCall("web");
+  expect(recorded.slice(-2)).toEqual([
+    { target: { moduleId: "pinned-id", tool: "catalog.more" }, args: {}, options },
+    { target: { moduleId: "web-mod-id", tool: "" }, args: {}, options: {} },
+  ]);
+});
+
+test("readItems preserves filters across empty pages and rejects a longer cursor cycle", async () => {
+  const cursors: unknown[] = [];
+  const args = { cursor: "initial", limit: 1 };
+  const read = async (target: string, page: Record<string, unknown>) => {
+    expect(target).toBe("modules.list");
+    expect(page.limit).toBe(1);
+    cursors.push(page.cursor);
+    return page.cursor === "initial" ? { items: [], nextCursor: "a" }
+      : page.cursor === "a" ? { items: [1], nextCursor: "b" } : { items: [], nextCursor: "a" };
+  };
+  await expect(readItems(read, "modules.list", args)).rejects.toThrow("cursor did not advance");
+  expect(cursors).toEqual(["initial", "a", "b"]);
+  expect(args).toEqual({ cursor: "initial", limit: 1 });
+  await expect(readItems(async () => ({ items: [] }), "modules.list")).resolves.toEqual([]);
+  const failure = new Error("directory unavailable");
+  await expect(readItems(async () => { throw failure; }, "modules.list")).rejects.toBe(failure);
 });

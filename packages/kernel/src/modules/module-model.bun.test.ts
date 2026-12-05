@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import fc from "fast-check";
 import { budgetTimezone, createSettings, kernelModuleModelSettingsSchema, kernelSettingsSchema, moduleModelSettings } from "../settings";
 import { testDb } from "../__testing__/test-db";
 
@@ -54,6 +55,56 @@ test("persisted legacy model settings are rejected rather than translated", () =
 });
 
 test("governance timezone ignores legacy notification settings", () => {
+  expect(budgetTimezone(null)).toBe("Asia/Shanghai");
   expect(budgetTimezone({ notifications: { timezone: "America/Los_Angeles" } })).toBe("Asia/Shanghai");
   expect(budgetTimezone({ timezone: "UTC", notifications: { timezone: "America/Los_Angeles" } })).toBe("UTC");
+});
+
+const dailyModuleLimits = fc.dictionary(
+  fc.stringOf(fc.constantFrom("a", "z", "9", "-"), { minLength: 1, maxLength: 40 }).map(suffix => `m${suffix}`),
+  fc.integer({ min: 0, max: 10_000 }),
+  { maxKeys: 6 },
+);
+const validBudget = fc.record({
+  maxCallsPerEvent: fc.integer({ min: 1, max: 20 }),
+  maxOutputTokens: fc.integer({ min: 1, max: 32_000 }),
+  dailyCalls: fc.integer({ min: 1, max: 10_000 }),
+  eventTimeoutMs: fc.integer({ min: 5_000, max: 600_000 }),
+  moduleDailyCalls: dailyModuleLimits,
+}, { requiredKeys: ["maxCallsPerEvent", "maxOutputTokens", "dailyCalls", "eventTimeoutMs"] });
+
+test("kernel budget properties preserve valid settings and optional caps across JSON", () => {
+  fc.assert(fc.property(fc.option(validBudget, { nil: null }), moduleModel => {
+    const stored = JSON.parse(JSON.stringify({ moduleModel }));
+    expect(moduleModelSettings(stored)).toEqual(moduleModel);
+  }));
+});
+
+test("kernel budget properties reject invalid limits, module names and unknown fields", () => {
+  const invalidOverride = fc.oneof(
+    fc.integer({ max: 0 }).map(maxCallsPerEvent => ({ maxCallsPerEvent })),
+    fc.integer({ min: 32_001 }).map(maxOutputTokens => ({ maxOutputTokens })),
+    fc.integer({ min: 0, max: 9_999 }).map(value => ({ dailyCalls: value + 0.5 })),
+    fc.integer({ max: 4_999 }).map(eventTimeoutMs => ({ eventTimeoutMs })),
+    fc.integer({ max: -1 }).map(value => ({ moduleDailyCalls: { "known-module": value } })),
+    fc.integer({ min: 10_001 }).map(value => ({ moduleDailyCalls: { "known-module": value } })),
+    fc.string().map(name => ({ moduleDailyCalls: { [`!${name}`]: 0 } })),
+    fc.string().map(extra => ({ extra })),
+  );
+  fc.assert(fc.property(validBudget, invalidOverride, (model, override) => {
+    expect(() => moduleModelSettings({ moduleModel: { ...model, ...override } })).toThrow();
+  }));
+});
+
+test("updating a budget replaces its caps, and an invalid update preserves the prior budget", async () => {
+  const f = await fixture();
+  const first = { ...limits, moduleDailyCalls: { example: 0 } };
+  expect((await f.service.update({ moduleModel: first })).moduleModel).toEqual(first);
+  expect((await f.service.update({})).moduleModel).toEqual(first);
+  const replacement = { ...limits, moduleDailyCalls: {} };
+  expect((await f.service.update({ moduleModel: replacement })).moduleModel).toEqual(replacement);
+  await expect(f.service.update({ timezone: "UTC", moduleModel: { ...limits, moduleDailyCalls: { example: -1 } } }))
+    .rejects.toMatchObject({ code: "invalid" });
+  expect(await f.service.get()).toMatchObject({ timezone: "Asia/Shanghai", moduleModel: replacement });
+  expect(await f.db.audit.count({ where: { workspaceId: f.workspace.id, kind: "settings_updated" } })).toBe(3);
 });

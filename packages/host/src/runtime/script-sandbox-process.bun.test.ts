@@ -2,6 +2,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readStopReceipt } from "@chrona/process";
+import { createModuleChannel } from "../../../kernel/src/modules/module-channel";
 import { buildProcessHelper } from "../../../process/scripts/build-helper";
 import { createScriptSandbox, ProcessStopUnknownError } from "./script-sandbox";
 
@@ -39,7 +41,7 @@ test("missing native backend reports unavailable instead of silently launching u
   } finally { cleanup(f.root, f.dataDir); }
 });
 
-describe.skipIf(process.platform !== "linux")("sandbox native supervision without IPC or model calls", () => {
+describe.skipIf(process.platform !== "linux")("sandbox native supervision", () => {
   for (const mode of ["exit", "timeout"] as const) test(`${mode} removes an escaped descendant before returning a result`, async () => {
     const f = fixture();
     try {
@@ -50,6 +52,36 @@ describe.skipIf(process.platform !== "linux")("sandbox native supervision withou
       expect(alive(Number(readFileSync(join(f.dataDir, "child"), "utf8")))).toBe(false);
       expect(existsSync(join(f.dataDir, ".host-stops"))).toBe(false);
     } finally { cleanup(f.root, f.dataDir); }
+  });
+
+  test("module launch rejects invalid transport before executing the entry", async () => {
+    const f = fixture();
+    const effect = join(f.dataDir, "started");
+    const sandbox = createScriptSandbox({ dataDir: f.root, processHelper: helper });
+    const start = (ipcEndpoint: string, ipcToken: string) => sandbox.startModule({ ...f, entry: "index.ts", ipcEndpoint, ipcToken });
+    const handles: ReturnType<typeof start>[] = [];
+    const token = "a".repeat(64);
+    try {
+      writeFileSync(join(f.codeDir, "index.ts"), `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(effect)}, process.env.CHRONA_IPC_ENDPOINT + "\\n", { flag: "a" });`);
+      for (const [url, key] of [
+        ["", token], ["tcp://localhost:1", token], ["tcp://127.0.0.1:0", token], ["tcp://127.0.0.1:65536", token],
+        ["tcp://127.0.0.1:01", token], ["tcp://127.0.0.1:1", ""], ["tcp://127.0.0.1:1", token.slice(1)],
+        ["tcp://127.0.0.1:1", token + "a"], ["tcp://127.0.0.1:1", token.toUpperCase()],
+      ] as const) {
+        expect(() => handles.push(start(url, key))).toThrow("Invalid module transport credentials");
+      }
+      expect(existsSync(effect)).toBe(false);
+      for (const port of [1, 65535]) {
+        const handle = start(`tcp://127.0.0.1:${port}`, token);
+        handles.push(handle);
+        expect(await handle.exited).toEqual({ code: 0, signal: null });
+      }
+      expect(readFileSync(effect, "utf8")).toBe("tcp://127.0.0.1:1\ntcp://127.0.0.1:65535\n");
+    } finally {
+      for (const handle of handles) handle.kill();
+      await Promise.allSettled(handles.map(handle => handle.exited));
+      cleanup(f.root, f.dataDir);
+    }
   });
 
   test("application stop evidence stays outside business data", async () => {
@@ -66,6 +98,96 @@ writeFileSync(${JSON.stringify(record)}, JSON.stringify({ path: process.env.CHRO
       expect(existsSync(join(f.dataDir, ".host-stops"))).toBe(false);
     } finally { cleanup(f.root, f.dataDir); }
   });
+
+  test("a stopped application disconnects its in-flight request and cannot certify the replacement generation", async () => {
+    const f = fixture();
+    const sandbox = createScriptSandbox({ dataDir: f.root, processHelper: helper });
+    const identity = { moduleId: "fixture-id", name: "fixture", hash: "same-release" };
+    const endpoint = { entry: "index.ts", identity, ...f };
+    const stopped = { state: "stopped", scope: "descendants", treeClean: true };
+    const received = Promise.withResolvers<unknown>();
+    const releaseReply = Promise.withResolvers<void>();
+    const seen: unknown[] = [];
+    const replyToOldCall: Parameters<typeof createModuleChannel>[0]["onCall"] = async call => {
+      if (call.method !== "call") throw new Error("Expected a routed call");
+      seen.push(call.params.args);
+      received.resolve(call.params.args);
+      await releaseReply.promise;
+      return { id: call.id, result: { output: null } };
+    };
+    const channels: Awaited<ReturnType<typeof createModuleChannel>>[] = [];
+    const handles: ReturnType<typeof sandbox.startModule>[] = [];
+    const now = "2026-01-01T00:00:00.000Z";
+    const event = (id: string) => ({ trigger: { kind: "tool" as const, id, args: {}, firedAt: now }, now, params: {} });
+    try {
+      writeFileSync(join(f.codeDir, endpoint.entry), `import { on, chrona } from "chrona";
+import { appendFileSync } from "node:fs";
+import { join } from "node:path";
+const generation = process.env.CHRONA_HOST_GENERATION;
+on("tool", async event => {
+  appendFileSync(join(chrona.paths.data, "effects"), event.id + "\\n");
+  if (event.id === "hold") {
+    await chrona.call({ moduleId: "fixture-id", tool: "echo" }, { generation });
+    await new Promise(() => {});
+  }
+  return { result: generation };
+});`);
+      const first = await createModuleChannel({ onCall: replyToOldCall });
+      channels.push(first);
+      const old = sandbox.startModule({ ...endpoint, ipcEndpoint: first.endpoint, ipcToken: first.token });
+      handles.push(old);
+      await Promise.race([Promise.all([old.ready, first.ready]), old.exited.then(exit => { throw new Error(JSON.stringify(exit)); })]);
+      const interrupted = first.send(event("hold"), 5000);
+      const outcome = interrupted.then(reply => ({ reply }), (error: unknown) => ({ error }));
+      const request = await Promise.race([received.promise, outcome.then(result => {
+        throw new Error(`Original request settled before receipt: ${JSON.stringify(result)}; ${first.diagnostics().join("; ")}; ${old.stderr()}`);
+      })]);
+      old.kill();
+      old.kill();
+      await old.exited;
+      expect(await outcome).toMatchObject({ error: { message: "Module disconnected", written: true } });
+      expect(first.connected()).toBe(false);
+      expect(await old.stopEvidence).toMatchObject(stopped);
+      if (!request || typeof request !== "object" || !("generation" in request) || typeof request.generation !== "string") {
+        throw new Error("Missing original generation");
+      }
+      const { generation } = request;
+      expect(generation).toMatch(/^[a-f0-9]{64}$/);
+      const path = join(f.root, "platform", "host-stops", `${generation}.json`);
+      expect(await readStopReceipt({ path, generation })).toMatchObject(stopped);
+
+      const next = await createModuleChannel({ onCall: replyToOldCall });
+      channels.push(next);
+      expect(next.token).not.toBe(first.token);
+      const replacement = sandbox.startModule({ ...endpoint, ipcEndpoint: next.endpoint, ipcToken: next.token });
+      handles.push(replacement);
+      await Promise.race([Promise.all([replacement.ready, next.ready]), replacement.exited.then(exit => { throw new Error(JSON.stringify(exit)); })]);
+      const drained = first.drained();
+      releaseReply.resolve();
+      expect(await drained).toBe(true);
+      expect(await first.drained()).toBe(false);
+      const reply = await next.send(event("probe"), 5000);
+      if ("error" in reply || typeof reply.result.result !== "string") throw new Error(`Missing replacement generation: ${JSON.stringify(reply)}`);
+      const newGeneration = reply.result.result;
+      expect(newGeneration).toMatch(/^[a-f0-9]{64}$/);
+      expect(newGeneration).not.toBe(generation);
+      await expect(readStopReceipt({ path, generation: newGeneration })).rejects.toThrow("Unconfirmed descendant stop");
+      const newReceipt = { path: join(f.root, "platform", "host-stops", `${newGeneration}.json`), generation: newGeneration };
+      await expect(readStopReceipt(newReceipt)).rejects.toThrow();
+      replacement.kill();
+      await replacement.exited;
+      expect(await readStopReceipt(newReceipt)).toMatchObject(stopped);
+      expect(await readStopReceipt({ path, generation })).toMatchObject(stopped);
+      expect(readFileSync(join(f.dataDir, "effects"), "utf8")).toBe("hold\nprobe\n");
+      expect(seen).toHaveLength(1);
+    } finally {
+      releaseReply.resolve();
+      for (const handle of handles) handle.kill();
+      await Promise.allSettled(handles.map(handle => handle.exited));
+      await Promise.all(channels.map(channel => channel.close()));
+      cleanup(f.root, f.dataDir);
+    }
+  }, 15_000);
 
   test("guardian loss rejects with unknown stop instead of returning a successful script result", async () => {
     const f = fixture();
