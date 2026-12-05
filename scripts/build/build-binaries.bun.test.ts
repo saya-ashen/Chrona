@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { buildBinary, compileArgs, prepareReleaseProcessHelper } from "./build-binaries";
+import { buildBinary, compileArgs, copyResource, prepareReleaseProcessHelper } from "./build-binaries";
 import { buildArtifacts, buildTargets, currentBuildTarget, type BuildTargetName } from "./manifest";
 import { readElfInterpreter, readElfLibraryPathTags } from "./portable-elf";
 import { processCapability, spawnSupervised } from "../../packages/process/src/index";
@@ -99,7 +99,37 @@ test("release stages a host-native guardian with platform stop evidence and the 
   } finally { rmSync(root, { recursive: true, force: true }); }
 }, 15_000);
 
+test("resource staging replaces stale content and preserves staged paths, bytes and executable bits", async () => {
+  const root = mkdtempSync(join(tmpdir(), "chrona-release-copy-"));
+  try {
+    const source = join(root, "source"), release = join(root, "release");
+    const destination = join(release, "resources/tools");
+    mkdirSync(source);
+    mkdirSync(destination, { recursive: true });
+    const bytes = Buffer.from([0, 255, 127, 1]);
+    const sourceTool = join(source, "probe tool");
+    writeFileSync(sourceTool, bytes);
+    if (process.platform !== "win32") chmodSync(sourceTool, 0o751);
+    writeFileSync(join(destination, "obsolete"), "stale");
+
+    await copyResource({ from: source, to: "resources/tools", required: true }, release);
+    const stagedTool = join(destination, "probe tool");
+    expect(readFileSync(stagedTool)).toEqual(bytes);
+    expect(existsSync(join(destination, "obsolete"))).toBe(false);
+    if (process.platform !== "win32") expect(statSync(stagedTool).mode & 0o777).toBe(0o751);
+
+    const missing = { from: join(root, "missing"), to: "resources/missing" };
+    await copyResource({ ...missing, required: false }, release);
+    expect(existsSync(join(release, missing.to))).toBe(false);
+    await expect(copyResource({ ...missing, required: true }, release)).rejects.toThrow(`Release resource missing: ${missing.from}`);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("release manifest stages only kernel database, SDK and runtime resources", () => {
   expect(buildArtifacts.resources.every(resource => /^(packages\/(db|app-sdk|host)\/|node_modules\/|\.env\.example$)/.test(resource.from))).toBe(true);
   expect(buildArtifacts.resources.every(resource => /^resources\/(prisma\/|module-sdk\/|module-typecheck\/|runtimes\.json$|\.env\.example$)/.test(resource.to))).toBe(true);
+  expect(new Set(buildArtifacts.resources.map(resource => resource.to)).size).toBe(buildArtifacts.resources.length);
+  expect(buildArtifacts.resources).toContainEqual({ from: "packages/db/prisma/migrations", to: "resources/prisma/migrations", required: true });
+  expect(buildArtifacts.resources).toContainEqual({ from: "packages/app-sdk/chrona-sdk-loader.ts", to: "resources/module-sdk/chrona-sdk-loader.ts", required: true });
+  expect(buildArtifacts.resources).toContainEqual({ from: "packages/host/src/runtimes.json", to: "resources/runtimes.json", required: true });
 });

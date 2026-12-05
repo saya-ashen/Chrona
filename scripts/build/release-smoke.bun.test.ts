@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import { releaseSmokeEnvironment } from "./release-smoke";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { buildTargets, currentBuildTarget } from "./manifest";
+import { writeReleaseIdentity } from "./release-identity";
+import { releaseSmokeEnvironment, smokeRelease } from "./release-smoke";
 
 test("release smoke isolates configuration, database and inherited application credentials", () => {
   const env = releaseSmokeEnvironment("/tmp/smoke/data", "/tmp/smoke/config", {
@@ -23,4 +28,30 @@ test("release smoke isolates configuration, database and inherited application c
   for (const name of ["CHRONA_RESOURCE_DIR", "CHRONA_PACKAGE_DIR", "CHRONA_MIGRATIONS_DIR", "CHRONA_PROCESS_HELPER", "CHRONA_SDK", "MODEL_API_KEY"]) {
     expect(env[name]).toBeUndefined();
   }
+});
+
+test("release smoke rejects a changed or missing binary at the manifest path", async () => {
+  const releaseRoot = await mkdtemp(join(tmpdir(), "chrona-release-preflight-"));
+  const target = currentBuildTarget();
+  const { releaseName, binaryName, executable } = buildTargets[target];
+  const release = join(releaseRoot, releaseName);
+  const binary = join(release, binaryName);
+  const sourceRoot = resolve(import.meta.dirname, "../..");
+  try {
+    await mkdir(release);
+    await writeFile(join(release, `${binaryName}.wrong`), "misplaced binary");
+    await writeReleaseIdentity(release, sourceRoot);
+    await expect(smokeRelease(target, { releaseRoot })).rejects.toThrow(`Binary missing: ${binary}`);
+
+    await writeFile(binary, "recorded bytes");
+    await writeReleaseIdentity(release, sourceRoot);
+    await writeFile(binary, "changed bytes");
+    await expect(smokeRelease(target, { releaseRoot })).rejects.toThrow("Release payload differs from the recorded combination");
+
+    if (executable) {
+      await chmod(binary, 0o644);
+      await writeReleaseIdentity(release, sourceRoot);
+      await expect(smokeRelease(target, { releaseRoot })).rejects.toThrow(`Binary not executable: ${binary}`);
+    }
+  } finally { await rm(releaseRoot, { recursive: true, force: true }); }
 });

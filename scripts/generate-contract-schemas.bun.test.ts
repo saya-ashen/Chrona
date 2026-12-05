@@ -21,6 +21,14 @@ test("committed packages/app-sdk/calls.d.ts and SDK declarations match public co
   }
 });
 
+test("regenerating contracts and SDK calls from the same declarations is byte-stable", () => {
+  const regenerated = generateContractSchemas();
+  for (const name of Object.keys(schemas) as (keyof typeof schemas)[]) {
+    expect(serializeContractSchema(regenerated[name])).toBe(serializeContractSchema(schemas[name]));
+  }
+  expect(generateAppSdkCallsDeclaration(regenerated)).toBe(generateAppSdkCallsDeclaration(schemas));
+});
+
 test("system artifact contains only tools from the seven public namespaces", () => {
   const targets = Object.entries(publicSystemTools).flatMap(([namespace, tools]) => tools.map(tool => `${namespace}.${tool.name}`));
   expect(Object.keys(schemas["system-tools.json"]).sort()).toEqual(targets.sort());
