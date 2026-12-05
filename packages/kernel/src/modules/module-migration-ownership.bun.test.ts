@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import * as filesystem from "node:fs/promises";
@@ -6,9 +7,11 @@ import type { Prisma } from "@chrona/db";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
 import { testDb } from "../__testing__/test-db";
+import { createStewardService } from "../runtime/service";
 import { moduleContext } from "./module-context";
 import { startMigration } from "./module-generation";
 import { migrateData, recoverMigrations, type PreparedMigration } from "./module-migration";
+import { migrationFixture } from "./module-migration-crash.fixture";
 import type { StewardPorts } from "../ports";
 
 const closes: (() => Promise<unknown>)[] = [];
@@ -154,4 +157,141 @@ test("post-commit cleanup failure retains old data without undoing committed act
     expect(await readFile(join(f.live, "state"), "utf8")).toBe("migrated");
     expect(await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).toMatchObject({ status: "active", activeHash: f.version.hash, dataSchema: 2 });
   } finally { broken.mockRestore(); }
+});
+
+// Actual after two script runs: late failure deletes data-next (zero activations), and late success swaps it (one early activation).
+// In both cases the expired approval fulfills and the readmitted attempt conflicts.
+const expiredOutcomes = [
+  ["failure", "an expired worker cannot compensate a readmitted migration of the same version"],
+  ["success", "an expired worker cannot commit a readmitted migration of the same version"],
+] as const;
+for (const [outcome, name] of expiredOutcomes) test.skip(name, async () => {
+  const f = await migrationFixture(close => closes.push(close));
+  const approval = await f.requestUpgrade();
+  const firstReady = Promise.withResolvers<void>(), secondReady = Promise.withResolvers<void>();
+  const releaseFirst = Promise.withResolvers<void>(), releaseSecond = Promise.withResolvers<void>();
+  const sandbox = f.ports.sandbox!, run = sandbox.runModule!;
+  let attempts = 0;
+  sandbox.runModule = async input => {
+    const attempt = ++attempts;
+    const result = await run(input);
+    expect(result.status).toBe("succeeded");
+    await writeFile(join(input.dataDir, "attempt"), String(attempt));
+    if (attempt === 1) {
+      firstReady.resolve();
+      await releaseFirst.promise;
+      return outcome === "success" ? result : { ...result, status: "failed", exitCode: 1, error: "late failure of the expired worker" };
+    }
+    secondReady.resolve();
+    await releaseSecond.promise;
+    return result;
+  };
+
+  const first = f.approve(approval.id);
+  let second: ReturnType<typeof f.approve> | undefined;
+  try {
+    await Promise.race([firstReady.promise, first.then(() => { throw new Error("First attempt did not reach its barrier"); })]);
+    f.now.setTime(f.now.getTime() + 15 * 60_000 + 1);
+    await f.api().modules.recoverMigrations();
+    expect(await f.api().modules.list()).toMatchObject([{ id: f.moduleId, status: "active", activeHash: f.originalHash }]);
+    expect(await readFile(join(f.live, "state"), "utf8")).toBe("original");
+    second = f.approve(approval.id);
+    await Promise.race([secondReady.promise, second.then(() => { throw new Error("Replacement did not reach its barrier"); })]);
+    const stagedState = join(f.next, "state"), stagedAttempt = join(f.next, "attempt");
+    expect(await readFile(stagedAttempt, "utf8")).toBe("2");
+    releaseFirst.resolve();
+    const [expired] = await Promise.allSettled([first]);
+    const [whileReplacing] = await f.api().modules.list();
+    const [beforeReplacement] = await f.api().modules.diagnostics(f.moduleId);
+    const afterExpired = { status: whileReplacing?.status, activeHash: whileReplacing?.activeHash,
+      live: await readFile(join(f.live, "state"), "utf8"), staged: existsSync(stagedState) ? await readFile(stagedState, "utf8") : null,
+      stagedAttempt: existsSync(stagedAttempt) ? await readFile(stagedAttempt, "utf8") : null, activations: beforeReplacement?.evolution.length };
+    releaseSecond.resolve();
+    const [replacement] = await Promise.allSettled([second]);
+    const [current] = await f.api().modules.list();
+    const [final] = await f.api().modules.diagnostics(f.moduleId);
+    const liveAttempt = join(f.live, "attempt");
+    expect({ expired, afterExpired, replacement, activeHash: current?.activeHash, live: await readFile(join(f.live, "state"), "utf8"),
+      liveAttempt: existsSync(liveAttempt) ? await readFile(liveAttempt, "utf8") : null, activations: final?.evolution.length,
+      processes: await f.processRuns() }).toMatchObject({
+      expired: { status: "rejected", reason: { code: "conflict" } },
+      afterExpired: { status: "migrating", activeHash: f.originalHash, live: "original", staged: "migrated", stagedAttempt: "2", activations: 0 },
+      replacement: { status: "fulfilled" }, activeHash: f.upgradeHash, live: "migrated", liveAttempt: "2", activations: 1,
+      processes: "index.ts\nindex.ts\n",
+    });
+  } finally {
+    releaseFirst.resolve();
+    releaseSecond.resolve();
+    await Promise.allSettled([first, second]);
+  }
+});
+
+// Actual: the stale scan deletes data-next. Both approvals fulfill, but the second swap fails with ENOENT and only one activation remains.
+test.skip("a delayed recovery scan preserves the next migration's staged data", async () => {
+  const f = await migrationFixture(close => closes.push(close));
+  const approval = await f.requestUpgrade();
+  const successorHash = await f.addUpgrade(3);
+  const firstReady = Promise.withResolvers<void>(), releaseFirst = Promise.withResolvers<void>();
+  const scanReady = Promise.withResolvers<void>(), releaseScan = Promise.withResolvers<void>();
+  const secondReady = Promise.withResolvers<void>(), releaseSecond = Promise.withResolvers<void>();
+  const sandbox = f.ports.sandbox!, run = sandbox.runModule!;
+  let attempts = 0;
+  sandbox.runModule = async input => {
+    const first = ++attempts === 1;
+    const result = await run(input);
+    expect(result.status).toBe("succeeded");
+    (first ? firstReady : secondReady).resolve();
+    await (first ? releaseFirst : releaseSecond).promise;
+    return result;
+  };
+
+  const scanDb = new Proxy(f.ports.db, { get(db, key) {
+    if (key !== "moduleMigration") return Reflect.get(db, key);
+    return { async findUnique(args: Prisma.ModuleMigrationFindUniqueArgs) {
+      // Hold the expired scan result without holding a database write lock.
+      const migration = await db.moduleMigration.findUnique(args);
+      expect(migration?.hash).toBe(f.upgradeHash);
+      scanReady.resolve();
+      await releaseScan.promise;
+      return migration;
+    } };
+  } });
+  const scanModules = createStewardService({ ...f.ports, db: scanDb }).forWorkspace(f.workspaceId).modules;
+
+  const first = f.approve(approval.id);
+  let recovery: Promise<void> | undefined, replacement: ReturnType<typeof f.approve> | undefined;
+  try {
+    await Promise.race([firstReady.promise, first.then(() => { throw new Error("Upgrade finished before its script barrier"); })]);
+    f.now.setTime(f.now.getTime() + 15 * 60_000 + 1);
+    recovery = scanModules.recoverMigrations();
+    await Promise.race([scanReady.promise, recovery.then(() => { throw new Error("Recovery did not read the expired migration"); })]);
+    releaseFirst.resolve();
+    await first;
+    expect(await f.api().modules.list()).toMatchObject([{ id: f.moduleId, status: "active", activeHash: f.upgradeHash }]);
+
+    const nextApproval = await f.requestUpgrade(successorHash);
+    replacement = f.approve(nextApproval.id);
+    await Promise.race([secondReady.promise, replacement.then(() => { throw new Error("Next upgrade finished before its script barrier"); })]);
+    const stagedState = join(f.next, "state");
+    expect(await readFile(stagedState, "utf8")).toBe("migrated again");
+    releaseScan.resolve();
+    await recovery;
+    const [duringUpgrade] = await f.api().modules.list();
+    const afterScan = { status: duringUpgrade?.status, activeHash: duringUpgrade?.activeHash,
+      staged: existsSync(stagedState) ? await readFile(stagedState, "utf8") : null };
+    releaseSecond.resolve();
+    const [upgraded] = await Promise.allSettled([replacement]);
+    const [current] = await f.api().modules.list();
+    const [final] = await f.api().modules.diagnostics(f.moduleId);
+    expect({ afterScan, upgraded, status: current?.status, activeHash: current?.activeHash,
+      live: await readFile(join(f.live, "state"), "utf8"), activations: final?.evolution.length, processes: await f.processRuns() }).toMatchObject({
+      afterScan: { status: "migrating", activeHash: f.upgradeHash, staged: "migrated again" },
+      upgraded: { status: "fulfilled" }, status: "active", activeHash: successorHash, live: "migrated again", activations: 2, processes: "index.ts\nindex.ts\n",
+    });
+  } finally {
+    releaseFirst.resolve();
+    releaseScan.resolve();
+    releaseSecond.resolve();
+    await Promise.allSettled([first, recovery, replacement]);
+  }
 });

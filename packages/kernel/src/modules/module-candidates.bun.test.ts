@@ -1,5 +1,5 @@
-import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
@@ -8,7 +8,8 @@ import type { Caller } from "./module-calls";
 import { admitCandidates, candidateSource, checkCandidates, submitCandidates } from "./module-candidates";
 import { moduleContext } from "./module-context";
 import { assertCandidateSetIn, findCandidateSet } from "./module-candidate-records";
-import { storeVersionMaterial } from "./module-artifacts";
+import { moduleMaterialDigest, snapshotModuleMaterial, storeVersionMaterial } from "./module-artifacts";
+import { ModuleDirectory, type ModuleFile } from "./module-files";
 import { seedTestModuleRelease } from "../__testing__/module-release-test-fixture";
 import { buildPending } from "./module-build";
 import { testModuleSandbox } from "../__testing__/module-test-process";
@@ -84,22 +85,76 @@ test.each(["name", "traversal", "symlink"])("invalid fixed material publishes no
   expect(await f.db.candidateReceipt.count()).toBe(0);
 });
 
+test.each(["manifest-name", "entry", "migration"] as const)("fixed material requires its declared %s", async mismatch => {
+  const f = await fixture();
+  const submitted = manifest(mismatch === "manifest-name" ? "other" : "alpha");
+  await writeFile(join(f.root, "alpha/module.json"), JSON.stringify({ ...submitted,
+    entry: mismatch === "entry" ? "missing.ts" : submitted.entry,
+    data: mismatch === "migration" ? { schema: 2, migrate: "migrate.ts" } : submitted.data,
+  }));
+  const files = await snapshotModuleMaterial(f.root, "alpha");
+  const materialDigest = moduleMaterialDigest(files);
+  await expect(submitCandidates(f.ports, f.workspace.id, f.caller, { ...f.submission, item: { ...f.submission.item, materialDigest } }))
+    .rejects.toMatchObject({ code: "invalid", message: "Candidate name, entry or migration material does not match its manifest" });
+  expect(await f.db.module.findFirst({ where: { workspaceId: f.workspace.id, name: "alpha" } })).toBeNull();
+  await expect(stat(join(f.context.platform, "materials", "sha256", materialDigest))).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+test("a name occupied during material retention prevents publishing the new candidate", async () => {
+  const f = await fixture();
+  const files = await snapshotModuleMaterial(f.root, "alpha"), materialDigest = moduleMaterialDigest(files);
+  const retained = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const publish = ModuleDirectory.prototype.publishImmutable;
+  const spy = spyOn(ModuleDirectory.prototype, "publishImmutable").mockImplementation(async function (this: ModuleDirectory, name, bytes) {
+    const result = await publish.call(this, name, bytes);
+    if (name === materialDigest) {
+      retained.resolve();
+      await resume.promise;
+    }
+    return result;
+  });
+  const submission = submitCandidates(f.ports, f.workspace.id, f.caller, { ...f.submission, item: { ...f.submission.item, materialDigest } });
+  const outcome = submission.then(value => ({ value }), (error: unknown) => ({ error }));
+  try {
+    expect(await Promise.race([retained.promise, outcome])).toBeUndefined();
+    const existing = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "alpha" } });
+    resume.resolve();
+    expect(await outcome).toMatchObject({ error: { code: "conflict", message: "A new candidate target name is already occupied" } });
+    expect(await f.db.module.findFirst({ where: { workspaceId: f.workspace.id, name: "alpha" } })).toMatchObject({ id: existing.id, activeHash: null });
+    expect(await f.db.moduleVersion.count({ where: { moduleId: existing.id } })).toBe(0);
+    const { admissionId, requestKey } = f.submission;
+    await expect(checkCandidates(f.ports, f.workspace.id, f.caller, { admissionId, requestKey })).rejects.toMatchObject({ code: "not_found" });
+  } finally {
+    resume.resolve();
+    await outcome;
+    spy.mockRestore();
+  }
+});
+
 test("source exports only the admitted baseline and preserves an occupied destination", async () => {
   const f = await fixture();
   const module = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "existing" } });
-  const files = [{ path: "module.json", bytes: Buffer.from(JSON.stringify(manifest("existing"))) }, { path: "index.ts", bytes: Buffer.from("export const existing = true;") }];
+  const files: ModuleFile[] = [{ path: "module.json", bytes: Buffer.from(JSON.stringify(manifest("existing"))) },
+    { path: "index.ts", bytes: Buffer.from("export const existing = true;"), executable: true }];
   files.push({ path: "chrona-material.json", bytes: Buffer.from(JSON.stringify({ schema: 1, source: files.map(file => file.path), artifacts: [], build: { commands: [], toolchain: "interpreted fixture", target: "host" } })) });
   const hash = await storeVersionMaterial(f.context.platform, files);
   await f.db.moduleVersion.create({ data: { moduleId: module.id, hash: hash, manifest: manifest("existing"), intent: {}, report: {}, source: "user", status: "approved" } });
   await f.db.module.update({ where: { id: module.id }, data: { activeHash: hash } });
   const admission = await admitCandidates(f.ports, f.workspace.id, owner, { ...f.input, requestKey: "baseline", target: { name: "existing", moduleId: module.id, expectedActiveHash: hash } });
   const request = { admissionId: admission.admissionId, moduleId: module.id, hash: hash, to: "baseline" };
-  expect(await candidateSource(f.ports, f.workspace.id, f.caller, request)).toMatchObject({ hash: hash, materialDigest: expect.any(String) });
-  expect(await readFile(join(f.root, "baseline/index.ts"), "utf8")).toBe("export const existing = true;");
+  expect(await candidateSource(f.ports, f.workspace.id, f.caller, request)).toEqual({ moduleId: module.id, hash, materialDigest: hash });
+  expect(moduleMaterialDigest(await snapshotModuleMaterial(f.root, "baseline", { verifyTree: true }))).toBe(hash);
+  const exported = join(f.root, "baseline/index.ts");
+  expect((await stat(exported)).mode & 0o777).toBe(0o755);
+  await writeFile(exported, "author's local edit");
   await expect(candidateSource(f.ports, f.workspace.id, f.caller, { moduleId: module.id, hash, to: "checkout" }))
     .rejects.toMatchObject({ code: "invalid" });
   await expect(candidateSource(f.ports, f.workspace.id, f.caller, request)).rejects.toMatchObject({ code: "conflict" });
+  expect(await readFile(exported, "utf8")).toBe("author's local edit");
   await expect(candidateSource(f.ports, f.workspace.id, f.caller, { ...request, hash: "f".repeat(64), to: "other" })).rejects.toMatchObject({ code: "forbidden" });
+  await f.db.module.update({ where: { id: module.id }, data: { activeHash: null } });
+  await expect(candidateSource(f.ports, f.workspace.id, f.caller, { ...request, to: "stale" })).rejects.toMatchObject({ code: "conflict" });
+  await expect(stat(join(f.root, "stale"))).rejects.toMatchObject({ code: "ENOENT" });
 });
 
 test("fixed candidates use installation startup checks without running application tests", async () => {

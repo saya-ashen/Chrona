@@ -124,15 +124,27 @@ test("a timed tool approval cannot be accepted after expiry and settles its orig
   const queued = await app.call("approvals.request", { title: "Read one batch", expiresAt: expiresAt.toISOString() }, { key: "one-batch" });
   await f.settle();
   const card = await f.db.approval.findFirstOrThrow({ where: { status: "open" } });
-  expect(await f.api.approvals.list('open')).toMatchObject([{ id: card.id, expiresAt: expiresAt.toISOString() }]);
+  const next = await app.call("approvals.request", { title: "Read another batch" }, { key: "next-batch" });
+  await f.settle();
+  const [other] = (await f.api.approvals.list('open')).filter(approval => approval.id !== card.id);
+  const origin = { ...kernelOrigin(f.w), caller: { kind: "module" as const, module: app.module.name, moduleId: app.module.id, hash: app.module.activeHash! } };
+  const read = (key: string) => callStatus(f.ports, origin, { target: "approvals.request", key });
+  const beforeExpiry = new Date(expiresAt.getTime() - 1);
+  f.setNow(beforeExpiry);
+  expect(await f.api.approvals.list('open')).toContainEqual(expect.objectContaining({ id: card.id, expiresAt: expiresAt.toISOString() }));
+  expect(await read("one-batch")).toMatchObject({ callId: queued.callId, status: "waiting" });
   let reads = 0;
-  const resolving = createApprovals({ db: f.db, workspaceId: f.w, now: () => ++reads === 1 ? new Date(expiresAt.getTime() - 1) : expiresAt });
+  const resolving = createApprovals({ db: f.db, workspaceId: f.w, now: () => ++reads === 1 ? beforeExpiry : expiresAt });
   await expect(resolving.resolve(card.id, { decision: 'approve' })).rejects.toMatchObject({ code: 'conflict' });
   f.setNow(expiresAt);
+  expect(await f.api.approvals.list('open')).toEqual([other]);
   await expect(f.api.approvals.resolve(card.id, { decision: "approve", scope: "once" })).rejects.toMatchObject({ code: "conflict" });
   await expireModuleRequests(f.ports, f.w, expiresAt);
-  expect((await app.call("approvals.status", { approval: card.id })).output).toMatchObject({ status: "expired" });
-  expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: String(queued.callId) } })).toMatchObject({ status: "failed", error: "Approval request expired" });
+  await expireModuleRequests(f.ports, f.w, expiresAt);
+  expect((await app.call("approvals.status", { approval: card.id })).output).toMatchObject({ status: "expired", resolvedAt: expiresAt.toISOString() });
+  expect(await read("one-batch")).toMatchObject({ callId: queued.callId, status: "failed", error: "Approval request expired" });
+  expect(await read("next-batch")).toMatchObject({ callId: next.callId, status: "waiting" });
+  expect(await f.api.approvals.list('open')).toEqual([other]);
 });
 
 test('only the originating version can withdraw a request and its decision cannot be reused', async () => {

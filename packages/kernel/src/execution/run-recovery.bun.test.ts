@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { admitContextPrimitive, ownedRun, view, type ModulePrincipal } from "../agent/agent-context";
 import { createRuns, liveRuns } from "./runs";
 import { testDb } from "../__testing__/test-db";
@@ -18,7 +18,13 @@ beforeEach(async () => {
   principal = { workspaceId, ownerId: "owner", caller: { kind: "module", moduleId: module.id, hash: "hash" } };
   sessionId = (await admitContextPrimitive(ports, principal, "context", { requestKey: "context" }) as { contextId: string }).contextId;
 });
-afterEach(async () => { liveRuns.clear(); await db.$disconnect(); });
+afterEach(async () => {
+  liveRuns.clear();
+  const databases = await db.$queryRawUnsafe<{ name: string; file: string }[]>("PRAGMA database_list");
+  await db.$disconnect();
+  await rm(dirname(databases.find(row => row.name === "main")!.file), { recursive: true, force: true });
+  await rm(ports.dataDir, { recursive: true, force: true });
+});
 async function queueContext(requestKey = "run") {
   return await admitContextPrimitive(ports, principal, "run", { contextId: sessionId, requestKey, lane: "foreground", prompt: "Keep this", tools: [], content: [] }) as { runId: string };
 }
@@ -66,22 +72,41 @@ test("unknown Agent stop holds the context until actual Provider exit, without a
   await queueContext("confirmed-retry");
   expect(await runs.claimNext("foreground")).not.toBeNull();
 });
-test("expired Agent lease aborts and revokes capability but retains unknown stop until Provider exit", async () => {
+test.each(["acknowledged", "failed"] as const)("expired Agent lease retains unknown stop after an %s abort until Provider exit", async abortResult => {
   await db.workspace.update({ where: { id: workspaceId }, data: { settings: { runTimeoutMinutes: 1 } } });
   const runs = createRuns(ports, workspaceId);
   await queueContext();
   const run = (await runs.claimNext("foreground"))!;
-  let aborted = false;
-  liveRuns.set(run.id, { done: new Promise(() => {}), inject: async () => {}, abort: async () => { aborted = true; } });
-  time = new Date(run.deadlineAt!.getTime() + 1);
-  expect(await runs.expireLeases()).toBe(1); expect(aborted).toBe(true);
-  expect(view(await ownedRun(ports.db, principal, run.id))).toMatchObject({ status: "unknown", active: true });
-  await expect(runs.authenticate(run.token)).rejects.toMatchObject({ code: "forbidden" });
-  await expect(queueContext("blocked-retry")).rejects.toMatchObject({ code: "conflict" });
-  await runs.finish(run.id, { outcome: "finished", sessionId: null, error: null }, { stopEvidence: "provider_exited" });
-  expect((await db.run.findUniqueOrThrow({ where: { id: run.id } })).status).toBe("timed_out");
+  const observed: string[] = [];
+  ports.onRunFinished = async (_, id) => { observed.push(view(await ownedRun(db, principal, id)).status); };
+  let aborts = 0;
+  liveRuns.set(run.id, {
+    done: new Promise(() => {}), inject: async () => {},
+    async abort() {
+      aborts++;
+      if (abortResult === "failed") throw new Error("Provider abort acknowledgement lost");
+    },
+  });
+  const deadline = run.deadlineAt!.getTime();
+  time = new Date(deadline - 1);
   expect(await runs.expireLeases()).toBe(0);
-  expect(await db.run.count({ where: { status: "queued" } })).toBe(0);
+  expect(aborts).toBe(0);
+  expect((await runs.authenticate(run.token)).run.id).toBe(run.id);
+  time = new Date(deadline);
+  await expect(runs.authenticate(run.token)).rejects.toMatchObject({ code: "forbidden" });
+  expect(await runs.expireLeases()).toBe(1);
+  expect(view(await ownedRun(db, principal, run.id))).toMatchObject({ status: "unknown", active: true });
+  await expect(queueContext("blocked-retry")).rejects.toMatchObject({ code: "conflict" });
+  expect(await runs.claimNext("foreground")).toBeNull();
+  time = new Date(deadline + 1);
+  expect(await runs.expireLeases()).toBe(0);
+  const outcome = { outcome: "finished", sessionId: null, error: null } as const;
+  await runs.finish(run.id, outcome, { stopEvidence: "provider_exited" });
+  await runs.finish(run.id, outcome, { stopEvidence: "provider_exited" });
+  expect(view(await ownedRun(db, principal, run.id))).toMatchObject({ status: "timed_out", active: false });
+  expect(observed).toEqual(["unknown", "timed_out"]);
+  expect(aborts).toBe(1);
+  expect(await runs.claimNext("foreground")).toBeNull();
 });
 test("stop authority survives diagnostic edits and audit deletion; error wording alone never occupies capacity", async () => {
   const runs = createRuns(ports, workspaceId);
@@ -154,9 +179,9 @@ test("an idle Provider cannot confirm a cancelled Run until its process stops", 
   expect(view(await ownedRun(db, principal, run.id))).toMatchObject({ status: "cancelled", active: false });
 });
 
-test("cancellation and Provider exit converge when stop observation is interleaved", async () => {
+test("cancellation and observer loss converge once the Provider exits", async () => {
   const runs = createRuns(ports, workspaceId);
-  await assertInterleavedSettlementConverges({
+  const result = await assertInterleavedSettlementConverges({
     async beginRequest(scenario) {
       await queueContext(`interleaved-${scenario}`);
       return (await runs.claimNext("foreground"))!;
@@ -164,14 +189,18 @@ test("cancellation and Provider exit converge when stop observation is interleav
     async resolveExternally(run) {
       await runs.finish(run.id, { outcome: "failed", sessionId: null, error: "Observer disconnected" });
     },
-    async enterWaiting(run) {
-      await db.run.update({ where: { id: run.id }, data: { cancelRequestedAt: ports.now() } });
+    async enterWaiting(run, scenario) {
+      expect(await admitContextPrimitive(ports, principal, "interrupt", { runId: run.id, requestKey: `stop-${scenario}` })).toMatchObject({ perform: true });
+      await expect(runs.authenticate(run.token)).rejects.toMatchObject({ code: "forbidden" });
     },
     async readFinalState(run) {
+      expect(view(await ownedRun(db, principal, run.id))).toMatchObject({ status: "unknown", active: true });
       await runs.finish(run.id, { outcome: "finished", sessionId: null, error: null }, { stopEvidence: "provider_exited" });
       const current = view(await ownedRun(db, principal, run.id));
       return { status: current.status, active: current.active };
     },
     isStuckWaiting: state => state.active,
   });
+  expect(result.ordered).toEqual({ status: "cancelled", active: false });
+  expect(await runs.claimNext("foreground")).toBeNull();
 });

@@ -9,7 +9,7 @@ import { testDb } from "../__testing__/test-db";
 import type { StewardPorts } from "../ports";
 import { callSync, listSystemModules, moduleCallbackContractHash, type Caller } from "./module-calls";
 import { registerSystemModules } from "../system/system-modules";
-import { references, interfaceReference } from "./module-reference";
+import { activeModuleReferences, references, interfaceReference } from "./module-reference";
 import { committedToolContract } from "./module-tool-contract";
 import { catalogEntry } from "./module-tools";
 
@@ -139,6 +139,23 @@ test.each(["building", "testing", "pending_review", "rejected", "active", "missi
   else await f.db.moduleVersion.updateMany({ where: { moduleId: module.id }, data: { status: state } });
   expect((await references(f.ports, f.workspace.id)).some(entry => entry.target === "target.read")).toBe(false);
   await expect(f.call("modules.tools", { target: "target.read" })).rejects.toMatchObject({ code: "not_found" });
+});
+
+test("reference source follows the selected approved version without falling back to historical material", async () => {
+  const f = await fixture();
+  expect(await activeModuleReferences(f.ports, f.workspace.id)).toEqual([]);
+  const module = await active(f), target = "target.read";
+  const next = await f.db.moduleVersion.create({ data: { moduleId: module.id, hash: "v2", source: "candidate", status: "approved",
+    manifest: { ...manifest, tools: [{ ...manifest.tools[0], description: "Read v2", output: { type: "string" } }] }, intent: {}, report: {} } });
+  const source = (hash: string) => ({ kind: "module" as const, hash });
+  expect(await interfaceReference(f.ports, f.workspace.id, target)).toMatchObject({ source: source("v1"), description: "Read", outputSchema: {} });
+  await f.db.module.update({ where: { id: module.id }, data: { activeHash: next.hash } });
+  expect(await interfaceReference(f.ports, f.workspace.id)).toContainEqual({ target, source: source("v2"), description: "Read v2" });
+  expect(await interfaceReference(f.ports, f.workspace.id, target)).toMatchObject({ source: source("v2"), outputSchema: { type: "string" } });
+  await f.db.moduleVersion.update({ where: { id: next.id }, data: { status: "rejected" } });
+  expect(await activeModuleReferences(f.ports, f.workspace.id)).toEqual([]);
+  await expect(interfaceReference(f.ports, f.workspace.id, target)).rejects.toMatchObject({ code: "not_found" });
+  await expect(interfaceReference(f.ports, f.workspace.id, "target")).rejects.toMatchObject({ code: "not_found" });
 });
 
 test("discovery stays workspace scoped and honors the current caller admission", async () => {
