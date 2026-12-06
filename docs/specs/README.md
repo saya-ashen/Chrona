@@ -11,7 +11,7 @@
 ### 1.1 只写什么 / 不写什么
 - **只写外部可观测表现**：用户看到的页面状态与文案、CLI 输出与退出码、HTTP/SDK 返回结构、持久化的业务结果、触发的通知/审批/拦截动作、日志可诊断性。
 - **不写内部实现细节**：不写内部函数名、私有类结构、内部账本行或临时缓存策略（除非它本身是对外合同），保证重构实现时规范依然稳定。
-- **目标与现状分离**：每条预期表现必须标注当前验证状态，不把“代码已存在”等同于“测试已通过”或“真实环境已验收”。
+- **目标与现状分离**：每条预期表现必须标注当前状态，并通过验证列与测试标签区分“仅静态关联既有测试”与“已挂接行为 ID 追溯”，不把“代码已存在”等同于“真实环境已验收”。
 
 ### 1.2 两层归属（对齐 Chrona 架构边界）
 
@@ -19,7 +19,7 @@
 
 | 层级 | 存放位置 | 负责内容 |
 | :--- | :--- | :--- |
-| **系统与内核层** | `Chrona/docs/specs/` | 全局不变量（`invariants.md`）、端到端核心旅程（`journeys.md`）、内核/宿主/CLI/HTTP/DB/SDK 子系统规范 |
+| **系统与内核层** | `Chrona/docs/specs/` | 全局不变量（`invariants.md`）、端到端核心旅程（`journeys.md`）、内核/宿主/CLI/HTTP/DB/SDK 子系统规范、运行底座（`runtime-foundation.md`）与发行部署规范（`release.md`） |
 | **独立应用层** | `chrona-module-<name>/docs/behavior-spec.md` | 各独立应用自身的工具、页面、状态流转、异常边界与验收用例映射 |
 
 ---
@@ -28,14 +28,24 @@
 
 ```text
 Chrona/docs/specs/
-├── README.md                                  # 本规范与 ID 注册表
+├── README.md                                  # 本规范与全局 ID 前缀注册表
+├── invariants.md                              # 全局系统不变量（INV-xxx）
+├── journeys.md                                # 跨模块端到端核心用户旅程（JOURNEY-xxx）
+├── kernel.md                                  # 通用内核与 47 个公开工具（KERNEL-xxx）
+├── host.md                                    # 模块宿主、脚本环境与资源计量（HOST-xxx）
+├── sdk.md                                     # 应用 SDK 与公开 wire/manifest 合同（SDK-xxx）
+├── db.md                                      # SQLite 迁移、事务、运行锁与备份恢复（DB-xxx）
+├── http.md                                    # HTTP 传输、listener 转发与健康端点（HTTP-xxx）
+├── cli.md                                     # 本地 CLI 命令、Setup、管理与诊断（CLI-xxx）
+├── runtime-foundation.md                      # 跨平台进程监督、敏感信息脱敏、日界与运行配置（FOUND-xxx）
+├── release.md                                 # 发行二进制、资源清单、容器入口与部署前检查（REL-xxx）
 └── _templates/
     ├── system-invariants.template.md          # 全局不变量模板（INV-xxx）
     ├── journey-spec.template.md               # 端到端旅程模板（JOURNEY-xxx）
     └── module-behavior-spec.template.md       # 子系统 / 独立应用预期表现表模板
 ```
 
-新建规范时，从 `_templates/` 复制对应模板，不要自创列结构。
+新建规范时，从 `_templates/` 复制对应模板，不要自创列结构。条目较多（超过 30 条）的子系统表应按职责或命名空间拆分二级/三级子表，避免百行平铺巨表，且每张子表均须保留完整的表头与列数。
 
 ---
 
@@ -56,34 +66,44 @@ Chrona/docs/specs/
 | :--- | :--- | :--- |
 | `INV` | 全局系统不变量（安全、授权、凭据、状态机底线） | `Chrona/docs/specs/invariants.md` |
 | `JOURNEY` | 跨模块端到端核心用户旅程 | `Chrona/docs/specs/journeys.md` |
-| `KERNEL` | 通用内核（Run 队列、授权、审批、定时器、通知事实） | `Chrona/docs/specs/kernel.md` |
-| `HOST` | 模块宿主、进程生命周期与资源边界 | `Chrona/docs/specs/host.md` |
-| `CLI` | `@chrona-org/cli` 命令行（setup、start、backup、doctor 等） | `Chrona/docs/specs/cli.md` |
-| `HTTP` | `apps/server` 通用传输与内核端点 | `Chrona/docs/specs/http.md` |
-| `DB` | SQLite/Prisma 迁移、备份恢复与运行锁 | `Chrona/docs/specs/db.md` |
+| `KERNEL` | 通用内核（7 个公共命名空间 47 工具、Run 队列、授权、审批、定时器、有限事实） | `Chrona/docs/specs/kernel.md` |
+| `HOST` | 模块宿主、脚本/环境准备与资源计量 | `Chrona/docs/specs/host.md` |
+| `CLI` | `@chrona-org/cli` 命令行（setup、start、backup、doctor、admin 等） | `Chrona/docs/specs/cli.md` |
+| `HTTP` | `apps/server` 通用传输、listener 转发与内核端点 | `Chrona/docs/specs/http.md` |
+| `DB` | SQLite/Prisma 迁移、事务作用域、备份恢复与运行锁 | `Chrona/docs/specs/db.md` |
 | `SDK` | `packages/app-sdk` 与 `packages/contracts` 公共合同 | `Chrona/docs/specs/sdk.md` |
+| `FOUND` | `packages/process`、`packages/logging`、`packages/domain`、`packages/runtime-config` 运行底座 | `Chrona/docs/specs/runtime-foundation.md` |
+| `REL` | `scripts/build`、`Dockerfile`、`scripts/deployment-controls.ts` 发行构建与部署门禁 | `Chrona/docs/specs/release.md` |
 
 ### 3.2 独立应用前缀（维护在各自仓库 `docs/behavior-spec.md`）
 
-| 前缀 | 对应仓库 |
-| :--- | :--- |
-| `AUTHOR` | `chrona-module-author` |
-| `CHAT` | `chrona-module-chat` |
-| `FILES` | `chrona-module-files` |
-| `VIEWER` | `chrona-module-file-viewer` |
-| `MAIL` | `chrona-module-mail-attachments` |
-| `MCP` | `chrona-module-mcp` |
-| `MEM` | `chrona-module-memory-local` |
-| `MERMAID` | `chrona-module-mermaid` |
-| `MIND` | `chrona-module-mind` |
-| `NOTIFY` | `chrona-module-notify` |
-| `PI` | `chrona-module-pi` |
-| `QQ` | `chrona-module-qq` |
-| `REMIND` | `chrona-module-remind` |
-| `REMOTE` | `chrona-module-remote` |
-| `SETUP` | `chrona-module-setup` |
-| `WEB` | `chrona-module-web` |
-| `PKIT` | `chrona-provider-kit` |
+| 前缀 | 对应仓库 | 当前模块状态 |
+| :--- | :--- | :--- |
+| `AUTHOR` | `chrona-module-author` | 活跃 |
+| `CHAT` | `chrona-module-chat` | 活跃 |
+| `FILES` | `chrona-module-files` | 活跃 |
+| `VIEWER` | `chrona-module-file-viewer` | 活跃 |
+| `MAIL` | `chrona-module-mail-attachments` | 活跃 |
+| `MCP` | `chrona-module-mcp` | 活跃 |
+| `MERMAID` | `chrona-module-mermaid` | 活跃 |
+| `MIND` | `chrona-module-mind` | 活跃 |
+| `NOTIFY` | `chrona-module-notify` | 活跃 |
+| `PI` | `chrona-module-pi` | 活跃 |
+| `QQ` | `chrona-module-qq` | 活跃 |
+| `REMIND` | `chrona-module-remind` | 活跃 |
+| `REMOTE` | `chrona-module-remote` | 活跃 |
+| `SETUP` | `chrona-module-setup` | 活跃 |
+| `WEB` | `chrona-module-web` | 活跃 |
+| `PKIT` | `chrona-provider-kit` | 活跃 |
+
+### 3.3 暂停与归档模块前缀（保留编号防重用）
+
+以下模块按 [测试补全计划](../test-completion-plan.md) 处于暂停/归档状态，移出本轮常规补测与发行验收范围；保留前缀登记以防新模块重用冲突：
+
+| 前缀 | 对应仓库 | 归档说明 |
+| :--- | :--- | :--- |
+| `MEM` | `chrona-module-memory-local` | 暂时废弃/归档；保留既有 `MEM-001..011` 规范与测试记录，不作为主线必需依赖 |
+| `EVENTS` | `chrona-module-events` | 暂时废弃/归档；Chat 与 Mind 的观察及撤回改走 Chat 自身观察接口，不再新建活跃行为表 |
 
 > 新增模块时，先在本表登记唯一前缀，再创建该模块的 `docs/behavior-spec.md`。
 
@@ -97,16 +117,16 @@ Chrona/docs/specs/
 3. **触发动作 (When)**：用户操作、CLI 命令、API/工具调用、定时唤醒或外部事件。
 4. **预期表现 (Then)**：正向场景下的外部可观测结果（界面、返回值、持久状态、副作用）。
 5. **异常 / 边界表现**：超时、断连、未授权、重复提交、空数据、结果未知等情况下的预期表现（**必填**，不能省略）。
-6. **验证层级与用例**：测试层级（`Unit` / `API` / `Integration` / `E2E` / `Browser` / `Manual`）+ 具体测试文件路径或用例标识。
+6. **验证层级与用例**：测试层级（`Unit` / `API` / `Integration` / `E2E` / `Browser` / `Manual`）+ 具体测试文件路径或用例标识（不得空白或填“无”）。
 7. **状态**：严格区分以下 5 种状态，禁止混用：
 
-| 状态值 | 含义 |
-| :--- | :--- |
-| `planned` | 已确认预期表现，尚未实现 |
-| `implemented` | 代码已实现，但缺少对应自动化验证 |
-| `tested` | 已有自动化测试覆盖并通过（本地/CI） |
-| `verified` | 已完成隔离验收或真实浏览器/端到端验证 |
-| `deprecated` | 行为已下线或被新条目替代（保留编号并注明替代 ID） |
+| 状态值 | 含义 | 验证深度说明 |
+| :--- | :--- | :--- |
+| `planned` | 已确认预期表现，尚未实现或源码仍有已知缺口 | 允许指向未启用的目标用例或 `待补` |
+| `implemented` | 代码已实现，但尚无完整对应的正反例自动化断言 | 验证列注明已有局部覆盖及待补缺口 |
+| `tested` | 已有明确对应的自动化测试覆盖该条正反例行为 | `check:specs` 自动区分两档深度：**StaticRef**（静态关联既有测试文件）与 **[ID]Tag**（测试声明中显式标注 `[PREFIX-NNN]` 并建立双向追溯）；未实际运行的静态核对须在文档头部如实声明 |
+| `verified` | 已在隔离真实环境、目标平台或真实浏览器完成端到端验收 | 必须同时具备有效验收证据与 `[ID]` 追溯（或明确验收记录） |
+| `deprecated` | 行为已下线或被新条目替代 | 保留原编号禁止重用，并在说明中注明下线原因或替代 ID |
 
 ---
 
@@ -120,17 +140,16 @@ Chrona/docs/specs/
    - 带页面的模块必须覆盖 `空 / 加载 / 错误 / 等待（审批/处理中） / 完成` 五种状态。
    - 响应式布局需在 `1440×900`、`1024×768`、`390×844` 下验证，手机端无横向滚动。
 4. **可诊断性**：对调用方隐藏敏感细节的失败场景，需明确日志必须保留结构化失败原因。
+5. **跨层可追溯**：`journeys.md` 的每条端到端旅程除关联 `INV-xxx` 外，还应关联关键子系统或模块规范 ID（如 `KERNEL-xxx`、`CLI-xxx`、`WEB-xxx`），便于评估底层改动的影响面。
 
 ---
 
-## 6. 开发与测试联动流程
+## 6. 开发、测试与门禁联动流程
 
 1. **先表后码（Spec-First）**：新增功能或调整对外行为前，先在对应预期表现表新增/修改条目（状态标为 `planned`），再进行实现。
-2. **ID 进测试**：编写自动化测试时，在 `describe` 或 `test` 标题中引用对应 ID，便于反向追溯与覆盖率盘点：
-   ```ts
-   test("[KERNEL-001] 批准仅绑定具体动作且不产生 standing grant", async () => {
-     // ...
-   });
-   ```
+2. **ID 进测试**：新增或修改自动化测试时，必须在 `describe`、`test` 或 `it` 的用例标题中引用对应 ID（如 `test("[KERNEL-001] ...", ...)`），禁止仅写在普通代码注释里充数。存量 `StaticRef` 用例在后续触及或补测批次中逐步补齐 `[ID]` 标签。
 3. **行为变更同步更新**：若实现过程中因设计调整改变了对外表现，必须在同一批改动中同步更新预期表现表。
-4. **收工核对**：提交前确认改动涉及的条目状态准确（`implemented` vs `tested` vs `verified`），测试路径有效。
+4. **自动化校验门禁**：
+   - `scripts/*.bun.test.ts` 和 `packages/kernel/src/__testing__/*.bun.test.ts` 中的元测试验证测试夹具与 CI 门禁，不作为产品行为规范覆盖。
+   - 运行 `bun run check:specs`（或只查主仓 `bun run check:specs --repo-only`）查看各文件的 `Plan / Impl / Test / Verif` 分布，以及 `StaticRef` 与 `[ID]Tag` 比例。
+   - `bun scripts/chrona.ts check all`、`bun scripts/chrona.ts check specs` 及改动 `docs/specs/` 或校验脚本时的 `bun run verify:slice` 会自动执行主仓规范完整性检查，拦截未登记前缀、重复 ID、非法状态、破损表格列数及不存在的测试文件路径。

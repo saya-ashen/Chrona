@@ -165,7 +165,7 @@ function runGuardrailsStep(targetFiles: string[], scoped: boolean): StepResult {
 			name: "guardrails",
 			ok: true,
 			durationMs,
-			summary: only ? `passed (${only.join(",")})` : "passed (hygiene,contracts,docker-closure,migrations,boundaries)",
+			summary: only ? `passed (${only.join(",")})` : "passed (hygiene,contracts,docker-closure,migrations,specs,boundaries)",
 		};
 	}
 	const details = findings

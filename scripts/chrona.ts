@@ -31,10 +31,11 @@ export const COMMANDS: Record<string, Partial<Record<string, Command>>> = {
     ...Object.fromEntries(Object.keys(buildTargets).map(t => [t, binary(t)])),
   },
   check: {
-    all: command("Types, lint, guardrails and boundaries", ...types, ["scripts/lint-ratchet.ts"], ["scripts/check-guardrails.ts"], boundaries),
+    all: command("Types, lint, guardrails, specs and boundaries", ...types, ["scripts/lint-ratchet.ts"], ["scripts/check-guardrails.ts"], ["scripts/check-behavior-specs.ts", "--repo-only"], boundaries),
     types: command("Types", ...types),
     lint: command("Lint ratchet", ["scripts/lint-ratchet.ts"]),
-    guardrails: command("Sync, hygiene and closure guardrails", ["scripts/check-guardrails.ts"]),
+    guardrails: command("Sync, hygiene, specs and closure guardrails", ["scripts/check-guardrails.ts"]),
+    specs: command("Behavioral specification integrity", ["scripts/check-behavior-specs.ts", "--repo-only"]),
     slice: command("Verify workspace or target slice", ["scripts/verify-slice.ts"]),
     boundaries: command("Package boundaries", boundaries),
     deadcode: command("Dead code (advisory)", ["x", "knip", "--no-progress"]),

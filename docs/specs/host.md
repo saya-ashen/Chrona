@@ -3,11 +3,11 @@
 > **规范依据**：[预期表现表规范](README.md)。只描述对外可观测行为，后续测试标题引用 `[HOST-NNN]`。
 
 - **模块 / 子系统**：`host`
-- **仓库位置**：`packages/host`、`packages/process`
+- **仓库位置**：`packages/host`（跨平台原生进程监督底座详见 [运行底座预期表现表](runtime-foundation.md)）
 - **ID 前缀**：`HOST`
-- **最近核对**：2026-12-05（HEAD: `0b56dc87c1b4ee07ce57643d1d502934f3665fb4` + 当时未提交工作树，包括新增和修改的测试）
+- **最近核对**：`2026-12-05`（HEAD: `e6e56709` + 当前工作树）
 
-本次仅静态核对，未运行所列测试。`tested` 表示存在明确对应的自动化用例，尚待运行确认通过；`implemented` 表示本次核对找到实现而无对应的明确测试证据。现有用例名称尚未补行为 ID。`planned` 只用于有明确目标且当前源码仍有缺口的行为，跳过或 TODO 用例不计作测试覆盖。无 `verified` 条目。
+初版通过静态核对关联了既有自动化用例（`StaticRef`），是否已挂接 `[HOST-NNN]` 标签可通过 `bun run check:specs --filter HOST` 查看。`implemented` 表示找到实现而无对应的完整测试证据；`planned` 只用于有明确目标且当前源码仍有缺口的行为（跳过或 TODO 用例不计作测试覆盖）。无 `verified` 条目。
 
 ---
 
@@ -26,7 +26,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `HOST-001` | 配置数据目录或 SQLite 文件 | 选择宿主数据目录 | 优先非空显式目录，否则使用数据库所在目录 | 空白显式值不生效 | `Unit` ([`packages/host/src/runtime/module-runtime.bun.test.ts`](../../packages/host/src/runtime/module-runtime.bun.test.ts)，`data directory prefers a nonblank override and otherwise follows the SQLite file`) | `tested` |
 | `HOST-002` | 启动宿主 | 解析运行模式 | 缺省与显式 trusted-local 可用 | 已移除的隔离配置明确失败 | `Unit` ([`packages/host/src/runtime/module-runtime.bun.test.ts`](../../packages/host/src/runtime/module-runtime.bun.test.ts)，`execution mode accepts defaults and rejects the removed configuration`) | `tested` |
-| `HOST-003` | 发行包资源或显式 helper | 解析资源 | 发行包资源位置优先，helper 显式覆盖优先 | 发行资源缺失时不回退开发路径 | `Unit` ([`packages/host/src/runtime/module-runtime.bun.test.ts`](../../packages/host/src/runtime/module-runtime.bun.test.ts)，`resource resolution uses the packaged path even for an absent resource, and explicit helpers win`) | `tested` |
+| `HOST-003` | 发行包资源或显式 helper | 解析资源 | 发行包资源位置优先，helper 显式覆盖优先 | 发行资源缺失时不回退开发路径 | `Unit` ([`packages/host/src/runtime/module-runtime.bun.test.ts`](../../packages/host/src/runtime/module-runtime.bun.test.ts)，`resource resolution uses the packaged path even for an absent resource, and explicit helpers win`)；`Integration` ([`packages/host/src/runtime/module-packaged-helper.bun.test.ts`](../../packages/host/src/runtime/module-packaged-helper.bun.test.ts)，独立 cwd 的打包 helper) | `tested` |
 | `HOST-004` | 进程监督后端不可用 | 运行模块 | 返回不可用 | 不以无监督进程替代 | `Integration` ([`packages/host/src/runtime/script-sandbox-process.bun.test.ts`](../../packages/host/src/runtime/script-sandbox-process.bun.test.ts)，`missing native backend reports unavailable instead of silently launching unsupervised`) | `tested` |
 | `HOST-005` | 应用进程已退出 | 观察退出 | 保存宿主控制的退出证据 | 不写入应用业务数据 | `Integration` ([`packages/host/src/runtime/script-sandbox-process.bun.test.ts`](../../packages/host/src/runtime/script-sandbox-process.bun.test.ts)，`application stop evidence stays outside business data`) | `tested` |
 | `HOST-006` | 应用停止时仍有请求 | 停止并重启 | 原请求断开 | 原退出证据不能证明新一代应用已停止 | `Integration` ([`packages/host/src/runtime/script-sandbox-process.bun.test.ts`](../../packages/host/src/runtime/script-sandbox-process.bun.test.ts)，`a stopped application disconnects its in-flight request and cannot certify the replacement generation`) | `tested` |
@@ -34,20 +34,20 @@
 | `HOST-008` | helper 返回零退出码但没有停止证据 | 等待 exec | 拒绝结果 | 不据此确认子进程已停止 | `Integration` ([`packages/host/src/module-sdk-exec.bun.test.ts`](../../packages/host/src/module-sdk-exec.bun.test.ts)，`a helper exiting zero without stop evidence cannot produce success`) | `tested` |
 | `HOST-009` | 命令正常结束且 code 127 | exec | 返回已完成命令及退出码 | 区分已退出的非零命令与未知停止 | `Integration` ([`packages/host/src/module-sdk-exec.bun.test.ts`](../../packages/host/src/module-sdk-exec.bun.test.ts)，`a command that intentionally exits 127 remains a completed command`) | `tested` |
 | `HOST-010` | SDK 连接断开且有命令运行 | 停止 | 请求停止并等待后代进程 | 未确认退出前保持等待 | `Integration` ([`packages/host/src/module-sdk-exec.bun.test.ts`](../../packages/host/src/module-sdk-exec.bun.test.ts)，`IPC disconnect requests stop and waits for descendants`) | `tested` |
-| `HOST-011` | exec 有 stdin 与输出上限 | 运行受监督命令 | stdin 生效，stdout/stderr 独立截断且脱敏 | 输出到达限制时维持监督 | `Integration` ([`packages/host/src/module-sdk-exec.bun.test.ts`](../../packages/host/src/module-sdk-exec.bun.test.ts)，`secret redaction, stdin and independent output limits survive supervision`) | `tested` |
+| `HOST-011` | exec 有 stdin 与输出上限 | 运行受监督命令 | stdin 生效，stdout/stderr 独立截断且脱敏 | 输出到达限制时维持监督 | `Integration` ([`packages/host/src/module-sdk-exec.bun.test.ts`](../../packages/host/src/module-sdk-exec.bun.test.ts)，`secret redaction, stdin and independent output limits survive supervision`)；`Integration` ([`packages/kernel/src/modules/module-exec.bun.test.ts`](../../packages/kernel/src/modules/module-exec.bun.test.ts)，标准输出和标准错误独立上限及凭据脱敏) | `tested` |
 | `HOST-012` | 执行使用临时秘密文件 | 后代进程停止 | 确认停止后清理文件 | 不提前移除仍可能被使用的文件 | `Integration` ([`packages/host/src/module-sdk-exec.bun.test.ts`](../../packages/host/src/module-sdk-exec.bun.test.ts)，`secret files are removed only after escaped descendants have stopped`) | `tested` |
-| `HOST-013` | 上次运行留下只读 SDK | 本地启动 | 重装 SDK 可用于本次运行 | 能处理旧只读副本 | `Integration` ([`packages/host/src/runtime/script-sandbox.bun.test.ts`](../../packages/host/src/runtime/script-sandbox.bun.test.ts)，`a local start reinstalls a read-only SDK copy left by the previous start`) | `tested` |
+| `HOST-013` | 上次运行留下只读 SDK | 本地启动 | 重装 SDK 可用于本次运行 | 能处理旧只读副本 | `Integration` ([`packages/host/src/runtime/script-sandbox.bun.test.ts`](../../packages/host/src/runtime/script-sandbox.bun.test.ts)，`a local start reinstalls a read-only SDK copy left by the previous start`)；`Integration` ([`packages/host/src/script-sdk-resources.bun.test.ts`](../../packages/host/src/script-sdk-resources.bun.test.ts)，独立发行 SDK 与 NODE_PATH) | `tested` |
 | `HOST-014` | 已连接通道 | 连接断开 | readiness 结束并通知一次 | 重复断开不增加通知 | `Integration` ([`packages/host/src/module-transport.bun.test.ts`](../../packages/host/src/module-transport.bun.test.ts)，`authenticated disconnect settles readiness and notifies once`) | `tested` |
 | `HOST-015` | 已认证模块报告监听就绪 | 上报 HTTP readiness | 仅接受准确 loopback origin | 非法地址拒绝 | `Integration` ([`packages/host/src/module-transport.bun.test.ts`](../../packages/host/src/module-transport.bun.test.ts)，`authenticated HTTP readiness accepts only an exact loopback origin and is intercepted`) | `tested` |
 | `HOST-016` | 连接认证待完成 | 等待握手 | 字节限制和超时生效 | 慢连接过期不使 listener 失败 | `Integration` ([`packages/host/src/module-transport.bun.test.ts`](../../packages/host/src/module-transport.bun.test.ts)，`auth lines are byte bounded and slow peers expire without failing the listener`) | `tested` |
-| `HOST-017` | 客户端握手中 | 提交应用消息 | 收到 ready ACK 后才发送 | ACK 前消息等待 | `Integration` ([`packages/host/src/module-transport.bun.test.ts`](../../packages/host/src/module-transport.bun.test.ts)，`client waits for ready ACK before flushing application sends`) | `tested` |
+| `HOST-017` | 客户端握手中 | 提交应用消息 | 收到 ready ACK 后才发送 | ACK 前消息等待 | `Integration` ([`packages/host/src/module-transport.bun.test.ts`](../../packages/host/src/module-transport.bun.test.ts)，`client waits for ready ACK before flushing application sends`)；`Integration` ([`packages/kernel/src/modules/module-python.bun.test.ts`](../../packages/kernel/src/modules/module-python.bun.test.ts)，真实 Python TCP NDJSON 通道) | `tested` |
 | `HOST-018` | ACK 未返回 | 等待握手 | 在限定时间失败 | 不无限等待 | `Integration` ([`packages/host/src/module-transport.bun.test.ts`](../../packages/host/src/module-transport.bun.test.ts)，`client bounds the ready ACK deadline`) | `tested` |
 | `HOST-019` | 合法大消息 | 通道收发 | 保留附件信息 | 过限消息拒绝且后续帧不交付 | `Integration` ([`packages/host/src/module-transport.bun.test.ts`](../../packages/host/src/module-transport.bun.test.ts)，`shared framing preserves large attachments and rejects overflow before later frames`) | `tested` |
 | `HOST-020` | 应用具备预览页面和 fixtures | 启动 preview | 在 127.0.0.1 提供页面并返回 fixture 结果 | 无匹配 fixture 返回 null | `Integration` ([`packages/host/src/module-preview.bun.test.ts`](../../packages/host/src/module-preview.bun.test.ts)，`preview serves the module's pages on 127.0.0.1 and answers its routed calls from fixtures, else with null`) | `tested` |
 | `HOST-021` | 无 fixtures 或模块目录缺失 | preview | 路由调用返回 null | 模块目录缺失属于用法错误 | `Integration` ([`packages/host/src/module-preview.bun.test.ts`](../../packages/host/src/module-preview.bun.test.ts)，`without fixtures every routed call answers null; a missing module directory is a usage error`) | `tested` |
 | `HOST-022` | 应用 HTTP 预览 | 转发到应用 listener | 保留 method/path/body 和响应 status | 内部传输凭据从响应移除 | `Integration` ([`packages/host/src/module-sdk-transport.bun.test.ts`](../../packages/host/src/module-sdk-transport.bun.test.ts)，`preview preserves HTTP method, path, body and response status while stripping transport credentials`) | `tested` |
 | `HOST-023` | 模块未确认 HTTP readiness | 请求 preview | 返回 502 | 预览不会无限等待 | `Integration` ([`packages/host/src/module-sdk-transport.bun.test.ts`](../../packages/host/src/module-sdk-transport.bun.test.ts)，`preview settles requests with 502 when the module never reports HTTP readiness`) | `tested` |
-| `HOST-024` | npm 依赖声明及 bun.lock 存在 | 准备依赖 | 按锁安装并可导入 | 不执行安装脚本 | `Integration` ([`packages/host/src/packages/module-packages.bun.test.ts`](../../packages/host/src/packages/module-packages.bun.test.ts)，`npm libraries install only from bun.lock, without install scripts, and modules import them`) | `tested` |
+| `HOST-024` | npm 依赖声明及 bun.lock 存在 | 准备依赖 | 按锁安装并可导入 | 不执行安装脚本 | `Integration` ([`packages/host/src/packages/module-packages.bun.test.ts`](../../packages/host/src/packages/module-packages.bun.test.ts)，`npm libraries install only from bun.lock, without install scripts, and modules import them`)；`Integration` ([`packages/host/src/packages/module-packages-material.bun.test.ts`](../../packages/host/src/packages/module-packages-material.bun.test.ts)，本地 vendor 材料保留单链接文件) | `tested` |
 | `HOST-025` | 声明宿主程序依赖 | 准备依赖 | 记录已有程序 | 缺失程序失败并给出安装指引 | `Integration` ([`packages/host/src/packages/module-packages.bun.test.ts`](../../packages/host/src/packages/module-packages.bun.test.ts)，`host dependencies: present programs are recorded, missing ones fail with an install hint`) | `tested` |
 | `HOST-026` | 空模块或缺锁文件 | 准备依赖 | 不额外探测宿主程序 | 缺锁时不从宿主推断依赖 | `Integration` ([`packages/host/src/packages/module-packages.bun.test.ts`](../../packages/host/src/packages/module-packages.bun.test.ts)，`empty modules and missing lockfiles never probe host programs`) | `tested` |
 | `HOST-027` | 依赖链接缺失 | 准备已有依赖布局 | 检测为可修复 | 不误认残缺布局为完整 | `Integration` ([`packages/host/src/packages/module-dependency-store.bun.test.ts`](../../packages/host/src/packages/module-dependency-store.bun.test.ts)，`a deleted installed package link makes an otherwise intact layout repairable`) | `tested` |
@@ -72,7 +72,7 @@
 - 模块运行结果与实际进程退出证据独立，见 `HOST-005` 至 `HOST-008`。
 - 依赖准备基于声明及锁，资源计量不改变业务结果。
 - **主要待补证据**：计量测试依赖 Linux cgroup 委派、Python 运行测试依赖解释器和工具；原生监督、桌面与资源故障需适配目标平台后运行确认。
-- **关联全局不变量**：[系统不变量](invariants.md)。
+- **关联全局不变量与底座**：[系统不变量](invariants.md)、[运行底座](runtime-foundation.md)（`FOUND-001`–`FOUND-012`）。
 
 ---
 

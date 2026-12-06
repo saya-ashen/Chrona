@@ -5,25 +5,26 @@
 - **模块 / 子系统**：`sdk`
 - **仓库位置**：`packages/app-sdk`、`packages/contracts/src/steward`
 - **ID 前缀**：`SDK`
-- **最近核对**：2026-12-05（HEAD: `0b56dc87c1b4ee07ce57643d1d502934f3665fb4` + 当时未提交工作树，包括新增和修改的测试）
+- **最近核对**：`2026-12-05`（HEAD: `e6e56709` + 当前工作树）
 
-本次仅静态核对，未运行所列测试。`tested` 表示存在明确对应的自动化用例，尚待运行确认通过；`implemented` 表示本次核对找到实现而无对应的明确测试证据。现有用例名称尚未补行为 ID。`planned` 只用于有明确目标且当前源码仍有缺口的行为，跳过或 TODO 用例不计作测试覆盖。无 `verified` 条目。
+初版通过静态核对关联了既有自动化用例（`StaticRef`），是否已挂接 `[SDK-NNN]` 标签可通过 `bun run check:specs --filter SDK` 查看。`implemented` 表示找到实现而无对应的完整测试证据；`planned` 只用于有明确目标且当前源码仍有缺口的行为（跳过或 TODO 用例不计作测试覆盖）。无 `verified` 条目。
 
 ---
 
 ## 1. 职责范围与非目标
 
-- **职责范围**：应用 SDK 调用、事件、预览和测试辅助，以及公开 wire、manifest、Agent 与材料合同。
+- **职责范围**：应用 SDK 调用、事件、宿主便利入口（`secret / token / exec / serve / invokeDelegated / self / paths / dependencies`）、预览和测试辅助，以及公开 wire、manifest、Agent 与材料合同。
 - **明确非目标（Out of Scope）**：内核授权、审批、业务执行结果和真实进程生命周期由对应执行方保证。
-
 - **入口依据**：[SDK 入口](../../packages/app-sdk/sdk.ts)、[测试辅助](../../packages/app-sdk/testing.ts)、[传输](../../packages/app-sdk/transport.ts)、[进程](../../packages/app-sdk/process.ts)、[合同导出](../../packages/contracts/src/steward/index.ts)。
 
 ---
 
 ## 2. 核心功能预期表现表
 
+### 2.1 SDK 调用、分页、宿主绑定与便利接口（`packages/app-sdk`）
+
 | ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `SDK-001` | 分页读取接口存在 nextCursor | readItems | 持续取页至 null cursor | 游标不前进时报错 | `Unit` ([`packages/app-sdk/helpers.bun.test.ts`](../../packages/app-sdk/helpers.bun.test.ts)，`readItems follows pages until null cursor and rejects non-advancing cursors`) | `tested` |
 | `SDK-002` | 有空页与筛选条件 | readItems | 空页仍继续且保留筛选 | 长游标环报错 | `Unit` ([`packages/app-sdk/helpers.bun.test.ts`](../../packages/app-sdk/helpers.bun.test.ts)，`readItems preserves filters across empty pages and rejects a longer cursor cycle`) | `tested` |
 | `SDK-003` | 声明的符号依赖已有实际绑定 | applicationCall | 解析为应用目标并保留回执 key | 参数里错误的 command-key 别名拒绝 | `Unit` ([`packages/app-sdk/helpers.bun.test.ts`](../../packages/app-sdk/helpers.bun.test.ts)，`applicationCall resolves symbolic dependencies, preserves receipt query keys and rejects command-key aliases in args`) | `tested` |
@@ -33,6 +34,17 @@
 | `SDK-007` | 请求指定 expectedTarget 版本 | sync/async 应用调用 | 传递精确版本绑定 | 保留请求约束 | `Integration` ([`packages/host/src/module-sdk-agent.bun.test.ts`](../../packages/host/src/module-sdk-agent.bun.test.ts)，`SDK forwards exact expectedTarget versions for sync and async application calls`) | `tested` |
 | `SDK-008` | Agent 使用同步入口 | 调用 admission/read/control | 保留原返回结构 | 普通应用名为 run 的工具仍支持 async | `Integration` ([`packages/host/src/module-sdk-agent.bun.test.ts`](../../packages/host/src/module-sdk-agent.bun.test.ts)，`real SDK preserves sync admission and read/control results, and async application targets named run`) | `tested` |
 | `SDK-009` | Agent Run 调用 | 以 async 模式调用 Agent Run | SDK 在发送前以 invalid 拒绝 | 不调用 fixture 处理器 | `Integration` ([`packages/host/src/module-sdk-agent.bun.test.ts`](../../packages/host/src/module-sdk-agent.bun.test.ts)，`real SDK rejects Chat's async Agent-then-callStatus pattern before sending or invoking stubs`) | `tested` |
+| `SDK-059` | 测试 host 收到不支持的异步 Agent 请求 | 处理调用 | 返回 invalid | 无论是否有 fixture stub 都不执行 | `Integration` ([`packages/host/src/module-sdk-agent.bun.test.ts`](../../packages/host/src/module-sdk-agent.bun.test.ts)，`testing host rejects raw async Agent requests before both default fixtures and explicit stubs`) | `tested` |
+| `SDK-062` | 应用已声明凭据 | chrona.secret / chrona.token | 向 kernel 返回当前声明凭据或短时 token 的路由结果 | 未配置凭据返回 unavailable，授权失效需重新授权 | `Integration` ([`packages/app-sdk/sdk-wire.bun.test.ts`](../../packages/app-sdk/sdk-wire.bun.test.ts)，`[SDK-062]`) | `tested` |
+| `SDK-063` | SDK 执行命令并提供 stdin 与输出上限 | chrona.exec | 输入送达，独立返回 stdout/stderr 和截断信息 | 交付凭据脱敏并保持监督 | `Integration` ([`packages/host/src/module-sdk-exec.bun.test.ts`](../../packages/host/src/module-sdk-exec.bun.test.ts)，`secret redaction, stdin and independent output limits survive supervision`) | `tested` |
+| `SDK-064` | 应用声明 listener 并通过 SDK 启动 HTTP | chrona.serve | 应用 HTTP 请求通过宿主路由，保留应用鉴权 | 传输凭据不暴露给应用请求处理器 | `Integration` ([`apps/server/src/listen.bun.test.ts`](../../apps/server/src/listen.bun.test.ts)，`generic listener preserves application authentication and replaces the transport token`) | `tested` |
+| `SDK-065` | 已有合法工具委托 reference | chrona.invokeDelegated | 路由引用和原生 args，使用指定 key 或生成 key | 失败由路由调用返回 | `Integration` ([`packages/app-sdk/sdk-wire.bun.test.ts`](../../packages/app-sdk/sdk-wire.bun.test.ts)，`[SDK-065]`) | `tested` |
+| `SDK-066` | 应用调用 SDK 读取身份及路径 | chrona.self / chrona.paths / chrona.dependencies | 返回宿主绑定的身份、目录和依赖映射 | 事件内使用该事件的依赖映射 | `Integration` ([`packages/app-sdk/sdk-wire.bun.test.ts`](../../packages/app-sdk/sdk-wire.bun.test.ts)，`[SDK-066]`) | `tested` |
+
+### 2.2 传输帧协议、进程入口与类型检查生成（`transport` / `process` / `typecheck`）
+
+| ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `SDK-010` | 任意合法 wire 帧 | 分块及合并传输 | 顺序和内容保留 | 不丢失或重复帧 | `Integration` ([`packages/app-sdk/transport.bun.test.ts`](../../packages/app-sdk/transport.bun.test.ts)，`generated legal wire frames survive byte splits and joins with no loss, duplication or reordering`) | `tested` |
 | `SDK-011` | ACK 前有应用消息 | 完成握手、上报 readiness、断开 | ACK 后按序刷新 | HTTP readiness 仅一次，断连每端仅通知一次 | `Integration` ([`packages/app-sdk/transport.bun.test.ts`](../../packages/app-sdk/transport.bun.test.ts)，`pre-ACK sends flush in order, HTTP readiness is single-use, and disconnect fires once per side`) | `tested` |
 | `SDK-012` | 有多字节消息及排队数据 | 检查传输上限 | 按 UTF-8 字节计算 | LF 不计入单帧长度 | `Integration` ([`packages/app-sdk/transport.bun.test.ts`](../../packages/app-sdk/transport.bun.test.ts)，`frame and pre-ACK queue limits use UTF-8 bytes and exclude LF from the frame size`) | `tested` |
@@ -41,10 +53,17 @@
 | `SDK-015` | 显式入口声明 | 解析执行文件及参数 | 普通文件与独立 argv 参数边界保留 | 不将 argv 合并成 shell 命令 | `Unit` ([`packages/app-sdk/module-entry.bun.test.ts`](../../packages/app-sdk/module-entry.bun.test.ts)，`entry paths resolve regular files and explicit argv preserves argument boundaries`) | `tested` |
 | `SDK-016` | 进程结束状态返回 | 检查 SDK 进程结果 | 仅完整后代退出证据允许释放 | 命令退出码不足以证明已停止 | `Unit` ([`packages/app-sdk/process.bun.test.ts`](../../packages/app-sdk/process.bun.test.ts)，`only complete descendant evidence permits release regardless of command status`) | `tested` |
 | `SDK-017` | 无效进程参数或后端不可用 | 发起进程 | 明确拒绝 | 不启动命令 | `Unit` ([`packages/app-sdk/process.bun.test.ts`](../../packages/app-sdk/process.bun.test.ts)，`invalid process options and unsupported guardians fail before launch`) | `tested` |
+| `SDK-060` | SDK 进程收到完整私有停止证据但输出管道仍打开 | 等待退出 | 完整退出证据保持有效 | 私有停止通道缺少完整证据时仍返回 unknown；Linux 条件用例 | `Integration` ([`packages/app-sdk/process.bun.test.ts`](../../packages/app-sdk/process.bun.test.ts)，`[SDK-060]`) | `tested` |
+| `SDK-061` | 可用原生监督后端 | SDK 进程正常非零退出或取消 | 保留非零退出码和完整后代停止证据 | 重复停止不破坏结果；条件用例依赖 Linux/Windows | `Integration` ([`packages/app-sdk/process.bun.test.ts`](../../packages/app-sdk/process.bun.test.ts)，`native SDK process maps nonzero exit and cancellation to descendant-stop evidence`) | `tested` |
 | `SDK-018` | 已生成 calls JSON | 生成 ChronaCalls 声明 | 保留接口、目标及属性名字 | 处理需转义的名字 | `Unit` ([`packages/app-sdk/typecheck/calls.bun.test.ts`](../../packages/app-sdk/typecheck/calls.bun.test.ts)，`calls JSON renders the existing ChronaCalls interface, escaping targets and properties`) | `tested` |
 | `SDK-019` | 无效调用或无法读取写入文件 | 运行 calls 生成命令 | 非零退出并报告 | 缺 JSON、损坏 JSON 或写失败均明确拒绝 | `Unit` ([`packages/app-sdk/typecheck/calls.bun.test.ts`](../../packages/app-sdk/typecheck/calls.bun.test.ts)，`calls CLI reports usage, missing JSON, malformed JSON and write failures as nonzero`) | `tested` |
 | `SDK-020` | 已有声明文件但新 JSON 不完整 | 生成声明 | 拒绝无效输入 | 保留已有声明 | `Unit` ([`packages/app-sdk/typecheck/calls.bun.test.ts`](../../packages/app-sdk/typecheck/calls.bun.test.ts)，`generated truncated JSON cannot replace the last declaration`) | `tested` |
 | `SDK-021` | 对应用运行 SDK 类型检查 | check | 使用重新生成的合同并保留诊断 | 拒绝不符合推断结果的调用 | `Unit` ([`packages/app-sdk/typecheck/calls.bun.test.ts`](../../packages/app-sdk/typecheck/calls.bun.test.ts)，`check generates fresh contracts before checking and preserves diagnostics and guessed-result checks`) | `tested` |
+
+### 2.3 公开命名空间、Agent、Provider 与 Hook 合同（`packages/contracts`）
+
+| ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `SDK-022` | 公共合同加载 | 读取命名空间词汇 | 七个注册服务的词汇一致 | 不增加其他公共命名空间 | `Unit` ([`packages/contracts/src/steward/public-boundary.bun.test.ts`](../../packages/contracts/src/steward/public-boundary.bun.test.ts)，`public kernel namespace vocabulary matches the seven registered services`) | `tested` |
 | `SDK-023` | 公共包加载 | 读取导出 | 退役请求合同不再导出 | 旧消费者无该公开接口 | `Unit` ([`packages/contracts/src/steward/public-boundary.bun.test.ts`](../../packages/contracts/src/steward/public-boundary.bun.test.ts)，`retired request contracts are absent from the package exports`) | `tested` |
 | `SDK-024` | Agent Run 参数可序列化 | JSON roundtrip | 保留默认与显式工具权限 | 两类权限输入保持区别 | `Unit` ([`packages/contracts/src/steward/agent-provider.bun.test.ts`](../../packages/contracts/src/steward/agent-provider.bun.test.ts)，`Agent Run defaults and explicit tool permissions survive a JSON round trip`) | `tested` |
@@ -58,6 +77,11 @@
 | `SDK-032` | Provider 使用量 | 解析 | 非负安全整数可表达 | 拒绝负数、小数、无限及不安全计数 | `Unit` ([`packages/contracts/src/steward/provider.bun.test.ts`](../../packages/contracts/src/steward/provider.bun.test.ts)，`Provider usage cannot represent negative, fractional, infinite or unsafe counts`) | `tested` |
 | `SDK-033` | runtime 事件与退出证据 | JSON roundtrip | 仅保留匹配类型的退出证据 | 类型不符拒绝 | `Unit` ([`packages/contracts/src/steward/local-runtime.bun.test.ts`](../../packages/contracts/src/steward/local-runtime.bun.test.ts)，`runtime events round-trip only exact stop evidence and matching discriminants`) | `tested` |
 | `SDK-034` | runtime 转录数据 | 解析 | 接受合法条目 | 拒绝混合变体及超量条目 | `Unit` ([`packages/contracts/src/steward/local-runtime.bun.test.ts`](../../packages/contracts/src/steward/local-runtime.bun.test.ts)，`runtime transcripts reject mixed variants and enforce the item cap`) | `tested` |
+
+### 2.4 模块 Manifest、输入输出、材料版本与 Wire 消息合同（`packages/contracts`）
+
+| ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `SDK-035` | 声明脚本简写或显式 native/interpreter 入口 | 解析 entry | 保留入口形式与 argv | 不混淆两种形式 | `Unit` ([`packages/contracts/src/steward/module-entry.bun.test.ts`](../../packages/contracts/src/steward/module-entry.bun.test.ts)，`module entries retain script shorthand and explicit native/interpreter argv`) | `tested` |
 | `SDK-036` | 显式入口声明 | 解析 entry | 合法参数通过 | argv 过限或不合法路径及 runtime 拒绝 | `Unit` ([`packages/contracts/src/steward/module-entry.bun.test.ts`](../../packages/contracts/src/steward/module-entry.bun.test.ts)，`explicit entry validation bounds argv and rejects unsafe paths and runtime commands`) | `tested` |
 | `SDK-037` | 有结构化参数合同 | 解析 | 数组、对象和嵌套 closed object 语义保留 | 不将结构值转换为字符串 | `Unit` ([`packages/contracts/src/steward/module-input.bun.test.ts`](../../packages/contracts/src/steward/module-input.bun.test.ts)，`structured parameters retain array/object shape and explicit nested closed-object semantics`) | `tested` |
@@ -82,14 +106,7 @@
 | `SDK-056` | 发布 wire JSON | 验证应用消息 | 握手、HTTP origin 与应用消息符合合同 | 非法组合拒绝 | `Unit` ([`packages/contracts/src/steward/module-wire.bun.test.ts`](../../packages/contracts/src/steward/module-wire.bun.test.ts)，`committed wire JSON validates handshakes, HTTP origins and application messages`) | `tested` |
 | `SDK-057` | wire call 参数 | 解析 | 默认值与 async 约束在投递前生效 | 不合法 dispatch 组合拒绝 | `Unit` ([`packages/contracts/src/steward/module-wire.bun.test.ts`](../../packages/contracts/src/steward/module-wire.bun.test.ts)，`wire call defaults and asynchronous dispatch constraints apply before delivery`) | `tested` |
 | `SDK-058` | SDK 消息经过 JSON | 解析 | 已提交 wire 合同与消息验证一致 | 非法选择器拒绝 | `Unit` ([`packages/contracts/src/steward/module-wire.bun.test.ts`](../../packages/contracts/src/steward/module-wire.bun.test.ts)，`JSON message round trips agree with committed wire on valid and invalid selectors`) | `tested` |
-| `SDK-059` | 测试 host 收到不支持的异步 Agent 请求 | 处理调用 | 返回 invalid | 无论是否有 fixture stub 都不执行 | `Integration` ([`packages/host/src/module-sdk-agent.bun.test.ts`](../../packages/host/src/module-sdk-agent.bun.test.ts)，`testing host rejects raw async Agent requests before both default fixtures and explicit stubs`) | `tested` |
-| `SDK-060` | SDK 进程收到完整私有停止证据但输出管道仍打开 | 等待退出 | 完整退出证据保持有效 | 当前输出 drain 期限可能使已完整证据变 unknown，待实现 | 未启用的目标用例 `Integration` ([`packages/app-sdk/process.bun.test.ts`](../../packages/app-sdk/process.bun.test.ts)，`a descendant retaining stdout cannot invalidate complete private stop evidence`)；[当前源码](../../packages/app-sdk/process.ts) | `planned` |
-| `SDK-061` | 可用原生监督后端 | SDK 进程正常非零退出或取消 | 保留非零退出码和完整后代停止证据 | 重复停止不破坏结果；条件用例依赖 Linux/Windows | `Integration` ([`packages/app-sdk/process.bun.test.ts`](../../packages/app-sdk/process.bun.test.ts)，`native SDK process maps nonzero exit and cancellation to descendant-stop evidence`) | `tested` |
-| `SDK-062` | 应用已声明凭据 | chrona.secret / chrona.token | 向 kernel 返回当前声明凭据或短时 token 的路由结果 | 未配置凭据返回 unavailable，授权失效需重新授权 | `Integration` ([`packages/app-sdk/sdk-wire.bun.test.ts`](../../packages/app-sdk/sdk-wire.bun.test.ts)，`[SDK-062]`) | `tested` |
-| `SDK-063` | SDK 执行命令并提供 stdin 与输出上限 | chrona.exec | 输入送达，独立返回 stdout/stderr 和截断信息 | 交付凭据脱敏并保持监督 | `Integration` ([`packages/host/src/module-sdk-exec.bun.test.ts`](../../packages/host/src/module-sdk-exec.bun.test.ts)，`secret redaction, stdin and independent output limits survive supervision`) | `tested` |
-| `SDK-064` | 应用声明 listener 并通过 SDK 启动 HTTP | chrona.serve | 应用 HTTP 请求通过宿主路由，保留应用鉴权 | 传输凭据不暴露给应用请求处理器 | `Integration` ([`apps/server/src/listen.bun.test.ts`](../../apps/server/src/listen.bun.test.ts)，`generic listener preserves application authentication and replaces the transport token`) | `tested` |
-| `SDK-065` | 已有合法工具委托 reference | chrona.invokeDelegated | 路由引用和原生 args，使用指定 key 或生成 key | 失败由路由调用返回 | `Integration` ([`packages/app-sdk/sdk-wire.bun.test.ts`](../../packages/app-sdk/sdk-wire.bun.test.ts)，`[SDK-065]`) | `tested` |
-| `SDK-066` | 应用调用 SDK 读取身份及路径 | chrona.self / chrona.paths / chrona.dependencies | 返回宿主绑定的身份、目录和依赖映射 | 事件内使用该事件的依赖映射 | `Integration` ([`packages/app-sdk/sdk-wire.bun.test.ts`](../../packages/app-sdk/sdk-wire.bun.test.ts)，`[SDK-066]`) | `tested` |
+| `SDK-067` | 工具清单声明用户 Agent 发现选项 | 解析 `module.json` | 内核和发行 JSON Schema 均接受省略 `agentTool` 或声明布尔值 | 拒绝非布尔值 | `Unit` ([`packages/contracts/src/steward/module-manifest-boundary.bun.test.ts`](../../packages/contracts/src/steward/module-manifest-boundary.bun.test.ts)，`[SDK-067]`) | `tested` |
 
 ---
 
@@ -97,7 +114,7 @@
 
 - SDK 请求按原 key 和目标身份恢复，断连结束等待且不自动重放（`SDK-003`、`SDK-005`）。
 - 合同验证涵盖输入输出、明确版本和严格字段；业务执行及授权证据见 [内核](kernel.md)。
-- **主要待补证据**：完整私有停止证据与输出管道生命周期的独立性存在明确缺口（`SDK-060`）；SDK 便利接口的独立入口调用与 Windows 原生进程均需补充运行证据。
+- **主要待补证据**：完整私有停止证据与输出管道生命周期的独立性已补 Linux 运行测试（`SDK-060`）；SDK 便利接口的独立入口调用与 Windows 原生进程均需补充运行证据。
 - **关联全局不变量**：[系统不变量](invariants.md)。
 
 ---
@@ -106,4 +123,4 @@
 
 | 日期 | 涉及 ID | 变更说明 |
 | :--- | :--- | :--- |
-| 2026-12-05 | `SDK-001` 至 `SDK-066` | 初版建立，静态核对当前工作树。 |
+| 2026-12-05 | `SDK-001` 至 `SDK-066` | 初版建立并按 SDK 运行时、传输/进程/类型生成、Agent/Hook 合同与模块材料/Wire 合同拆分二级子表。 |

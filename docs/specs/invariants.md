@@ -5,9 +5,9 @@
 
 - **前缀**：`INV`
 - **归属**：Chrona 全系统（内核、宿主、CLI、应用公共边界）
-- **最近核对**：`2026-12-05`（commit: `0b56dc87`，含当前工作树改动）
+- **最近核对**：`2026-12-05`（HEAD: `e6e56709` + 当前工作树）
 
-`tested` 标注列出的现有自动化断言所覆盖的行为。测试路径相对于 Chrona 根目录，以 `../` 开头的路径指向同工作区独立应用。模板中的触发列包含 Given 和 When，表现列包含 Then 及异常与边界表现。
+`tested` 标注现有自动化断言覆盖的不变量正反例（`StaticRef` 与 `[INV-NNN]` 标签分布见 `bun run check:specs --filter INV`）。测试路径相对于 Chrona 根目录，以 `../` 开头的路径指向同工作区独立应用。模板中的触发列包含 Given 和 When，表现列包含 Then 及异常与边界表现。
 
 ---
 
@@ -15,9 +15,9 @@
 
 | ID | 不变量描述（必须始终成立） | 违背风险 / 保护对象 | 触发验证场景 (When) | 预期拦截 / 表现 (Then) | 验证层级与用例 | 状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `INV-001` | 已管理的凭据值不进入发给 Agent 的提示词。普通运行详情和日志中的已知凭据须脱敏 | 凭据和可诊断的运行信息 | **Given** 应用已保存凭据，Provider 失败诊断或日志对象含可识别凭据。**When** 开始受治理执行，继而读取失败详情或写日志 | **Then** 凭据通过受控交付面提供给获准应用，提示词不附带凭据。**异常 / 边界** 已知凭据脱敏，合法的历史正文和失败原因仍可读 | `Integration` `packages/kernel/src/agent/agent-provider-kernel.bun.test.ts`（`[INV-001]`，凭据交付、Provider 实际收到的请求、失败详情与诊断对象脱敏）、`apps/server/src/logger.bun.test.ts`（`[INV-001]`，验证实际日志输出）；`Unit` `packages/logging/src/redaction.bun.test.ts`（可识别凭据与循环错误） | `tested` |
+| `INV-001` | 已管理的凭据值不进入发给 Agent 的提示词。普通运行详情和日志中的已知凭据须脱敏 | 凭据和可诊断的运行信息 | **Given** 应用已保存凭据，Provider 失败诊断或日志对象含可识别凭据。**When** 开始受治理执行，继而读取失败详情或写日志 | **Then** 凭据通过受控交付面提供给获准应用，提示词不附带凭据。**异常 / 边界** 已知凭据脱敏，合法的历史正文和失败原因仍可读 | `Integration` `packages/kernel/src/agent/agent-provider-kernel.bun.test.ts`（`[INV-001]`，凭据交付、Provider 实际收到的请求、失败详情与诊断对象脱敏）、`apps/server/src/logger.bun.test.ts`（`[INV-001]`，验证实际日志输出）；`Unit` `packages/logging/src/redaction.bun.test.ts`（可识别凭据与循环错误）；`Integration` [`packages/kernel/src/workspace-files.bun.test.ts`](../../packages/kernel/src/workspace-files.bun.test.ts)（Agent 输入的应用归属及符号链接边界） | `tested` |
 | `INV-002` | 一次批准只绑定原动作，版本升级不得扩大其权限 | 用户决定、已批准版本 | **Given** 已有待决定动作或绑定精确材料的版本审批。**When** 用户批准，随后重复决定、提交新动作或更换升级基线 | **Then** 原动作获得一次批准，重复原决定不再次触发外部回调。**异常 / 边界** 反向决定返回 `conflict`，新动作独立审批，过期或过时的候选不会借旧批准激活 | `Integration` `packages/kernel/src/modules/module-requests.bun.test.ts`（一次批准、过期）、`packages/kernel/src/modules/module-exact-release.bun.test.ts`（复查精确基线、禁止复用旧批准）、`packages/kernel/src/kernel-api.bun.test.ts`（重复和反向决定） | `tested` |
-| `INV-003` | 授权以实际调用方及当前获批版本为准，业务参数不会授予调用权 | 调用身份、Run 归属、治理权限 | **Given** 已获准的 Agent 工具、普通应用及获准管理设置的应用。**When** 各方调用工具，或获准方在投递前被停用 | **Then** 工具事件关联已鉴别的来源及其实际 Run，治理请求仅按当前 scope 执行。**异常 / 边界** 普通调用参数不改变事件的调用方或 Run 归属，通配依赖不授予治理权限，投递前停用返回 `forbidden` 且设置保持原值 | `Integration` `packages/kernel/src/modules/module-call-run-provenance.bun.test.ts`（`selected Agent tool delivery`、`ordinary module wire calls`）、`packages/kernel/src/kernel-api.bun.test.ts`（`wildcard dependencies grant no owner authority`） | `tested` |
+| `INV-003` | 授权以实际调用方及当前获批版本为准，业务参数不会授予调用权 | 调用身份、Run 归属、治理权限 | **Given** 已获准的 Agent 工具、普通应用及获准管理设置的应用。**When** 各方调用工具，或获准方在投递前被停用 | **Then** 工具事件关联已鉴别的来源及其实际 Run，治理请求仅按当前 scope 执行。**异常 / 边界** 普通调用参数不改变事件的调用方或 Run 归属，通配依赖不授予治理权限，投递前停用返回 `forbidden` 且设置保持原值 | `Integration` `packages/kernel/src/modules/module-call-run-provenance.bun.test.ts`（`selected Agent tool delivery`、`ordinary module wire calls`）、`packages/kernel/src/kernel-api.bun.test.ts`（`wildcard dependencies grant no owner authority`）；`Integration` ([`packages/kernel/src/workspace-files.bun.test.ts`](../../packages/kernel/src/workspace-files.bun.test.ts)，只有原应用可读取自身 contentRef) | `tested` |
 | `INV-004` | 私密凭据读取由当前获批的应用声明约束，读取失败仍有脱敏诊断 | 凭据文件和授权范围 | **Given** 活跃获批应用声明了凭据。**When** 应用从凭据接口读取 | **Then** 读取用户保存的值，未保存时可取宿主默认值。**异常 / 边界** 非活跃版本和未声明的调用返回 `forbidden`。读取失败返回 `unavailable`，结构化日志保留来源及失败原因，异常文件不回退到宿主默认值 | `Integration` `packages/kernel/src/system/system-secrets.bun.test.ts`（`approved declarations read host defaults`、`declarations bind to workspace`、`host failure is sanitized`） | `tested` |
 | `INV-005` | 显式不受支持的执行模式必须拒绝 | 启动时的信任边界 | **Given** 宿主按本地可信模型运行。**When** 启动时读取执行模式配置 | **Then** 默认配置和显式 `trusted-local` 选用同一 OS 用户权限。**异常 / 边界** 已退役的隔离模式或隔离程序设置给出配置错误，中止启动 | `Unit` `packages/host/src/runtime/module-runtime.bun.test.ts`（执行模式及旧隔离配置） | `tested` |
 

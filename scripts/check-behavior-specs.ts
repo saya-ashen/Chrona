@@ -6,13 +6,13 @@ import { discoverSpecFiles, evaluateSpecs, parsePrefixRegistry, REGISTRY_PATH, V
 function formatRow(label: string, width: number, cols: Array<string | number>): string {
 	const padRight = (text: string, w: number) => (text.length >= w ? text : `${text}${" ".repeat(w - text.length)}`);
 	const padLeft = (text: string, w: number) => (text.length >= w ? text : `${" ".repeat(w - text.length)}${text}`);
-	const widths = [6, 6, 6, 6, 6, 6, 9];
+	const widths = [6, 6, 6, 6, 6, 6, 9, 9];
 	return [padRight(label, width), ...cols.map((c, idx) => padLeft(String(c), widths[idx] ?? 6))].join("  ");
 }
 
 function formatReport(report: CheckReport, statusFilter: string | null): string {
 	const fileWidth = Math.max(24, ...report.files.map((item) => item.displayFile.length));
-	const header = formatRow("Spec File", fileWidth, ["Total", "Plan", "Impl", "Test", "Verif", "Depr", "[ID]Tag"]);
+	const header = formatRow("Spec File", fileWidth, ["Total", "Plan", "Impl", "Test", "Verif", "Depr", "StaticRef", "[ID]Tag"]);
 	const divider = "-".repeat(header.length);
 	const lines = ["Behavior Spec Coverage & Integrity Report", divider, header, divider];
 
@@ -25,11 +25,13 @@ function formatReport(report: CheckReport, statusFilter: string | null): string 
 				file.counts.tested,
 				file.counts.verified,
 				file.counts.deprecated,
+				`${file.staticRefCount}/${file.testedOrVerifiedCount}`,
 				`${file.taggedCount}/${file.testedOrVerifiedCount}`,
 			]),
 		);
 	}
 
+	const totalStaticText = `${report.totals.staticRefCount}/${report.totals.testedOrVerifiedCount}`;
 	const totalTagText = `${report.totals.taggedCount}/${report.totals.testedOrVerifiedCount}`;
 	lines.push(
 		divider,
@@ -40,6 +42,7 @@ function formatReport(report: CheckReport, statusFilter: string | null): string 
 			report.totals.counts.tested,
 			report.totals.counts.verified,
 			report.totals.counts.deprecated,
+			totalStaticText,
 			totalTagText,
 		]),
 	);
@@ -47,7 +50,10 @@ function formatReport(report: CheckReport, statusFilter: string | null): string 
 	const activeTotal = report.totals.total - report.totals.counts.deprecated;
 	const covered = report.totals.counts.tested + report.totals.counts.verified;
 	const coveredPct = activeTotal > 0 ? ((covered / activeTotal) * 100).toFixed(1) : "0.0";
-	lines.push("", `Active specs: ${activeTotal} | Automated/Verified: ${covered} (${coveredPct}%) | [ID] tagged in tests: ${totalTagText}`);
+	lines.push(
+		"",
+		`Active specs: ${activeTotal} | Automated/Verified: ${covered} (${coveredPct}%) | StaticRef: ${totalStaticText} | [ID]Tag: ${totalTagText}`,
+	);
 
 	if (statusFilter) {
 		const matched = report.entries.filter((entry) => entry.status === statusFilter);

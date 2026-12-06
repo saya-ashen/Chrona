@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { db } from "../packages/db/src/db";
-import { checkMigrations, evaluatePathHygiene, isIgnoredByDockerignore } from "./check-guardrails";
+import { checkMigrations, checkSpecs, evaluatePathHygiene, isIgnoredByDockerignore, selectGuardrailChecksForPaths } from "./check-guardrails";
 
 describe("check-guardrails", () => {
 	test("evaluatePathHygiene blocks runtime databases, source snapshots under plans/, and >1MiB blobs", () => {
@@ -81,5 +81,12 @@ describe("check-guardrails", () => {
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
+	});
+
+	test("selectGuardrailChecksForPaths activates specs check on docs/specs and test changes, and checkSpecs passes on repo", () => {
+		expect(selectGuardrailChecksForPaths(["docs/specs/kernel.md"]).has("specs")).toBe(true);
+		expect(selectGuardrailChecksForPaths(["packages/kernel/src/kernel-api.bun.test.ts"]).has("specs")).toBe(true);
+		expect(selectGuardrailChecksForPaths(["packages/kernel/src/index.ts"]).has("specs")).toBe(false);
+		expect(checkSpecs()).toEqual([]);
 	});
 });
