@@ -127,7 +127,6 @@
   "packages/kernel/src/modules/module-diagnostics.bun.test.ts": "packages/engine/src/modules/steward/modules/module-diagnostics.bun.test.ts",
   "packages/kernel/src/modules/module-diagnostics.ts": "packages/engine/src/modules/steward/modules/module-diagnostics.ts",
   "packages/kernel/src/modules/module-effects.ts": "packages/engine/src/modules/steward/modules/module-effects.ts",
-  "packages/kernel/src/modules/module-events.bun.test.ts": "packages/engine/src/modules/steward/modules/module-events.bun.test.ts",
   "packages/kernel/src/modules/module-evolution.bun.test.ts": "packages/engine/src/modules/steward/modules/module-evolution.bun.test.ts",
   "packages/kernel/src/modules/module-evolution.ts": "packages/engine/src/modules/steward/modules/module-evolution.ts",
   "packages/kernel/src/modules/module-exact-release.bun.test.ts": "packages/engine/src/modules/steward/modules/module-exact-release.bun.test.ts",
