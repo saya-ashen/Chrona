@@ -13,6 +13,8 @@ export const moduleToolSchema = z.object({
   sideEffects: z.array(z.string().min(1).max(300)).max(8).optional(),
   errors: z.array(z.object({ code: z.string().min(1).max(80), description: z.string().min(1).max(300), recovery: z.string().min(1).max(300) }).strict()).max(8).optional(),
   parameters: moduleToolParametersSchema,
+  /** Set false to omit this tool from default user Agent discovery. */
+  agentTool: z.boolean().optional(),
   visibility: z.array(z.enum(TOOL_VISIBILITY)).min(1).max(TOOL_VISIBILITY.length).default(["owner"]),
   idempotent: z.boolean().default(false),
   /** Recomputable observation: no execution history. Explicit keys still retain their exact reply. */

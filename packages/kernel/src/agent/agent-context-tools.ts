@@ -13,7 +13,6 @@ import { validArgs } from "../modules/module-call-output";
 import { assertExpectedTarget, resolveTarget } from "../modules/module-call-target";
 import { confirmContextTool, type ToolConfirmation } from "./agent-tool-confirmation";
 
-/** Select only interfaces that the originating module itself can call. No Provider or owner upgrade. */
 type ContextToolEntry = Awaited<ReturnType<typeof runToolEntries>>[number];
 
 function matchesToolBinding(entry: ContextToolEntry, target: Exclude<AgentRunTool, string>) {
@@ -32,6 +31,7 @@ function selectionPolicy(entry: ContextToolEntry, target: AgentRunTool) {
   return { expectedHash, confirmation: { previewFields } };
 }
 
+/** Bind explicitly requested tools under the originating module's authority, including tools hidden from user discovery. */
 export async function selectContextTools(ports: StewardPorts, principal: ModulePrincipal, targets: AgentRunTool[]) {
   const module = await ports.db.module.findUniqueOrThrow({ where: { id: principal.caller.moduleId }, select: { name: true } });
   const caller = { ...principal.caller, module: module.name } satisfies Caller;

@@ -40,6 +40,18 @@ test("manifest secret declarations accept bare HTTPS endpoints and preserve opti
 
 const hook = { name: "observe", description: "Observe a turn", parameters: { type: "object" }, output: {} };
 
+test("[SDK-067] manifest validators accept an optional boolean agentTool", () => {
+  const committed = z.fromJSONSchema(manifestJson as unknown as Parameters<typeof z.fromJSONSchema>[0]);
+  for (const tool of [hook, { ...hook, agentTool: true }, { ...hook, agentTool: false }]) {
+    const manifest = { ...current, tools: [tool] };
+    expect(moduleManifestSchema.parse(manifest).tools[0]!.agentTool).toBe("agentTool" in tool ? tool.agentTool : undefined);
+    expect(committed.safeParse(manifest).success).toBe(true);
+  }
+  const invalid = { ...current, tools: [{ ...hook, agentTool: "false" }] };
+  expect(moduleManifestSchema.safeParse(invalid).success).toBe(false);
+  expect(committed.safeParse(invalid).success).toBe(false);
+});
+
 test("before-agent-start declarations require a named kernel-visible read-only tool", () => {
   const denied = fc.constantFrom({ name: "another" }, { visibility: ["owner"] }, { visibility: ["modules"] }, { readOnly: undefined });
   fc.assert(fc.property(fc.constantFrom("channel" as const, "conversation" as const), denied, (scope, change) => {

@@ -77,7 +77,11 @@ async function fixture(selectedTargets: AgentRunTool[] | ((moduleId: string) => 
   });
   const origin = await db.module.create({ data: { workspaceId, name: "context-origin", status: "active", activeHash: "context-origin-v1" } });
   const other = await db.module.create({ data: { workspaceId, name: "context-peer", status: "active", activeHash: "context-peer-v1" } });
-  for (const [module, tools] of [[origin, [tool("observe"), tool("self"), tool("bounce"), tool("unselected"), tool("mutate", ["owner"]), tool("capture"), { ...tool("delegate", ["kernel"]), parameters: { type: "object", properties: { moduleId: { type: "string" }, recipientId: { type: "string" } }, required: ["moduleId", "recipientId"] } }]], [other, [tool("back"), { ...tool("inspect"), parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"] } }, { ...tool("relay", ["kernel", "modules"]), parameters: { type: "object", properties: { reference: { type: "string" } }, required: ["reference"] } }]]] as const) {
+  for (const [module, tools] of [[origin, [
+    tool("observe"), tool("self"), { ...tool("bounce"), agentTool: true }, tool("unselected"),
+    { ...tool("mutate", ["owner"]), agentTool: false }, { ...tool("capture"), agentTool: false },
+    { ...tool("delegate", ["kernel"]), parameters: { type: "object", properties: { moduleId: { type: "string" }, recipientId: { type: "string" } }, required: ["moduleId", "recipientId"] } },
+  ]], [other, [tool("back"), { ...tool("inspect"), parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"] } }, { ...tool("relay", ["kernel", "modules"]), parameters: { type: "object", properties: { reference: { type: "string" } }, required: ["reference"] } }]]] as const) {
     const manifest = moduleManifestSchema.parse({ name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [],
       scopes: module.id === origin.id ? scopes : [], uses: providerRole && module.id === other.id ? ["agent.register", "context-origin.observe", "*"] : [...targets, "context-peer.relay", "tool-delegation.invoke"], tools });
     module.activeHash = await installTestModuleVersion(ports, module, manifest);
@@ -338,6 +342,52 @@ test("governance scopes do not expose lifecycle, approval decisions, or material
   const { items } = result.output as { items: { target: unknown }[] };
   for (const target of governance) expect(items.map(item => item.target)).not.toContain(target);
   expect(items.map(item => item.target)).toContain("settings.get");
+});
+
+test("[KERNEL-183] agentTool filters user discovery while allowing admitted calls and explicit Run bindings", async () => {
+  const f = await fixture(moduleId => [{ moduleId, tool: "capture" }]);
+  const origin = { ...kernelOrigin(f.workspaceId), caller: f.context.caller };
+  const target = { moduleId: f.origin.id, tool: "capture" };
+  const { output } = await callSync(f.ports, origin, "modules.tools", { audience: "user" });
+  const { items } = output as { items: { target: unknown }[] };
+  expect(items.map(item => item.target)).not.toContainEqual(target);
+  expect(items.map(item => item.target)).toEqual(expect.arrayContaining([
+    { moduleId: f.origin.id, tool: "observe" }, { moduleId: f.origin.id, tool: "bounce" },
+  ]));
+  expect((await callSync(f.ports, origin, "modules.tools", {})).output).toMatchObject({
+    items: expect.arrayContaining([expect.objectContaining({ target })]),
+  });
+  expect((await callSync(f.ports, origin, "modules.tools", { query: "context-origin.capture", detail: true })).output)
+    .toMatchObject({ items: [{ target, outputSchema: {} }] });
+  expect((await callSync(f.ports, origin, "modules.tools", { target })).output).toMatchObject({ target, outputSchema: {} });
+  const peer = { kind: "module" as const, moduleId: f.other.id, hash: f.other.activeHash!, module: f.other.name };
+  expect((await callSync(f.ports, { ...origin, caller: peer }, target, {})).output).toMatchObject({ caller: peer });
+  expect(f.context.catalog.map(item => item.name)).toEqual(["m_context_origin_capture"]);
+  expect(await f.invoke("m_context_origin_capture")).toMatchObject({ result: { caller: f.context.caller } });
+  await expect(selectContextTools(f.ports, f.principal, [{ moduleId: f.origin.id, tool: "mutate" }]))
+    .rejects.toMatchObject({ code: "forbidden" });
+});
+
+test("[KERNEL-184] user discovery and Run binding expose only delegable Agent, activity and timer tools", async () => {
+  const allowed = ["agent.providers", "activity.runtime", "activity.resources", "activity.runs", "activity.records", "activity.usage", "timers.list"];
+  const excluded = ["agent.register", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover", "agent.inspect",
+    "activity.facts", "activity.ack", "activity.withdrawals", "timers.set", "timers.cancel"];
+  const f = await fixture(allowed, undefined, ["activity:read"]);
+  const origin = { ...kernelOrigin(f.workspaceId), caller: f.context.caller };
+  const labels = async (input: { audience?: "user" }) => {
+    const { output } = await callSync(f.ports, origin, "modules.tools", { ...input, limit: 100 });
+    return (output as { items: { label: string }[] }).items.map(item => item.label);
+  };
+  const discovered = await labels({ audience: "user" });
+  expect(discovered).toEqual(expect.arrayContaining(allowed));
+  expect(await labels({})).toEqual(expect.arrayContaining(excluded));
+  expect(f.context.catalog.map(item => item.name)).toEqual(allowed.map(target => `m_${target.replace(".", "_")}`));
+  for (const target of excluded) {
+    expect(discovered).not.toContain(target);
+    const [module, tool] = target.split(".");
+    await expect(selectContextTools(f.ports, f.principal, [{ moduleId: `system:${module}`, tool: tool! }]))
+      .rejects.toMatchObject({ code: "forbidden" });
+  }
 });
 
 test("Run tool exposure survives admission and still requires the caller's permission", async () => {

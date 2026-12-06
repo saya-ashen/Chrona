@@ -8,7 +8,10 @@ type Target = { id: string; name: string };
 export function canDelegateTool(moduleName: string, toolName: string) {
   if (moduleName === "modules" && toolName !== "receipt" && !["list", "describe", "health"].includes(toolName)) return false;
   if (moduleName === "approvals" && !["list", "status"].includes(toolName)) return false;
-  if (moduleName === "settings" && toolName === "update" || moduleName === "activity" && toolName === "consumer") return false;
+  if (moduleName === "agent") return toolName === "providers";
+  if (moduleName === "activity") return ["runtime", "resources", "runs", "records", "usage"].includes(toolName);
+  if (moduleName === "timers") return toolName === "list";
+  if (moduleName === "settings" && toolName === "update") return false;
   return moduleName !== "secrets" || ["list", "set", "remove"].includes(toolName);
 }
 

@@ -23,7 +23,11 @@ import { readVersionMaterial } from "../modules/module-source";
 import { json } from "./shared";
 
 type ToolSearchOptions = { workspaceId: string; canRead: Awaited<ReturnType<typeof discoveryAdmission>>; words: string[]; userTools: boolean };
-const searchMatch = ({ canRead, words, userTools }: ToolSearchOptions, target: string, candidate: SystemTool | Tool, moduleId?: string) => (!userTools || candidate.visibility.some(audience => audience === "owner" || audience === "modules")) && words.every(word => `${target} ${candidate.description}`.toLowerCase().includes(word)) && canRead(candidate, { id: moduleId ?? `system:${target.split(".")[0]}`, name: target.split(".")[0]! });
+function searchMatch({ canRead, words, userTools }: ToolSearchOptions, target: string, candidate: SystemTool | Tool, moduleId?: string) {
+  if (userTools && (candidate.agentTool === false || !candidate.visibility.some(audience => audience === "owner" || audience === "modules"))) return false;
+  const name = target.split(".")[0]!;
+  return words.every(word => `${target} ${candidate.description}`.toLowerCase().includes(word)) && canRead(candidate, { id: moduleId ?? `system:${name}`, name });
+}
 type ToolSearchResult = {
   moduleId?: string; hash?: string; target: string; description: string; policy?: "allow" | "ask"; inputSchema: Record<string, unknown>;
   outputSchema: Json | null; examples: Json[] | null; sideEffects: string[] | null; errors: Json[] | null; retry: string; idempotent: boolean;
