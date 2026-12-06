@@ -28,7 +28,11 @@ export function providerJournal(db: PrismaClient, runId: string, now: () => Date
       value = { type: "chrona_raw_gap", reason: "retention_limit", retainedEvents: 300, detail: "Subsequent raw events are not retained for this Run" };
     }
     const at = now();
-    await db.$transaction(tx => appendRunEventIn(tx, runId, type, { type, value, at: at.toISOString() }, at));
+    await db.$transaction(async tx => {
+      // An old Provider can still hold the callback while draining after cancellation.
+      const run = await tx.run.findFirst({ where: { id: runId, status: "running", cancelRequestedAt: null }, select: { id: true } });
+      if (run) await appendRunEventIn(tx, runId, type, { type, value, at: at.toISOString() }, at);
+    });
   };
 }
 function eventValue(row: { payload: unknown }) {
