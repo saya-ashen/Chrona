@@ -1,5 +1,5 @@
 import { copyFileSync, existsSync } from "node:fs";
-import { chronaDataDir } from "@chrona/runtime-config";
+import { applyChronaRuntimeConfigToEnv, chronaDataDir } from "@chrona/runtime-config";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { ensurePrivateDirectory, secureGeneratedPrivateFile } from "@chrona/db/sqlite-url";
@@ -120,6 +120,7 @@ function applyStartOptions(options: ChronaStartOptions) {
 
 export async function startChronaServer(bootServer: BootChronaServer, options: ChronaStartOptions = {}) {
   applyStartOptions(options);
+  applyChronaRuntimeConfigToEnv();
   ensureDirs();
 
   const resourceDir = findResourceDir();

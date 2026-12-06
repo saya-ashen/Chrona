@@ -5,7 +5,8 @@ import { Database } from "bun:sqlite";
 import { checksumSql } from "@chrona/db/sqlite-migrations";
 import { PrismaClient } from "@chrona/db/generated/prisma/client";
 import { createBunSqliteAdapter } from "prisma-adapter-bun-sqlite";
-import { externalPackageCatalog } from "@chrona/kernel/catalog";
+import { listenPaths, moduleManifestSchema } from "@chrona/contracts/steward";
+import { externalPackageCatalog, moduleHealthSummary } from "@chrona/kernel/catalog";
 import { inspectSqliteRuntimeLock, quarantineStaleSqliteRuntimeLock } from "@chrona/db/sqlite-runtime-lock";
 import { assertPrivateStoragePath, sqlitePathFromFileUrl } from "@chrona/db/sqlite-url";
 import { isIP } from "node:net";
@@ -202,6 +203,20 @@ async function externalAppMessages(db: PrismaClient) {
   return { messages, rejected };
 }
 
+async function listenerFailureMessages(db: PrismaClient) {
+  const workspaceId = "ws_default", ports = { db, dataDir: getChronaDataDir(), now: () => new Date(), publicUrl: null };
+  const modules = await db.module.findMany({ where: { workspaceId, status: "active", activeHash: { not: null } } });
+  const messages = await Promise.all(modules.map(async module => {
+    const version = await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: module.activeHash! } } });
+    const paths = listenPaths(moduleManifestSchema.safeParse(version?.manifest).data ?? {});
+    if (!paths.length) return [];
+    const { incident } = await moduleHealthSummary(ports, workspaceId, module, version);
+    return incident?.status !== "recovered" && incident?.pendingTriggers.includes("process")
+      ? [`${module.name} (${paths.join(", ")}): ${incident.reason}; run chrona admin diagnostics ${module.name}`] : [];
+  }));
+  return messages.flat();
+}
+
 export async function inspectExternalApps(): Promise<ChronaDoctorCheck> {
   const key = "externalApps";
   const path = sqlitePathFromFileUrl(configuredDatabaseUrl());
@@ -212,11 +227,12 @@ export async function inspectExternalApps(): Promise<ChronaDoctorCheck> {
     connect: async () => createBunSqliteAdapter(new Database(path, { readonly: true, safeIntegers: true })),
   } });
   try {
-    // Catalog needs only resource paths and database reads; no supervisor or runtime is created.
-    const { messages, rejected } = await externalAppMessages(db);
-    return { key, status: rejected ? "error" : messages.length ? "warning" : "ok", message: messages.join("; ") || "Installed external apps match the bundled releases." };
+    const [{ messages, rejected }, failures] = await Promise.all([externalAppMessages(db), listenerFailureMessages(db)]);
+    return { key, status: rejected || failures.length ? "error" : messages.length ? "warning" : "ok",
+      message: [...failures, ...messages].join("; ") || "Installed external apps match the bundled releases." };
   } catch (error) {
     const message = `Could not inspect external apps: ${error instanceof Error ? error.message : String(error)}`;
+    console.error(JSON.stringify({ component: "doctor", event: "external_apps.inspect_failed", error: message }));
     return { key, status: "warning", message };
   } finally { await db.$disconnect(); }
 }

@@ -258,5 +258,36 @@ describe("CLI runtime startup", () => {
     }
   }, 15_000);
 
-  it.todo("packaged start with no bind flags honors environment and JSON bind settings and the configured database URL", () => undefined);
+  for (const source of ["env", "config"] as const) it.skipIf(process.platform === "win32")(`[CLI-029] packaged start with no bind flags honors ${source} bind settings and the configured database URL`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "chrona-cli-packaged-bind-"));
+    const env = cliTestEnv(root);
+    const reservation = occupyLoopbackPort();
+    const port = reservation.port!;
+    reservation.stop(true);
+    const databaseUrl = `file:${join(root, "storage", "selected.db")}`;
+    const config = { server: { host: "localhost", port }, database: { url: databaseUrl, migrationsDir: cliMigrationsDir } };
+    if (source === "env") {
+      env.HOST = "localhost";
+      env.PORT = String(port);
+      env.DATABASE_URL = databaseUrl;
+      config.server.host = "127.0.0.1";
+      config.server.port = port === 65535 ? port - 1 : port + 1;
+      config.database.url = `file:${join(root, "ignored.db")}`;
+    }
+    writeFileSync(env.CHRONA_CONFIG_FILE!, JSON.stringify(config));
+    const cli = spawnCli(root, env, "bun-entry.ts", "start", "--no-open");
+    try {
+      await waitForReadiness(cli, `http://localhost:${port}`);
+      expect(inspectSqliteRuntimeLock(databaseUrl)).toMatchObject({ state: "live", pid: cli.child.pid });
+      await expectCleanShutdown(cli, "SIGTERM", databaseUrl);
+      expect((await cli.result).stdout).toContain(`🚀 Starting Chrona on http://localhost:${port}`);
+      expect(existsSync(join(root, "storage", "selected.db"))).toBe(true);
+      expect(existsSync(join(root, "ignored.db"))).toBe(false);
+      expect(existsSync(join(env.CHRONA_DATA_DIR!, "chrona.db"))).toBe(false);
+    } finally {
+      cli.child.kill("SIGKILL");
+      await cli.result;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 15_000);
 });

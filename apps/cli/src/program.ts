@@ -11,8 +11,8 @@ type CreateProgramOptions = { startServer?: (options: StartCommandOptions) => Pr
 export function createProgram(options: CreateProgramOptions = {}): Command {
   const program = new Command().name("chrona").description("Chrona personal steward").version(cliPackage.version);
   program.command("start").description("Start the Chrona app server")
-    .option("--host <host>", "Host to bind", "127.0.0.1")
-    .option("--port <port>", "Port to bind", "3101")
+    .option("--host <host>", "Host to bind")
+    .option("--port <port>", "Port to bind")
     .option("--no-open", "Do not open Chrona in the default browser")
     .action(async (input: StartCommandOptions) => {
       if (!options.startServer) throw new Error("chrona start is only available in packaged Chrona binaries.");

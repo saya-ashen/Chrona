@@ -5,9 +5,9 @@
 - **模块 / 子系统**：`cli`
 - **仓库位置**：`apps/cli`
 - **ID 前缀**：`CLI`
-- **最近核对**：2026-12-05（HEAD: `0b56dc87c1b4ee07ce57643d1d502934f3665fb4` + 当时未提交工作树，包括新增和修改的测试）
+- **最近核对**：`2026-12-05`（HEAD: `e6e56709` + 当前工作树）
 
-本次仅静态核对，未运行所列测试。`tested` 表示存在明确对应的自动化用例，尚待运行确认通过；`implemented` 表示本次核对找到实现而无对应的明确测试证据。现有用例名称尚未补行为 ID。`planned` 只用于有明确目标且当前源码仍有缺口的行为，跳过或 TODO 用例不计作测试覆盖。无 `verified` 条目。
+初版通过静态核对关联了既有自动化用例（`StaticRef`），是否已挂接 `[CLI-NNN]` 标签可通过 `bun run check:specs --filter CLI` 查看。`implemented` 表示找到实现而无对应的完整测试证据；`planned` 只用于有明确目标且当前源码仍有缺口的行为（跳过或 TODO 用例不计作测试覆盖）。无 `verified` 条目。
 
 ---
 
@@ -52,7 +52,7 @@
 | `CLI-026` | 应用更新已拒绝或出现后续候选 | doctor | 显示被拒绝的更新，后续候选清除该错误 | 查询不写入数据 | `Integration` ([`apps/cli/src/doctor.bun.test.ts`](../../apps/cli/src/doctor.bun.test.ts)，`reports rejected updates and clears the error for the next candidate without writing data`) | `tested` |
 | `CLI-027` | 仍有退役隔离配置 | doctor | 非零退出并给出移除指引 | 不静默启用其他运行模式 | `Integration` ([`apps/cli/src/doctor.bun.test.ts`](../../apps/cli/src/doctor.bun.test.ts)，`exits nonzero with removal guidance for legacy isolation configuration`) | `tested` |
 | `CLI-028` | 服务正在运行 | SIGTERM 或 SIGINT | 停止 HTTP，等待运行时停止并记录完成，退出 0 | 超时或停止失败记录原因，退出 1 | `Integration` ([`apps/cli/src/shutdown.bun.test.ts`](../../apps/cli/src/shutdown.bun.test.ts)，`[CLI-028]`) | `tested` |
-| `CLI-029` | 发行包 start 未传 bind flags | 使用环境或 JSON 的 bind 和数据库配置启动 | 继承已配置的 host、port、数据库 URL | 当前 parser 默认值会覆盖 HOST/PORT，待实现优先级 | 未启用的目标用例 `Integration` ([`apps/cli/src/start-server.bun.test.ts`](../../apps/cli/src/start-server.bun.test.ts)，`packaged start with no bind flags honors environment and JSON bind settings and the configured database URL`)；[当前源码](../../apps/cli/src/program.ts) | `planned` |
+| `CLI-029` | 发行包 start 未传 bind flags | 使用环境或 JSON 的 bind 和数据库配置启动 | 继承已配置的 host、port、数据库 URL | 显式 bind flags 优先，环境配置优先于 JSON；实际启停条件用例依赖 POSIX | `Integration` ([`apps/cli/src/start-server.bun.test.ts`](../../apps/cli/src/start-server.bun.test.ts)，`[CLI-029]`) | `tested` |
 | `CLI-030` | 需要本地管理 | 解析 admin 子命令 | 登记 modules、catalog、install、diagnostics、approvals、rollback、disable、enable、remove、approve、reject、secret-set、secret-remove | 仅登记的子命令可用 | `Unit` ([`apps/cli/src/admin.bun.test.ts`](../../apps/cli/src/admin.bun.test.ts)，`admin commands are registered`) | `tested` |
 | `CLI-031` | 空内核运行中 | 启动第二服务、停止后重启 | 第二服务拒绝；两种关闭信号均允许随后重启 | 条件用例不在 Windows 运行 | `Integration` ([`apps/cli/src/start-server.bun.test.ts`](../../apps/cli/src/start-server.bun.test.ts)，`starts an empty kernel, rejects a second process and restarts after both shutdown signals`) | `tested` |
 | `CLI-032` | CLI 仅请求帮助或已移除的命令 | 解析 CLI 入口 | 帮助正常退出，移除命令未知且非零退出 | 不会初始化私有服务状态 | `Integration` ([`apps/cli/src/program.bun.test.ts`](../../apps/cli/src/program.bun.test.ts)，`${entry} help and removed commands never initialize private server state or execute a child`) | `tested` |
@@ -63,7 +63,7 @@
 
 - 只读管理允许服务持锁期间查询，应用生命周期写入持运行锁；见 `CLI-011`。
 - Setup 和管理安装按固定回执继续，参见 `CLI-009`、`CLI-015`、`CLI-017`。
-- **主要待补证据**：Setup 的用户确认、重试、登录链接及缺资源分支缺直接自动化证据；无 bind flags 的配置优先级目标见 `CLI-029`，Windows 实际启停尚待验证。
+- **主要待补证据**：无 bind flags 的打包启动配置优先级已补测 `CLI-029`；Windows 实际信号启停尚待目标平台验证（Setup 资源检查、重试及审批复核已补 `CLI-009`，跨模块向导细则见 `chrona-module-setup` 与 [发行规范](release.md)）。
 - **关联全局不变量**：[系统不变量](invariants.md)。
 
 ---
