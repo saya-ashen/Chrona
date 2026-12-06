@@ -503,24 +503,25 @@ test("OAuth refresh respects the exact cache window and rejects invalid provider
   expect(await f.store.read(f.args.name)).toMatchObject({ refreshToken: "r-1" });
 });
 
-// Expected: revocation invalidates the pending state before exchange. Currently the old
-// state exchanges again and restores the revoked refresh token with another success audit.
-test.skip("revoking an account invalidates an unconsumed authorization for that account", async () => {
+test("[KERNEL-150] revoking an account invalidates an unconsumed authorization for that account", async () => {
   const f = await fixture(), owner = await f.owner();
   const account = "work", requests = provider(() => ({ json: { refresh_token: "synthetic-work" } }));
   const initial = await f.authorize(account);
   expect(await completeOAuth(f.ports, { state: initial.state, code: "initial" })).toMatchObject({ ok: true });
-  const pending = await f.authorize(account);
+  const pending = await f.authorize(account), unconsumed = await f.authorize(account), other = await f.authorize("personal");
   expect(await owner("secrets.remove", { name: f.args.name, field: "refreshToken_work" })).toEqual({ name: f.args.name, configured: true });
   const result = await completeOAuth(f.ports, { state: pending.state, code: "late" });
   const saved = await f.store.read(f.args.name);
   expect({ ok: result.ok, exchanges: requests.length, refreshToken: saved?.refreshToken_work,
     writes: await f.db.audit.count({ where: { kind: "secret_set" } }) }).toEqual({ ok: false, exchanges: 1, refreshToken: undefined, writes: 2 });
+  expect(await completeOAuth(f.ports, { state: other.state, code: "other" })).toMatchObject({ ok: true });
+  const renewed = await f.authorize(account);
+  expect(await completeOAuth(f.ports, { state: renewed.state, code: "renewed" })).toMatchObject({ ok: true });
+  expect(await completeOAuth(f.ports, { state: unconsumed.state, code: "again" })).toMatchObject({ ok: false });
+  expect(requests).toHaveLength(3);
 });
 
-// Expected: a parse failure is logged without provider response data. Bun currently includes
-// the invalid token in its SyntaxError, which the OAuth handler logs verbatim.
-test.skip("malformed OAuth replies do not expose provider credentials in logs", async () => {
+test("[KERNEL-155] malformed OAuth replies do not expose provider credentials in logs", async () => {
   const f = await fixture(), { state } = await f.authorize();
   const marker = "SYNTHETIC_PROVIDER_TOKEN";
   const errors: string[] = [];

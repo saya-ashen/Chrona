@@ -16,7 +16,8 @@ function safeError(error: Error, options: RedactionOptions & { maxLength: number
     name: redactSensitiveText(error.name, maxLength),
     message: redactSensitiveText(error.message, maxLength),
   };
-  if (typeof record.code === "string" || typeof record.code === "number") result.code = record.code;
+  if (typeof record.code === "string") result.code = redactSensitiveText(record.code, maxLength);
+  if (typeof record.code === "number") result.code = record.code;
   if (typeof record.status === "number") result.status = record.status;
   if (error.stack) result.stack = redactSensitiveText(error.stack, maxLength);
   if (record.cause !== undefined) result.cause = redactSensitiveValue(record.cause, options);

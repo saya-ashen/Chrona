@@ -3,7 +3,7 @@ import { publicSystemTools } from "./tool-contract-declarations";
 import { secretNames, moduleManifestSchema, type ModuleManifest } from "@chrona/contracts/steward";
 import { CallError, type SystemModule } from "../modules/module-calls";
 import { createSecrets } from "../secrets/secrets";
-import { authorizeOAuth, hiddenField, locked, oauthToken } from "../secrets/oauth";
+import { authorizeOAuth, hiddenField, invalidatePendingOAuth, locked, oauthToken } from "../secrets/oauth";
 import { resolveOAuthDefinition } from "../secrets/oauth-definition";
 import { kernelField } from "../secrets/secret-fields";
 import { audit } from "../audit";
@@ -103,14 +103,19 @@ async function manageSecrets(ports: StewardPorts, workspaceId: string, store: Re
       const current = await store.read(secret);
       if (!current || !Object.hasOwn(current, field)) throw new CallError("not_found", `${secret} has no field ${field}`);
       const rest = Object.fromEntries(Object.entries(current).filter(([key]) => key !== field && (!(field === "clientId" || field === "clientSecret") || !kernelField(key))));
-      if (Object.keys(rest).length) await store.write(secret, rest); else await store.remove(secret);
-      return Object.keys(rest).length > 0;
+      const configured = Object.keys(rest).length > 0;
+      if (configured) await store.write(secret, rest); else await store.remove(secret);
+      invalidatePendingOAuth(ports.dataDir, secret, configured ? field : undefined);
+      return configured;
     });
     await audit(ports.db, { workspaceId, actor: "user", kind: left ? "secret_set" : "secret_removed", subjectId: null, details: { name: secret, field } });
     return json(left ? { name: secret, configured: true } : { name: secret, configured: false });
   }
   if (name === "remove") {
-    await locked(`${ports.dataDir}\0${secret}`, () => store.remove(secret));
+    await locked(`${ports.dataDir}\0${secret}`, async () => {
+      await store.remove(secret);
+      invalidatePendingOAuth(ports.dataDir, secret);
+    });
     await audit(ports.db, { workspaceId, actor: "user", kind: "secret_removed", subjectId: null, details: { name: secret } });
     return json({ name: secret, configured: false });
   }

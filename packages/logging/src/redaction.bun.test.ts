@@ -60,25 +60,30 @@ test("recognized synthetic secrets disappear and redaction is idempotent below t
   }));
 });
 
-// Shrunk with seed 1899593525, path 0:0:0:0:0:0:0:0:0:0:0:0:0:0:0:0:0:0:0:0 (mixed secret text PBT).
-// Expected: remove the token and preserve unrelated URL parameters. Actual: the query becomes credential=[Redacted].
-test.skip("credential-bearing URLs preserve unrelated query parameters", () => {
+test("[FOUND-010] credential-bearing URLs preserve unrelated query parameters", () => {
   const text = redactSensitiveText("https://example.test/?token=fixture-0aa0aaaa000000aa&keep=A");
   expect(text).not.toContain("fixture-0aa0aaaa000000aa");
   expect(new URL(text).searchParams.get("keep")).toBe("A");
+  const url = new URL(redactSensitiveText("https://example.test/token=synthetic/?keep=A&keep=B&x-token=synthetic#password=synthetic"));
+  expect(url.href).not.toContain("synthetic");
+  expect(url.searchParams.getAll("keep")).toEqual(["A", "B"]);
+  expect(redactSensitiveText("authorization:Bearer fixture-secret")).not.toContain("fixture-secret");
+  expect(redactSensitiveText("password='https://example.test/synthetic'")).toBe(`credential=${REDACTED}`);
 });
 
-// Expected: redacting an already truncated value preserves its text and omission count.
-// Actual: the second pass truncates the omission suffix again and rewrites the count.
-test.skip("truncated log redaction is idempotent", () => {
+test("[FOUND-010] truncated log redaction is idempotent", () => {
   const first = redactSensitiveText("ab", 1);
   expect(first).toBe("a…(1 more chars)");
   expect(redactSensitiveText(first, 1)).toBe(first);
+  const url = "https://example.test/?token=synthetic&keep=A";
+  for (let length = 1; length < url.length; length++) {
+    const truncated = redactSensitiveText(url, length);
+    expect(redactSensitiveText(truncated, length)).toBe(truncated);
+  }
+  expect(redactSensitiveText("token=synthetic…(9 more chars)", 15)).not.toContain("synthetic");
 });
 
-// Expected: recognized bearer secrets are redacted in every string sent to the log.
-// Actual: Error.code returns the original bearer string.
-test.skip("string error codes also redact recognized credentials", () => {
+test("[FOUND-012] string error codes also redact recognized credentials", () => {
   const error = Object.assign(new Error("failure"), { code: "Bearer fixture-secret" });
   expect(redactSensitiveValue(error)).toMatchObject({ code: `Bearer ${REDACTED}` });
 });
