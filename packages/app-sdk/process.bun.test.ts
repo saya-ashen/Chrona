@@ -63,9 +63,7 @@ test.skipIf(process.platform !== "linux")("a helper exiting zero without a priva
   expect(() => requireDescendantStop(exit)).toThrow(ProcessStopUnknownError);
 });
 
-// Expected: the complete private stop record proves termination even if stdout is still open.
-// Actual on Linux: the SDK drain deadline returns code 0 and unknown when stdout is inherited.
-test.skip("a descendant retaining stdout cannot invalidate complete private stop evidence", async () => {
+test.skipIf(process.platform !== "linux")("[SDK-060] a descendant retaining stdout cannot invalidate complete private stop evidence", async () => {
   const root = await mkdtemp(join(tmpdir(), "chrona SDK guardian "));
   try {
     const fixture = join(root, "guardian.mjs");

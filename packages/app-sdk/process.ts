@@ -101,7 +101,7 @@ export function spawnSupervised(command: string, args: readonly string[] = [], o
   // Callers that only wait for exited should not receive an unhandled rejection.
   void ready.catch(() => {});
   let record: { code: number; signal: number; reason: string; groupStopped: boolean; descendantsStopped: boolean } | undefined;
-  let buffer = "", invalid = false, readySeen = false;
+  let buffer = "", invalid = false, readySeen = false, statusEnded = false;
   status?.setEncoding("utf8");
   status?.on("data", (chunk: string) => {
     if (invalid) return;
@@ -124,6 +124,7 @@ export function spawnSupervised(command: string, args: readonly string[] = [], o
   control?.on("error", error => {
     console.error(JSON.stringify({ component: "process-guardian", event: "control.failed", pid: child.pid, error: String(error) }));
   });
+  status?.on("end", () => { statusEnded = true; });
   status?.on("error", () => { invalid = true; stop(); });
   const abort = () => stop();
   options.signal?.addEventListener("abort", abort, { once: true });
@@ -135,7 +136,7 @@ export function spawnSupervised(command: string, args: readonly string[] = [], o
       // A failed guardian or an escaped descendant can retain stdout/stderr.
       // Bound waiting for inherited pipes; missing evidence stays unknown.
       drainTimer = setTimeout(() => {
-        invalid = true;
+        if (!statusEnded) invalid = true;
         child.stdout.destroy(); child.stderr.destroy(); child.stdin.destroy();
         status?.destroy(); control?.destroy();
       }, 250);
