@@ -104,6 +104,7 @@ chrona.serve(async request => {
     return Response.json({ code: "APP_UNAUTHORIZED" }, { status: 401 });
   }
   if (request.method === "POST") return Response.json({ bytes: (await request.arrayBuffer()).byteLength });
+  if (pathname === "/api/relay/vary") return Response.json({ pathname }, { headers: { vary: "Accept" } });
   return Response.json({ pathname });
 });`;
 
@@ -160,16 +161,21 @@ test("rejects disallowed origin and oversized API requests before invoking the l
   expect(await (await request("/api/relay/stats")).json()).toEqual({ visits: 1 });
 });
 
-// I08: allowlisted preflight returns CORS headers, but the proxied response omits them.
-// Expect both responses to authorize the same origin so a browser can read the result.
-test.skip("an allowed cross-origin listener response retains the preflight CORS policy", async () => {
+test("[HTTP-031] an allowed cross-origin listener response retains the preflight CORS policy", async () => {
   const request = await openProxy(routingFixture);
   const headers = { origin: "https://allowed.example" };
-  expect((await request("/api/relay", { method: "OPTIONS", headers })).headers.get("access-control-allow-origin")).toBe(headers.origin);
+  const preflight = await request("/api/relay", { method: "OPTIONS", headers });
+  expect(preflight.headers.get("access-control-allow-origin")).toBe(headers.origin);
   const response = await request("/api/relay", { headers });
   expect(response.status).toBe(200);
   expect(response.headers.get("access-control-allow-origin")).toBe(headers.origin);
+  for (const header of ["access-control-allow-headers", "access-control-allow-methods"]) {
+    expect(response.headers.get(header)).toBe(preflight.headers.get(header));
+  }
   expect(response.headers.get("vary")).toBe("Origin");
+  const varied = await request("/api/relay/vary", { headers });
+  expect(varied.headers.get("access-control-allow-origin")).toBe(headers.origin);
+  expect(varied.headers.get("vary")?.split(",").map(value => value.trim()).sort()).toEqual(["Accept", "Origin"]);
 });
 
 const streamFixture = `import { chrona } from "chrona";

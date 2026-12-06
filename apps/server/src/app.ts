@@ -67,15 +67,17 @@ export async function createServerApp(options: { steward?: StewardRuntime } = {}
     }
 
     const corsOrigin = resolveOrigin(origin, allowedOrigins);
+    if (c.req.method !== "OPTIONS") await next();
     if (corsOrigin) {
       c.header("Access-Control-Allow-Origin", corsOrigin);
-      c.header("Vary", "Origin");
+      if (!c.res.headers.get("Vary")?.split(",").some(value => value.trim().toLowerCase() === "origin")) {
+        c.header("Vary", "Origin", { append: true });
+      }
       c.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
       c.header("Access-Control-Allow-Methods", "GET,POST,PATCH,PUT,DELETE,OPTIONS");
     }
 
     if (c.req.method === "OPTIONS") return c.body(null, 204);
-    await next();
   });
   app.use(
     "/api/*",
