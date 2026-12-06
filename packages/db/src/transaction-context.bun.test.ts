@@ -167,14 +167,13 @@ test.each(["commit", "rollback"] as const)("late work inherited from a scope is 
 });
 
 for (const outcome of ["commit", "rollback"] as const) {
-  // I02: a retained delegate should reject late work. The root delegate
-  // currently bypasses the closed-scope check and writes after either outcome.
-  test.skip(`a retained delegate cannot write after scope ${outcome}`, async () => {
+  test(`[DB-041] a retained delegate cannot write after scope ${outcome}`, async () => {
     const delegate = db.workspace;
     const prefix = `retained-${outcome}`;
     const release = Promise.withResolvers<void>();
     const late: Promise<unknown>[] = [];
     const run = withDatabaseTransaction(async () => {
+      await delegate.create({ data: workspace(`${prefix}-on-time`) });
       late.push(release.promise.then(async () => {
         await delegate.create({ data: workspace(`${prefix}-write`) });
       }).catch((error: unknown) => error));
@@ -187,7 +186,7 @@ for (const outcome of ["commit", "rollback"] as const) {
       release.resolve();
     }
     const [result] = await Promise.all(late);
-    expect(persistedWorkspaceIds(prefix)).toEqual([]);
+    expect(persistedWorkspaceIds(prefix)).toEqual(outcome === "commit" ? [`${prefix}-on-time`] : []);
     expect(result).toMatchObject({ message: "Database transaction scope has already closed" });
   });
 }
@@ -207,9 +206,7 @@ test("a receipt failure is reported after the database commit has become durable
   expect(persistedWorkspaceIds("receipt")).toEqual(["receipt-durable"]);
 });
 
-// I02: late work should reject at every transaction entry point. The direct
-// helper currently opens a fresh transaction and commits the late write.
-test.skip("direct transaction entry rejects work inherited from a closed scope", async () => {
+test("[DB-042] direct transaction entry rejects work inherited from a closed scope", async () => {
   const release = Promise.withResolvers<void>();
   const late: Promise<void>[] = [];
   try {
@@ -227,9 +224,7 @@ test.skip("direct transaction entry rejects work inherited from a closed scope",
   expect(persistedWorkspaceIds("closed")).toEqual([]);
 });
 
-// I02: independently registered callbacks should each run once after commit.
-// The first exception is propagated, but currently prevents the second callback.
-test.skip("a throwing receipt does not suppress a separately registered receipt", async () => {
+test("[DB-043] a throwing receipt does not suppress a separately registered receipt", async () => {
   const receipts: string[] = [];
   const run = withDatabaseTransaction(async () => {
     await db.workspace.create({ data: workspace("callbacks-durable") });

@@ -5,9 +5,9 @@
 - **模块 / 子系统**：`db`
 - **仓库位置**：`packages/db`
 - **ID 前缀**：`DB`
-- **最近核对**：2026-12-05（HEAD: `0b56dc87c1b4ee07ce57643d1d502934f3665fb4` + 当时未提交工作树，包括新增和修改的测试）
+- **最近核对**：`2026-12-05`（HEAD: `e6e56709` + 当前工作树）
 
-本次仅静态核对，未运行所列测试。`tested` 表示存在明确对应的自动化用例，尚待运行确认通过；`implemented` 表示本次核对找到实现而无对应的明确测试证据。现有用例名称尚未补行为 ID。`planned` 只用于有明确目标且当前源码仍有缺口的行为，跳过或 TODO 用例不计作测试覆盖。无 `verified` 条目。
+初版通过静态核对关联了既有自动化用例（`StaticRef`），是否已挂接 `[DB-NNN]` 标签可通过 `bun run check:specs --filter DB` 查看。`implemented` 表示找到实现而无对应的完整测试证据；`planned` 只用于有明确目标且当前源码仍有缺口的行为（跳过或 TODO 用例不计作测试覆盖）。无 `verified` 条目。
 
 ---
 
@@ -64,9 +64,9 @@
 | `DB-038` | 外层事务失败 | 回滚 | 嵌套写入也回滚 | 丢弃本次回执，允许重试 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`an outer fault rolls back completed nested work and discards its receipts before retry`) | `tested` |
 | `DB-039` | 事务与独立写操作交错 | 回滚其中一个事务 | 其他事务与根写入保留 | 回滚影响限于自身事务 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`an overlapping transaction and root write survive rollback independently`) | `tested` |
 | `DB-040` | 数据库已提交 | 提交后回执失败 | 报告回执失败 | 已持久提交不撤回 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`a receipt failure is reported after the database commit has become durable`) | `tested` |
-| `DB-041` | 事务已结束 | 使用先前获得的数据库访问接口提交迟到写入 | 拒绝已关闭事务作用域的写入 | 当前该访问路径仍有缺口，待实现 | 未启用的目标用例 `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`a retained delegate cannot write after scope ${outcome}`)；[当前源码](../../packages/db/src/transaction-context.ts) | `planned` |
-| `DB-042` | 事务已结束 | 直接进入事务入口提交迟到工作 | 拒绝已关闭事务作用域 | 当前直接入口仍有缺口，待实现 | 未启用的目标用例 `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`direct transaction entry rejects work inherited from a closed scope`)；[当前源码](../../packages/db/src/transaction-context.ts) | `planned` |
-| `DB-043` | 事务已提交且有多个独立提交后回执 | 其中一个回执抛错 | 报告该失败并仍执行其余独立回执各一次 | 当前首个异常阻断后续回执，待实现 | 未启用的目标用例 `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`a throwing receipt does not suppress a separately registered receipt`)；[当前源码](../../packages/db/src/transaction-context.ts) | `planned` |
+| `DB-041` | 事务已结束 | 使用先前获得的数据库访问接口提交迟到写入 | 拒绝已关闭事务作用域的写入 | 提交和回滚后都拒绝迟到写入 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`[DB-041]`) | `tested` |
+| `DB-042` | 事务已结束 | 直接进入事务入口提交迟到工作 | 拒绝已关闭事务作用域 | 直接入口不得重新打开已关闭的作用域 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`[DB-042]`) | `tested` |
+| `DB-043` | 事务已提交且有多个独立提交后回执 | 其中一个回执抛错 | 报告该失败并仍执行其余独立回执各一次 | 事务已持久提交，回执失败仍向调用方报告 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`[DB-043]`) | `tested` |
 | `DB-044` | 运行服务或私有应用进程仍占用数据 | 请求完整备份 | 拒绝备份 | 条件用例依赖 Linux 进程检查 | `Integration` ([`packages/db/src/sqlite-backup.bun.test.ts`](../../packages/db/src/sqlite-backup.bun.test.ts)，`refuses a still-running orphan app after the service lock was released`) | `tested` |
 
 ---
@@ -75,7 +75,7 @@
 
 - 迁移失败不提交部分 DDL 或历史，见 `DB-004`、`DB-005`。
 - `DB-010` 至 `DB-014` 约束运行锁；`DB-021` 至 `DB-027` 约束恢复后代际一致性。
-- **主要待补证据**：关闭事务作用域的入口和独立提交后回执语义仍有缺口（`DB-041` 至 `DB-043`）；Windows ACL 和恢复中进程检查依赖实际平台验证。
+- **主要待补证据**：关闭事务作用域的入口和独立提交后回执语义已补测（`DB-041` 至 `DB-043`）；Windows ACL 和恢复中进程检查依赖实际平台验证。
 - **关联全局不变量**：[系统不变量](invariants.md)。
 
 ---
