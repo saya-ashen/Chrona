@@ -305,7 +305,10 @@ export const updateSettingsSchema = z.object({ wake: wakeBudgetSchema.optional()
 
 /** Shared inputs used by the public modules router; candidate inputs are exported separately. */
 export const modulesToolInputSchemas = {
-  describe: z.object({ moduleId: z.string().min(1).max(128), observationInventory: z.boolean().optional() }).strict(),
+  describe: z.union([
+    z.strictObject({ moduleId: z.string().min(1).max(128), observationInventory: z.boolean().optional() }),
+    z.strictObject({ name: slug, observationInventory: z.boolean().optional() }),
+  ]).meta({ type: "object" }),
   tools: pageInput.extend({ target: routedTargetSchema.optional(), query: z.string().optional(), audience: z.enum(["caller", "user"]).default("caller"), detail: z.boolean().optional() }),
   rollback: z.object({ moduleId: z.string().min(1), hash: moduleVersionHashSchema, reason: z.string().min(1) }).strict(),
 } as const;

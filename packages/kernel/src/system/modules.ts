@@ -55,10 +55,11 @@ async function toolSearch(ports: StewardPorts, workspaceId: string, caller: Call
   ])));
   return found.filter(item => selectable.has(JSON.stringify([item.target, item.moduleId ?? null, item.hash ?? null])));
 }
-async function describe(ports: StewardPorts, workspaceId: string, moduleId: string, inventory?: boolean) {
-  const module = await ports.db.module.findFirst({ where: { id: moduleId, workspaceId },
+async function describe(ports: StewardPorts, workspaceId: string, selector: { id: string } | { name: string }, inventory: boolean) {
+  const module = await ports.db.module.findFirst({ where: { workspaceId, ...selector },
     select: { id: true, name: true, status: true, activeHash: true } });
   if (!module) throw new CallError("not_found", "Application not found");
+  const moduleId = module.id;
   const version = module.activeHash ? await ports.db.moduleVersion.findUnique({
     where: { moduleId_hash: { moduleId, hash: module.activeHash } }, select: { manifest: true },
   }) : null;
@@ -122,7 +123,10 @@ export const modules: SystemModule = {
   async handle(context, name, args) {
     const { ports, workspaceId, caller, call } = context;
     if (name === "list") return list(ports, workspaceId, args);
-    if (name === "describe") return describe(ports, workspaceId, String(args.moduleId), args.observationInventory === true);
+    if (name === "describe") {
+      const selector = typeof args.name === "string" ? { name: args.name } : { id: String(args.moduleId) };
+      return describe(ports, workspaceId, selector, args.observationInventory === true);
+    }
     if (name === "tools") return toolReferences(ports, workspaceId, caller, args);
     if (name === "health") return health(ports, workspaceId, args);
     if (name === "admit" || name === "submit") return writeCandidates(context, name, args);

@@ -44,13 +44,17 @@ async function active(f: Awaited<ReturnType<typeof fixture>>, name = "target") {
   return module;
 }
 
-test("describing an application returns module metadata without tool references", async () => {
+test("[KERNEL-118] describing an application by ID or exact name returns its metadata", async () => {
   const f = await fixture(), module = await active(f);
-  expect(await f.call("modules.describe", { moduleId: module.id })).toEqual({
-    id: module.id, name: "target", status: "active", activeHash: "v1", description: null,
-  });
-  await expect(f.call("modules.describe", { target: { moduleId: module.id, tool: "read" } })).rejects.toMatchObject({ code: "invalid" });
-  await expect(f.call("modules.describe", { moduleId: "missing" })).rejects.toMatchObject({ code: "not_found" });
+  const metadata = { id: module.id, name: "target", status: "active", activeHash: "v1", description: null };
+  expect(await f.call("modules.describe", { moduleId: module.id })).toEqual(metadata);
+  expect(await f.call("modules.describe", { name: module.name })).toEqual(metadata);
+  for (const args of [{}, { moduleId: module.id, name: module.name }, { target: { moduleId: module.id, tool: "read" } }]) {
+    await expect(f.call("modules.describe", args)).rejects.toMatchObject({ code: "invalid" });
+  }
+  for (const args of [{ moduleId: "missing" }, { name: "targe" }]) {
+    await expect(f.call("modules.describe", args)).rejects.toMatchObject({ code: "not_found" });
+  }
 });
 
 test("references expose the current public contracts without runtime execution", async () => {

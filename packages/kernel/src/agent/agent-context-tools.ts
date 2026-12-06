@@ -110,7 +110,9 @@ export async function callContextTool(ports: StewardPorts, context: NonNullable<
   if (!current || !sameContextCaller(current.caller, context.caller)) throw new CallError("forbidden", "Agent context caller changed");
   const entry = current.entries.find(entry => entry.name === name);
   if (!entry) throw new CallError("forbidden", "Tool is outside the module's Agent run selection");
-  if (delegate && entry.module.activeHash !== delegate.hash) throw new CallError("conflict", "Admitted Run tool version changed");
+  if (delegate && entry.module.activeHash !== delegate.hash) throw new CallError("conflict",
+    "Admitted Run tool version changed. Start a new Run to use the current tool version. " +
+    "For example, send a new message in the same conversation after this Run ends. Retrying this Run keeps its original tool binding.");
   const workspaceId = current.workspaceId;
   async function checkDelegate() {
     if (delegate) await assertApprovedAgentPrincipal(ports.db, { workspaceId, ownerId: "owner", caller: delegate.caller }, false);

@@ -4619,21 +4619,42 @@
   "modules.describe": {
     "input": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "type": "object",
-      "properties": {
-        "moduleId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "moduleId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "observationInventory": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "moduleId"
+          ],
+          "additionalProperties": false
         },
-        "observationInventory": {
-          "type": "boolean"
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{1,40}$"
+            },
+            "observationInventory": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "additionalProperties": false
         }
-      },
-      "required": [
-        "moduleId"
       ],
-      "additionalProperties": false
+      "type": "object"
     },
     "output": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
