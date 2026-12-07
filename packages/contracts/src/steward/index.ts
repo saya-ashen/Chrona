@@ -54,6 +54,10 @@ export const MODULE_LANGUAGES = ["typescript", "python", "shell"] as const;
 export const RESERVED_LISTEN_PATHS = ["/api/steward", "/api/workspaces", "/api/health"] as const;
 /** `<module>.<tool>`: a module tool other modules call through Chrona. */
 export const interfaceRefSchema = z.string().regex(/^[a-z][a-z0-9-]{1,40}\.[a-z][a-z0-9-]{1,40}$/);
+export const moduleWildcardRefSchema = z.string().regex(/^[a-z][a-z0-9-]{1,40}\.\*$/);
+export function matchesUse(uses: readonly string[], moduleName: string, toolName: string): boolean {
+  return uses.includes("*") || uses.includes(`${moduleName}.*`) || uses.includes(`${moduleName}.${toolName}`);
+}
 const listenPath = z.union([z.literal("/"), z.string().regex(/^\/api\/[a-z][a-z0-9-]{1,40}$/)]);
 /** The HTTP paths a module serves (`listen` is one path or several). */
 export const listenPaths = (manifest: { listen?: string | readonly string[] }): string[] => manifest.listen === undefined ? [] : typeof manifest.listen === "string" ? [manifest.listen] : [...manifest.listen];
@@ -86,8 +90,6 @@ export const secretSpecSchema = z.object({
   }).strict().optional(),
 }).strict();
 export type SecretSpec = z.infer<typeof secretSpecSchema>;
-export const KERNEL_SCOPES = ["owner:tools", "approvals:resolve", "modules:lifecycle", "modules:submit", "secrets:manage", "settings:manage", "activity:manage", "activity:read"] as const;
-export type KernelScope = (typeof KERNEL_SCOPES)[number];
 export type ModuleIdentity = { readonly moduleId: string; readonly name: string; readonly hash: string };
 
 export const moduleManifestSchema = z.object({
@@ -96,7 +98,7 @@ export const moduleManifestSchema = z.object({
   description: z.string().min(1).max(300).optional(),
   /** Existing script entry, or a fixed module-local native/interpreted artifact and literal arguments. */
   entry: moduleEntrySchema,
-  tools: z.array(moduleToolSchema).max(30).default([]),
+  tools: z.array(moduleToolSchema).max(31).default([]),
   /** Run from activation and restart on exit (long connections); otherwise started per event and stopped when idle. */
   beforeAgentStart: z.object({ tool: slug, scope: z.enum(["channel", "conversation"]) }).strict().optional(),
   keepAlive: z.boolean().default(false),
@@ -112,13 +114,10 @@ export const moduleManifestSchema = z.object({
    * `"/"` receives GET/HEAD outside /api, /health and /ready. An array declares several listener paths.
    */
   listen: z.union([listenPath, z.array(listenPath).min(1).max(4)]).optional(),
-  /**
-   * Module tools this module calls through Chrona (`chrona.call`); approved with the version like any capability.
-   * `"*"` declares all tools visible to the caller; it never grants owner authority.
-   */
-  uses: z.array(z.union([interfaceRefSchema, z.literal("*")])).default([]),
-  /** Privileges granted through checked version activation. */
-  scopes: z.array(z.enum(KERNEL_SCOPES)).max(KERNEL_SCOPES.length).default([]),
+  /** Routed call targets: a tool, a module wildcard, or the global wildcard. */
+  uses: z.array(z.union([interfaceRefSchema, moduleWildcardRefSchema, z.literal("*")])).default([]),
+  /** Allows matched kernel governance calls after version approval. */
+  admin: z.boolean().default(false),
   /**
    * System programs already installed on the host, named by their executable names. Language libraries come from lockfiles instead (package.json + bun.lock, pyproject.toml + uv.lock), which
    * Chrona installs at build time; `node_modules`, `.venv` and `.chrona` are never submitted.
@@ -149,12 +148,11 @@ export const moduleManifestSchema = z.object({
   if (new Set(names).size !== names.length) ctx.addIssue({ code: "custom", path: ["secrets"], message: "Secret names must be unique" });
   if (SYSTEM_MODULES.includes(manifest.name as (typeof SYSTEM_MODULES)[number])) ctx.addIssue({ code: "custom", path: ["name"], message: "Name is reserved for a Chrona system module" });
 }).superRefine((manifest, ctx) => {
-  if (new Set(manifest.scopes).size !== manifest.scopes.length) ctx.addIssue({ code: "custom", path: ["scopes"], message: "Scopes must be unique" });
   if (new Set(manifest.uses).size !== manifest.uses.length) ctx.addIssue({ code: "custom", path: ["uses"], message: "Uses must be unique" });
   if (manifest.listen && !manifest.keepAlive) ctx.addIssue({ code: "custom", path: ["listen"], message: "listen requires keepAlive" });
   if (listenPaths(manifest).some(own => RESERVED_LISTEN_PATHS.some(path => own === path || own.startsWith(`${path}-`)))) ctx.addIssue({ code: "custom", path: ["listen"], message: "Path is reserved by Chrona" });
   if (new Set(listenPaths(manifest)).size !== listenPaths(manifest).length) ctx.addIssue({ code: "custom", path: ["listen"], message: "Listen paths must be unique" });
-  if (manifest.model && !grantedUses(manifest).some(target => target === "agent.run" || target === "*")) ctx.addIssue({ code: "custom", path: ["model"], message: "Model limits require agent.run" });
+  if (manifest.model && !matchesUse(manifest.uses, "agent", "run")) ctx.addIssue({ code: "custom", path: ["model"], message: "Model limits require agent.run" });
   const names = new Set<string>();
   manifest.tools.forEach((tool, index) => {
     if (names.has(tool.name)) ctx.addIssue({ code: "custom", path: ["tools", index, "name"], message: "Tool names must be unique" });
@@ -217,12 +215,6 @@ export const moduleEventReplySchema = z.object({ id: channelId, result: z.object
   .or(z.object({ id: channelId, error: z.string().max(2000), errorCode: z.enum(MODULE_CALL_ERRORS).optional(), errorReason: z.enum(PUBLIC_CALL_REASONS).optional() }).strict());
 /** The credential names a manifest declares, whichever form each entry takes. */
 export const secretNames = (manifest: { secrets?: readonly (string | { name: string })[] }) => (manifest.secrets ?? []).map(secret => typeof secret === "string" ? secret : secret.name);
-export const SECRET_TARGETS = ["secrets.get", "secrets.authorize", "secrets.token"];
-/** What a module calls: its `uses`, plus `secrets.get`, `secrets.authorize` and `secrets.token` when it lists `secrets` (v2-30 §4). */
-export function grantedUses(manifest: { uses?: readonly string[]; secrets?: readonly unknown[] }): string[] {
-  return [...new Set([...(manifest.uses ?? []), ...(manifest.secrets?.length ? SECRET_TARGETS : [])])];
-}
-/** Default notification application target; no kernel routing privilege. */
 /** Chrona's in-process system modules: reached by routed calls like modules, but part of Chrona (not proposable, not sandboxed). */
 export const SYSTEM_MODULES = ["approvals", "modules", "settings", "secrets", "activity", "timers", "agent"] as const;
 /** Longest call path; synchronous calls are refused when the target is already on their path (it is waiting). */
@@ -314,6 +306,7 @@ export const modulesToolInputSchemas = {
 } as const;
 
 export * from "./local-runtime";
+export * from "./subagent-projection";
 
 // ---------------------------------------------------------------- ports ----
 
@@ -343,10 +336,7 @@ export type ProviderRunInput = {
   /** Safe summaries and explicit, run-bound UI requests; never raw thinking or tool payloads. */
   events?: ProviderEvents;
 };
-export type ProviderTranscriptItem =
-  | { id?: string; at: string; kind: "text"; text: string; partial?: true }
-  | { id?: string; at: string; kind: "tool"; tool: string; args: string; callId?: string }
-  | { id?: string; at: string; kind: "result"; tool: string; text: string; error: boolean; callId?: string };
+export type ProviderTranscriptItem = z.infer<typeof import("./local-runtime").runtimeTranscriptSchema>[number];
 export type ProviderAdapter = {
   name: string;
   supportsRunModel?: boolean;

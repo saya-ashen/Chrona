@@ -26,6 +26,7 @@ export class ModuleActivationAnnouncements {
     module: { id: string; name: string; activeHash: string | null; activationId: string }, hashes: Map<string, string | null>) {
     const hash = module.activeHash!, manifest = await this.manifestOf(module.id, hash);
     if (!manifest?.activated || this.isStopped()) return;
+    // Exact tools and module wildcards name a dependency. Global use does not subscribe to every update.
     const uses = [...new Set(manifest.uses.filter(target => target !== "*").map(target => target.split(".")[0]!))]
       .filter(name => name !== module.name && hashes.has(name)).sort();
     const signature = [hash, ...uses.map(name => `${name}@${hashes.get(name)}`)].join(" ");

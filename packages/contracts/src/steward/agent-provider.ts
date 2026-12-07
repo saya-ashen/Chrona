@@ -15,7 +15,7 @@ export const agentRunToolSchema = z.union([
 export type AgentRunTool = z.infer<typeof agentRunToolSchema>;
 /** Backend options are Provider-owned JSON; callers cannot supply kernel launch identity. */
 export const providerOptionsSchema = z.record(z.string().max(200), z.json()).refine(value => new TextEncoder().encode(JSON.stringify(value)).byteLength <= 65_536, "Provider options exceed 64 KiB");
-export const agentProviderCapabilitiesSchema = z.object({ conversation: z.boolean(), completion: z.boolean(), native: z.boolean(), images: z.boolean(), interactions: z.boolean(), resume: z.boolean(), liveTranscript: z.literal(true).optional() }).strict();
+export const agentProviderCapabilitiesSchema = z.object({ conversation: z.boolean(), completion: z.boolean(), native: z.boolean(), images: z.boolean(), interactions: z.boolean(), resume: z.boolean(), liveTranscript: z.literal(true).optional(), restrictedDelegation: z.literal(true).optional(), remote: z.literal(true).optional() }).strict();
 const inspectQuery = z.string().max(100).regex(/^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$/);
 const inspectFields = { query: inspectQuery, version: z.number().int().min(1).max(65535), args: providerOptionsSchema.default({}) };
 const inspections = z.array(z.object({ query: inspectQuery, version: inspectFields.version, scope: z.enum(["provider", "run"]) }).strict()).max(40);
@@ -58,6 +58,8 @@ export const agentHookContribution = z.object({
 }).strict();
 export const agentRunInput = z.object({
   turnSource: agentTurnSource.optional(),
+  parentRunId: id.optional(),
+  delegationTimeoutSeconds: z.number().int().min(1).max(1800).optional(),
   providerId: z.string().min(1).max(64).optional(), contextId: id.optional(), prompt: z.string().max(200_000),
   cwd: z.string().min(1).max(8192).optional(),
   content: z.array(z.string().min(1).max(1000)).max(10).default([]), lane: z.enum(["foreground", "background"]).default("background"),
@@ -66,6 +68,9 @@ export const agentRunInput = z.object({
   providerOptions: providerOptionsSchema.default({}), kind: z.enum(["conversation", "completion"]).default("conversation"),
 }).strict().refine(input => input.prompt.trim().length > 0 || input.kind === "conversation" && input.content.length > 0, {
   path: ["prompt"], message: "A prompt or conversation attachment is required",
+}).refine(input => input.parentRunId ? input.kind === "conversation" && input.lane === "background" && !input.cwd &&
+  !input.contextId && !input.turnSource && input.content.length === 0 : input.delegationTimeoutSeconds === undefined, {
+  path: ["parentRunId"], message: "Delegation requires a new background conversation with inherited directory and no attached content",
 });
 const agentEventReadInput = z.object({ runId: id, cursor: z.string().max(1000).optional(), limit: z.number().int().min(1).max(100).default(50), waitMs: z.number().int().min(0).max(30_000).default(0), view: z.enum(["normalized", "native"]).default("normalized"), live: z.literal(true).optional() }).strict();
 const transcriptPageInput = z.object({ runId: id, transcriptPage: z.object({

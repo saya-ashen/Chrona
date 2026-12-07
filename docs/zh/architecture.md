@@ -24,7 +24,7 @@ Chrona 源码仓只维护通用内核及其运行所需的宿主、CLI、数据�
 
 当前使用 trusted-local。应用和 Provider 使用服务用户的 OS 权限；Manifest、路由、审批和凭据交付约束正常调用，不隔离同一 OS 用户下的恶意代码。退役的隔离配置明确拒绝，不静默降级。
 
-调用绑定真实 caller 和当前批准版本。普通 `owner` 工具要求 `owner:tools`，治理工具各自检查批准的 `scopes`。`visibility` 控制受众，`policy` 控制 Agent Run 的确认；仅 `ask` 或调用方显式要求时确认。声明 `agent.register` 的应用跨应用调用时须在 `uses` 中精确列出工具。宿主向 SDK 注入只读的 `chrona.self`（应用 ID、名称和版本 hash）。应用业务来源标签不进入内核枚举；内核只区分 owner、module 和自身执行来源。
+调用绑定真实 caller 和当前批准版本。应用的路由调用须匹配 `uses` 中的精确工具、模块通配或全通配。治理工具还要求 `admin: true`，首次启用需版本审批。`visibility` 记录目录元数据，并保留 `kernel` 专用工具的内核边界。`agentCallable: false` 禁止 Agent Run 绑定和工具委托，`agentTool: false` 隐藏默认用户 Agent 目录项。Agent Run 在工具声明 `policy: "ask"` 或调用方显式要求时确认。宿主向 SDK 注入只读的 `chrona.self`（应用 ID、名称和版本 hash）。应用业务来源标签不进入内核枚举；内核只区分 owner、module 和自身执行来源。
 
 内核保留唯一 Run 队列。取消请求不证明停止，未知停止继续占容量；未知外部效果不自动重放。权限、预算、回执、并发结算和后代停止证据不因应用迁出而删除。Linux 宿主为每个应用 generation 提供通用 guardian 停止回执，具体 Provider 可读取自己的恢复材料。
 

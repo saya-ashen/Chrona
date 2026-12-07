@@ -11,12 +11,17 @@ import { contextRunTools } from "../agent/agent-context-tools";
 import { createTools } from "../tools";
 import { json } from "../system/shared";
 import { registerToolDelegations, retainToolDelegation } from "../modules/tool-delegation";
+import { registerWorkspaceCallContracts } from "../modules/workspace-call-contracts";
 
 const active = new WeakMap<StewardPorts["db"], Set<ReturnType<ProviderAdapter["start"]>>>();
 export async function stopAgentRuns(ports: StewardPorts) {
   await Promise.all([...(active.get(ports.db) ?? [])].map(async handle => { await handle.abort(); await handle.done; }));
 }
-export function registerLocalRuntime() { registerProviderCallbacks(); registerToolDelegations(); }
+export function registerLocalRuntime() {
+  registerProviderCallbacks();
+  registerToolDelegations();
+  registerWorkspaceCallContracts();
+}
 export async function runtimeCall<T>(ports: StewardPorts, workspaceId: string, target: RoutedTarget, args: Record<string, unknown>,
   options: { key?: string; expectedTarget?: { moduleId: string }; private?: boolean; expectedHash?: string } = {}): Promise<T> {
   registerLocalRuntime();
@@ -49,8 +54,20 @@ async function retainRunTools(ports: StewardPorts, workspaceId: string, { runId:
     grants.push(grant);
     return { ...definition, reference: grant.reference };
   });
-  return { tools, grants };
+  const launchHashes = new Map<string, string | null>(
+    context?.entries.map(entry => [`${entry.module.name}.${entry.tool.name}`, entry.module.activeHash]));
+  const targets = context?.targets.map(target => {
+    const launchHash = launchHashes.get(target.target);
+    return launchHash ? { ...target, launchHash } : target;
+  });
+  return { tools, grants, targets };
 }
+function delegatedStartOptions(providerOptions: Record<string, unknown>, parentRunId: unknown, remote: boolean | undefined) {
+  if (!parentRunId) return { providerOptions };
+  return { resources: "minimal" as const, providerOptions: { ...providerOptions, chronaRestrictedDelegation: true,
+    ...(remote ? { chronaRestrictedParentRunId: parentRunId } : {}) } };
+}
+
 /** Only a recorded backend outcome proves completion; cancelling a launch gate never does. */
 export async function startLocalProvider(ports: StewardPorts, workspaceId: string, input: ProviderRunInput): Promise<ReturnType<ProviderAdapter["start"]>> {
   registerLocalRuntime();
@@ -61,8 +78,8 @@ export async function startLocalProvider(ports: StewardPorts, workspaceId: strin
     key?: string) => callProviderEndpoint<T>(ports, workspaceId, { ...binding, requestKey: key }, name, args);
   let settle!: (outcome: import("@chrona/contracts/steward").RuntimeEvent & { kind: "settled" }) => void;
   const completion = new Promise<import("@chrona/contracts/steward").RuntimeEvent & { kind: "settled" }>(resolve => { settle = resolve; });
-  const { tools, grants } = await retainRunTools(ports, workspaceId, input, binding, declaration.startToolFields);
-  const { __chronaTurnSource, ...providerOptions } = binding.providerOptions as Record<string, unknown>;
+  const { tools, grants, targets } = await retainRunTools(ports, workspaceId, input, binding, declaration.startToolFields);
+  const { __chronaTurnSource, __chronaParentRunId, ...providerOptions } = binding.providerOptions as Record<string, unknown>;
   let contributions: ReturnType<typeof beforeAgentStart> | undefined;
   const assertActive = async () => {
     const authenticated = await authenticateRun(ports.db, input.token, ports.now());
@@ -79,7 +96,9 @@ export async function startLocalProvider(ports: StewardPorts, workspaceId: strin
     } });
   const release = () => { callback.release(); for (const grant of grants) grant.release(); };
   const { events: _events, callTool: _callTool, beforeAgentStart: _hook, token: _token, deadline, tools: _tools, ...request } = input;
-  const start = { ...request, ...(tools?.length ? { tools } : {}), providerOptions, ...(declaration.configuration?.revision ? {
+  const delegated = delegatedStartOptions(providerOptions, __chronaParentRunId, declaration.capabilities.remote);
+  const start = { ...request, ...delegated,
+    ...(tools?.length ? { tools } : {}), ...(declaration.configuration?.revision ? {
     configurationRevision: declaration.configuration.revision } : {}), operationId, deadline: deadline?.toISOString() ?? null,
     callbacks: callback.id };
   try { await ports.db.$transaction(async tx => {
@@ -91,6 +110,7 @@ export async function startLocalProvider(ports: StewardPorts, workspaceId: strin
     if (await tx.providerLaunch.findUnique({ where: { runId: operationId } })) throw new CallError("unknown",
       "Provider operation was already launched and requires reconciliation");
     await tx.providerLaunch.create({ data: { runId: operationId, digest: providerDigest(start), createdAt: ports.now() } });
+    if (targets) await tx.agentRunAdmission.update({ where: { runId: operationId }, data: { targets } });
   }); } catch (error) { release(); throw error; }
   let done: ReturnType<ProviderAdapter["start"]>["done"];
   if (binding.kind === "completion") {

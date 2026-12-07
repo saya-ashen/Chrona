@@ -56,8 +56,8 @@ async function fixture(credentials = true) {
   const root = join(dataDir, "sessions", "test"), dir = join(root, "price-watch");
   await mkdir(dir, { recursive: true });
   const manifest = { name: "price-watch", entry: "index.ts", tools: [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "modules"], output: {}, parameters: { type: "object", properties: {} } }], effects: [], uses: ["notify.send"], tests: ["test.ts"] };
-  async function write(value = 1) {
-    await writeFile(join(dir, "module.json"), JSON.stringify({ ...manifest, ...(credentials ? { secrets: [`credential_${value}`] } : {}), params: { threshold: { type: "number", value } } }));
+  async function write(value = 1, permissions?: { uses: string[]; admin?: boolean }) {
+    await writeFile(join(dir, "module.json"), JSON.stringify({ ...manifest, ...permissions, ...(credentials ? { secrets: [`credential_${value}`] } : {}), params: { threshold: { type: "number", value } } }));
     await writeFile(join(dir, "index.ts"), `console.log(${value})`);
     await writeFile(join(dir, "test.ts"), "process.exit(0)");
   }
@@ -94,6 +94,24 @@ test("checks-passing fresh apps and updates activate without a card and send dig
     expect((await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: result.moduleId!, hash: result.hash } } })).intent).toEqual(intent);
   }
   expect(await f.db.audit.count({ where: { kind: "module_auto_activated" } })).toBe(2);
+});
+
+test("[KERNEL-114] uses-only updates activate and the first admin declaration requires approval", async () => {
+  const f = await fixture(false);
+  const first = await f.propose();
+  expect(first.status).toBe("approved");
+  await f.write(1, { uses: ["notify.*"] });
+  const uses = await f.propose();
+  expect(uses).toMatchObject({ status: "approved", approvalId: undefined });
+  await f.write(1, { uses: ["notify.*"], admin: true });
+  const admin = await f.propose();
+  expect(admin.status).toBe("pending_review");
+  expect(admin.approvalId).toBeString();
+  expect((await f.service.modules.list())[0]!.activeHash).toBe(uses.hash);
+  await f.approve(admin.approvalId!);
+  await f.write(1, { uses: ["notify.*", "settings.get"], admin: true });
+  expect(await f.propose()).toMatchObject({ status: "approved", approvalId: undefined });
+  expect(await f.db.approval.count()).toBe(1);
 });
 
 test("a fresh app and an update adding credentials ask once", async () => {
@@ -756,7 +774,7 @@ test("a large first-install manifest reaches approval with its exact hash and au
   const f = await fixture();
   const path = join(f.dir, "module.json");
   const manifest = JSON.parse(await readFile(path, "utf8"));
-  Object.assign(manifest, { scopes: ["owner:tools"] });
+  Object.assign(manifest, { admin: true });
   manifest.params = Object.fromEntries(Array.from({ length: 24 }, (_, index) => [
     `setting-${index}`, { type: "string", value: "x".repeat(1_500) },
   ]));
@@ -765,7 +783,7 @@ test("a large first-install manifest reaches approval with its exact hash and au
   expect(candidate.status).toBe("pending_review");
   const approval = (await f.service.approvals.list())[0]!;
   expect(approval.preview.length).toBeLessThan(10_000);
-  expect(approval.preview).toContain("内核权限：owner:tools");
+  expect(approval.preview).toContain("内核权限：管理员");
   expect(approval.preview).toContain("凭据：credential_1");
   expect(approval.preview).toContain(`清单差异已截断；完整版本可用 m_modules_checkout 检出 hash ${candidate.hash}`);
   await f.approve(candidate.approvalId!);

@@ -11,7 +11,6 @@ export type OnApproved = (action: ApprovedAction) => Promise<void>;
 
 export type StewardPorts = {
   resources?: {
-    serviceReaderModuleId?: string;
     list(workspaceId: string): import("./system/resource-contract").ResourceInstance[];
     sample(items: import("./system/resource-contract").ResourceInstance[], includeService: boolean): import("./system/resource-contract").ResourceSnapshot;
   };

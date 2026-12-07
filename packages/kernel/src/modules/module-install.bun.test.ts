@@ -395,7 +395,7 @@ test("corrupt persisted submission phase fails closed instead of inferring a suc
 
 test.each(["web", "chat", "qq"] as const)("an initializer-shaped request key alone cannot approve an owner %s install", async name => {
   const f = await fixture();
-  await f.resource(name, { scopes: ["owner:tools"] });
+  await f.resource(name, { admin: true });
   const request = { package: name, mode: "install" as const, requestKey: `initialize:v1:${name}:1` };
   const candidate = await installExternal(f.ports, f.workspaceId, request);
   await buildPending(moduleContext(f.ports, f.workspaceId));
@@ -406,7 +406,7 @@ test.each(["web", "chat", "qq"] as const)("an initializer-shaped request key alo
 
 test.each(["user", "provider", "build"] as const)("a same-name %s candidate cannot acquire bootstrap authority from the bundled commit or intent", async source => {
   const f = await fixture();
-  await f.resource("web", { scopes: ["owner:tools"] });
+  await f.resource("web", { admin: true });
   const release = await resolveExternalRelease(f.ports, "web");
   const context = moduleContext(f.ports, f.workspaceId);
   const candidate = await propose(context, { root: f.ports.moduleExternalResources!, dir: "web", expectedHash: release.hash, intent: { changes: [`Official installation ${installationId(f.workspaceId, "initialize:v1:web:1")}`] } }, source);

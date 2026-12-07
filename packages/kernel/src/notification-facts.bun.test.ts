@@ -142,7 +142,7 @@ test("bounded facts page and workspace identity do not expose other audits or ar
 
 test("activity validates batch bounds and keeps foreign or unknown fact ids out of acknowledgements", async () => {
   const f = await factIntegrationFixture(cleanups), consumer = await f.app("consumer");
-  const other = await f.app("other"), reader = await f.app("reader", ["activity:read"]);
+  const other = await f.app("other"), reader = await f.app("reader", ["activity.consumer"]);
   expect((await callSync(f.ports, reader.origin, "activity.consumer", {})).output).toEqual({ moduleId: null, revision: "unselected" });
   await expect(callSync(f.ports, reader.origin, "activity.consumer", { moduleId: consumer.row.id })).rejects.toMatchObject({ code: "forbidden" });
   await expect(f.select("missing")).rejects.toMatchObject({ code: "not_found" });

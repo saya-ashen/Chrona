@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { providerQuestionSchema, providerProgressSchema, providerUsageSchema, providerResourcesSchema } from "./provider";
+import { subagentProjectionSchema } from "./subagent-projection";
 
 /** Local capability modules use the routed JSON contract; handles and callbacks stay inside their owner. */
 export const runtimeOperationSchema = z.object({ operationId: z.string().min(1).max(128) }).strict();
@@ -7,11 +8,28 @@ export const runtimeOutcomeSchema = z.object({ outcome: z.enum(["finished", "fai
   stopEvidence: z.literal("provider_idle").optional() }).strict();
 export const runtimeHealthSchema = z.object({ name: z.string().min(1), supportsRunModel: z.boolean(), complete: z.boolean(), available: z.boolean(), sandboxed: z.boolean(), error: z.string().nullable() }).strict();
 export const runtimeCompletionSchema = z.object({ text: z.string(), inputTokens: z.number().int().nonnegative().nullable(), outputTokens: z.number().int().nonnegative().nullable() }).strict();
-export const runtimeTranscriptSchema = z.array(z.discriminatedUnion("kind", [
-  z.object({ id: z.string().optional(), at: z.string(), kind: z.literal("text"), text: z.string(), partial: z.literal(true).optional() }).strict(),
-  z.object({ id: z.string().optional(), at: z.string(), kind: z.literal("tool"), callId: z.string().optional(), tool: z.string(), args: z.string() }).strict(),
-  z.object({ id: z.string().optional(), at: z.string(), kind: z.literal("result"), callId: z.string().optional(), tool: z.string(), text: z.string(), error: z.boolean() }).strict(),
-])).max(300);
+export const runtimeBatchDetailsSchema = z.strictObject({
+  items: z.array(z.strictObject({
+    index: z.number().int().nonnegative(), toolName: z.enum(["read", "grep", "find", "ls", "bash"]),
+    isError: z.boolean(), resultText: z.string().max(50 * 1024), truncated: z.boolean(),
+  })).min(1).max(32),
+  total: z.number().int().positive(), succeeded: z.number().int().nonnegative(), failed: z.number().int().nonnegative(),
+});
+export type RuntimeBatchDetails = z.infer<typeof runtimeBatchDetailsSchema>;
+
+// Complete assistant blocks can share one message identity across independent item IDs.
+const messageId = z.string().min(1).optional();
+function transcriptSchema<T extends z.ZodType>(projection: T) {
+  const subagent = projection.optional();
+  return z.array(z.discriminatedUnion("kind", [
+    z.object({ id: z.string().optional(), messageId, at: z.string(), kind: z.literal("text"), text: z.string(), partial: z.literal(true).optional() }).strict(),
+    z.object({ id: z.string().optional(), messageId, at: z.string(), kind: z.literal("tool"), callId: z.string().optional(), tool: z.string(), args: z.string(), subagent }).strict(),
+    z.object({ id: z.string().optional(), at: z.string(), kind: z.literal("result"), callId: z.string().optional(), tool: z.string(), text: z.string(), error: z.boolean(), batchDetails: runtimeBatchDetailsSchema.optional(), subagent }).strict(),
+  ])).max(300);
+}
+export const runtimeTranscriptSchema = transcriptSchema(subagentProjectionSchema);
+/** Provider manifest output shape fits the 8,000-character limit when expanded in a tail and a page. */
+export const runtimeTranscriptManifestSchema = transcriptSchema(z.looseObject({ version: z.literal(1) }));
 export const runtimeImageSchema = z.object({ mime: z.string().max(200), base64: z.string().max(8 * 1024 * 1024) }).strict();
 export const runtimeToolSchema = z.object({
   name: z.string().max(64), description: z.string(), parameters: z.record(z.string(), z.json()), reference: z.string().uuid(),

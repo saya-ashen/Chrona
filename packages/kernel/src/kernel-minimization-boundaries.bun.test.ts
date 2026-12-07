@@ -3,7 +3,7 @@ import { testDb } from "./__testing__/test-db";
 import { KERNEL_MODULE_NAMES, moduleManifestSchema } from "@chrona/contracts/steward";
 import { registerSystemModules } from "./system/system-modules";
 import { callSync, kernelOrigin, listLocalModules } from "./modules/module-calls";
-import { moduleTools } from "./modules/module-tools";
+import { runToolEntries } from "./modules/module-tools";
 import { registerProviderCallbacks, retainProviderCallbacks } from "./agent/local-provider";
 import { createApprovals } from "./approvals";
 import type { StewardPorts } from "./ports";
@@ -24,14 +24,12 @@ async function fixture() {
 }
 test("private event host stays undiscoverable and accepts only its admitted Provider module version", async () => {
   registerSystemModules(); registerProviderCallbacks();
-  const f = await fixture(), ordinary = await f.app("ordinary", { uses: ["*"], scopes: ["owner:tools", "secrets:manage"] });
+  const f = await fixture(), ordinary = await f.app("ordinary", { uses: ["*"], admin: true });
   const provider = await f.app("pi", { uses: ["runtime-callback.event"] });
   const providerOrigin = { workspaceId: f.workspaceId, caller: provider, chain: [], path: [] };
   const host = listLocalModules().find(module => module.name === "runtime-callback");
-  expect(host?.tools.map(tool => tool.name).sort()).toEqual(["event"]);
-  for (const audience of ["owner", "modules"] as const) {
-    expect((await moduleTools(f.ports, { workspaceId: f.workspaceId, audience })).some(tool => tool.module.name === "runtime-callback")).toBe(false);
-  }
+  expect(host?.tools.map(tool => tool.name).sort()).toEqual(["before-agent-start", "event"]);
+  expect((await runToolEntries(f.ports, f.workspaceId)).some(tool => tool.module.name === "runtime-callback")).toBe(false);
   for (const caller of [ordinary, { kind: "owner" as const, via: null }]) {
     const reply = await callSync(f.ports, { workspaceId: f.workspaceId, caller, chain: [], path: [] }, "modules.tools", {});
     expect((reply.output as { items: { target: unknown }[] }).items.some(tool => typeof tool.target === "string" && tool.target.startsWith("runtime-callback."))).toBe(false);
@@ -78,13 +76,13 @@ test("retired contribution declarations are rejected instead of granting a kerne
     if (!parsed.success) expect(parsed.error.issues).toContainEqual(expect.objectContaining({ code: "unrecognized_keys", keys: ["contributes"] }));
   }
   const f = await fixture(), entry = await f.app("entry-test", { uses: ["*"],
-      scopes: ["owner:tools", "secrets:manage"]
+      admin: true
 });
   await expect(callSync(f.ports, { workspaceId: f.workspaceId, caller: entry, chain: [], path: [] }, "modules.contributions", { section: "memory" })).rejects.toMatchObject({ code: "not_found" });
 });
 test("tool discovery exposes only the current approved application version", async () => {
   registerSystemModules();
-  const f = await fixture(), entry = await f.app("entry-test", { uses: ["modules.tools"] });
+  const f = await fixture(), entry = await f.app("entry-test", { uses: ["modules.tools", "fixture-app.*"] });
   const application = await f.app("fixture-app", { tools: [{ name: "read", description: "Read fixture data", visibility: ["modules"], parameters: { type: "object", properties: {} }, output: { type: "object", properties: {}, additionalProperties: false } }] });
   const origin = { workspaceId: f.workspaceId, caller: entry, chain: [], path: [] };
   const read = () => callSync(f.ports, origin, "modules.tools", { query: "fixture-app" });

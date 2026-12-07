@@ -32,7 +32,7 @@ const tool = (name: string, visibility = ["modules"]) => ({ name, description: n
 const targets = ["context-origin.observe", "context-origin.self", "context-origin.bounce", "context-peer.back"];
 
 /** Real admission, Run claim, router and supervisor; the wire peer only replaces application handlers. */
-async function fixture(selectedTargets: AgentRunTool[] | ((moduleId: string) => AgentRunTool[]) = targets, beforeStart?: () => Promise<void>, scopes: import("@chrona/contracts/steward").KernelScope[] = [], providerRole = false) {
+async function fixture(selectedTargets: AgentRunTool[] | ((moduleId: string) => AgentRunTool[]) = targets, beforeStart?: () => Promise<void>, admin = false, providerRole = false, extraUses: string[] = []) {
   registerSystemModules();
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp(join(tmpdir(), "chrona-context-entry-"));
   const databases = await db.$queryRawUnsafe<{ name: string; file: string }[]>("PRAGMA database_list");
@@ -80,10 +80,15 @@ async function fixture(selectedTargets: AgentRunTool[] | ((moduleId: string) => 
   for (const [module, tools] of [[origin, [
     tool("observe"), tool("self"), { ...tool("bounce"), agentTool: true }, tool("unselected"),
     { ...tool("mutate", ["owner"]), agentTool: false }, { ...tool("capture"), agentTool: false },
+    { ...tool("internal"), agentCallable: false },
     { ...tool("delegate", ["kernel"]), parameters: { type: "object", properties: { moduleId: { type: "string" }, recipientId: { type: "string" } }, required: ["moduleId", "recipientId"] } },
   ]], [other, [tool("back"), { ...tool("inspect"), parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"] } }, { ...tool("relay", ["kernel", "modules"]), parameters: { type: "object", properties: { reference: { type: "string" } }, required: ["reference"] } }]]] as const) {
     const manifest = moduleManifestSchema.parse({ name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [],
-      scopes: module.id === origin.id ? scopes : [], uses: providerRole && module.id === other.id ? ["agent.register", "context-origin.observe", "*"] : [...targets, "context-peer.relay", "tool-delegation.invoke"], tools });
+      admin: module.id === origin.id && admin, uses: module.id === other.id ?
+        ["modules.tools", "context-origin.observe", ...(providerRole ? ["agent.register"] : ["context-origin.capture"])] :
+        [...targets, "context-origin.capture", "context-origin.unselected", "context-origin.internal", "context-peer.relay", "context-peer.inspect",
+          "agent.*", "modules.*", "secrets.*", "settings.*", "activity.*", "timers.*", "approvals.*",
+          ...extraUses], tools });
     module.activeHash = await installTestModuleVersion(ports, module, manifest);
   }
   const principal = { workspaceId, ownerId: "owner", caller: { kind: "module" as const, moduleId: origin.id, hash: origin.activeHash! } };
@@ -96,11 +101,11 @@ async function fixture(selectedTargets: AgentRunTool[] | ((moduleId: string) => 
 }
 
 test.each(["new", "registered", "active"])("a tool explicitly marked ask still confirms submission (%s)", async kind => {
-  const f = await fixture([], undefined, ["owner:tools"]);
+  const f = await fixture([], undefined, false, false, ["author.*"]);
   const runs = createRuns(f.ports, f.workspaceId);
   await runs.finish(f.run.id, { outcome: "finished", sessionId: null, error: null }, { stopEvidence: "provider_exited" });
-  const submitter = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "material-builder" } });
-  const manifest = moduleManifestSchema.parse({ name: submitter.name, entry: "index.ts", tests: ["test.ts"], effects: [], content: true, scopes: ["modules:submit"],
+  const submitter = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "author" } });
+  const manifest = moduleManifestSchema.parse({ name: submitter.name, entry: "index.ts", tests: ["test.ts"], effects: [], content: true, admin: true, uses: ["modules.*"],
     tools: [{ ...tool("submit", ["owner"]), parameters: { type: "object", properties: {
       requestKey: { type: "string" }, target: { type: "object", properties: {}, additionalProperties: true },
       item: { type: "object", properties: {}, additionalProperties: true },
@@ -115,8 +120,7 @@ test.each(["new", "registered", "active"])("a tool explicitly marked ask still c
     moduleManifestSchema.parse({ name: "mail", entry: "index.ts", effects: [], tools: [], keepAlive: true })) : null;
   const content = join(f.ports.dataDir, "platform", "content", submitter.id), dir = "mail";
   await mkdir(join(content, dir), { recursive: true });
-  await writeFile(join(content, dir, "module.json"), JSON.stringify({ name: "mail", entry: "index.ts", effects: [], tools: [], keepAlive: true,
-    scopes: [] }));
+  await writeFile(join(content, dir, "module.json"), JSON.stringify({ name: "mail", entry: "index.ts", effects: [], tools: [], keepAlive: true }));
   await writeFile(join(content, dir, "index.ts"), "export {};");
   await writeFile(join(content, dir, "chrona-material.json"), JSON.stringify({ schema: 1, source: ["module.json", "index.ts"], artifacts: [],
     build: { commands: [], toolchain: "bun", target: "test" } }));
@@ -129,7 +133,7 @@ test.each(["new", "registered", "active"])("a tool explicitly marked ask still c
   const context = await contextRunTools(f.ports, run);
   expect(context?.entries.find(entry => entry.tool.name === "submit")?.confirmation?.timeoutSeconds).toBe(180);
   if (existing && baseline) {
-    const checkout = await createTools(f.ports).call(run.token, "m_material_builder_checkout", {
+    const checkout = await createTools(f.ports).call(run.token, "m_author_checkout", {
       moduleId: existing.id, hash: baseline, to: "checkout", submitter: { moduleId: submitter.id, hash: submitterHash },
     }, { key: "checkout-mail", timeoutSeconds: 4 });
     expect(checkout).toMatchObject({ result: { moduleId: existing.id, hash: baseline } });
@@ -141,7 +145,7 @@ test.each(["new", "registered", "active"])("a tool explicitly marked ask still c
   cleanups.push(async () => { liveRuns.delete(run.id); await channel.close(); });
   const args = { requestKey: "submit-mail", target: { name: "mail", moduleId: existing?.id ?? null, expectedActiveHash: baseline },
     item: { name: "mail", dir, materialDigest, intent: { changes: ["Connect mail"], preserves: [] } } };
-  const invoke = () => createTools(f.ports).call(run.token, "m_material_builder_submit", args, { key: "confirm-mail", timeoutSeconds: 4 });
+  const invoke = () => createTools(f.ports).call(run.token, "m_author_submit", args, { key: "confirm-mail", timeoutSeconds: 4 });
   const result = invoke();
   const question = await Promise.race([pending, result.then(() => { throw new Error("Submission skipped confirmation"); })]);
   expect(question.question).toMatchObject({ title: `${existing ? "Submit update" : "Submit new application"} · mail`, options: ["Submit"] });
@@ -306,7 +310,7 @@ test("confirmation distinguishes changed arguments, contracts, contexts and targ
 
 test("an owner application can select credential management tools for its Run", async () => {
   const management = ["secrets.list", "secrets.set", "secrets.remove"];
-  const f = await fixture(management, undefined, ["secrets:manage"]);
+  const f = await fixture(management, undefined, true);
   expect(f.context.entries.map(entry => [entry.tool.name, !!entry.confirmation])).toEqual([["list", false], ["set", true], ["remove", true]]);
   const origin = { ...kernelOrigin(f.workspaceId), caller: f.context.caller };
   await expect(callWithToolDelegations(f.ports, origin, { target: { moduleId: f.other.id, tool: "relay" },
@@ -319,8 +323,8 @@ test("an owner application can select credential management tools for its Run", 
   await expect(selectContextTools(ordinary.ports, ordinary.principal, ["secrets.list"])).rejects.toMatchObject({ code: "forbidden" });
 });
 
-test("ordinary owner tools default to allow and owner scope cannot select governance tools", async () => {
-  const f = await fixture(["context-origin.mutate", "context-origin.observe"], undefined, ["owner:tools"]);
+test("ordinary tools default to allow and governance still requires admin", async () => {
+  const f = await fixture(["context-origin.mutate", "context-origin.observe"], undefined, false, false, ["context-origin.mutate"]);
   expect(f.context.entries.filter(entry => entry.confirmation)).toEqual([]);
   for (const tool of ["secrets.set", "modules.remove", "approvals.resolve", "activity.consumer"]) {
     await expect(selectContextTools(f.ports, f.principal, [tool])).rejects.toMatchObject({ code: "forbidden" });
@@ -330,10 +334,10 @@ test("ordinary owner tools default to allow and owner scope cannot select govern
   expect(result.output).toMatchObject({ items: [] });
 });
 
-test("governance scopes do not expose lifecycle, approval decisions, or material writes to Runs", async () => {
-  const f = await fixture([], undefined, ["modules:lifecycle", "modules:submit", "approvals:resolve", "settings:manage", "activity:manage"]);
+test("[KERNEL-063] admin does not expose lifecycle, approval decisions, or material writes to Runs", async () => {
+  const f = await fixture([], undefined, true);
   const governance = ["modules.enable", "modules.disable", "modules.rollback", "modules.remove", "modules.operation",
-    "modules.admit", "modules.source", "modules.submit", "approvals.resolve", "approvals.withdraw", "settings.update", "activity.consumer"] as const;
+    "modules.admit", "modules.source", "modules.submit", "approvals.resolve", "approvals.withdraw", "settings.update", "activity.consumer", "secrets.get"] as const;
   for (const target of governance) {
     await expect(selectContextTools(f.ports, f.principal, [target])).rejects.toMatchObject({ code: "forbidden" });
   }
@@ -368,11 +372,11 @@ test("[KERNEL-183] agentTool filters user discovery while allowing admitted call
     .rejects.toMatchObject({ code: "forbidden" });
 });
 
-test("[KERNEL-184] user discovery and Run binding expose only delegable Agent, activity and timer tools", async () => {
+test("[KERNEL-184] [KERNEL-188] discovery and delegation honor each tool’s agentCallable declaration", async () => {
   const allowed = ["agent.providers", "activity.runtime", "activity.resources", "activity.runs", "activity.records", "activity.usage", "timers.list"];
   const excluded = ["agent.register", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover", "agent.inspect",
-    "activity.facts", "activity.ack", "activity.withdrawals", "timers.set", "timers.cancel"];
-  const f = await fixture(allowed, undefined, ["activity:read"]);
+    "activity.facts", "activity.ack", "activity.withdrawals", "timers.set", "timers.cancel", "context-origin.internal"];
+  const f = await fixture(allowed);
   const origin = { ...kernelOrigin(f.workspaceId), caller: f.context.caller };
   const labels = async (input: { audience?: "user" }) => {
     const { output } = await callSync(f.ports, origin, "modules.tools", { ...input, limit: 100 });
@@ -384,10 +388,22 @@ test("[KERNEL-184] user discovery and Run binding expose only delegable Agent, a
   expect(f.context.catalog.map(item => item.name)).toEqual(allowed.map(target => `m_${target.replace(".", "_")}`));
   for (const target of excluded) {
     expect(discovered).not.toContain(target);
-    const [module, tool] = target.split(".");
-    await expect(selectContextTools(f.ports, f.principal, [{ moduleId: `system:${module}`, tool: tool! }]))
-      .rejects.toMatchObject({ code: "forbidden" });
+    await expect(selectContextTools(f.ports, f.principal, [target])).rejects.toMatchObject({ code: "forbidden" });
+    await expect(callWithToolDelegations(f.ports, origin, { target: { moduleId: f.other.id, tool: "relay" },
+      args: {}, delegations: { reference: target } })).rejects.toMatchObject({ code: "forbidden" });
   }
+});
+
+test("[KERNEL-188] resource sampling works in Runs and ordinary delegations", async () => {
+  registerToolDelegations();
+  const f = await fixture(["activity.resources"]);
+  const origin = { ...kernelOrigin(f.workspaceId), caller: f.context.caller };
+  const direct = await createTools(f.ports).call(f.run.token, "m_activity_resources", {}, { key: "sample" });
+  const sample = { items: [], nextCursor: null, service: null };
+  expect(direct).toMatchObject({ result: sample });
+  const reply = await callWithToolDelegations(f.ports, origin, { target: { moduleId: f.other.id, tool: "relay" },
+    args: {}, delegations: { reference: "activity.resources" } });
+  expect(reply.output).toMatchObject({ first: { result: { output: sample } }, second: { result: { output: sample } } });
 });
 
 test("Run tool exposure survives admission and still requires the caller's permission", async () => {
@@ -402,7 +418,7 @@ test("Run tool exposure survives admission and still requires the caller's permi
 });
 
 test("direct exposure cannot replace the selected route when model tool names collide", async () => {
-  const f = await fixture([], undefined, ["owner:tools"]);
+  const f = await fixture([], undefined, false, false, ["foo.*", "foo-bar.*"]);
   const selectedTargets: AgentRunTool[] = [];
   for (const [name, toolName, visibility] of [["foo-bar", "baz", "modules"], ["foo", "bar-baz", "owner"]] as const) {
     const module = await f.db.module.create({ data: { workspaceId: f.workspaceId, name, status: "active", activeHash: "v1" } });
@@ -415,7 +431,7 @@ test("direct exposure cannot replace the selected route when model tool names co
 });
 
 test("user tool discovery only returns routes selectable despite generated-name collisions", async () => {
-  const f = await fixture([], undefined, ["owner:tools"]);
+  const f = await fixture([], undefined, false, false, ["app.*", "app-alpha.*"]);
   for (const [name, toolName] of [["app-alpha", "echo"], ["app", "alpha-echo"]] as const) {
     const module = await f.db.module.create({ data: { workspaceId: f.workspaceId, name, status: "active", activeHash: "v1" } });
     await installTestModuleVersion(f.ports, module, moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"],
@@ -432,7 +448,7 @@ test("user tool discovery only returns routes selectable despite generated-name 
 });
 
 test("applications can read interface metadata without delegating the directory to a model", async () => {
-  const f = await fixture(["modules.describe"], undefined, ["owner:tools"]);
+  const f = await fixture(["modules.describe"]);
   expect(f.context.entries.map(entry => entry.name)).toEqual(["m_modules_describe"]);
   await expect(selectContextTools(f.ports, f.principal, ["modules.tools"])).rejects.toMatchObject({ code: "forbidden" });
 });
@@ -450,7 +466,7 @@ test("approvals.request is available to applications but cannot be selected or d
   await f.db.agentRunAdmission.update({ where: { runId: f.run.id }, data: { targets: [
     { target: query, moduleId: "system:approvals" }, { target: "approvals.status", moduleId: "system:approvals" },
   ] } });
-  expect((await contextRunTools(f.ports, f.run))?.catalog.map(tool => tool.name)).toEqual(["m_approvals_status"]);
+  await expect(contextRunTools(f.ports, f.run)).rejects.toMatchObject({ code: "forbidden" });
 });
 
 test("an ordinary module can delegate its own tool for one synchronous call", async () => {
@@ -470,7 +486,7 @@ test("an ordinary module can delegate its own tool for one synchronous call", as
 });
 
 test("provider discovery honors exact declared uses and Run catalogs stay bound to selected tools", async () => {
-  const f = await fixture(["context-origin.capture"], undefined, [], true);
+  const f = await fixture(["context-origin.capture"], undefined, false, true);
   const origin = { ...kernelOrigin(f.workspaceId), caller: { kind: "module" as const, module: f.other.name, moduleId: f.other.id, hash: f.other.activeHash! } };
   const list = (await callSync(f.ports, origin, "modules.tools", { query: "context-origin", limit: 100 })).output as { items: { target: unknown }[] };
   expect(list.items.map(item => item.target)).toEqual([{ moduleId: f.origin.id, tool: "observe" }]);
@@ -484,7 +500,7 @@ test("provider discovery honors exact declared uses and Run catalogs stay bound 
 
 test("the Provider manifest restricts direct calls before registration while the Run grants a bound reference", async () => {
   registerToolDelegations();
-  const f = await fixture(["context-origin.capture"], undefined, [], true);
+  const f = await fixture(["context-origin.capture"], undefined, false, true);
   const provider = { kind: "module" as const, moduleId: f.other.id, module: f.other.name, hash: f.other.activeHash! };
   const origin = { ...kernelOrigin(f.workspaceId), caller: provider };
   const grant = retainToolDelegation(f.ports, { workspaceId: f.workspaceId, authorizer: f.context.caller, recipient: provider,

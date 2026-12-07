@@ -1,3 +1,4 @@
+import { matchesUse } from "@chrona/contracts/steward";
 import type { Prisma } from "@chrona/db";
 import type { StewardPorts } from "../ports";
 import type { Caller, RoutedTool } from "./module-call-types";
@@ -5,33 +6,30 @@ import { currentCallerManifest } from "./module-owner";
 
 type Target = { id: string; name: string };
 
-export function canDelegateTool(moduleName: string, toolName: string) {
-  if (moduleName === "modules" && toolName !== "receipt" && !["list", "describe", "health"].includes(toolName)) return false;
-  if (moduleName === "approvals" && !["list", "status"].includes(toolName)) return false;
-  if (moduleName === "agent") return toolName === "providers";
-  if (moduleName === "activity") return ["runtime", "resources", "runs", "records", "usage"].includes(toolName);
-  if (moduleName === "timers") return toolName === "list";
-  if (moduleName === "settings" && toolName === "update") return false;
-  return moduleName !== "secrets" || ["list", "set", "remove"].includes(toolName);
+export function isKernelOnlyTool(tool: RoutedTool) {
+  return tool.visibility.includes("kernel") && !tool.visibility.some(audience => audience !== "kernel");
 }
 
 /** Reuse the active caller's manifest within one discovery operation. */
 export async function discoveryAdmission(db: StewardPorts["db"] | Prisma.TransactionClient, caller: Caller, workspaceId: string) {
-  if (caller.kind === "system") return (tool: RoutedTool) => !tool.scopes && tool.visibility.includes("modules");
   if (caller.kind === "kernel") return (tool: RoutedTool) => tool.visibility.includes("kernel");
-  if (caller.kind === "owner") return (tool: RoutedTool) => !!tool.scopes || tool.visibility.includes("owner");
+  if (caller.kind === "system") return (tool: RoutedTool) => !tool.adminOnly && tool.visibility.includes("modules");
+  if (caller.kind === "owner") return (tool: RoutedTool) => tool.visibility.includes("owner");
   const manifest = await currentCallerManifest(db, workspaceId, caller);
-  return (tool: RoutedTool, target?: Target) => {
-    if (!manifest) return false;
-    if (target && target.id !== caller.moduleId && !target.id.startsWith("system:") && !target.id.startsWith("local:") &&
-      manifest.uses.includes("agent.register") && !manifest.uses.includes(`${target.name}.${tool.name}`)) return false;
-    if (tool.scopes) return tool.scopes.some(scope => manifest.scopes.includes(scope));
-    return tool.visibility.includes("modules") || tool.visibility.includes("owner") && manifest.scopes.includes("owner:tools");
+  return (tool: RoutedTool, target: Target) => {
+    if (!manifest || isKernelOnlyTool(tool) || (tool.adminOnly && !manifest.admin)) return false;
+    // This SDK operation binds the caller to a live grant in its handler.
+    if (target.id === "local:tool-delegation" && tool.name === "invoke") return true;
+    return matchesUse(manifest.uses, target.name, tool.name);
   };
 }
 
-export async function admitted(db: StewardPorts["db"] | Prisma.TransactionClient, caller: Caller, tool: RoutedTool, workspaceId: string, target?: Target) {
+export async function admitted(db: StewardPorts["db"] | Prisma.TransactionClient, caller: Caller, tool: RoutedTool, workspaceId: string, target: Target) {
   return (await discoveryAdmission(db, caller, workspaceId))(tool, target);
+}
+
+export function acceptsCallKey(target: string) {
+  return target !== "agent.recover" && target !== "activity.resources";
 }
 
 export function keylessSystemCall(system: { name: string } | undefined, tool: string, unrecorded: boolean) {

@@ -48,7 +48,7 @@ async function offlineResources(dataDir: string, name: string) {
   mkdirSync(dir, { recursive: true });
   cpSync(resolve("packages/app-sdk"), join(root, "module-sdk"), { recursive: true });
   writeFileSync(join(dir, "module.json"), JSON.stringify({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], ...(name === "mcp" ? { uses: ["*"],
-      scopes: ["approvals:resolve"]
+      admin: true
 } : {}) }));
   writeFileSync(join(dir, "index.ts"), name === "mcp" ? 'import { on } from "chrona"; on("tool", async () => ({}));\n'
     : "// synthetic offline recovery fixture\n");
@@ -244,7 +244,7 @@ test.each(["web", "notify"])("admin remove requests %s deletion offline and only
   const content = join(f.options.dataDir, "platform", "content", f.module.id);
   for (const dir of [data, content]) { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "keep.txt"), "valuable"); }
   await f.db.moduleVersion.updateMany({ where: { moduleId: f.module.id }, data: { manifest: { name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], uses: ["*"],
-      scopes: ["approvals:resolve"]
+      admin: true
 } } });
   try {
     const request = await runAdmin("remove", [name === "web" ? name : f.module.id], f.options) as { status: string; approvalId: string };

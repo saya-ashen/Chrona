@@ -3,7 +3,7 @@ import { chmod, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:f
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import fc from "fast-check";
-import { renderCallsDeclaration, tsType, writeCallsDeclaration, type CallContracts, type JsonSchema } from "./calls";
+import { renderCallsDeclaration, selectCallContracts, tsType, writeCallsDeclaration, type CallContracts, type JsonSchema } from "./calls";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -122,22 +122,42 @@ test("calls CLI reports usage, missing JSON, malformed JSON and write failures a
   expect(unwritable.stderr).toContain("calls.d.ts");
 });
 
-test("check generates fresh contracts before checking and preserves diagnostics and guessed-result checks", async () => {
+test("[SDK-021] call signatures match uses and exclude kernel-only and unauthorized governance tools", () => {
+  const normal = { input: null, output: null };
+  const contracts = {
+    "files.read": normal, "files.write": normal, "settings.get": normal,
+    "files.hook": { ...normal, visibility: ["kernel"] },
+    "settings.update": { ...normal, adminOnly: true },
+  };
+  for (const [manifest, targets] of [
+    [{}, []],
+    [{ uses: ["files.read"] }, ["files.read"]],
+    [{ uses: ["files.*"], admin: true }, ["files.read", "files.write"]],
+    [{ uses: ["*"] }, ["files.read", "files.write", "settings.get"]],
+    [{ uses: ["*"], admin: true }, ["files.read", "files.write", "settings.get", "settings.update"]],
+  ] as const) {
+    expect(Object.keys(selectCallContracts(contracts, manifest))).toEqual([...targets]);
+  }
+});
+
+test("[SDK-021] check generates fresh contracts before checking and preserves diagnostics and guessed-result checks", async () => {
   const directory = await fixture(), sdk = join(directory, "sdk"), module = join(directory, "module");
   await cp(resolve(import.meta.dir, ".."), sdk, { recursive: true });
   await mkdir(module);
-  await writeFile(join(module, "module.json"), JSON.stringify({ entry: "index.ts" }));
+  await writeFile(join(module, "module.json"), JSON.stringify({ entry: "index.ts", uses: ["settings.*", "modules.read", "activity.read", "files.*"] }));
   const contracts: CallContracts = {
     "settings.read": { input: { type: "object", properties: { id: { type: "string" } }, required: ["id"] }, output: { type: "object", properties: { value: { type: "string" } }, required: ["value"] } },
     "settings.impossible": { input: null, output: false },
     "modules.read": { input: null, output: null },
     "activity.read": { input: true, output: true },
+    "files.read": { input: { type: "object", properties: { path: { type: "string" } }, required: ["path"] }, output: { type: "string" } },
   };
   await writeFile(join(sdk, "calls.json"), JSON.stringify(contracts));
   await rm(join(sdk, "calls.d.ts"));
-  await writeFile(join(module, "index.ts"), `import { chrona } from "chrona";
+  await writeFile(join(module, "index.ts"), `import { applicationCall, chrona } from "chrona";
 const result = await chrona.call("settings.read", { id: "x" });
 const value: string = result.value;
+const file: string = await applicationCall("files.read", { path: "note.txt" });
 const impossible: never = await chrona.call("settings.impossible");
 await chrona.call<{ guessed: true }>("modules.read");
 await chrona.call<{ guessed: true }>("activity.read");

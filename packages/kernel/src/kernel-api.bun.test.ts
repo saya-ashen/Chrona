@@ -10,6 +10,7 @@ import { callSync, enqueueCall, kernelOrigin, listSystemModules, callStatus, run
 import { testModuleProcess } from "./__testing__/module-test-process";
 import { moduleSupervisor } from "./modules/module-supervisor";
 import { drainTimers } from "./timers/timers";
+import { registerLocalRuntime } from "./execution/local-runtime";
 import type { StewardPorts } from "./ports";
 
 const cleanup: (() => Promise<unknown>)[] = [];
@@ -23,9 +24,9 @@ async function fixture(handler?: Parameters<typeof testModuleProcess>[0]) {
   const peer = testModuleProcess(async (event, call, input) => { received.push(event.trigger); return handler ? handler(event, call, input) : { result: { ok: true } }; });
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(time), sandbox: { available: true, isolated: true, startModule: peer.startModule } };
   cleanup.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
-  async function app(name: string, scope?: "settings:manage" | "activity:read") {
+  async function app(name: string, admin = false, uses = ["*"]) {
     const row = await db.module.create({ data: { workspaceId: workspace.id, name, activeHash: `${name}-v1` } });
-    const manifest = moduleManifestSchema.parse({ name, scopes: scope ? [scope] : [], uses: ["*"], keepAlive: true, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "observe", description: "Observe", visibility: ["modules", "owner"], parameters: { type: "object", properties: {} }, output: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } }] });
+    const manifest = moduleManifestSchema.parse({ name, admin, uses, keepAlive: true, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "observe", description: "Observe", visibility: ["modules", "owner"], parameters: { type: "object", properties: {} }, output: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } }] });
     row.activeHash = await installTestModuleVersion(ports, row, manifest);
     const origin = { ...kernelOrigin(workspace.id), caller: { kind: "module" as const, module: name, moduleId: row.id, hash: row.activeHash! } };
     return { row, origin, manifest };
@@ -43,8 +44,30 @@ test("seven public namespaces expose exactly 47 tools; old names are rejected", 
   expect(page.output).toMatchObject({ items: [], nextCursor: null });
 });
 
-test("wildcard dependencies grant no owner authority; approved explicit authority does", async () => {
-  const f = await fixture(), ordinary = await f.app("ordinary"), entry = await f.app("entry", "settings:manage");
+test("[SDK-021] workspace calls use candidate permissions without granting them to the caller", async () => {
+  registerLocalRuntime();
+  const f = await fixture();
+  const author = await f.app("writer", true, ["workspace-local.calls"]);
+  const ordinary = await f.app("ordinary");
+  await expect(callSync(f.ports, ordinary.origin, "workspace-local.calls", { uses: ["*"], admin: true }))
+    .rejects.toMatchObject({ code: "forbidden" });
+  const declaration = async (uses: string[], admin: boolean) => {
+    const result = await callSync(f.ports, author.origin, "workspace-local.calls", { uses, admin });
+    return (result.output as { declaration: string }).declaration;
+  };
+  const narrowed = await declaration(["ordinary.*", "settings.*"], false);
+  expect(narrowed).toContain('"ordinary.observe"');
+  expect(narrowed).toContain('"settings.get"');
+  expect(narrowed).not.toContain('"settings.update"');
+  expect(narrowed).not.toContain('"agent.run"');
+  expect(await declaration(["*"], true)).toContain('"settings.update"');
+  await expect(callSync(f.ports, author.origin, "settings.update", { timezone: "UTC" })).rejects.toMatchObject({ code: "forbidden" });
+});
+
+test("[INV-003] [KERNEL-002] [KERNEL-187] governance requires both admin and matching uses", async () => {
+  const f = await fixture(), ordinary = await f.app("ordinary"), entry = await f.app("entry", true, ["settings.*"]);
+  const restricted = await f.app("restricted", true, ["settings.get"]);
+  await expect(callSync(f.ports, restricted.origin, "settings.update", { timezone: "UTC" })).rejects.toMatchObject({ code: "forbidden" });
   await expect(callSync(f.ports, ordinary.origin, "settings.update", { timezone: "UTC" })).rejects.toMatchObject({ code: "forbidden" });
   expect((await callSync(f.ports, entry.origin, "settings.update", { timezone: "UTC" })).output).toMatchObject({ timezone: "UTC" });
   await expect(callSync(f.ports, { ...entry.origin, beforeDelivery: async () => {
@@ -53,7 +76,7 @@ test("wildcard dependencies grant no owner authority; approved explicit authorit
   expect((await callSync(f.ports, f.owner, "settings.get", {})).output).toMatchObject({ timezone: "UTC" });
 });
 
-test("resource query scopes service access and paginates module generations", async () => {
+test("[KERNEL-068] [KERNEL-189] resource queries paginate app metrics and require admin for service counters", async () => {
   const f = await fixture();
   const at = f.ports.now().toISOString();
   const sample = { sampledAt: at, cpuUsageUsec: 17, memoryCurrentBytes: 1024, memoryPeakBytes: 2048 };
@@ -76,11 +99,11 @@ test("resource query scopes service access and paginates module generations", as
   await expect(callSync(f.ports, otherOwner, "activity.resources", { cursor })).rejects.toMatchObject({ code: "invalid" });
   await expect(callSync(f.ports, f.owner, "activity.resources", { cursor, state: "finalized" })).rejects.toMatchObject({ code: "invalid" });
   await expect(callSync(f.ports, f.owner, "activity.resources", {}, { key: "sample" })).rejects.toMatchObject({ code: "invalid" });
-  const monitor = await f.app("resource-monitor", "activity:read");
-  expect((await callSync(f.ports, monitor.origin, "activity.resources", {})).output).toMatchObject({ service: null });
-  f.ports.resources.serviceReaderModuleId = monitor.row.id;
-  expect((await callSync(f.ports, monitor.origin, "activity.resources", {})).output).toMatchObject({ service: { instanceId: "test" } });
-  await expect(callSync(f.ports, (await f.app("no-resource-scope")).origin, "activity.resources", {})).rejects.toMatchObject({ code: "forbidden" });
+  const monitor = await f.app("resource-monitor", false, ["activity.resources"]);
+  expect((await callSync(f.ports, monitor.origin, "activity.resources", {})).output).toMatchObject({ service: null, items: [{ generation: "a" }, { generation: "b" }] });
+  const admin = await f.app("resource-admin", true, ["activity.*"]);
+  expect((await callSync(f.ports, admin.origin, "activity.resources", {})).output).toMatchObject({ service: { instanceId: "test" } });
+  await expect(callSync(f.ports, (await f.app("no-resource-use", true, ["activity.runtime"])).origin, "activity.resources", {})).rejects.toMatchObject({ code: "forbidden" });
   delete f.ports.resources;
   expect((await callSync(f.ports, f.owner, "activity.resources", {})).output).toMatchObject({ service: null, items: [], nextCursor: null });
 });
@@ -245,7 +268,7 @@ test("record pagination crosses the old 200-row window without dropping equal ti
 });
 
 test("run pagination includes older runs without persisting keyless read receipts", async () => {
-  const f = await fixture(), web = await f.app("web", "activity:read");
+  const f = await fixture(), web = await f.app("web", false, ["activity.runs"]);
   await f.db.run.createMany({ data: Array.from({ length: 24 }, (_, i) => ({ id: `run-${String(i).padStart(3, "0")}`, workspaceId: f.workspace.id, lane: "background", trigger: "message", status: "queued", provider: "offline", tokenHash: `token-${i}`, cwd: f.ports.dataDir, prompt: "" })) });
   await f.db.agentRunAdmission.create({ data: {
     runId: "run-012", moduleId: "origin-app", hash: "origin-hash", targets: [], content: [],
@@ -336,7 +359,7 @@ test("public errors retain a bounded recovery reason across keyed replay", async
 
 
 test("a paused caller cannot replay a previously successful keyed wire call", async () => {
-  const f = await fixture(), app = await f.app("revoked-entry", "settings:manage");
+  const f = await fixture(), app = await f.app("revoked-entry", true);
   const scope = { workspaceId: f.workspace.id, moduleId: app.row.id, hash: app.row.activeHash!, manifest: app.manifest };
   const request = moduleCallSchema.parse({ id: "wire", method: "call", params: { target: "settings.update", args: { timezone: "UTC" }, key: "before-pause" } });
   expect(await handleModuleCall(f.ports, scope, request)).toHaveProperty("result");

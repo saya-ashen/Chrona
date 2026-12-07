@@ -14,13 +14,13 @@ registerSystemModule(modules);
 const closes: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close(); });
 const owner: Caller = { kind: "owner", via: null }, hash = "a".repeat(64);
-const manifest = (name: string, scope?: "modules:submit") => moduleManifestSchema.parse({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], scopes: scope ? [scope] : [] });
+const manifest = (name: string, admin = false) => moduleManifestSchema.parse({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], admin, uses: admin ? ["modules.*"] : [] });
 async function fixture() {
   const db = testDb(), dataDir = await mkdtemp("/tmp/chrona-candidate-refusal-");
   closes.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "candidate refusal" } });
   const author = await db.module.create({ data: { workspaceId: workspace.id, name: "author", activeHash: hash } });
-  await db.moduleVersion.create({ data: { moduleId: author.id, hash, manifest: manifest("author", "modules:submit"), intent: {}, report: {}, source: "user", status: "approved" } });
+  await db.moduleVersion.create({ data: { moduleId: author.id, hash, manifest: manifest("author", true), intent: {}, report: {}, source: "user", status: "approved" } });
   const caller: Caller = { kind: "module", module: "author", moduleId: author.id, hash };
   const ports = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-08T12:00:00Z") };
   const root = join(dataDir, "platform", "content", author.id, "alpha");
@@ -32,9 +32,9 @@ async function fixture() {
   const submission = { admissionId: admission.admissionId, requestKey: "submit", item: { name: "alpha", dir: "alpha", intent: { changes: ["Fixture"], preserves: [] } } };
   const direct = () => submitCandidates(ports, workspace.id, caller, submission);
   const routed = (key = submission.requestKey, item = submission.item) => callSync(ports, { workspaceId: workspace.id, caller, chain: [], path: [] }, "modules.submit", { admissionId: admission.admissionId, item }, { key });
-  const issuerScope = (scope?: "modules:submit") => db.moduleVersion.update({ where: { moduleId_hash: { moduleId: author.id, hash } }, data: { manifest: manifest("author", scope) } });
-  const revokeIssuer = () => issuerScope();
-  return { db, ports, workspace, caller, root, submission, direct, routed, revokeIssuer, issuerScope };
+  const issuerAdmin = (admin = false) => db.moduleVersion.update({ where: { moduleId_hash: { moduleId: author.id, hash } }, data: { manifest: manifest("author", admin) } });
+  const revokeIssuer = () => issuerAdmin();
+  return { db, ports, workspace, caller, root, submission, direct, routed, revokeIssuer, issuerAdmin };
 }
 async function refusal(operation: Promise<unknown>) {
   const result = await operation.then(value => ({ value, error: null }), (error: unknown) => ({ value: null, error }));

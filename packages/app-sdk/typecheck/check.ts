@@ -7,12 +7,12 @@ import { writeCallsDeclaration } from "./calls";
 
 const [moduleDir, sdkDir] = process.argv.slice(2).map(path => resolve(path));
 if (!moduleDir || !sdkDir) { console.error("Usage: bun check.ts <moduleDir> <sdkDir>"); process.exit(2); }
-const manifest = JSON.parse(readFileSync(join(moduleDir, "module.json"), "utf8")) as { entry: unknown };
+const manifest = JSON.parse(readFileSync(join(moduleDir, "module.json"), "utf8")) as { entry: unknown; uses?: string[]; admin?: boolean };
 if (typeof manifest.entry !== "string") {
   console.log(JSON.stringify({ status: "skipped", reason: "explicit entry has no declared check" }));
   process.exit(0);
 }
-await writeCallsDeclaration(sdkDir);
+await writeCallsDeclaration(sdkDir, manifest);
 const entry = join(moduleDir, manifest.entry);
 const options: ts.CompilerOptions = {
   strict: true, noEmit: true, skipLibCheck: true, isolatedModules: true, esModuleInterop: true, resolveJsonModule: true, allowImportingTsExtensions: true,

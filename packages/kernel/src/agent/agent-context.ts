@@ -8,7 +8,7 @@ import { createProviderControl } from "./provider-channel";
 import { assertApprovedAgentPrincipal } from "./agent-context-admission";
 import { selectContextTools } from "./agent-context-tools";
 import { selectAgentProvider, providerView, type ProviderBinding } from "./agent-provider";
-import { agentCommandId, contextRequestDigest, modulePrincipal, ownedContext, type AgentPrincipal, type ModulePrincipal } from "./agent-context-state";
+import { agentCommandId, contextRequestDigest, modulePrincipal, ownedContext, ownedRun, type AgentPrincipal, type ModulePrincipal } from "./agent-context-state";
 import { executeContextCommand, type ContextCommand } from "./agent-context-admission";
 
 export { ownedRun, view, type ModulePrincipal } from "./agent-context-state";
@@ -84,6 +84,14 @@ async function applyEffects(ports: StewardPorts, command: ContextCommand, output
   return output;
 }
 
+async function selectAdmissionProvider(ports: StewardPorts, principal: ContextCommand["principal"], args: Record<string, unknown>) {
+  if (typeof args.parentRunId !== "string") return selectContextProvider(ports, principal, args);
+  const parent = await ownedRun(ports.db, principal, args.parentRunId);
+  const previous = await ports.db.agentRunProvider.findUnique({ where: { runId: parent.id } });
+  if (!previous) throw new CallError("unavailable", "Parent Agent provider is unavailable");
+  return !args.providerId || args.providerId === previous.providerId ? previous : selectContextProvider(ports, principal, args);
+}
+
 /** Kernel retains only scoped context identity, admission receipts and durable Run evidence. */
 export async function admitContextPrimitive(ports: StewardPorts, rawPrincipal: AgentPrincipal, name: string, args: Record<string, unknown>,
   ...[settle = false, settledOutput]: [settle?: boolean, settledOutput?: Prisma.InputJsonValue]) {
@@ -92,9 +100,9 @@ export async function admitContextPrimitive(ports: StewardPorts, rawPrincipal: A
   if (name === "run" && args.providerRegistration === true) {
     const prior = await registeredRunReceipt(ports, principal, args);
     if (prior) return prior.output;
-    binding = await selectContextProvider(ports, principal, args);
+    binding = await selectAdmissionProvider(ports, principal, args);
   }
-  const selection = name === "run" ? await selectRunTools(ports, principal, args) : undefined;
+  const selection = name === "run" && !args.parentRunId ? await selectRunTools(ports, principal, args) : undefined;
   const answer = name === "respond" ? parseAnswer(args.answer) : undefined;
   const cwd = name === "run" && args.cwd !== undefined ? await preparedCwd(args.cwd) : undefined;
   const command: ContextCommand = { principal, name, args, settle, settledOutput, binding, selection, answer, cwd };

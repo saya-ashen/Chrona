@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { moduleManifestSchema, type KernelScope } from "@chrona/contracts/steward";
+import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { PrismaClient } from "@chrona/db/generated/prisma/client";
 import { ensureSqliteDatabase } from "@chrona/db/sqlite-migrations";
 import { PrismaBunSqlite } from "prisma-adapter-bun-sqlite";
@@ -60,12 +60,12 @@ export async function factIntegrationFixture(cleanups: (() => Promise<void>)[]) 
   function origin(row: { id: string; name: string }, hash: string) {
     return { ...kernelOrigin(workspaceId), caller: { kind: "module" as const, module: row.name, moduleId: row.id, hash } };
   }
-  async function app(name: string, scopes: KernelScope[] = []) {
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, scopes });
+  async function app(name: string, uses = ["activity.*", "notification-channel.send"]) {
+    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses });
     const row = await ports.db.module.create({ data: { workspaceId, name } });
     const hash = await installTestModuleVersion(ports, row, manifest);
-    return { row, origin: origin(row, hash), async replaceVersion(scopes: KernelScope[] = []) {
-      return origin(row, await installTestModuleVersion(ports, row, { ...manifest, scopes }, "replacement"));
+    return { row, origin: origin(row, hash), async replaceVersion(uses = ["activity.*", "notification-channel.send"]) {
+      return origin(row, await installTestModuleVersion(ports, row, { ...manifest, uses }, "replacement"));
     } };
   }
   async function channel({ onReceive, loseFirstReply = false }: { onReceive?: () => Promise<void>; loseFirstReply?: boolean } = {}) {

@@ -5,8 +5,8 @@ import { createApprovals, isModuleRequest, moduleRequestExpired, withdrawModuleR
 import { createModules, isModuleApproval } from "../modules/modules";
 import { AwaitUser, CallError, type Caller, type SystemModule } from "../modules/module-calls";
 import type { StewardPorts } from "../ports";
-import { hasKernelScope } from "../modules/module-owner";
-import { entry, json, requireScope } from "./shared";
+import { isAdminCaller } from "../modules/module-owner";
+import { entry, json, requireAdmin } from "./shared";
 
 /** `approvals`: owner decisions, plus each module's own requests. */
 /** v2-16: one approval per async call (redeliveries find it); the call waits until the user decides. */
@@ -39,11 +39,11 @@ export const approvals: SystemModule = {
     if (name === "request") return moduleRequest(ports, workspaceId, entry(caller), call, args);
     if (name === "status") return moduleRequestStatus(ports, workspaceId, entry(caller), String(args.approval));
     if (name === 'withdraw') {
-      const requester = await hasKernelScope(ports.db, workspaceId, caller, "approvals:resolve") ? null : entry(caller);
+      const requester = await isAdminCaller(ports.db, workspaceId, caller) ? null : entry(caller);
       const row = await withdrawModuleRequest({ db: ports.db, workspaceId, now: ports.now }, requester, String(args.approval), String(args.reason));
       return json(row);
     }
-    const owner = await requireScope(ports.db, workspaceId, caller, "approvals:resolve");
+    const owner = await requireAdmin(ports.db, workspaceId, caller);
     const modules = createModules(ports, workspaceId);
     const service = createApprovals({ db: ports.db, workspaceId, now: ports.now }, async action => {
       // Approved lifecycle actions use the same dispatcher regardless of the application that requested them.

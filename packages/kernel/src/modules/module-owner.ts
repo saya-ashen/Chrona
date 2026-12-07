@@ -1,4 +1,4 @@
-import { moduleManifestSchema, secretNames, type KernelScope, type ModuleManifest } from "@chrona/contracts/steward";
+import { moduleManifestSchema, secretNames, type ModuleManifest } from "@chrona/contracts/steward";
 import { addsOAuthDefinitions } from "../secrets/oauth-definition";
 import type { Prisma } from "@chrona/db";
 import type { Caller } from "./module-call-types";
@@ -13,14 +13,14 @@ export async function currentCallerManifest(db: StewardPorts["db"] | Prisma.Tran
   const manifest = moduleManifestSchema.safeParse(module?.versions[0]?.manifest).data;
   return manifest?.name === caller.module ? manifest : null;
 }
-export async function hasKernelScope(db: StewardPorts["db"] | Prisma.TransactionClient, workspaceId: string, caller: Caller, scope: KernelScope): Promise<boolean> {
+export async function isAdminCaller(db: StewardPorts["db"] | Prisma.TransactionClient, workspaceId: string, caller: Caller): Promise<boolean> {
   if (caller.kind === "owner") return true;
-  return caller.kind === "module" && (await currentCallerManifest(db, workspaceId, caller))?.scopes.includes(scope) === true;
+  return caller.kind === "module" && (await currentCallerManifest(db, workspaceId, caller))?.admin === true;
 }
 
-/** Credential and scope expansion require the same approval on every activation path. */
-export function requiresCapabilityApproval(manifest: ModuleManifest, previous: Pick<ModuleManifest, "scopes" | "secrets"> | null) {
+/** Credential and admin expansion require the same approval on every activation path. */
+export function requiresCapabilityApproval(manifest: ModuleManifest, previous: Pick<ModuleManifest, "admin" | "secrets"> | null) {
   const had = previous ? secretNames(previous) : [];
   return secretNames(manifest).some(name => !had.includes(name)) || addsOAuthDefinitions(manifest, previous)
-    || manifest.scopes.some(scope => !previous?.scopes.includes(scope));
+    || (manifest.admin && previous?.admin !== true);
 }

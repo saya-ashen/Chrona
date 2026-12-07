@@ -32,9 +32,9 @@ async function fixture() {
   });
   const workspace = await ports.db.workspace.create({ data: { name: "receipt regressions" } });
   const owner = { ...kernelOrigin(workspace.id), caller: { kind: "owner" as const, via: null } };
-  async function app(name: string, scope?: "settings:manage") {
+  async function app(name: string, admin = false) {
     const row = await ports.db.module.create({ data: { workspaceId: workspace.id, name, activeHash: `${name}-v1` } });
-    const manifest = moduleManifestSchema.parse({ name, scopes: scope ? [scope] : [], uses: ["*"], entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "observe", description: "Observe", parameters: { type: "object", properties: {} }, output: { type: "object", properties: {} } }] });
+    const manifest = moduleManifestSchema.parse({ name, admin, uses: ["*"], entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "observe", description: "Observe", parameters: { type: "object", properties: {} }, output: { type: "object", properties: {} } }] });
     row.activeHash = await installTestModuleVersion(ports, row, manifest);
     const origin = { ...kernelOrigin(workspace.id), caller: { kind: "module" as const, module: name, moduleId: row.id, hash: row.activeHash! } };
     return { row, manifest, origin, scope: { workspaceId: workspace.id, moduleId: row.id, hash: row.activeHash!, manifest } };
@@ -328,7 +328,7 @@ test("operation reads distinguish missing approval evidence, approved work, and 
 });
 
 test.each(["sync", "async"] as const)("%s keyed write commits its receipt without attempting routed-call diagnostics", async mode => {
-  const f = await fixture(), app = await f.app("entry", "settings:manage");
+  const f = await fixture(), app = await f.app("entry", true);
   // Fail any unexpected routed-call insert; successful routes must not attempt one.
   await f.db.$executeRawUnsafe(`CREATE TRIGGER fail_route_log BEFORE INSERT ON "ModuleCall" WHEN NEW.method = 'call' BEGIN SELECT RAISE(FAIL, 'private-database-error-payload'); END`);
   const diagnostic = spyOn(console, "error").mockImplementation(() => {});
@@ -353,7 +353,7 @@ test.each(["sync", "async"] as const)("%s keyed write commits its receipt withou
 });
 
 test("rejected-call diagnostics preserve the routing error when their insert fails", async () => {
-  const f = await fixture(), app = await f.app("entry", "settings:manage");
+  const f = await fixture(), app = await f.app("entry", true);
   await f.db.$executeRawUnsafe(`CREATE TRIGGER fail_route_log BEFORE INSERT ON "ModuleCall" WHEN NEW.method = 'call' BEGIN SELECT RAISE(FAIL, 'private-database-error-payload'); END`);
   const diagnostic = spyOn(console, "error").mockImplementation(() => {});
   cleanup.push(() => { diagnostic.mockRestore(); });

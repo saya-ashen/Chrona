@@ -1,5 +1,6 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { matchesUse } from "@chrona/contracts/steward";
 
 /** The JSON Schema subset rendered here; other keywords leave the type unknown. */
 export type JsonSchema = boolean | {
@@ -17,7 +18,16 @@ export type JsonSchema = boolean | {
 };
 
 /** Language-neutral calls.json: null means undeclared or unrepresentable. */
-export type CallContracts = Record<string, { input: JsonSchema | null; output: JsonSchema | null }>;
+export type CallContracts = Record<string, { input: JsonSchema | null; output: JsonSchema | null; adminOnly?: boolean; visibility?: readonly string[] }>;
+type CallManifest = { uses?: readonly string[]; admin?: boolean };
+
+export function selectCallContracts(contracts: CallContracts, { uses = [], admin = false }: CallManifest): CallContracts {
+  return Object.fromEntries(Object.entries(contracts).filter(([target, contract]) => {
+    const [moduleName, toolName] = target.split(".");
+    return moduleName && toolName && matchesUse(uses, moduleName, toolName)
+      && (!contract.adminOnly || admin) && !contract.visibility?.every(audience => audience === "kernel");
+  }));
+}
 
 type SchemaObject = Exclude<JsonSchema, boolean>;
 
@@ -62,9 +72,9 @@ export function renderCallsDeclaration(contracts: CallContracts): string {
 }
 
 /** Generate declarations in a writable SDK; callers may make them read-only afterwards. */
-export async function writeCallsDeclaration(sdkDir: string): Promise<void> {
+export async function writeCallsDeclaration(sdkDir: string, manifest?: CallManifest): Promise<void> {
   const contracts = JSON.parse(await readFile(join(sdkDir, "calls.json"), "utf8")) as CallContracts;
-  await writeFile(join(sdkDir, "calls.d.ts"), renderCallsDeclaration(contracts));
+  await writeFile(join(sdkDir, "calls.d.ts"), renderCallsDeclaration(manifest ? selectCallContracts(contracts, manifest) : contracts));
 }
 
 if (import.meta.main) {

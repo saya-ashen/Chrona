@@ -490,9 +490,9 @@ test("stop aggregates every unknown owner while still stopping healthy modules",
   expect(f.pending()).toEqual([]);
 });
 
-test("tool events overlap and calls without uses retain their delivery receipts", async () => {
+test("tool events overlap and declared calls retain their delivery receipts", async () => {
   let active = 0, maximum = 0;
-  const f = await fixture({ uses: [], handler: async (_event, call) => {
+  const f = await fixture({ uses: ["notify.send"], handler: async (_event, call) => {
     maximum = Math.max(maximum, ++active);
     const reply = await call("call", { target: "notify.send", args: { key: "key", level: "now", title: "Title", body: "Body" }, mode: "async", key: "key" } as never);
     await Bun.sleep(5); active--; return { result: reply };
@@ -645,23 +645,24 @@ test("activated reaches opted-in modules once per version and again when a modul
     const hash = await installTestModuleVersion({ db, dataDir }, module, manifest, label);
     return { ...module, activeHash: hash };
   };
-  const web = await create("web", "w1", {}), app = await create("app", "a1", { activated: true, uses: ["web.page-set"] }), quiet = await create("quiet", "q1", { uses: ["web.page-set"] });
+  const web = await create("web", "w1", {}), app = await create("app", "a1", { activated: true, uses: ["web.*"] });
+  const wildcard = await create("wildcard", "all1", { activated: true, uses: ["*"] });
+  await create("quiet", "q1", { uses: ["web.page-set"] });
   const seen: string[] = [];
   const peer = testModuleProcess(async (event, _call, input) => { if (event.trigger.kind === "activated") seen.push(input.codeDir.split("/").at(-1)!); return {}; });
   const ports: StewardPorts = { db, dataDir, now: () => new Date("2026-11-02T12:00:00Z"), publicUrl: null, sandbox: { available: true, isolated: true, startModule: peer.startModule } };
   const supervisor = createModuleSupervisor(ports);
   cleanups.push(async () => { await supervisor.stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
-  await supervisor.reconcile(); await until(() => seen.length === 1);
+  await supervisor.reconcile(); await until(() => seen.length === 2);
   await supervisor.reconcile(); await Bun.sleep(50);
-  expect(seen).toEqual([app.activeHash]);
+  expect(seen).toEqual([app.activeHash, wildcard.activeHash]);
   // web changes version: the app that uses it hears again; the module that did not opt in never does.
   const webV2 = await installTestModuleVersion({ db, dataDir }, web, moduleManifestSchema.parse((await db.moduleVersion.findFirstOrThrow({ where: { moduleId: web.id } })).manifest), "w2");
-  await supervisor.reconcile(); await until(() => seen.length === 2);
-  expect(seen).toEqual([app.activeHash, app.activeHash]);
+  await supervisor.reconcile(); await until(() => seen.length === 3);
+  expect(seen).toEqual([app.activeHash, wildcard.activeHash, app.activeHash]);
   const recorded = async () => JSON.parse(await Bun.file(join(dataDir, "platform/activated.json")).text().catch(() => "{}"));
   await until(async () => (await recorded())[app.id] === `${app.activeHash} web@${webV2}`);
-  expect(await recorded()).toEqual({ [app.id]: `${app.activeHash} web@${webV2}` });
-  expect(quiet.id).not.toBe(app.id);
+  expect(await recorded()).toEqual({ [app.id]: `${app.activeHash} web@${webV2}`, [wildcard.id]: wildcard.activeHash });
 });
 
 

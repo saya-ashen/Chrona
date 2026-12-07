@@ -10,7 +10,7 @@ const kernelUpdateSettingsSchema = updateSettingsSchema;
 import type { StewardPorts } from "./ports";
 import { localDayKey } from "@chrona/domain/steward/local-day";
 import type { Caller } from "./modules/module-call-types";
-import { hasKernelScope } from "./modules/module-owner";
+import { isAdminCaller } from "./modules/module-owner";
 type RecordContext = Pick<StewardPorts, "db" | "now"> & { workspaceId: string; caller?: Caller };
 import { audit } from "./audit";
 import { parseInput, StewardError } from "./errors";
@@ -56,8 +56,8 @@ export function createSettings({ db, workspaceId, now, caller }: RecordContext) 
   return { get, update: async (raw: unknown) => {
     const input = parseInput(kernelUpdateSettingsSchema, raw);
     await db.$transaction(async tx => {
-      if (caller && !await hasKernelScope(tx, workspaceId, caller, "settings:manage")) {
-        throw new StewardError("forbidden", "Required kernel scope: settings:manage");
+      if (caller && !await isAdminCaller(tx, workspaceId, caller)) {
+        throw new StewardError("forbidden", "Kernel admin authority required");
       }
       const row = await tx.workspace.findUnique({ where: { id: workspaceId } });
       if (!row) throw new StewardError("not_found", "Workspace not found");

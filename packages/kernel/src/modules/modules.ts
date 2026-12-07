@@ -209,7 +209,7 @@ export function createModules(ports: StewardPorts, workspaceId: string) {
     checkout: (moduleId: string, hash: string | undefined, dir: string, root: string) => checkout(context, moduleId, hash, dir, root),
     /** Owner view: every workspace module tool, grouped into toolsets. */
     tools: async () => {
-      const catalog = await moduleToolCatalog(ports, { workspaceId, audience: "owner" });
+      const catalog = await moduleToolCatalog(ports, { workspaceId });
       const tools = catalog.map(({ name, inputSchema: { description, ...inputSchema } }) => ({ name, description, inputSchema }));
       return { tools, toolsets: moduleToolsets(catalog) };
     },

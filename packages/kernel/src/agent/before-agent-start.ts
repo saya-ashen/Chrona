@@ -1,4 +1,4 @@
-import { agentHookContribution, agentTurnSource, moduleManifestSchema } from "@chrona/contracts/steward";
+import { agentHookContribution, agentTurnSource, matchesUse, moduleManifestSchema } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { callSync, kernelOrigin } from "../modules/module-calls";
 
@@ -6,7 +6,7 @@ type HookTurn = { workspaceId: string; runId: string; rawSource: unknown; text: 
 function mayContribute(kind: "channel" | "conversation", source: ReturnType<typeof moduleManifestSchema.parse>, target: typeof source) {
   const hook = target.beforeAgentStart;
   if (!hook || hook.scope !== kind) return;
-  if (kind === "channel" ? target.uses.includes(`${source.name}.channel-send`) : source.uses.includes(`${target.name}.${hook.tool}`)) return hook.tool;
+  if (kind === "channel" ? matchesUse(target.uses, source.name, "channel-send") : matchesUse(source.uses, target.name, hook.tool)) return hook.tool;
 }
 
 export async function beforeAgentStart(ports: StewardPorts, { workspaceId, runId, rawSource, text, assertActive }: HookTurn) {

@@ -2,7 +2,7 @@ import { moduleMaterialEntryPath } from "../../../contracts/src/steward/module-m
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { matchesUse, moduleManifestSchema } from "@chrona/contracts/steward";
 import { Prisma } from "@chrona/db";
 import { candidateAdmissionInputSchema, candidateCheckInputSchema, candidateReceiptSchema, candidateSourceInputSchema,
   candidateSubmitInputSchema, fixedCandidateSubmitInputSchema, type CandidateReceipt, type CandidateSubmitInput, type CandidateAdmissionOutput,
@@ -277,7 +277,8 @@ async function assertCandidateReceiptReader(tx: CandidateDb, workspaceId: string
       await assertCandidateSubmitter(tx, workspaceId, set.submitter, caller);
       return;
     }
-    if ((await currentCallerManifest(tx, workspaceId, caller))?.uses.includes("modules.receipt")) return;
+    const manifest = await currentCallerManifest(tx, workspaceId, caller);
+    if (manifest && matchesUse(manifest.uses, "modules", "receipt")) return;
   }
   throw new StewardError("forbidden", "Candidate receipt lookup requires an explicit modules.receipt declaration");
 }

@@ -69,11 +69,12 @@ export type Trigger = Exclude<WireTrigger, {
 type EventResult = {
     result?: unknown;
 };
-type Contract = keyof ChronaCalls & KernelTarget;
-type ArgsOf<K extends Contract> = ChronaCalls[K] extends {
+type NamedContract = keyof ChronaCalls & string;
+type Contract = NamedContract & KernelTarget;
+type ArgsOf<K extends NamedContract> = ChronaCalls[K] extends {
     args: infer A;
 } ? A : never;
-type OutputOf<K extends Contract> = ChronaCalls[K] extends {
+type OutputOf<K extends NamedContract> = ChronaCalls[K] extends {
     output: infer O;
 } ? O : never;
 type SyncOptions = CallOptions & {
@@ -122,7 +123,7 @@ export declare const chrona: {
     /** Symbolic build dependencies bind to actual application IDs supplied with each event. */
     readonly dependencies: Record<string, string>;
     /**
-     * Calls an application tool through Chrona (`target` = {moduleId, tool}); `uses` declares its contract, not runtime admission.
+     * Calls a routed tool through Chrona. The active application's `uses` must match the target.
      * sync (default): resolves to the tool's result; a timeout or crash after delivery rejects with code "unknown".
      * Agent tools only accept sync: run returns admission identity, then read observes progress/completion.
      * async (other tools): needs a `key` (a repeat returns the same call) and resolves at once to { callId, status };
@@ -139,15 +140,15 @@ export declare const chrona: {
         key: string;
     }) => Promise<CallState>;
     /**
-     * A credential listed in the manifest's `secrets` (v2-16: any module; the user saves it in Settings): a routed call to
-     * `secrets.get`, `unavailable` until saved. Never log, store or return it.
+     * Reads a credential listed in the manifest's `secrets`. Requires `uses` to match `secrets.get`.
+     * Returns `unavailable` if no value is available. Never log, store or return the value.
      */
     secret: (params: {
         name: string;
     }) => Promise<{
         value: Record<string, string>;
     }>;
-    /** v2-30 §4: a short-lived OAuth access token the kernel refreshes; `reauthorize` means the user must consent again (`secrets.authorize`). */
+    /** Reads a short-lived OAuth token. Requires `uses` to match `secrets.token`; `reauthorize` means renewed consent is needed. */
     token: (params: {
         name: string;
         provider: "google" | "microsoft";
@@ -190,10 +191,12 @@ export declare const chrona: {
         idleTimeout?: number;
     }) => Bun.Server<undefined>;
 };
-/** One call resolving symbolic `<module>.<tool>` targets against `chrona.dependencies` while preserving explicit options. */
-export declare const applicationCall: <T = unknown>(target: string | {
-    moduleId: string;
-    tool: string;
-}, args?: {
-    [x: string]: unknown;
-}, options?: CallOptions) => Promise<T>;
+type ApplicationCall = {
+    <K extends NamedContract>(target: K, ...rest: object extends ArgsOf<K> ? [args?: ArgsOf<K>, options?: SyncOptions] : [args: ArgsOf<K>, options?: SyncOptions]): Promise<OutputOf<K>>;
+    <K extends NamedContract>(target: Exclude<K, SyncOnlyAgentTarget>, args: ArgsOf<K>, options: CallOptions & {
+        mode: "async";
+    }): Promise<CallState>;
+    <T = unknown, S extends string | CallTarget = string | CallTarget>(target: S & (S extends NamedContract ? never : unknown), args?: Record<string, unknown>, options?: CallOptions): Promise<T>;
+};
+/** Resolve symbolic `<module>.<tool>` targets against `chrona.dependencies`. */
+export declare const applicationCall: ApplicationCall;

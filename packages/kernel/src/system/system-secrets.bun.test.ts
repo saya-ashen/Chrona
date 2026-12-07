@@ -17,7 +17,7 @@ async function fixture(name: string) {
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp(join(tmpdir(), "chrona-secret-claims-"));
   cleanups.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspaceId = (await db.workspace.create({ data: { name: "secrets" } })).id;
-  const manifest = moduleManifestSchema.parse({ name: "consumer", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], secrets: [name] });
+  const manifest = moduleManifestSchema.parse({ name: "consumer", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["secrets.get"], secrets: [name] });
   const module = await db.module.create({ data: { workspaceId, name: manifest.name, activeHash: "v1" } });
   const where = { moduleId_hash: { moduleId: module.id, hash: "v1" } };
   await db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", manifest, source: "provider", intent: {}, report: {}, status: "approved" } });
@@ -85,7 +85,7 @@ test("credential declarations and exact uses do not grant owner management autho
     await expect(f.routed(tool, args)).rejects.toMatchObject({ code: "forbidden" });
   }
   await f.db.moduleVersion.update({ where: f.where, data: { manifest: { ...f.manifest, uses: ["*"],
-      scopes: ["secrets:manage"]
+      admin: true
 } } });
   await f.routed("set", { name: "qq_bot", value: { key: "private" } });
   expect((await f.routed()).output).toEqual({ value: { key: "private" } });

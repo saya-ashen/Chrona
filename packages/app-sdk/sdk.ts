@@ -25,9 +25,10 @@ type EventResult = { result?: unknown };
 const initialBindings: unknown = JSON.parse(process.env.CHRONA_MODULE_BINDINGS ?? "{}");
 if (!initialBindings || typeof initialBindings !== "object" || Array.isArray(initialBindings) || Object.values(initialBindings).some(id => typeof id !== "string" || !id.length || id.length > 128)) throw new Error("Invalid module bindings");
 const dependencies: Record<string, string> = Object.assign(Object.create(null), initialBindings);
-type Contract = keyof ChronaCalls & KernelTarget;
-type ArgsOf<K extends Contract> = ChronaCalls[K] extends { args: infer A } ? A : never;
-type OutputOf<K extends Contract> = ChronaCalls[K] extends { output: infer O } ? O : never;
+type NamedContract = keyof ChronaCalls & string;
+type Contract = NamedContract & KernelTarget;
+type ArgsOf<K extends NamedContract> = ChronaCalls[K] extends { args: infer A } ? A : never;
+type OutputOf<K extends NamedContract> = ChronaCalls[K] extends { output: infer O } ? O : never;
 type SyncOptions = CallOptions & { mode?: "sync" };
 // These kernel tools never enqueue routed async work; a Run has its own lifecycle.
 const syncOnlyAgentTargets = ["agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover"] as const;
@@ -131,7 +132,7 @@ export const chrona = {
     return context?.active ? context.bindings : dependencies;
   },
   /**
-   * Calls an application tool through Chrona (`target` = {moduleId, tool}); `uses` declares its contract, not runtime admission.
+   * Calls a routed tool through Chrona. The active application's `uses` must match the target.
    * sync (default): resolves to the tool's result; a timeout or crash after delivery rejects with code "unknown".
    * Agent tools only accept sync: run returns admission identity, then read observes progress/completion.
    * async (other tools): needs a `key` (a repeat returns the same call) and resolves at once to { callId, status };
@@ -147,11 +148,11 @@ export const chrona = {
   /** Routed call receipt, including keyed sync calls. Agent run/write/stop retain outputs; Run progress uses agent.read. */
   callStatus: (selector: string | { callId: string } | { target: CallTarget; key: string }) => call<CallState>("callStatus", typeof selector === "string" ? { callId: selector } : selector),
   /**
-   * A credential listed in the manifest's `secrets` (v2-16: any module; the user saves it in Settings): a routed call to
-   * `secrets.get`, `unavailable` until saved. Never log, store or return it.
+   * Reads a credential listed in the manifest's `secrets`. Requires `uses` to match `secrets.get`.
+   * Returns `unavailable` if no value is available. Never log, store or return the value.
    */
   secret: (params: { name: string }) => chrona.call<{ value: Record<string, string> }>("secrets.get", params),
-  /** v2-30 §4: a short-lived OAuth access token the kernel refreshes; `reauthorize` means the user must consent again (`secrets.authorize`). */
+  /** Reads a short-lived OAuth token. Requires `uses` to match `secrets.token`; `reauthorize` means renewed consent is needed. */
   token: (params: { name: string; provider: "google" | "microsoft"; account?: string }) => chrona.call<{ accessToken: string; expiresAt: string }>("secrets.token", params),
   /** Runs a tool without a shell, passing credentials only to the child and redacting its output. */
   // eslint-disable-next-line complexity -- Keep credential lifetime, child cleanup and redaction in one audited scope.
@@ -252,8 +253,16 @@ export const chrona = {
     return server;
   },
 };
-/** One call resolving symbolic `<module>.<tool>` targets against `chrona.dependencies` while preserving explicit options. */
+type ApplicationCall = {
+  <K extends NamedContract>(target: K,
+    ...rest: object extends ArgsOf<K> ? [args?: ArgsOf<K>, options?: SyncOptions] : [args: ArgsOf<K>, options?: SyncOptions]): Promise<OutputOf<K>>;
+  <K extends NamedContract>(target: Exclude<K, SyncOnlyAgentTarget>, args: ArgsOf<K>, options: CallOptions & { mode: "async" }): Promise<CallState>;
+  <T = unknown, S extends string | CallTarget = string | CallTarget>(target: S & (S extends NamedContract ? never : unknown),
+    args?: Record<string, unknown>, options?: CallOptions): Promise<T>;
+};
+
+/** Resolve symbolic `<module>.<tool>` targets against `chrona.dependencies`. */
 export const applicationCall = createApplicationCall(
   <T = unknown>(target: CallTarget, args?: Record<string, unknown>, options?: CallOptions) => chrona.call<T>(target as CallTarget, args, options),
   () => chrona.dependencies,
-);
+) as ApplicationCall;

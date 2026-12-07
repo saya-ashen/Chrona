@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { agentInspectOutput, agentTranscriptPageSchema, kernelAgentInputs, providerNativeOutput, runtimeTranscriptSchema } from "@chrona/contracts/steward";
+import { agentInspectOutput, agentTranscriptPageSchema, clipSubagentProjection, kernelAgentInputs, providerNativeOutput, runtimeTranscriptSchema } from "@chrona/contracts/steward";
 import type { Prisma } from "@chrona/db";
 import { publicSystemTools } from "./tool-contract-declarations";
 import type { SystemModule } from "../modules/module-system-types";
@@ -29,6 +29,17 @@ function cursorSequence(cursor: string | undefined, runId: string, kind: string)
   } catch { throw new CallError("invalid", "Read cursor belongs to another Run or view"); }
 }
 type AgentReadInput = ReturnType<typeof kernelAgentInputs.read.parse>;
+type Transcript = ReturnType<typeof runtimeTranscriptSchema.parse>;
+
+function maskTranscript(items: Transcript, maxBytes: number) {
+  // Redaction markers can make a field longer than its original display limit.
+  // Clip the already validated projections after masking, before re-validating the response.
+  const masked = maskProviderPayload(items, [], maxBytes) as Transcript;
+  for (const item of masked) {
+    if (item.kind !== "text" && item.subagent) item.subagent = clipSubagentProjection(item.subagent);
+  }
+  return runtimeTranscriptSchema.parse(masked);
+}
 
 async function readTranscriptPage(ports: StewardPorts, principal: ModulePrincipal, args: Extract<AgentReadInput, { transcriptPage: unknown }>) {
   await assertApprovedAgentPrincipal(ports.db, principal);
@@ -56,7 +67,7 @@ async function readTranscriptPage(ports: StewardPorts, principal: ModulePrincipa
     }
   });
   return { transcriptPage: agentTranscriptPageSchema.parse({
-    items: maskProviderPayload(items, [], 512 * 1024), nextCursor: page.nextCursor && `${prefix}${page.nextCursor}`,
+    items: maskTranscript(items, 512 * 1024), nextCursor: page.nextCursor && `${prefix}${page.nextCursor}`,
     gaps,
   }) };
 }
@@ -85,7 +96,7 @@ async function read(ports: StewardPorts, principal: ModulePrincipal, args: Exclu
         // A normalized conversation is a collection of messages, not a native RPC reply.
         // Keep its complete bounded transcript below the 32 MiB module transport envelope.
         const records = runtimeTranscriptSchema.parse(raw).filter(item => item.kind !== "text" || !item.partial || (live && item.id === run.id));
-        transcript = runtimeTranscriptSchema.parse(maskProviderPayload(records, [], 16 * 1024 * 1024));
+        transcript = maskTranscript(records, 16 * 1024 * 1024);
         transcriptState = { status: "available" };
       }
     } catch (error) {

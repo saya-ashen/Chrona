@@ -87,13 +87,13 @@ async function fixture(onControl?: (name: string) => Promise<void>, registration
     ...(toolExposure ? { direct: { type: "boolean" }, namespace: { type: "object", properties: { name: string, description: string } } } : {}),
   }, required: ["name", "description", "parameters", "reference"] } } });
   const backend = await db.module.create({ data: { workspaceId, name: "test-backend", status: "active", activeHash: "backend-v1" } });
-  const manifest = moduleManifestSchema.parse({ name: backend.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.register", "runtime-callback.event", "runtime-callback.before-agent-start"], tools: Object.values(registration.endpoints).map(name => ({ name, description: name, visibility: ["kernel"], ...(transcriptPages && name === "transcript" ? { readOnly: true } : {}), parameters: { type: "object", properties: name === "health" ? {} : name === "start" ? startProperties : name === "native" ? { operationId: string, request: object } : name === "inspect" ? { operationId: string, configurationRevision: string, query: string, version: { type: "number" }, args: object } : name === "transcript" ? { sessionDir: string, runId: string, limit: { type: "number" },
+  const manifest = moduleManifestSchema.parse({ name: backend.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.*", "runtime-callback.*"], tools: Object.values(registration.endpoints).map(name => ({ name, description: name, visibility: ["kernel"], ...(transcriptPages && name === "transcript" ? { readOnly: true } : {}), parameters: { type: "object", properties: name === "health" ? {} : name === "start" ? startProperties : name === "native" ? { operationId: string, request: object } : name === "inspect" ? { operationId: string, configurationRevision: string, query: string, version: { type: "number" }, args: object } : name === "transcript" ? { sessionDir: string, runId: string, limit: { type: "number" },
     ...(transcriptPages ? { page: { type: "boolean" }, cursor: string } : {}) } : name === "complete" ? { commandKey: string, prompt: string, system: string, model: string, thinking: string, configurationRevision: string, maxOutputTokens: { type: "number" }, timeoutMs: { type: "number" } } : { operationId: string, message: string } }, output: {} })).concat([{ name: "configure", description: "Provider configuration", visibility: ["owner"], parameters: { type: "object", properties: {} }, output: {} }]) });
   backend.activeHash = await installTestModuleVersion(ports, backend, manifest);
   const backendCaller = { kind: "module" as const, module: backend.name, moduleId: backend.id, hash: backend.activeHash! };
   async function installCaller(name: string, hook?: "source" | "context" | "channel", channelUses = ["entry-app.channel-send"]) {
     const row = await db.module.create({ data: { workspaceId, name, status: "active", activeHash: "caller-v1" } });
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.run", "agent.inspect", "agent.native", "agent.read", "agent.write", "agent.stop", "agent.recover", `${name}.echo`, ...(hook === "source" ? ["context-fixture.before-agent-start"] : hook === "channel" ? channelUses : [])],
+    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.run", "agent.inspect", "agent.native", "agent.read", "agent.write", "agent.stop", "agent.recover", `${name}.echo`, ...(hook === "source" ? ["context-fixture.*"] : hook === "channel" ? channelUses : [])],
       ...(hook ? {} : { model: { tier: "any", maxCalls: 2, maxOutputTokens: 20 } }),
       ...(hook === "context" || hook === "channel" ? { beforeAgentStart: { tool: "before-agent-start", scope: hook === "context" ? "conversation" : "channel" } } : {}),
       tools: [{ name: "echo", description: "Echo", visibility: ["modules"], parameters: { type: "object", properties: {} }, output: {} },
@@ -127,6 +127,60 @@ async function fixture(onControl?: (name: string) => Promise<void>, registration
     setTranscriptPage: (read: (args: Record<string, unknown>) => unknown) => { transcriptPage = read; },
     failNative: () => { nativeFails = true; }, unconfirmedStop: () => { confirmStop = false; } };
 }
+
+test("[KERNEL-190] a child inherits the live parent's directory, tool policy, and an independent bounded Run", async () => {
+  const restricted = { ...declaration, capabilities: { ...declaration.capabilities, restrictedDelegation: true as const } };
+  const f = await fixture(undefined, restricted, true);
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, restricted);
+  const parent = await f.run("delegate-parent", { tools: [{ moduleId: f.caller.moduleId, tool: "echo",
+    confirmation: { previewFields: ["message"] } }], confirmationTimeoutSeconds: 60 });
+  const parentInput = await f.claim(parent.runId);
+  const parentHandle = await startLocalProvider(f.ports, f.workspaceId, parentInput);
+  const requested = { parentRunId: parent.runId, tools: [{ moduleId: f.caller.moduleId, tool: "echo" }, "agent.providers", { moduleId: "missing", tool: "tool" }],
+    delegationTimeoutSeconds: 30 };
+  const child = await f.run("delegate-child", requested);
+  expect(await f.run("delegate-child", requested)).toEqual(child);
+  expect(child.contextId).not.toBe(parent.contextId);
+  const childInput = await f.claim(child.runId);
+  expect(childInput.cwd).toBe(parentInput.cwd);
+  expect(childInput.deadline!.getTime()).toBeLessThanOrEqual(Date.now() + 30_000);
+  const admission = await f.db.agentRunAdmission.findUniqueOrThrow({ where: { runId: child.runId } });
+  expect(admission.targets).toEqual([{ target: "entry-app.echo", moduleId: f.caller.moduleId, expectedHash: f.caller.hash,
+    activeHash: f.caller.hash, contractHash: expect.any(String), confirmation: { previewFields: ["message"], timeoutSeconds: 60 } }]);
+  await expect(f.run("grandchild", { parentRunId: child.runId })).rejects.toMatchObject({ code: "forbidden" });
+  await expect(f.run("directory-override", { ...requested, providerOptions: { remoteCwd: "/other" } })).rejects.toMatchObject({ code: "forbidden" });
+  const stranger = await f.installCaller("stranger");
+  await expect(agent.handle({ ports: f.ports, workspaceId: f.workspaceId, caller: stranger, call: { id: "foreign", key: "foreign" } },
+    "run", { prompt: "different caller", parentRunId: parent.runId })).rejects.toMatchObject({ code: "not_found" });
+  const expiring = await f.run("expiring-child", { parentRunId: parent.runId, delegationTimeoutSeconds: 1 });
+  const trailing = await f.run("fresh-child", { parentRunId: parent.runId });
+  expect((await createRuns(f.ports, f.workspaceId).claimNext("background", new Date(Date.now() + 2000)))?.runId).toBe(trailing.runId);
+  expect((await f.invoke("read", { runId: expiring.runId }, "expired-read") as { ended: boolean }).ended).toBe(true);
+  await f.db.run.update({ where: { id: parent.runId }, data: { cancelRequestedAt: new Date() } });
+  await expect(f.run("cancelled-parent", requested)).rejects.toMatchObject({ code: "forbidden" });
+  await parentHandle.abort();
+});
+
+test("[KERNEL-192] remote delegation without a cwd keeps the exact parent Provider binding", async () => {
+  const remote = { ...declaration, capabilities: { ...declaration.capabilities, restrictedDelegation: true as const, remote: true as const } };
+  const f = await fixture(undefined, remote);
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, remote);
+  const { remote: _remote, ...capabilities } = remote.capabilities;
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, { ...remote, id: "other-local", capabilities });
+  const parent = await f.run("remote-parent", { providerId: remote.id });
+  const parentInput = await f.claim(parent.runId);
+  const parentHandle = await startLocalProvider(f.ports, f.workspaceId, parentInput);
+  await expect(f.run("changed-binding", { parentRunId: parent.runId, providerId: "other-local" })).rejects.toMatchObject({ code: "forbidden" });
+  await expect(f.run("changed-directory", { parentRunId: parent.runId, providerOptions: { remoteCwd: "/other" } })).rejects.toMatchObject({ code: "forbidden" });
+  const child = await f.run("remote-child", { parentRunId: parent.runId });
+  const childHandle = await startLocalProvider(f.ports, f.workspaceId, await f.claim(child.runId));
+  expect(f.requests.find(request => request.name === "start" && request.args.operationId === child.runId)?.args).toMatchObject({
+    cwd: parentInput.cwd, resources: "minimal", providerOptions: { chronaRestrictedDelegation: true, chronaRestrictedParentRunId: parent.runId },
+  });
+  await childHandle.abort();
+  await parentHandle.abort();
+  await Promise.all([childHandle.done, parentHandle.done]);
+}, 10_000);
 
 test("bound Provider receives a hook contribution without changing the Run or write text", async () => {
   const f = await fixture(undefined, declaration, false, false, true);
@@ -684,7 +738,8 @@ test("[INV-001] a declared credential is delivered separately from the Provider 
   const credential = "synthetic-managed-run-credential";
   const where = { moduleId_hash: { moduleId: f.caller.moduleId, hash: f.caller.hash } };
   const version = await f.db.moduleVersion.findUniqueOrThrow({ where });
-  const manifest = moduleManifestSchema.parse({ ...(version.manifest as object), secrets: [name] });
+  const previous = moduleManifestSchema.parse(version.manifest);
+  const manifest = { ...previous, uses: [...previous.uses, "secrets.get"], secrets: [name] };
   await f.db.moduleVersion.update({ where, data: { manifest } });
   const origin = kernelOrigin(f.workspaceId);
   await callSync(f.ports, { ...origin, caller: { kind: "owner", via: null } }, "secrets.set", { name, value: { apiKey: credential } });
@@ -852,6 +907,26 @@ test("stop confirms only the bound backend outcome receipt", async () => {
   await handle.done;
 }, 10000);
 
+
+test("a lost abort response settles the same stop receipt after confirmed terminal evidence", async () => {
+  const f = await fixture(async name => {
+    if (name === "abort") throw new CallError("unknown", "Abort response lost");
+  });
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const { runId } = await f.run("lost-stop-run");
+  const handle = await startLocalProvider(f.ports, f.workspaceId, await f.claim(runId));
+  await expect(f.invoke("stop", { runId }, "lost-stop")).rejects.toMatchObject({ code: "unknown" });
+  await expect(f.invoke("stop", { runId }, "lost-stop")).rejects.toMatchObject({ code: "unknown" });
+  const callbackId = String(f.requests.find(row => row.name === "start")!.args.callbacks);
+  const outcome = { outcome: "finished", sessionId: null, error: null } as const;
+  await callSync(f.ports, { ...kernelOrigin(f.workspaceId), caller: f.backendCaller }, "runtime-callback.event", {
+    callbackId, event: { kind: "settled", operationId: runId, outcome },
+  });
+  await handle.done;
+  await createRuns(f.ports, f.workspaceId).finish(runId, outcome, { stopEvidence: "provider_exited" });
+  expect(await f.invoke("stop", { runId }, "lost-stop")).toMatchObject({ active: false, stopConfirmed: true });
+  expect(f.requests.filter(request => request.name === "abort")).toHaveLength(1);
+});
 
 test("unconfirmed stop blocks only its own context and cannot masquerade as a stop receipt", async () => {
   const f = await fixture();

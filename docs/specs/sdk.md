@@ -5,7 +5,7 @@
 - **模块 / 子系统**：`sdk`
 - **仓库位置**：`packages/app-sdk`、`packages/contracts/src/steward`
 - **ID 前缀**：`SDK`
-- **最近核对**：`2026-12-05`（HEAD: `e6e56709` + 当前工作树）
+- **最近核对**：`2026-12-07`（权限模型收口为 `uses` + `admin` + `agentCallable`，新增 `SDK-068`）
 
 初版通过静态核对关联了既有自动化用例（`StaticRef`），是否已挂接 `[SDK-NNN]` 标签可通过 `bun run check:specs --filter SDK` 查看。`implemented` 表示找到实现而无对应的完整测试证据；`planned` 只用于有明确目标且当前源码仍有缺口的行为（跳过或 TODO 用例不计作测试覆盖）。无 `verified` 条目。
 
@@ -58,7 +58,7 @@
 | `SDK-018` | 已生成 calls JSON | 生成 ChronaCalls 声明 | 保留接口、目标及属性名字 | 处理需转义的名字 | `Unit` ([`packages/app-sdk/typecheck/calls.bun.test.ts`](../../packages/app-sdk/typecheck/calls.bun.test.ts)，`calls JSON renders the existing ChronaCalls interface, escaping targets and properties`) | `tested` |
 | `SDK-019` | 无效调用或无法读取写入文件 | 运行 calls 生成命令 | 非零退出并报告 | 缺 JSON、损坏 JSON 或写失败均明确拒绝 | `Unit` ([`packages/app-sdk/typecheck/calls.bun.test.ts`](../../packages/app-sdk/typecheck/calls.bun.test.ts)，`calls CLI reports usage, missing JSON, malformed JSON and write failures as nonzero`) | `tested` |
 | `SDK-020` | 已有声明文件但新 JSON 不完整 | 生成声明 | 拒绝无效输入 | 保留已有声明 | `Unit` ([`packages/app-sdk/typecheck/calls.bun.test.ts`](../../packages/app-sdk/typecheck/calls.bun.test.ts)，`generated truncated JSON cannot replace the last declaration`) | `tested` |
-| `SDK-021` | 对应用运行 SDK 类型检查 | check | 使用重新生成的合同并保留诊断 | 拒绝不符合推断结果的调用 | `Unit` ([`packages/app-sdk/typecheck/calls.bun.test.ts`](../../packages/app-sdk/typecheck/calls.bun.test.ts)，`check generates fresh contracts before checking and preserves diagnostics and guessed-result checks`) | `tested` |
+| `SDK-021` | 对应用运行 SDK 类型检查 | check | 根据清单 `uses` 和 `admin` 重新生成应用及系统工具签名，并报告诊断 | 签名排除内核钩子和无权治理工具，类型检查拒绝不符合签名的调用 | `Unit` ([`packages/app-sdk/typecheck/calls.bun.test.ts`](../../packages/app-sdk/typecheck/calls.bun.test.ts)，`[SDK-021]`) | `tested` |
 
 ### 2.3 公开命名空间、Agent、Provider 与 Hook 合同（`packages/contracts`）
 
@@ -76,7 +76,8 @@
 | `SDK-031` | Provider 问题及答案依类型区分 | JSON roundtrip | 保留各类型字段 | 混用字段受判别约束 | `Unit` ([`packages/contracts/src/steward/provider.bun.test.ts`](../../packages/contracts/src/steward/provider.bun.test.ts)，`Provider questions and answers preserve discriminator-specific fields in JSON`) | `tested` |
 | `SDK-032` | Provider 使用量 | 解析 | 非负安全整数可表达 | 拒绝负数、小数、无限及不安全计数 | `Unit` ([`packages/contracts/src/steward/provider.bun.test.ts`](../../packages/contracts/src/steward/provider.bun.test.ts)，`Provider usage cannot represent negative, fractional, infinite or unsafe counts`) | `tested` |
 | `SDK-033` | runtime 事件与退出证据 | JSON roundtrip | 仅保留匹配类型的退出证据 | 类型不符拒绝 | `Unit` ([`packages/contracts/src/steward/local-runtime.bun.test.ts`](../../packages/contracts/src/steward/local-runtime.bun.test.ts)，`runtime events round-trip only exact stop evidence and matching discriminants`) | `tested` |
-| `SDK-034` | runtime 转录数据 | 解析 | 接受合法条目 | 拒绝混合变体及超量条目 | `Unit` ([`packages/contracts/src/steward/local-runtime.bun.test.ts`](../../packages/contracts/src/steward/local-runtime.bun.test.ts)，`runtime transcripts reject mixed variants and enforce the item cap`) | `tested` |
+| `SDK-034` | runtime 转录数据 | 解析 | 保留可选的模型输出 `messageId`（文本、工具调用）及工具结果的有界 `batchDetails`，接受没有这些字段的旧条目 | 拒绝混合变体、额外的批次字段及超量条目 | `Unit` ([`packages/contracts/src/steward/local-runtime.bun.test.ts`](../../packages/contracts/src/steward/local-runtime.bun.test.ts)，`[SDK-034]`) | `tested` |
+| `SDK-069` | 工具调用或结果携带可选的版本 1 子代理投影 | 构造投影或解析转录、`agent.read` | 单个 `subagent` 字段保留稳定 ID，多个条目可共享 `batchId`。构造时裁剪显示文本和步骤，保留最近最多 30 条及裁剪前总数，投影 JSON 沿用 `SDK-034` 的 128 KiB UTF-8 字节预算 | 接受无投影的旧条目；运行时拒绝文本条目携带投影、非法深度（仅 1 至 2）、嵌套或额外字段、超限的投影，以及 Provider 投影携带 Chrona Run、会话或审批字段。Provider 清单可用精简的版本 1 投影形状声明输出 | `Unit` ([`packages/contracts/src/steward/subagent-projection.bun.test.ts`](../../packages/contracts/src/steward/subagent-projection.bun.test.ts)，`[SDK-069]`) | `tested` |
 
 ### 2.4 模块 Manifest、输入输出、材料版本与 Wire 消息合同（`packages/contracts`）
 
@@ -90,8 +91,8 @@
 | `SDK-040` | 已声明返回 JSON Schema | 验证返回值 | 嵌套记录及 union 得到验证 | 不符合合同的返回被拒绝 | `Unit` ([`packages/contracts/src/steward/module-output.bun.test.ts`](../../packages/contracts/src/steward/module-output.bun.test.ts)，`output contracts compile once and validate nested records and unions`) | `tested` |
 | `SDK-041` | 返回合同处在大小边界 | 校验合同 | 上限等值合法，空 schema 保留一般 JSON | 超限拒绝 | `Unit` ([`packages/contracts/src/steward/module-output.bun.test.ts`](../../packages/contracts/src/steward/module-output.bun.test.ts)，`output contract size is inclusive and empty schemas round trip without narrowing JSON`) | `tested` |
 | `SDK-042` | manifest 声明工具 | 解析 | 必填 output 合同 | 缺失 output 拒绝 | `Unit` ([`packages/contracts/src/steward/module-output.bun.test.ts`](../../packages/contracts/src/steward/module-output.bun.test.ts)，`tool output is mandatory in strict manifests`) | `tested` |
-| `SDK-043` | manifest 声明 uses | 解析 | 保留显式 uses | 退役字段不推断授权 | `Unit` ([`packages/contracts/src/steward/module-manifest-boundary.bun.test.ts`](../../packages/contracts/src/steward/module-manifest-boundary.bun.test.ts)，`current manifests preserve explicit uses without inferring authority from retired fields`) | `tested` |
-| `SDK-044` | manifest 多种权限与交互字段 | 解析 | 独立保留 scope、audience、confirmation | 各字段分别验证 | `Unit` ([`packages/contracts/src/steward/module-manifest-boundary.bun.test.ts`](../../packages/contracts/src/steward/module-manifest-boundary.bun.test.ts)，`scope, audience and confirmation policy are independently validated`) | `tested` |
+| `SDK-043` | manifest 声明 `uses` | 解析 | 原样保留精确工具 `<module>.<tool>`、整模块 `<module>.*` 与全通配 `"*"` | 非法通配格式（如 `*.tool`、`a.*.b`）与重复项拒绝；退役字段不推断授权 | `Unit` ([`packages/contracts/src/steward/module-manifest-boundary.bun.test.ts`](../../packages/contracts/src/steward/module-manifest-boundary.bun.test.ts)（`[SDK-043]`）) | `tested` |
+| `SDK-044` | manifest 声明权限与交互字段 | 解析 | `admin` 可选布尔（默认 `false`，取代旧 8 个 `KERNEL_SCOPES`）；工具独立保留 `agentTool`、`policy` 与 `agentCallable` | 非布尔 `admin` 或非法工具策略组合（如 `readOnly: true` 且 `policy: "ask"`）拒绝 | `Unit` ([`packages/contracts/src/steward/module-manifest-boundary.bun.test.ts`](../../packages/contracts/src/steward/module-manifest-boundary.bun.test.ts)（`[SDK-044]`）) | `tested` |
 | `SDK-045` | 凭据声明存在 OAuth endpoint | 校验 | 保留合法 HTTPS endpoint 和可选字段 | 不合法定义拒绝 | `Unit` ([`packages/contracts/src/steward/module-manifest-boundary.bun.test.ts`](../../packages/contracts/src/steward/module-manifest-boundary.bun.test.ts)，`manifest secret declarations accept bare HTTPS endpoints and preserve optional fields`) | `tested` |
 | `SDK-046` | 声明 Agent 启动前 Hook | 校验 | 要求命名的 kernel-visible read-only 工具 | 无对应工具或声明不符拒绝 | `Unit` ([`packages/contracts/src/steward/module-manifest-boundary.bun.test.ts`](../../packages/contracts/src/steward/module-manifest-boundary.bun.test.ts)，`before-agent-start declarations require a named kernel-visible read-only tool`) | `tested` |
 | `SDK-047` | manifest 含 listener、参数、模型和工具元数据 | 校验 | 各有效声明独立接受 | 各约束分别验证 | `Unit` ([`packages/contracts/src/steward/module-manifest-boundary.bun.test.ts`](../../packages/contracts/src/steward/module-manifest-boundary.bun.test.ts)，`manifest listener, parameter, model and tool metadata constraints are independent`) | `tested` |
@@ -107,6 +108,7 @@
 | `SDK-057` | wire call 参数 | 解析 | 默认值与 async 约束在投递前生效 | 不合法 dispatch 组合拒绝 | `Unit` ([`packages/contracts/src/steward/module-wire.bun.test.ts`](../../packages/contracts/src/steward/module-wire.bun.test.ts)，`wire call defaults and asynchronous dispatch constraints apply before delivery`) | `tested` |
 | `SDK-058` | SDK 消息经过 JSON | 解析 | 已提交 wire 合同与消息验证一致 | 非法选择器拒绝 | `Unit` ([`packages/contracts/src/steward/module-wire.bun.test.ts`](../../packages/contracts/src/steward/module-wire.bun.test.ts)，`JSON message round trips agree with committed wire on valid and invalid selectors`) | `tested` |
 | `SDK-067` | 工具清单声明用户 Agent 发现选项 | 解析 `module.json` | 内核和发行 JSON Schema 均接受省略 `agentTool` 或声明布尔值 | 拒绝非布尔值 | `Unit` ([`packages/contracts/src/steward/module-manifest-boundary.bun.test.ts`](../../packages/contracts/src/steward/module-manifest-boundary.bun.test.ts)，`[SDK-067]`) | `tested` |
+| `SDK-068` | manifest 包含已退役的旧 `scopes` 字段 | 解析 `module.json` | 彻底拒绝旧 `scopes` 字段，仅接受 `admin` 与 `uses`，不保留兼容层 | 非法 `scopes` 值或混合非法字段均拒绝 | `Unit` ([`packages/contracts/src/steward/module-manifest-boundary.bun.test.ts`](../../packages/contracts/src/steward/module-manifest-boundary.bun.test.ts)（`[SDK-068]`）) | `tested` |
 
 ---
 
@@ -124,3 +126,4 @@
 | 日期 | 涉及 ID | 变更说明 |
 | :--- | :--- | :--- |
 | 2026-12-05 | `SDK-001` 至 `SDK-066` | 初版建立并按 SDK 运行时、传输/进程/类型生成、Agent/Hook 合同与模块材料/Wire 合同拆分二级子表。 |
+| 2026-12-07 | `SDK-043`、`044`、`068` | manifest 合同收口为 `uses`（支持 `<module>.*`）+ `admin` 单开关 + `agentCallable`，新增 `SDK-068`（`planned`）。 |

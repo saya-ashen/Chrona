@@ -19,7 +19,8 @@ export function generateContractSchemas() {
     `${namespace}.${tool.name}`,
     { input: tool.input ? z.toJSONSchema(tool.input, { io: "input" }) : normalizedToolInputSchema(tool),
       output: tool.output ? z.toJSONSchema(tool.output) : null,
-      visibility: [...tool.visibility].sort(), policy: tool.policy, idempotent: tool.idempotent },
+      visibility: [...tool.visibility].sort(), policy: tool.policy, idempotent: tool.idempotent,
+      adminOnly: tool.adminOnly === true, agentCallable: tool.agentCallable !== false },
   ])));
   return {
     "system-tools.json": systemTools,

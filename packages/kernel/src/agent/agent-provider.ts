@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { Prisma } from "@chrona/db";
-import { agentProviderRegisterInput as agentRegisterSchema, moduleManifestSchema, runtimeHealthSchema, type ModuleToolParameter } from "@chrona/contracts/steward";
+import { agentProviderRegisterInput as agentRegisterSchema, matchesUse, moduleManifestSchema, runtimeHealthSchema, type ModuleToolParameter } from "@chrona/contracts/steward";
 import type { Caller } from "../modules/module-call-types";
 import type { StewardPorts } from "../ports";
 import { CallError } from "../modules/module-call-error";
@@ -54,7 +54,7 @@ async function declaredProvider(tx: Prisma.TransactionClient, workspaceId: strin
   if (!module || version?.status !== "approved") throw new CallError("forbidden", "Provider registration requires its approved active module");
 
   const manifest = moduleManifestSchema.parse(version.manifest);
-  if (!manifest.uses.includes("agent.register")) throw new CallError("forbidden", "Provider manifest must declare agent.register");
+  if (!matchesUse(manifest.uses, "agent", "register")) throw new CallError("forbidden", "Provider manifest must declare agent.register");
   const contracts = providerContracts(manifest, declaration);
   return { snapshot: { ...declaration, contracts } satisfies ProviderSnapshot,
     startToolFields: providerStartToolFields(manifest, declaration.endpoints.start), manifest };

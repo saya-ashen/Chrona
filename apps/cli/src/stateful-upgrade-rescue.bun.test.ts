@@ -61,7 +61,7 @@ async function fixture() {
   await writeFile(join(folder, "state"), "valuable application data");
   const control = await db.module.create({ data: { workspaceId, name: "rescue-state" } });
   await installTestModuleVersion(ports, control, moduleManifestSchema.parse({ name: control.name, entry: "index.ts", keepAlive: true,
-    listen: "/api/rescue-state", uses: stateUses, scopes: ["approvals:resolve", "owner:tools"] }), "state", stateSource);
+    listen: "/api/rescue-state", uses: stateUses, admin: true }), "state", stateSource);
   await installScenarioProvider(ports, workspaceId, resumableScenarioTurn);
   const platform = join(dataDir, "platform");
   const candidate = { ...manifest, data: { schema: 2, migrate: "index.ts" } };

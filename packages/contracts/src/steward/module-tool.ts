@@ -15,6 +15,9 @@ export const moduleToolSchema = z.object({
   parameters: moduleToolParametersSchema,
   /** Set false to omit this tool from default user Agent discovery. */
   agentTool: z.boolean().optional(),
+  /** Set false to prohibit Agent Run bindings and tool delegation. */
+  agentCallable: z.boolean().optional(),
+  /** Catalog metadata, except for tools reserved exclusively for the kernel. */
   visibility: z.array(z.enum(TOOL_VISIBILITY)).min(1).max(TOOL_VISIBILITY.length).default(["owner"]),
   idempotent: z.boolean().default(false),
   /** Recomputable observation: no execution history. Explicit keys still retain their exact reply. */

@@ -34,7 +34,7 @@ async function fixture() {
   };
   return { db, dataDir, ports, workspace, call };
 }
-const manifest = moduleManifestSchema.parse({ name: "target", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["modules.tools"],
+const manifest = moduleManifestSchema.parse({ name: "target", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["modules.*", "target.read"],
   tools: [{ name: "read", description: "Read", visibility: ["modules", "owner"], idempotent: true, readOnly: true, parameters: { type: "object", properties: {}, required: [] },
       output: {}
 }] });

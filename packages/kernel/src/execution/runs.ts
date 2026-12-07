@@ -17,7 +17,7 @@ export { liveRuns } from "./run-live";
 const hash = (token: string) => createHash("sha256").update(token).digest("hex");
 export { authenticateRun } from "./run-auth";
 type EnqueueRun = { sessionId?: string; lane: RunLane; trigger: RunTrigger; prompt: string; label?: string | null; cwd?: string;
-  providerId?: string; providerOptions?: Prisma.InputJsonObject };
+  providerId?: string; providerOptions?: Prisma.InputJsonObject; deadlineAt?: Date };
 type RunRow = Prisma.RunGetPayload<{ include: { session: true } }>;
 type RunOutcome = Awaited<ReturnType<ProviderAdapter["start"]>["done"]>;
 
@@ -61,7 +61,9 @@ class RunService {
   }
   private async claimQueued(tx: Prisma.TransactionClient, run: RunRow, now: Date, timeoutMinutes: number | null) {
     const timeoutMs = await completionTimeout(tx, run.id, timeoutMinutes === null ? null : timeoutMinutes * 60_000);
-    const token = randomBytes(32).toString("hex"), deadlineAt = timeoutMs === null ? null : new Date(now.getTime() + timeoutMs);
+    const token = randomBytes(32).toString("hex");
+    const expires = Math.min(run.deadlineAt?.getTime() ?? Infinity, timeoutMs === null ? Infinity : now.getTime() + timeoutMs);
+    const deadlineAt = Number.isFinite(expires) ? new Date(expires) : null;
     if (!(await tx.run.updateMany({ where: { id: run.id, status: "queued" }, data: { status: "running", tokenHash: hash(token),
       startedAt: now, deadlineAt, leaseUntil: deadlineAt } })).count) return null;
     await audit(tx, { workspaceId: this.workspaceId, actor: "chrona", kind: "run_claimed", subjectId: run.id, details: { lane: run.lane } });
@@ -77,6 +79,10 @@ class RunService {
       // A queued lease from the former daily quota must not delay a Run.
       const waiting = { workspaceId, lane, status: "queued" };
       for (const run of await tx.run.findMany({ where: waiting, include: { session: true }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] })) {
+        if (runExpired(run, now)) {
+          await this.finishRunIn(tx, run.id, { outcome: "timed_out", sessionId: null, error: "Run deadline expired before start" }, now, "never_started");
+          continue;
+        }
         if ((run.session && run.session.status !== "active") || run.cancelRequestedAt) {
           await this.finishRunIn(tx, run.id, { outcome: "failed", sessionId: null, error: "Run session ended or owner cancelled" }, now, "never_started");
           continue;

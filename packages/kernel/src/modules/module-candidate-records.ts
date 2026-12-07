@@ -6,7 +6,7 @@ import { candidateAdmissionInputSchema, candidateReceiptSchema } from "../../../
 import type { Caller } from "./module-call-types";
 import { type ModuleContext, type ModuleVersion } from "./module-context";
 import { StewardError } from "../errors";
-import { hasKernelScope } from "./module-owner";
+import { isAdminCaller } from "./module-owner";
 import { readStoredVersionMaterial, moduleMaterialDigest } from "./module-artifacts";
 import { assertExternalModule, assertExternalName } from "./module-identity";
 
@@ -25,8 +25,8 @@ export function candidateRequestId(kind: "admission" | "submission", workspaceId
   return `candidate-${kind}:${candidateDigest({ workspaceId, caller, requestKey })}`;
 }
 export async function assertCandidateIssuer(db: CandidateDb, workspaceId: string, caller: Caller) {
-  if (!await db.workspace.findUnique({ where: { id: workspaceId }, select: { id: true } }) || !await hasKernelScope(db, workspaceId,
-    caller, "modules:submit")) throw new StewardError("forbidden", "Required kernel scope: modules:submit");
+  if (!await db.workspace.findUnique({ where: { id: workspaceId }, select: { id: true } }) || !await isAdminCaller(db, workspaceId,
+    caller)) throw new StewardError("forbidden", "Kernel admin authority required");
   if (caller.kind === "module") await assertExternalModule(db, workspaceId, caller.moduleId, "propose");
 }
 function matchesSubmitterCaller(caller: Caller | undefined, module: { id: string; name: string }, hash: string) {

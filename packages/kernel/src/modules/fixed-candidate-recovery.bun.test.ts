@@ -22,13 +22,13 @@ import { propose } from "./module-proposal";
 const closes: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close(); });
 const authorHash = "a".repeat(64);
-const manifest = (name: string, scope?: "modules:submit", migration = false) => moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], scopes: scope ? [scope] : [], data: { schema: migration ? 2 : 1, ...(migration ? { migrate: "migrate.ts" } : {}) } });
+const manifest = (name: string, admin = false, migration = false) => moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], admin, uses: admin ? ["modules.*"] : [], data: { schema: migration ? 2 : 1, ...(migration ? { migrate: "migrate.ts" } : {}) } });
 async function fixture(migration = false, capability = true, hasData = migration) {
   const db = testDb(), dataDir = await mkdtemp(join(tmpdir(), "chrona-fixed-recovery-"));
   closes.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "fixed recovery" } });
   const author = await db.module.create({ data: { workspaceId: workspace.id, name: "author", activeHash: authorHash } });
-  await db.moduleVersion.create({ data: { moduleId: author.id, hash: authorHash, manifest: manifest("author", "modules:submit"), intent: {}, report: {}, source: "user", status: "approved" } });
+  await db.moduleVersion.create({ data: { moduleId: author.id, hash: authorHash, manifest: manifest("author", true), intent: {}, report: {}, source: "user", status: "approved" } });
   const caller: Caller = { kind: "module", module: "author", moduleId: author.id, hash: authorHash };
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-08T12:00:00Z"), sandbox: testModuleSandbox(async () => ({ status: "succeeded", exitCode: 0, output: "{}", error: null })) };
   const context = moduleContext(ports, workspace.id);
@@ -40,7 +40,7 @@ async function fixture(migration = false, capability = true, hasData = migration
   await db.module.update({ where: { id: module.id }, data: { activeHash: baselineHash } });
   const dir = join(context.platform, "content", author.id, "alpha");
   await mkdir(dir, { recursive: true });
-  await writeFile(join(dir, "module.json"), JSON.stringify(manifest("alpha", capability ? "modules:submit" : undefined, migration)));
+  await writeFile(join(dir, "module.json"), JSON.stringify(manifest("alpha", capability, migration)));
   await writeFile(join(dir, "index.ts"), "export const candidate = true;");
   await writeFile(join(dir, "test.ts"), "throw new Error('application test must not run');");
   if (migration) await writeFile(join(dir, "migrate.ts"), "export {};");

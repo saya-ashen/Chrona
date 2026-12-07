@@ -75,7 +75,7 @@
 
 `result` 按操作声明类型，`error` 使用固定错误码；使用判别联合约束各状态允许的字段，不能任意混搭。`done` 表示对应动作的合同后置条件已成立：启停表示持久选择和调用准入已改变，回滚表示版本选择/必要数据恢复已完成，删除表示删除已完成。启停或版本切换不证明进程已退出、新进程已就绪或业务已完成；实际运行与退出证据由 `modules.health` 的 `running / stopping / unknown` 等状态报告，未知停止继续保留容量与数据安全守卫。删除批准不等于数据已删除。操作回执不随应用删除或同名重装消失。
 
-持有 `modules:submit` 的活跃应用可用固定 `target`、`item`、材料摘要和调用 key 直接提交，也可先用 `modules.admit` 绑定提交方与目标基线，再凭 `admissionId` 导出同一基线或提交。直接 owner 可签发准入，内容读写绑定实际提交应用。Agent Run 通过应用工具准备和提交材料。`modules.admit/source/submit`、应用生命周期操作、`approvals.resolve/withdraw`、`settings.update` 和 `activity.consumer` 由获准入口直调，并从 `audience: "user"` 隐藏。
+声明 `admin: true` 且 `uses` 匹配对应工具的活跃应用可用固定 `target`、`item`、材料摘要和调用 key 直接提交，也可先用 `modules.admit` 绑定提交方与目标基线，再凭 `admissionId` 导出同一基线或提交。直接 owner 可签发准入，内容读写绑定实际提交应用。Agent Run 通过应用工具准备和提交材料。`modules.admit/source/submit`、应用生命周期操作、`approvals.resolve/withdraw`、`settings.update` 和 `activity.consumer` 由获准入口直调，并从 `audience: "user"` 隐藏。
 
 候选提交保留材料专用回执，明确区分检查、等待审批、版本获准与当前选中，不能把曾获准当作目前活动。单次仅提交一个应用，使用 `target`、`item`、`member`，保留精确基线、固定材料摘要、丢回复后查询和审批后重查；不提供原子多应用激活。单应用可以经正常提交及明确审批迁移自身数据。不新增独立公开迁移工具；这不是旧架构用户数据迁移授权。
 
@@ -87,7 +87,7 @@
 | `status` | 应用查询自己请求的决定 | 保留，统一审批 ID 字段 |
 | `list` | owner 分页查询审批 | 修改：统一分页 |
 | `resolve` | owner 批准或拒绝精确审批 | 保留；重复同决定返回原结果，冲突决定拒绝 |
-| `withdraw` | 发起版本撤回自己的模块请求，内核 owner 也可按 ID 撤回模块请求 | 新增；已结算请求返回原结果 |
+| `withdraw` | 发起版本撤回自己的模块请求，owner 或匹配 `uses` 的管理应用可按 ID 撤回任意模块请求 | 新增；已结算请求返回原结果 |
 
 决定绑定实际 payload 和原等待调用，一次决定只适用于该申请。应用省略 `request.expiresAt` 时，审批保持待定，直到用户决定或原操作失效。操作有真实截止时间时可传入任意未来的 `expiresAt`。截至该时刻仍待定的请求进入 `expired`，撤回的请求进入 `withdrawn`。两者都关闭原等待调用并从待办移除。审批通过后，执行方仍复核具体版本、绑定或外部操作参数。
 
@@ -179,7 +179,7 @@ Provider 模块激活后登记，停用、移除或失联后不再接收新运�
 
 应用可在 `agent.run` 的具体工具地址 `{ moduleId, tool }` 加上 `confirmation: { previewFields, allowForContext? }`。内核在实际目标投递前等待 `agent.write` 的 `answer`。`agent.read` 以 `source: "tool-confirmation"` 区分该交互。决策绑定原 Run、调用、参数、目标版本和合同，受工具等待及 Run 截止时间约束。`allowForContext: true` 只在完整参数可展示时提供跨 Run 的同参允许。调用应用可用 `agent.write { contextId, input: { kind: "clear-tool-allowances" } }` 撤销当前上下文中的允许。目标应用独立申请的正式审批继续由 `approvals` 结算。
 
-应用工具的 `visibility` 为 `owner`、`modules` 或 `kernel`，默认 `owner`。`policy` 默认 `allow`。`ask` 在 Agent Run 中强制绑定确认，绑定工具目标、版本、合同和参数；`confirmation: false` 无法覆盖它。`allow` 工具支持调用方显式要求确认。普通同步委托不携带用户确认，`ask` 工具须经 Agent Run 委托。
+工具的 `visibility` 提供目录元数据，专用 `kernel` 工具仅供内核执行。`agentCallable` 默认 `true`，设为 `false` 时禁止 Agent Run 绑定和工具委托。`agentTool: false` 隐藏默认用户 Agent 目录项。`policy` 默认 `allow`。`ask` 在 Agent Run 中强制绑定确认，绑定工具目标、版本、合同和参数；`confirmation: false` 无法覆盖它。`allow` 工具支持调用方显式要求确认。普通同步委托不携带用户确认，`ask` 工具须经 Agent Run 委托。
 
 Chat 通过 `confirmationTimeoutSeconds` 为本轮确认指定 1 至 1440 的整数分钟（以秒传入），默认 5 分钟。支持 `minimumWaitSeconds` 的 Provider 会收到同步工具调用的最低等待时长，为用户确认及确认后的工具执行留出时间。内核仍按 Run 截止时间截断等待。确认依赖当前运行中的 Provider，重启会中断等待。
 
@@ -212,8 +212,9 @@ Chrona 接入工具桥、会话关联和运行控制，明确显示必要覆盖�
 
 | 项目 | 目标 | 相对改造前实现 |
 | --- | --- | --- |
-| `uses` | 纯依赖声明，`*` 不授予 owner 权限 | 修改 |
-| `scopes: KernelScope[]` | `owner:tools` 用于普通 owner 工具；治理权限分别为 `approvals:resolve`、`modules:lifecycle`、`modules:submit`、`secrets:manage`、`settings:manage`、`activity:manage`、`activity:read` | 活跃获批版本才可使用；扩张权限需要精确版本审批 |
+| `uses` | 同时用于应用与系统工具准入、类型生成和依赖分析，支持 `<module>.<tool>`、`<module>.*` 和 `"*"` | 变更调用声明无需激活审批 |
+| `admin` | 调用匹配 `uses` 的内核治理工具，默认 `false` | 首次启用需要精确版本审批 |
+| `tools[].agentCallable` | 控制 Agent Run 绑定与工具委托，默认 `true` | 独立于目录发现和确认策略 |
 | HTTP 入口 | `listen` 与 owner 权限独立，不隐式互授 | 修改相关判定 |
 | `tools[].output` | 所有工具必须声明输出 schema | 修改：去除可选输出合同 |
 | 其他 Manifest | 保留 `name / description / entry / tests / packages / secrets / model / effects / keepAlive / activated / listen / content / data / params` | 保留能力，不为改名将 `effects` 换成 `network` |

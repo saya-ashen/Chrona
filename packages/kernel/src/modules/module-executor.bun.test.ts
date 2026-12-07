@@ -142,7 +142,7 @@ test.each(["version", "manifest", "tool"])("invalid module metadata %s fails bef
 });
 
 test("a module caller with a replaced hash loses its declared secret access after rollback", async () => {
-  const f = await fixture();
+  const f = await fixture({ uses: ["secrets.get"] });
   const current = await f.db.moduleVersion.findFirstOrThrow({ where: { moduleId: f.moduleId } });
   const manifest = { ...current.manifest as object, secrets: ["demo_key"] };
   await f.db.moduleVersion.update({ where: { id: current.id }, data: { manifest } });

@@ -9,11 +9,13 @@ import { runtimeHealth } from "../runtime/runtime-health";
 import { createProviderControl } from "../agent/provider-channel";
 import { activityRecords } from "../activity";
 import { acknowledgeKernelFacts, factConsumer, readKernelFacts, selectFactConsumer, withdrawnKernelKeys } from "../notification-facts";
-import { json, requireScope } from "./shared";
+import { isAdminCaller } from "../modules/module-owner";
+import { json, requireAdmin } from "./shared";
 
 async function consumer(ports: StewardPorts, workspaceId: string, caller: Caller, args: z.infer<typeof consumerInput>) {
-  await requireScope(ports.db, workspaceId, caller, args.moduleId === undefined ? "activity:read" : "activity:manage");
-  return args.moduleId === undefined ? factConsumer(ports.db, workspaceId) : selectFactConsumer(ports.db, workspaceId, args.moduleId, ports.now());
+  if (args.moduleId === undefined) return factConsumer(ports.db, workspaceId);
+  await requireAdmin(ports.db, workspaceId, caller);
+  return selectFactConsumer(ports.db, workspaceId, args.moduleId, ports.now());
 }
 async function usage(ports: StewardPorts, workspaceId: string, args: Record<string, unknown>) {
       const workspace = await ports.db.workspace.findUniqueOrThrow({ where: { id: workspaceId } }), at = ports.now();
@@ -51,7 +53,7 @@ async function records(ports: StewardPorts, workspaceId: string, args: Record<st
   if (after && (Number.isNaN(after.at.getTime()) || !after.id)) throw new CallError("invalid", "Invalid record cursor");
   return json(apiPage((await activityRecords(ports, workspaceId, { after, ascending: true, limit: position.limit + 1 })).rows, args, scope, row => `${row.at}:${row.id}`));
 }
-function resourcesView(ports: StewardPorts, workspaceId: string, caller: Caller, args: Record<string, unknown>) {
+async function resourcesView(ports: StewardPorts, workspaceId: string, caller: Caller, args: Record<string, unknown>) {
   const { cursor, limit, moduleId = "", state = "" } = args;
   const input = { cursor, limit };
   const scope = `resources:${workspaceId}:${moduleId}:${state}`;
@@ -59,7 +61,7 @@ function resourcesView(ports: StewardPorts, workspaceId: string, caller: Caller,
   const items = resources?.list(workspaceId).filter(item => (!moduleId || item.moduleId === moduleId) && (!state || item.state === state)) ?? [];
   const page = apiPage(items, input, scope, item => `${String(9_999_999_999_999 - Date.parse(item.startedAt)).padStart(13, "0")}:${item.generation}`);
   if (!resources) return json({ sampledAt: ports.now().toISOString(), service: null, ...page });
-  const serviceReader = caller.kind === "owner" || (caller.kind === "module" && caller.moduleId === resources.serviceReaderModuleId);
+  const serviceReader = await isAdminCaller(ports.db, workspaceId, caller);
   return json({ ...resources.sample(page.items, serviceReader), nextCursor: page.nextCursor });
 }
 /** Governed audit and finite facts only. Applications own wording, aggregation and delivery. */

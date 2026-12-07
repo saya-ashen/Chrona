@@ -53,7 +53,7 @@ export const secrets: SystemModule = {
     }
     if (name === "authorize" || name === "token") {
       const secret = String(args.name), declared = !!manifest && secretNames(manifest).includes(secret);
-      if (!SECRET_NAME.test(secret) || !(declared || (name === "authorize" && (caller.kind === "owner" || manifest?.scopes.includes("secrets:manage"))))) throw new CallError("forbidden", "Secret not declared");
+      if (!SECRET_NAME.test(secret) || !(declared || (name === "authorize" && (caller.kind === "owner" || manifest?.admin === true)))) throw new CallError("forbidden", "Secret not declared");
       const approved = await resolveOAuthDefinition(ports, workspaceId, secret, String(args.provider), declared ? module!.moduleId : undefined);
       return json(name === "token" ? await oauthToken(ports, workspaceId, args, approved) : await authorizeOAuth(ports, workspaceId, args, approved));
     }

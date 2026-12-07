@@ -1,9 +1,10 @@
 import { z } from "zod";
 import { confirmationTimeoutSecondsSchema, type AgentRunTool } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
-import { admitted, callSync, CallError, type Caller, type CallOrigin } from "../modules/module-calls";
+import type { Prisma } from "@chrona/db";
+import { callSync, CallError, type Caller, type CallOrigin } from "../modules/module-calls";
 import { runToolEntries, catalogEntry } from "../modules/module-tools";
-import { canDelegateTool } from "../modules/module-call-admission";
+import { acceptsCallKey, admitted, discoveryAdmission } from "../modules/module-call-admission";
 import { assertApprovedAgentPrincipal, type ModulePrincipal } from "./agent-context-state";
 import { runExpired } from "../execution/run-finish";
 
@@ -32,15 +33,17 @@ function selectionPolicy(entry: ContextToolEntry, target: AgentRunTool) {
 }
 
 /** Bind explicitly requested tools under the originating module's authority, including tools hidden from user discovery. */
-export async function selectContextTools(ports: StewardPorts, principal: ModulePrincipal, targets: AgentRunTool[]) {
+type ToolLookup = { db: Prisma.TransactionClient };
+export async function selectContextTools(ports: ToolLookup, principal: ModulePrincipal, targets: AgentRunTool[]) {
   const module = await ports.db.module.findUniqueOrThrow({ where: { id: principal.caller.moduleId }, select: { name: true } });
   const caller = { ...principal.caller, module: module.name } satisfies Caller;
   const entries = await runToolEntries(ports, principal.workspaceId);
+  const canCall = await discoveryAdmission(ports.db, caller, principal.workspaceId);
   const selectedByName = new Map<string, (typeof entries)[number] & { confirmation?: ToolConfirmation; expectedHash?: string }>();
   for (const target of targets) {
     const entry = entries.find(entry => typeof target === "string" ? `${entry.module.name}.${entry.tool.name}` === target : entry.module.id === target.moduleId && entry.tool.name === target.tool);
     if (!entry) throw new CallError("not_found", `Agent tool ${target} not found`);
-    if (!canDelegateTool(entry.module.name, entry.tool.name) || !await admitted(ports.db, caller, entry.tool, principal.workspaceId, entry.module)) {
+    if (entry.tool.agentCallable === false || !canCall(entry.tool, entry.module)) {
       throw new CallError("forbidden", `Agent caller cannot use ${target}`);
     }
     const direct = typeof target !== "string" && target.direct === true;
@@ -52,7 +55,7 @@ export async function selectContextTools(ports: StewardPorts, principal: ModuleP
   const selected = [...selectedByName.values()];
   return { caller, entries: selected, catalog: selected.map(catalogEntry), runId: undefined as string | undefined, workspaceId: principal.workspaceId };
 }
-export async function contextRunTools(ports: StewardPorts, run: { id: string; sessionId: string | null; workspaceId: string }, name?: string) {
+export async function contextRunTools(ports: ToolLookup, run: { id: string; sessionId: string | null; workspaceId: string }, name?: string) {
   if (!run.sessionId) return null;
   const context = await ports.db.agentContext.findFirst({ where: { id: run.sessionId, workspaceId: run.workspaceId } });
   if (!context) return null;
@@ -64,12 +67,12 @@ export async function contextRunTools(ports: StewardPorts, run: { id: string; se
   if (!tools) return null;
   const { targets } = z.object({ targets: z.array(z.object({ target: z.string(), moduleId: z.string(),
     direct: z.boolean().optional(), contractHash: z.string().optional(), activeHash: z.string().nullable().optional(), expectedHash: z.string().optional(),
+    launchHash: z.string().optional(),
     confirmation: z.object({ previewFields: z.array(z.string()), allowForContext: z.literal(true).optional(),
       timeoutSeconds: confirmationTimeoutSecondsSchema.optional() }).optional(),
   }).strict()) }).parse(tools);
   const selected = await selectContextTools(ports, principal, targets
-    .filter(item => (item.moduleId !== "system:approvals" || item.target !== "approvals.request") &&
-      (!name || `m_${item.target.replaceAll("-", "_").replace(".", "_")}` === name))
+    .filter(item => !name || `m_${item.target.replaceAll("-", "_").replace(".", "_")}` === name)
     .map(item => item.direct || item.confirmation || item.expectedHash ? { moduleId: item.moduleId, tool: item.target.split(".")[1]!,
       direct: item.direct, confirmation: item.confirmation ?? (item.expectedHash ? false : undefined) } : item.target));
   const entries = selected.entries.filter(entry => {
@@ -85,17 +88,13 @@ export async function contextRunTools(ports: StewardPorts, run: { id: string; se
     if (bound.confirmation && entry.confirmation) entry.confirmation.timeoutSeconds = bound.confirmation.timeoutSeconds;
     return true;
   });
-  return { ...selected, entries, catalog: entries.map(catalogEntry), runId: run.id };
+  return { ...selected, targets, entries, catalog: entries.map(catalogEntry), runId: run.id };
 }
 export type RunToolDelegate = { caller: Extract<Caller, { kind: "module" }>; hash: string; active(): boolean };
 
 function sameContextCaller(left: Extract<Caller, { kind: "module" }>, right: Extract<Caller, { kind: "module" }>) {
   return left.moduleId === right.moduleId && left.hash === right.hash && left.module === right.module;
 }
-function pinnedToolHash(entry: NonNullable<Awaited<ReturnType<typeof contextRunTools>>>["entries"][number], delegate?: RunToolDelegate) {
-  return entry.expectedHash ?? (entry.confirmation ? entry.module.activeHash! : delegate?.hash);
-}
-
 export async function callContextTool(ports: StewardPorts, context: NonNullable<Awaited<ReturnType<typeof contextRunTools>>>, name: string,
   raw: unknown, { deadline, key, delegate }: { deadline: number; key?: string; delegate?: RunToolDelegate }) {
   async function liveRun() {
@@ -126,8 +125,8 @@ export async function callContextTool(ports: StewardPorts, context: NonNullable<
     } };
   if (delegate) origin.delegate = delegate.caller;
   const target = `${entry.module.name}.${entry.tool.name}`;
-  const expectedHash = pinnedToolHash(entry, delegate);
-  const expectedTarget = { moduleId: entry.module.id, hash: expectedHash };
+  // Pin this invocation to the version that passed the Agent tool policy.
+  const expectedTarget = { moduleId: entry.module.id, hash: entry.module.activeHash! };
   const deliver = (checkAllowance?: () => Promise<void>) => {
     const delivery = checkAllowance ? { ...origin, beforeDelivery: async () => {
       await checkDelegate();
@@ -135,7 +134,7 @@ export async function callContextTool(ports: StewardPorts, context: NonNullable<
       if (origin.deadline! <= ports.now().getTime()) throw new CallError("unavailable", "Tool call deadline ended");
     } } : origin;
     return withAgentContextEntry(ports, delivery, async () => {
-      const result = await callSync(ports, delivery, target, raw, { key, expectedTarget,
+      const result = await callSync(ports, delivery, target, raw, { key: acceptsCallKey(target) ? key : undefined, expectedTarget,
         timeoutMs: Math.max(1, (origin.deadline ?? deadline) - ports.now().getTime()) });
       return { result: result.output };
     });
@@ -143,14 +142,15 @@ export async function callContextTool(ports: StewardPorts, context: NonNullable<
   if (!entry.confirmation) return deliver();
   if (!key) throw new CallError("invalid", "Confirmed tools require a call key");
   const contractHash = moduleCallbackContractHash(entry.tool);
-  const candidateSubmission = entry.manifest.scopes?.includes("modules:submit") === true;
+  const candidateSubmission = target === "author.submit";
   return confirmContextTool(ports, { runId: run.id, contextId: run.sessionId!, key, deadline: origin.deadline!, target,
     targetId: entry.module.id, targetHash: entry.module.activeHash!, contractHash,
     confirmation: entry.confirmation, candidateSubmission, privateInput: entry.tool.retainInput === false || target === "secrets.set",
     args: validArgs(entry.tool, raw), async checkRun(scope) {
       const resolved = await resolveTarget(ports.db, origin.workspaceId, target);
       assertExpectedTarget(resolved, expectedTarget);
-      if (resolved instanceof CallError || moduleCallbackContractHash(resolved.tool as typeof entry.tool) !== contractHash ||
+      if (resolved instanceof CallError || resolved.tool.agentCallable === false ||
+        moduleCallbackContractHash(resolved.tool as typeof entry.tool) !== contractHash ||
         !await admitted(ports.db, origin.caller, resolved.tool, origin.workspaceId, resolved.module)) {
         throw new CallError("conflict", "Confirmed tool contract or admission changed");
       }

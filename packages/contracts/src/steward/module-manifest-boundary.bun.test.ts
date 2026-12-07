@@ -2,13 +2,29 @@ import { expect, test } from "bun:test";
 import fc from "fast-check";
 import { z } from "zod";
 import manifestJson from "../../schemas/module-manifest.json";
-import { grantedUses, isEntryModule, listenPaths, moduleManifestSchema, moduleRuntimeParams, secretSpecSchema } from "./index";
+import { isEntryModule, listenPaths, matchesUse, moduleManifestSchema, moduleRuntimeParams, secretSpecSchema } from "./index";
 import { moduleToolSchema } from "./module-tool";
 
 const current = { name: "sample-app", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: ["network"], uses: ["notify.send"] };
 
-test("current manifests preserve explicit uses without inferring authority from retired fields", () => {
-  expect(moduleManifestSchema.parse(current).uses).toEqual(["notify.send"]);
+const committedManifest = z.fromJSONSchema(manifestJson as unknown as Parameters<typeof z.fromJSONSchema>[0]);
+
+test("[SDK-043] uses accepts exact, module-wide and global matches", () => {
+  const uses = ["files.read", "notify.*", "*"];
+  expect(moduleManifestSchema.parse({ ...current, uses }).uses).toEqual(uses);
+  expect(committedManifest.safeParse({ ...current, uses }).success).toBe(true);
+  expect(matchesUse(["files.read"], "files", "write")).toBe(false);
+  expect(matchesUse(["files.read"], "files", "read")).toBe(true);
+  expect(matchesUse(["files.*"], "files", "write")).toBe(true);
+  expect(matchesUse(["files.*"], "notify", "send")).toBe(false);
+  expect(matchesUse(["*"], "notify", "send")).toBe(true);
+  for (const uses of [["*.read"], ["files.*.read"], ["files.read", "files.read"]]) {
+    expect(moduleManifestSchema.safeParse({ ...current, uses }).success).toBe(false);
+    if (uses.length === 1) expect(committedManifest.safeParse({ ...current, uses }).success).toBe(false);
+  }
+});
+
+test("current manifests reject retired fields", () => {
   for (const field of [{ channel: "web" }, { dynamicSchedules: true }, { triggers: [] }, { triggers: [{ id: "daily", schedule: { kind: "daily", time: "08:00" } }] }, { settings: {} }, { healthCheck: false }, { healthCheck: true }, { contributes: { events: { emits: [{ name: "updated" }] } } }]) {
     const parsed = moduleManifestSchema.safeParse({ ...current, ...field });
     expect(parsed.success).toBe(false);
@@ -19,13 +35,27 @@ test("current manifests preserve explicit uses without inferring authority from 
   }
 });
 
-test("scope, audience and confirmation policy are independently validated", () => {
+test("[SDK-044] admin, agent discovery, delegation and confirmation are independent", () => {
   const tool = { name: "sample", description: "A sample tool", parameters: { type: "object" }, output: {} };
   expect(moduleToolSchema.parse(tool)).toMatchObject({ visibility: ["owner"], policy: "allow" });
+  expect(moduleToolSchema.parse(tool).agentCallable).toBeUndefined();
+  const manifest = { ...current, admin: true, tools: [{ ...tool, agentTool: true, agentCallable: false, policy: "ask" }] };
+  expect(moduleManifestSchema.parse(current).admin).toBe(false);
+  expect(moduleManifestSchema.parse(manifest)).toMatchObject(manifest);
+  for (const schema of [moduleManifestSchema, committedManifest]) {
+    expect(schema.safeParse(manifest).success).toBe(true);
+    expect(schema.safeParse({ ...manifest, admin: "true" }).success).toBe(false);
+    expect(schema.safeParse({ ...manifest, tools: [{ ...tool, agentCallable: "false" }] }).success).toBe(false);
+  }
   expect(moduleToolSchema.safeParse({ ...tool, readOnly: true, policy: "ask" }).success).toBe(false);
-  expect(moduleManifestSchema.parse({ name: current.name, entry: current.entry, keepAlive: true })).toMatchObject({ scopes: [], effects: [] });
-  expect(moduleManifestSchema.safeParse({ ...current, scopes: ["owner:tools", "owner:tools"] }).success).toBe(false);
-  expect(moduleManifestSchema.safeParse({ ...current, scopes: ["owner:all"] }).success).toBe(false);
+});
+
+test("[SDK-068] manifests reject the former kernel scope field", () => {
+  for (const schema of [moduleManifestSchema, committedManifest]) {
+    for (const scopes of [[], ["owner:tools"], true]) {
+      expect(schema.safeParse({ ...current, admin: true, scopes }).success).toBe(false);
+    }
+  }
 });
 
 test("manifest secret declarations accept bare HTTPS endpoints and preserve optional fields", () => {
@@ -91,7 +121,8 @@ test("manifest listener, parameter, model and tool metadata constraints are inde
   expect(listenPaths(manifest)).toEqual(["/", "/api/example"]);
   expect(listenPaths({ listen: "/" })).toEqual(["/"]);
   expect(moduleRuntimeParams(manifest)).toEqual({ enabled: false });
-  expect(grantedUses(manifest)).toEqual(["agent.run", "secrets.get", "secrets.authorize", "secrets.token"]);
+  expect(manifest.uses).toEqual(["agent.run"]);
+  expect(moduleManifestSchema.safeParse({ ...manifest, uses: ["agent.*"] }).success).toBe(true);
   for (const override of [{ keepAlive: false, listen: "/" }, { listen: ["/", "/"] }, { listen: "/api/steward-sub" },
     { model: manifest.model }, { params: { enabled: { type: "boolean", value: "true" } } },
     { tools: [hook, hook] }, { tools: [{ ...hook, visibility: ["kernel", "kernel"] }] }, { secrets: ["sample_key", { name: "sample_key" }] }, { uses: ["agent.run", "agent.run"] }]) {

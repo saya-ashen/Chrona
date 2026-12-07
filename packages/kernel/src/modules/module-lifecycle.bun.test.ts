@@ -24,7 +24,7 @@ async function fixture() {
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-05T12:00:00Z"), sandbox: { available: true, isolated: true, startModule: peer.startModule } };
   cleanups.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   async function app(name: string, uses: string[] = [], offlineRelease = false) {
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses, scopes: uses.includes("*") ? ["modules:lifecycle", "approvals:resolve"] : [] });
+    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses, admin: uses.includes("*") });
     let module;
     if (offlineRelease) {
       const resources = join(dataDir, "external"), code = join(resources, name);

@@ -8,7 +8,7 @@ import { publicSystemTools } from "./tool-contract-declarations";
 import { modulesToolIndex } from "./system-outputs";
 import { createModules } from "../modules/modules";
 import { runToolEntries } from "../modules/module-tools";
-import { canDelegateTool, discoveryAdmission } from "../modules/module-call-admission";
+import { discoveryAdmission } from "../modules/module-call-admission";
 import { CallError } from "../modules/module-call-error";
 import { listSystemModules } from "../modules/module-registry";
 import { normalizedToolInputSchema } from "../modules/module-tool-contract";
@@ -24,7 +24,7 @@ import { json } from "./shared";
 
 type ToolSearchOptions = { workspaceId: string; canRead: Awaited<ReturnType<typeof discoveryAdmission>>; words: string[]; userTools: boolean };
 function searchMatch({ canRead, words, userTools }: ToolSearchOptions, target: string, candidate: SystemTool | Tool, moduleId?: string) {
-  if (userTools && (candidate.agentTool === false || !candidate.visibility.some(audience => audience === "owner" || audience === "modules"))) return false;
+  if (userTools && (candidate.agentTool === false || candidate.agentCallable === false || !candidate.visibility.some(audience => audience === "owner" || audience === "modules"))) return false;
   const name = target.split(".")[0]!;
   return words.every(word => `${target} ${candidate.description}`.toLowerCase().includes(word)) && canRead(candidate, { id: moduleId ?? `system:${name}`, name });
 }
@@ -43,17 +43,23 @@ async function toolSearch(ports: StewardPorts, workspaceId: string, caller: Call
   const words = String(query ?? "").toLowerCase().split(/\s+/).filter(Boolean), found: ToolSearchResult[] = [];
   const options = { workspaceId, canRead: await discoveryAdmission(ports.db, caller, workspaceId), words, userTools };
   for (const system of listSystemModules()) for (const candidate of system.tools) {
-    if (userTools && !canDelegateTool(system.name, candidate.name)) continue;
     const target = `${system.name}.${candidate.name}`;
     if (searchMatch(options, target, candidate)) found.push({ ...searchSystemResult(target, candidate), policy: candidate.policy });
   }
   await searchActiveModuleTools(ports, options, found);
   if (!userTools) return found;
-  const entries = await runToolEntries(ports, workspaceId);
-  const selectable = new Set(entries.map(({ module, tool, system }) => JSON.stringify([
-    `${module.name}.${tool.name}`, system ? null : module.id, system ? null : module.activeHash,
-  ])));
-  return found.filter(item => selectable.has(JSON.stringify([item.target, item.moduleId ?? null, item.hash ?? null])));
+  const identities = await selectableUserTools(ports, options);
+  return found.filter(item => identities.has(JSON.stringify([item.target, item.moduleId ?? null, item.hash ?? null])));
+}
+
+async function selectableUserTools(ports: StewardPorts, { workspaceId, canRead }: ToolSearchOptions) {
+  const names = new Set<string>(), identities = new Set<string>();
+  for (const { name, module, tool, system } of await runToolEntries(ports, workspaceId)) {
+    if (tool.agentCallable === false || tool.agentTool === false || !canRead(tool, module) || names.has(name)) continue;
+    names.add(name);
+    identities.add(JSON.stringify([`${module.name}.${tool.name}`, system ? null : module.id, system ? null : module.activeHash]));
+  }
+  return identities;
 }
 async function describe(ports: StewardPorts, workspaceId: string, selector: { id: string } | { name: string }, inventory: boolean) {
   const module = await ports.db.module.findFirst({ where: { workspaceId, ...selector },

@@ -23,7 +23,7 @@ async function fixture(definition = google, publicUrl: string | null = "https://
   cleanups.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspaceId = (await db.workspace.create({ data: { name: "oauth" } })).id;
   const ports: StewardPorts = { db, dataDir, now: () => new Date(), publicUrl };
-  const manifest = (oauth: OAuthDefinition) => moduleManifestSchema.parse({ name: "mail", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: ["network"], secrets: [{ name, oauth }] });
+  const manifest = (oauth: OAuthDefinition) => moduleManifestSchema.parse({ name: "mail", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: ["network"], uses: ["secrets.*"], secrets: [{ name, oauth }] });
   const initial = manifest(definition);
   const module = await db.module.create({ data: { workspaceId, name: "mail", activeHash: "v1" } });
   await db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", manifest: initial, source: "provider", intent: {}, report: {}, status: "approved" } });
@@ -53,7 +53,7 @@ async function fixture(definition = google, publicUrl: string | null = "https://
   }
   async function owner() {
     const manifest = moduleManifestSchema.parse({ name: "web", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["*"],
-        scopes: ["secrets:manage"]
+        admin: true
     });
     const page = await db.module.create({ data: { workspaceId, name: "web", activeHash: "page" } });
     await db.moduleVersion.create({ data: { moduleId: page.id, hash: "page", manifest, source: "provider", intent: {}, report: {}, status: "approved" } });
@@ -172,7 +172,7 @@ test("undeclared OAuth authorization requires checked owner authority rather tha
   const manifest = moduleManifestSchema.parse(version.manifest);
   const args = { ...f.args, scopes: google.scopes };
   for (const part of [{ uses: ["secrets.authorize"] }, { uses: ["chat.send"] }, { uses: [], listen: "/" }]) {
-    await f.db.moduleVersion.update({ where, data: { manifest: { ...manifest, scopes: [], ...part } } });
+    await f.db.moduleVersion.update({ where, data: { manifest: { ...manifest, admin: false, ...part } } });
     await expect(owner("secrets.authorize", args)).rejects.toMatchObject({ code: "forbidden" });
   }
   await f.db.moduleVersion.update({ where, data: { manifest, status: "candidate" } });

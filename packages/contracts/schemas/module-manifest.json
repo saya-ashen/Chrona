@@ -50,7 +50,7 @@
     },
     "tools": {
       "default": [],
-      "maxItems": 30,
+      "maxItems": 31,
       "type": "array",
       "items": {
         "type": "object",
@@ -143,6 +143,9 @@
           },
           "parameters": {},
           "agentTool": {
+            "type": "boolean"
+          },
+          "agentCallable": {
             "type": "boolean"
           },
           "visibility": {
@@ -268,28 +271,18 @@
           },
           {
             "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{1,40}\\.\\*$"
+          },
+          {
+            "type": "string",
             "const": "*"
           }
         ]
       }
     },
-    "scopes": {
-      "default": [],
-      "maxItems": 8,
-      "type": "array",
-      "items": {
-        "type": "string",
-        "enum": [
-          "owner:tools",
-          "approvals:resolve",
-          "modules:lifecycle",
-          "modules:submit",
-          "secrets:manage",
-          "settings:manage",
-          "activity:manage",
-          "activity:read"
-        ]
-      }
+    "admin": {
+      "default": false,
+      "type": "boolean"
     },
     "packages": {
       "default": [],

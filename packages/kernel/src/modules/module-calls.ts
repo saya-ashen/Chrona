@@ -19,7 +19,7 @@ import { StewardError } from "../errors";
 import type { SystemTool } from "./module-system-types";
 export type { SystemTool, SystemModule } from "./module-system-types";
 import { isAgentContextEntry } from "../agent/agent-context-entry";
-import { admitted, keylessSystemCall } from "./module-call-admission";
+import { acceptsCallKey, admitted, keylessSystemCall } from "./module-call-admission";
 export { admitted } from "./module-call-admission";
 export { moduleCallbackContractHash, validateToolArgs, moduleToolExampleError } from "./module-tool-contract";
 export { registerLocalModule, registerSystemModule, listSystemModules, listLocalModules } from "./module-registry";
@@ -166,7 +166,7 @@ async function invokeModuleSync({ ports, origin, resolved, target, args, chain, 
 }
 async function validateSyncRoute(ports: StewardPorts, origin: CallOrigin, target: string, expectedTarget?: ExpectedModuleTarget, key?: string) {
   const canonical = target.split(".", 2).join(".");
-  if (key && ["agent.recover", "activity.resources"].includes(canonical)) throw new CallError("invalid", "This tool does not accept a call key");
+  if (key && !acceptsCallKey(canonical)) throw new CallError("invalid", "This tool does not accept a call key");
   const resolved = await resolveTarget(ports.db, origin.workspaceId, target);
   if (expectedTarget?.hash !== undefined) assertExpectedTarget(resolved, expectedTarget);
   if (resolved instanceof CallError) throw resolved;
@@ -424,11 +424,11 @@ function replyTarget(row: Row): RoutedTarget {
 }
 async function replyRow(ports: StewardPorts, row: Row) {
   const { db } = ports;
-  const module = row.callerModuleId ? await db.module.findUnique({ where: { id: row.callerModuleId } }) : null;
-  if (module && (module.status !== "active" || !module.activeHash)) return;
+  const original = await db.module.findFirst({ where: { id: row.callerModuleId ?? "", activeHash: row.callerHash } });
+  if (original && original.status !== "active") return;
   const claimed = await db.moduleInvocation.updateMany({ where: { id: row.id, repliedAt: null, replyAttempts: row.replyAttempts }, data: {
-    replyAttempts: { increment: 1 } } });
-  if (!claimed.count || !module || !module.activeHash) return;
+    replyAttempts: original ? { increment: 1 } : 3 } });
+  if (!claimed.count || !original?.activeHash) return;
   const now = ports.now();
   const event: ModuleEvent = { trigger: { kind: "call_result", id: "call", firedAt: now.toISOString(), callId: row.id,
     target: replyTarget(row), key: row.key, status: row.status as "succeeded",
@@ -436,7 +436,7 @@ async function replyRow(ports: StewardPorts, row: Row) {
       now: now.toISOString(), params: {} };
   const path = Array.isArray(row.chain) ? row.chain.filter((name): name is string => typeof name === "string") : [];
   try {
-    await moduleSupervisor(ports).deliver(module.id, module.activeHash, event, { chain: [], path });
+    await moduleSupervisor(ports).deliver(original.id, original.activeHash, event, { chain: [], path });
     await db.moduleInvocation.update({ where: { id: row.id }, data: { repliedAt: ports.now() } });
   } catch (error) {
     // The caller can still read the result with callStatus; replies are retried a few times.

@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import fc from "fast-check";
+import { agentTranscriptPageSchema } from "./agent-provider";
 import { runtimeEventSchema, runtimeStartSchema, runtimeTranscriptSchema, type RuntimeEvent, type RuntimeStart } from "./local-runtime";
+import type { ProviderTranscriptItem } from "./index";
 
 const input: RuntimeStart = {
   operationId: "operation", runId: "run", token: "synthetic-capability", lane: "foreground",
@@ -40,7 +42,7 @@ test.each(["provider_exited", "", "provider-idle", "provider_idle ", null, true]
   expect(runtimeEventSchema.safeParse(event).success).toBe(false);
 });
 
-test("runtime transcripts reject mixed variants and enforce the item cap", () => {
+test("[SDK-034] runtime transcripts reject mixed variants and enforce the item cap", () => {
   const at = "2026-11-10T05:00:00Z";
   const items = [{ kind: "text" as const, at, text: "", partial: true as const }, { kind: "tool" as const, at, tool: "lookup", args: "{}" }, { kind: "result" as const, at, tool: "lookup", text: "ok", error: false }];
   expect(runtimeTranscriptSchema.parse(items)).toEqual(items);
@@ -49,4 +51,27 @@ test("runtime transcripts reject mixed variants and enforce the item cap", () =>
   expect(runtimeTranscriptSchema.safeParse(Array(301).fill(items[0])).success).toBe(false);
   expect(runtimeTranscriptSchema.safeParse([{ ...items[0], partial: false }]).success).toBe(false);
   expect(runtimeTranscriptSchema.safeParse([{ ...items[1], text: "result" }]).success).toBe(false);
+});
+
+test("[SDK-034] transcript reads preserve model output IDs and only bounded, typed batch details", () => {
+  const at = "2026-11-10T05:00:00Z", messageId = "a.jsonl:20";
+  const child = { index: 0, toolName: "read" as const, resultText: "fixture output", isError: false, truncated: false };
+  const batchDetails = { items: [child], total: 1, succeeded: 1, failed: 0 };
+  const result = { kind: "result" as const, at, tool: "tool_batch", text: "fixture output", error: false };
+  const items: ProviderTranscriptItem[] = [
+    { kind: "text", at, text: "completed", messageId },
+    { kind: "tool", at, tool: "tool_batch", args: "{}", messageId },
+    { ...result, batchDetails },
+  ];
+  expect(runtimeTranscriptSchema.parse(JSON.parse(JSON.stringify(items)))).toEqual(items);
+  const page = { items, nextCursor: null, gaps: [] };
+  expect(agentTranscriptPageSchema.parse(page)).toEqual(page);
+  for (const invalid of [
+    { ...items[0], messageId: "" },
+    { ...items[1], messageId: 123 },
+    { ...result, messageId },
+    { ...result, batchDetails: { ...batchDetails, items: [{ ...child, args: {} }] } },
+    { ...result, batchDetails: { ...batchDetails, items: [{ ...child, resultText: "x".repeat(50 * 1024 + 1) }] } },
+    { ...result, batchDetails: { ...batchDetails, items: Array(33).fill(child) } },
+  ]) expect(runtimeTranscriptSchema.safeParse([invalid]).success).toBe(false);
 });

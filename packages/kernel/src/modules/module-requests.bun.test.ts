@@ -49,10 +49,10 @@ async function fixture() {
 
 for (const name of ["okx_demo", "qq_bot"]) test(`${name}: any module may declare a user-saved credential; values never enter records`, async () => {
   const f = await fixture();
-  const trader = await f.moduleNamed("trader", { effects: ["network"], secrets: [name], tools: [{ name: "status", description: "s", parameters: { type: "object", properties: {}, required: [] },
+  const trader = await f.moduleNamed("trader", { effects: ["network"], secrets: [name], uses: ["secrets.get"], tools: [{ name: "status", description: "s", parameters: { type: "object", properties: {}, required: [] },
       output: {}
 }] });
-  const page = await f.moduleNamed("page", { scopes: ["secrets:manage", "approvals:resolve"], uses: ["*", "secrets.set", "secrets.remove", "secrets.list"] });
+  const page = await f.moduleNamed("page", { admin: true, uses: ["secrets.*"] });
   const other = await f.moduleNamed("other", { tools: trader.manifest.tools, uses: ["secrets.set"] });
   expect(isEntryModule(trader.manifest)).toBe(false);
 
@@ -212,9 +212,9 @@ test("installed identities and contracts are readable; credentials and approvals
       output: {}
 }] });
   const web = await f.moduleNamed("web", { uses: ["*"],
-      scopes: ["secrets:manage", "approvals:resolve"]
+      admin: true
 });
-  const other = await f.moduleNamed("other", {});
+  const other = await f.moduleNamed("other", { uses: ["modules.list", "modules.tools", "trader.start", "secrets.list", "approvals.list"] });
   await web.call("secrets.set", { name: "okx_demo", value: { apiKey: "k-secret" } });
   const approval = await f.api.approvals.create({ action: "modify_external", moduleId: trader.module.id, title: "trader：开始", detail: "", preview: "", payload: {} });
   const view = ((await web.call("modules.list", { detail: true })).output as { items: unknown[] }).items;

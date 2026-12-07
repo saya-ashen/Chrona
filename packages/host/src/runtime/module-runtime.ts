@@ -51,7 +51,7 @@ export function createModuleRuntimePorts(db: PrismaClient, options: { dataDir?: 
   const ports: StewardPorts = {
     db, now: options.now ?? (() => new Date()), dataDir, publicUrl: publicOrigin(),
     packages: createModulePackages({ processHelper, dataDir }), moduleSdk,
-    processHelper, resources: resources && { ...resources, serviceReaderModuleId: process.env.CHRONA_RESOURCE_SERVICE_READER_ID },
+    processHelper, resources,
     moduleExternalResources: process.env.CHRONA_MODULE_RESOURCES ? resolve(process.env.CHRONA_MODULE_RESOURCES) : undefined,
     sandbox: options.sandbox ?? { ...scriptSandbox.health, executionMode: executionMode(),
       runModule: input => scriptSandbox.runModule(input), startModule: input => scriptSandbox.startModule(input) },

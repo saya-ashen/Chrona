@@ -18,13 +18,13 @@ import { testDb } from "../__testing__/test-db";
 const closes: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close(); });
 const owner: Caller = { kind: "owner", via: null }, hash = "a".repeat(64);
-const manifest = (name: string, scope?: "modules:submit") => moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], scopes: scope ? [scope] : [] });
+const manifest = (name: string, admin = false) => moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], admin, uses: admin ? ["modules.*"] : [] });
 async function fixture() {
   const db = testDb(), dataDir = await mkdtemp(join(tmpdir(), "chrona-candidates-"));
   closes.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "candidate fixture" } });
   const author = await db.module.create({ data: { workspaceId: workspace.id, name: "author", activeHash: hash } });
-  await db.moduleVersion.create({ data: { moduleId: author.id, hash, manifest: manifest("author", "modules:submit"), intent: {}, report: {}, source: "user", status: "approved" } });
+  await db.moduleVersion.create({ data: { moduleId: author.id, hash, manifest: manifest("author", true), intent: {}, report: {}, source: "user", status: "approved" } });
   const caller: Caller = { kind: "module", module: "author", moduleId: author.id, hash };
   const ports = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-08T12:00:00Z") };
   const context = moduleContext(ports, workspace.id), root = join(context.platform, "content", author.id);
@@ -67,6 +67,12 @@ test("admission and receipt access require current exact caller and owner identi
   await expect(admitCandidates(f.ports, f.workspace.id, owner, { ...f.input, requestKey: "agent", target: { ...f.input.target, name: "agent" } })).rejects.toMatchObject({ code: "forbidden" });
   for (const caller of [owner, { ...f.caller, module: "other" }, { ...f.caller, hash: "b".repeat(64) }]) await expect(submitCandidates(f.ports, f.workspace.id, caller as Caller, f.submission)).rejects.toMatchObject({ code: "forbidden" });
   const receipt = await submitCandidates(f.ports, f.workspace.id, f.caller, f.submission);
+  const reader = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "reader", activeHash: hash } });
+  await f.db.moduleVersion.create({ data: { moduleId: reader.id, hash, manifest: { ...manifest(reader.name), uses: ["modules.*"] },
+    source: "user", intent: {}, report: {}, status: "approved" } });
+  const recipient: Caller = { kind: "module", module: reader.name, moduleId: reader.id, hash };
+  expect(await checkCandidates(f.ports, f.workspace.id, recipient, { receiptId: receipt.receiptId })).toEqual(receipt);
+  await expect(checkCandidates(f.ports, f.workspace.id, recipient, { requestKey: receipt.requestKey })).rejects.toMatchObject({ code: "not_found" });
   const other = await f.db.workspace.create({ data: { name: "other" } });
   await expect(checkCandidates(f.ports, other.id, owner, { receiptId: receipt.receiptId })).rejects.toMatchObject({ code: "not_found" });
   await f.db.module.update({ where: { id: f.author.id }, data: { activeHash: "b".repeat(64) } });
