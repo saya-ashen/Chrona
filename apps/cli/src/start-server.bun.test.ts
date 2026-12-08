@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -14,6 +15,34 @@ afterEach(() => {
     if (!(key in ORIGINAL_ENV)) delete process.env[key];
   }
   process.env = { ...ORIGINAL_ENV };
+});
+
+it.skipIf(process.platform === "win32")("[CLI-004] bare Chrona offers Setup in an interactive terminal", async () => {
+  const root = mkdtempSync(join(tmpdir(), "chrona-start-offer-"));
+  const resources = join(root, "resources");
+  mkdirSync(join(resources, "setup"), { recursive: true });
+  mkdirSync(join(resources, "prisma"));
+  symlinkSync(cliMigrationsDir, join(resources, "prisma", "migrations"), "dir");
+  symlinkSync(resolve(import.meta.dir, "../../../packages/app-sdk"), join(resources, "module-sdk"), "dir");
+  writeFileSync(join(resources, "setup", "setup.mjs"), 'export async function setup() { console.log("Interactive Setup entered"); return false; }');
+  const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const port = reservation.port!;
+  reservation.stop(true);
+  const prompt = "尚未完成首次初始化，是否立即运行安装向导？[Y/n]";
+  const decoder = new TextDecoder();
+  let output = "", answered = false;
+  const child = Bun.spawn([process.execPath, "--no-env-file", resolve(import.meta.dir, "bun-entry.ts")], {
+    cwd: root, env: { ...cliTestEnv(root), CHRONA_RESOURCE_DIR: resources, PORT: String(port) }, timeout: 8_000, killSignal: "SIGKILL",
+    terminal: { cols: 160, data(terminal, bytes) {
+      output += decoder.decode(bytes, { stream: true });
+      if (!answered && output.includes(prompt)) { answered = true; terminal.write("\r"); }
+    } },
+  });
+  try {
+    expect(await child.exited, output).toBe(0);
+    expect(output).toContain(prompt);
+    expect(output).toContain("Interactive Setup entered");
+  } finally { child.terminal?.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
 describe("findResourceDir", () => {

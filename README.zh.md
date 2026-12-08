@@ -10,7 +10,7 @@ kernel 负责应用生命周期、工具路由、真实调用方、审批、凭�
 
 ## 运行发行版
 
-使用内附 Setup 的发行包前，请先安装 **Bun ≥ 1.4.2**，并确认 `bun --version` 可运行。解压后，在交互式终端运行 `./chrona setup`（Windows 为 `.\chrona.exe setup`）。向导允许选择一个或多个 Provider 并指定新对话的默认项，也可稍后配置。批准激活后，打开终端给出的一次性链接设置登录密码，并继续配置 Provider。链接有效期为 15 分钟。需要新链接时，先在安装终端按 `Ctrl+C` 停止 Chrona，再运行 `chrona setup --login-link`。安装失败后，先解决终端指出的问题，再运行 `chrona setup --retry`；暂停审批后，直接重新运行 `chrona setup`。
+解压带 Setup 的完整发行包后，在交互式终端运行 `./chrona` 或 `./chrona setup`（Windows 为 `.\chrona.exe`）。完整发行包内附 Bun，安装应用依赖时可联网。选择网页聊天后默认推荐直连模型，也可选其他 Provider 或稍后配置。批准激活后，Chrona 就绪时会打印首登链接，桌面默认打开浏览器；可用 `--no-open` 只打印链接。设密码后进入模型设置。15 分钟内可使用该链接。需要新链接时，先在安装终端按 `Ctrl+C` 停止 Chrona，再运行 `chrona setup --login-link`。安装失败后可在解决故障后运行 `chrona setup --retry`。
 
 从 [GitHub Releases](https://github.com/saya-ashen/Chrona/releases) 下载对应平台的归档，用 `SHA256SUMS` 核对下载文件，然后解压并保留同目录下的发行资源。
 

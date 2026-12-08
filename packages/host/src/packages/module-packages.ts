@@ -32,7 +32,7 @@ function installFailure(command: string, output: string) {
 async function installNpm(dir: string, timeoutMs: number, has: (file: string) => boolean, processHelper?: string, cache?: string) {
   if (!has("package.json")) return undefined;
   if (!has("bun.lock")) return "package.json needs bun.lock: run bun install and submit the lockfile";
-  const bun = Bun.which("bun");
+  const bun = Bun.which("bun", { PATH: process.env.PATH });
   if (!bun) return "bun is not available on this host";
   // Bun's isolated linker hardlinks local directory dependencies despite --backend=copyfile.
   const local = cache && /["@](?:file:|link:|workspace:)/.test(await readFile(join(dir, "bun.lock"), "utf8"));

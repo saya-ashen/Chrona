@@ -55,7 +55,8 @@ function runtimeInterpreter(declared: Runtime, code: string) {
   const platform = process.platform === "win32";
   const venv = declared.venv && join(code, platform ? declared.venv.win32 ?? declared.venv.default : declared.venv.default);
   const programs = platform ? declared.programs.win32 ?? declared.programs.default : declared.programs.default;
-  const interpreter = venv && existsSync(venv) ? executable(venv) : programs.map(program => executable(Bun.which(program))).find(Boolean);
+  const interpreter = venv && existsSync(venv) ? executable(venv)
+    : programs.map(program => executable(Bun.which(program, { PATH: process.env.PATH }))).find(Boolean);
   if (!interpreter) throw new Error(`模块运行环境不可用：需要 ${programs.join(" / ")}`);
   return interpreter;
 }

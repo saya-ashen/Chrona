@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createProgram, type StartCommandOptions } from "./program";
@@ -67,6 +67,11 @@ test("[CLI-009] packaged Setup reports missing resources and requires Bun before
       expect(noBun.stderr).not.toContain("Setup should not load");
       expect(existsSync(env.CHRONA_DATA_DIR!)).toBe(false);
     }
+    const bin = join(root, "setup", "bin");
+    mkdirSync(bin);
+    copyFileSync(process.execPath, join(bin, process.platform === "win32" ? "bun.exe" : "bun"));
+    const bundled = run("--host", "127.0.0.1", "--port", "4310", "--no-open");
+    expect(bundled.stderr).toContain("Setup should not load before Bun is confirmed");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

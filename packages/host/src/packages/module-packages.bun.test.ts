@@ -93,7 +93,7 @@ test("tools are resolved at install time, only as needed, without Nix or package
     await writeFile(join(w.dir, "package.json"), "{}");
     await writeFile(join(w.dir, "bun.lock"), "{}");
     expect((await packages.install({ dir: w.dir, packages: [] })).errors).toEqual(["bun is not available on this host"]);
-    expect(which.mock.calls).toEqual([["bun"]]);
+    expect(which.mock.calls).toEqual([["bun", { PATH: process.env.PATH }]]);
     which.mockClear();
     await rm(join(w.dir, "package.json"));
     await writeFile(join(w.dir, "pyproject.toml"), "[project]\n");

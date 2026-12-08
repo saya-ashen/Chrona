@@ -1,4 +1,4 @@
-export async function startChrona() {
+export async function startChrona(offerSetup?: () => Promise<boolean>) {
   const [{ prepareChronaRuntime }, { readEnv, resolvePort, assertSafeBind }, { createLogger }, { redactSensitiveText }] = await Promise.all([
     import("./runtime"), import("@server/config/env"), import("@server/logger"), import("@chrona/logging/redaction"),
   ]);
@@ -11,6 +11,16 @@ export async function startChrona() {
   });
   let http: { stop(): void };
   try {
+    if (offerSetup) {
+      const workspace = runtime.steward.service.forWorkspace("ws_default");
+      const hasWeb = (await workspace.modules.directory({ name: "web", limit: 1 })).some(module => module.status === "active");
+      const pending = await runtime.steward.ports.db.moduleInstallationHead.findFirst({ where: { workspaceId: "ws_default",
+        installation: { requestKey: { startsWith: "setup:" }, status: { in: ["pending", "building", "pending_approval"] } } } });
+      if ((!hasWeb || pending) && await offerSetup()) {
+        await runtime.stop();
+        return "setup" as const;
+      }
+    }
     const { startBunHttp } = await import("@server/index.bun");
     http = await startBunHttp(runtime.steward, env);
   }

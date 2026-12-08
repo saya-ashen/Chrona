@@ -2,10 +2,10 @@ import { Command } from "commander";
 import { join, resolve } from "node:path";
 import { backupSqliteDatabase, restoreSqliteDatabase } from "@chrona/db/sqlite-backup";
 import cliPackage from "../package.json" with { type: "json" };
-import { getChronaDataDir } from "./start-server.js";
+import { getChronaDataDir, type ChronaStartOptions } from "./start-server.js";
 import { inspectExternalApps, inspectLocalChrona, repairStaleRuntimeLock } from "./doctor.js";
 
-export type StartCommandOptions = { host?: string; port?: string; open?: boolean };
+export type StartCommandOptions = ChronaStartOptions;
 type CreateProgramOptions = { startServer?: (options: StartCommandOptions) => Promise<void> };
 
 export function createProgram(options: CreateProgramOptions = {}): Command {
@@ -19,13 +19,15 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       await options.startServer(input);
     });
   program.command("setup").description("Install and configure applications from a bundled Setup")
+    .option("--host <host>", "Host to bind")
+    .option("--port <port>", "Port to bind")
     .option("--no-open", "Do not open Chrona in the default browser")
     .option("--retry", "Retry a failed Setup installation after fixing its cause")
     .option("--login-link", "Reissue a one-time link for an already installed Web application")
-    .action(async ({ retry, loginLink }: { retry?: boolean; loginLink?: boolean }) => {
+    .action(async ({ retry, loginLink, host, port, open }: StartCommandOptions & { retry?: boolean; loginLink?: boolean }) => {
       if (!options.startServer) throw new Error("chrona setup is only available in packaged Chrona binaries.");
-      const complete = await (await import("./setup")).runSetup({ retry, loginLink });
-      if (complete) await options.startServer({ open: false });
+      const result = await (await import("./setup")).runSetup({ retry, loginLink, host, port });
+      if (result) await options.startServer({ host, port, open, explicitSetup: true, setupUrl: typeof result === "string" ? result : undefined });
     });
   program.command("backup").description("Back up SQLite, platform, sessions and secrets while the server is stopped")
     .argument("<output>", "Backup database path")

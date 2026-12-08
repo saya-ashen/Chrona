@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 import { $ } from "bun";
-import { chmod, cp, mkdir, rm, stat } from "node:fs/promises";
+import { chmod, cp, mkdir, realpath, rm, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
 import { buildArtifacts, buildTargets, currentBuildTarget, parseBuildTarget, type BuildTargetName, type ReleaseResource } from "./manifest";
@@ -97,6 +97,14 @@ export async function prepareReleaseResources(releaseDir: string) {
   if (setup) {
     for (const name of ["setup.mjs", "catalog.json"]) {
       await copyResource({ from: resolve(setup, name), to: `${buildArtifacts.resourcesRoot}/setup/${name}`, required: true }, releaseDir);
+    }
+    const bun = `${buildArtifacts.resourcesRoot}/setup/bin/${process.platform === "win32" ? "bun.exe" : "bun"}`;
+    await copyResource({ from: await realpath(process.execPath), to: bun, required: true }, releaseDir);
+    if (process.platform !== "win32") await chmod(resolve(releaseDir, bun), 0o755);
+    const target = buildTargets[currentBuildTarget()];
+    if ("linuxInterpreter" in target) {
+      await normalizeElfInterpreterFile(resolve(releaseDir, bun), target.linuxInterpreter);
+      await removeElfLibraryPathsFile(resolve(releaseDir, bun));
     }
   }
   if (modules) {

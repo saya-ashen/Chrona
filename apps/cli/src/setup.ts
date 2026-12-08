@@ -6,9 +6,10 @@ import { pathToFileURL } from "node:url";
 import { createExternalModuleInstaller, moduleSupervisor } from "@chrona/kernel";
 import { moduleInstallRequestSchema, type ModuleInstallResult } from "@chrona/contracts/steward";
 import { ensurePrivateDirectory, secureGeneratedPrivateFile } from "@chrona/db/sqlite-url";
-import { readEnv, resolvePort } from "@server/config/env";
+import { assertSafeBind, readEnv, resolvePort } from "@server/config/env";
+import { applyChronaRuntimeConfigToEnv } from "@chrona/runtime-config";
 import { prepareChronaRuntime } from "./runtime";
-import { chronaLocalUrl, findResourceDir, getChronaDataDir, resolveMigrationsDir } from "./start-server";
+import { applyStartOptions, chronaLocalUrl, findResourceDir, getChronaDataDir, resolveMigrationsDir, startupError, useBundledBun, type ChronaStartOptions } from "./start-server";
 
 type SetupCandidate = { name: string; hash: string; approvalId: string; detail: string };
 type SetupApproval = (candidate: SetupCandidate) => Promise<boolean>;
@@ -65,29 +66,50 @@ async function requestSetupInstall(api: Workspace, name: string, selection: { re
   return { request, receipt };
 }
 
-export async function runSetup({ retry = false, loginLink = false } = {}): Promise<boolean> {
-  const resources = findResourceDir();
+async function prepareSetupRuntime(databaseUrl: string, host: string, port: number, loginLink: boolean) {
+  const command = loginLink ? "chrona setup --login-link" : "chrona setup";
+  const runtime = await prepareChronaRuntime({ databaseUrl, port }).catch(error => { throw startupError(error, port, command); });
+  try { Bun.serve({ hostname: host, port, fetch: () => new Response() }).stop(true); }
+  catch (error) {
+    await runtime.stop();
+    throw startupError(error, port, "chrona setup");
+  }
+  return runtime;
+}
+
+function setupEntry(resources: string) {
   const entry = join(resources, "setup", "setup.mjs");
   if (!existsSync(entry)) throw new Error("当前发行包没有内附 Setup。请使用包含 Setup 的发行包。");
-  if (!Bun.which("bun")) {
-    console.error("安装应用需要 Bun。请先安装 Bun 并将其加入 PATH，确认 bun --version 可运行后，再执行 chrona setup。");
+  return pathToFileURL(entry).href;
+}
+
+type SetupOptions = Pick<ChronaStartOptions, "host" | "port"> & { retry?: boolean; loginLink?: boolean };
+export async function runSetup({ retry = false, loginLink = false, host, port: requestedPort }: SetupOptions = {}): Promise<string | boolean> {
+  const resources = findResourceDir();
+  const entry = setupEntry(resources);
+  useBundledBun(resources);
+  if (!Bun.which("bun", { PATH: process.env.PATH })) {
+    const install = process.platform === "win32" ? "winget install --id Oven-sh.Bun -e" : 'curl -fsSL https://bun.sh/install | bash';
+    console.error(`此发行包需要 Bun。运行 ${install}，重新打开终端，确认 bun --version 可运行后，再执行 chrona setup。`);
     process.exitCode = 1;
     return false;
   }
-  const { setup, reissueLoginLink } = await import(pathToFileURL(entry).href) as {
-    setup: (host: SetupHost) => Promise<boolean>;
-    reissueLoginLink: (host: SetupHost) => Promise<boolean>;
+  const { setup, reissueLoginLink } = await import(entry) as {
+    setup: (host: SetupHost) => Promise<string | boolean>;
+    reissueLoginLink: (host: SetupHost) => Promise<string | boolean>;
   };
+  applyStartOptions({ host, port: requestedPort });
+  applyChronaRuntimeConfigToEnv();
   const env = readEnv();
-  const dataDir = getChronaDataDir();
-  process.env.CHRONA_DATA_DIR = dataDir;
+  await assertSafeBind(env);
   const port = resolvePort(env);
+  const dataDir = process.env.CHRONA_DATA_DIR = getChronaDataDir();
   ensurePrivateDirectory(dataDir);
   process.env.DATABASE_URL = env.DATABASE_URL;
   process.env.CHRONA_MIGRATIONS_DIR ??= resolveMigrationsDir(resources);
   const materials = await mkdtemp(join(dataDir, ".setup-"));
   try {
-    const runtime = await prepareChronaRuntime({ databaseUrl: env.DATABASE_URL, port });
+    const runtime = await prepareSetupRuntime(env.DATABASE_URL, env.HOST, port, loginLink);
     try {
       const ports = runtime.steward.ports;
       await moduleSupervisor(ports).stop();

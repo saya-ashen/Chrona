@@ -1,12 +1,15 @@
 import type { StartCommandOptions } from "./program.js";
 
-async function bootServer() {
+async function bootServer(offerSetup?: () => Promise<boolean>) {
   const { startChrona } = await import("./run");
-  await startChrona();
+  return startChrona(offerSetup);
 }
 
-function startServer(options: StartCommandOptions) {
-  return import("./start-server.js").then(({ startChronaServer }) => startChronaServer(bootServer, options));
+async function startServer(options: StartCommandOptions) {
+  const { startChronaServer } = await import("./start-server.js");
+  if (await startChronaServer(bootServer, options) !== "setup") return;
+  const setup = await (await import("./setup")).runSetup(options);
+  if (setup) await startChronaServer(bootServer, { ...options, explicitSetup: true, setupUrl: typeof setup === "string" ? setup : undefined });
 }
 
 async function main() {

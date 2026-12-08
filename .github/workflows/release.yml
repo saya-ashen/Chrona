@@ -101,11 +101,12 @@ jobs:
           bun -e '
             import { resolveExternalRelease } from "./packages/kernel/src/modules/module-release";
             const moduleExternalResources = process.argv[1];
-            for (const app of ["web", "pi", "chat"]) {
+            for (const app of ["web", "chat", "direct"]) {
               const release = await resolveExternalRelease({ moduleExternalResources }, app);
               console.log(app, release.hash);
             }
           ' "$setup_dir/modules"
+          jq -e '.providers[0] | .module == "direct" and .id == "direct"' "$setup_dir/catalog.json" > /dev/null
           printf 'CHRONA_RELEASE_SETUP_DIR=%s\nCHRONA_RELEASE_SETUP_MODULES_DIR=%s/modules\n' "$setup_dir" "$setup_dir" >> "$GITHUB_ENV"
 
       - name: Build binary

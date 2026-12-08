@@ -33,7 +33,7 @@ function assertInitialRetryMaterial(previous: { status: string; report: unknown 
   if (!previous) return;
   const report = previous.report as BuildReport | null;
   if (previous.status === "rejected" && report?.dependencies && report.continuity === undefined &&
-    report.errors?.length === 1 && report.errors[0] === "bun is not available on this host" && Bun.which("bun")) {
+    report.errors?.length === 1 && report.errors[0] === "bun is not available on this host" && Bun.which("bun", { PATH: process.env.PATH })) {
     return;
   }
   throw new InitialInstallRetryConflict("Retry initial installation with material that has not already been submitted");

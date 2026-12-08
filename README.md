@@ -10,7 +10,7 @@ Application source, pages, Provider adapters, dependency bundles and release art
 
 ## Run a release binary
 
-Before using a release with Setup, install **Bun ≥ 1.4.2** and check that `bun --version` works. Extract the archive and run `./chrona setup` in an interactive terminal (`.\chrona.exe setup` on Windows). Select one or more Providers and choose a default for new conversations, or defer configuration. After approving activation, open the terminal’s one-time link to set your password and continue to Provider settings. The link expires after 15 minutes. For a new link, press Ctrl+C in the setup terminal to stop Chrona, then run `chrona setup --login-link`. If installation fails, resolve the reported issue and run `chrona setup --retry`. If you paused at an approval, run `chrona setup` again.
+Extract the full release and run `./chrona` or `./chrona setup` in an interactive terminal (`.\chrona.exe` on Windows). The full release includes Bun and may use the network to install dependencies. Setup recommends the direct model API for web chat, with other Providers and deferred configuration also available. After approval, Chrona prints the one-time link when the server is ready and opens it on desktop systems unless you pass `--no-open`. Set your password and continue to model settings. The link expires after 15 minutes. To reissue it, press Ctrl+C in the setup terminal and run `chrona setup --login-link`. After addressing an installation failure, run `chrona setup --retry`.
 
 Download and extract the archive for your platform from [GitHub Releases](https://github.com/saya-ashen/Chrona/releases). Verify it against `SHA256SUMS` and keep the extracted files together.
 
