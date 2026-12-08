@@ -133,7 +133,7 @@ Next.js。
 - 可信可执行组件直接在同页运行，无浏览器安全隔离；保留真实版本、页面与回调合同检查，卸载时清理资源。
 - 使用显式 `Composer.onSubmit` 和应用提供的
   `WorkspaceHeader.statusTone`；详情按需读组合合同。
-- 新增或修改应用页面时先读活动 Web 的 `catalog`，按任务选择共享 `PageShell` 或 `Workspace` 骨架。一级区块使用共享组件，主视图保留当前状态、主要操作和待决定事项。
+- 新增或修改应用页面前，必须先阅读[应用页面开发规范](../chrona-module-author/templates/page/AGENTS.md)、[Web 页面开发说明](../chrona-module-web/UI-DEVELOPMENT.md)与组件声明（`../chrona-module-web/sdk/web-ui.d.ts`），并读取活动 Web 的 `catalog`。在仓库中直接新建模块页面时，同样须遵守页面模板规范（`buildChronaPage` + 共享 `PageShell`/`PageHeader`/`SectionPanel`/`StatusBanner`/`ItemRow`/`SettingsForm` 或 `SplitWorkspace` 等 `@chrona/web-ui` 高阶槽位组件），禁止跳过模板规范手写裸 `page.js` 或用无样式原生 `<fieldset>`/`<input>` 拼凑界面。一级区块使用共享组件，主视图保留当前状态、主要操作和待决定事项。
 - 页面改动生成并查看真实注册页面截图，核对可用宽度、主要操作和控件对齐。
 - 页面改动用真实浏览器验证 `1440×900`、`1024×768`、`390×844`，手机不得横向滚动。
 - 主操作和待决定事项明显；文案使用应用、文件、会话、通知，不暴露不必要的
