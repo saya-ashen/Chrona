@@ -1,5 +1,5 @@
 import { realpath, stat } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { isAbsolute, relative, sep } from "node:path";
 import type { Prisma } from "@chrona/db";
 import { providerAnswerSchema } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
@@ -84,6 +84,19 @@ async function applyEffects(ports: StewardPorts, command: ContextCommand, output
   return output;
 }
 
+async function prepareRunDirectory(args: Record<string, unknown>) {
+  const target = args.delegationTarget as ContextCommand["delegationTarget"];
+  if (target?.locality === "local") {
+    const [root, cwd] = await Promise.all([preparedCwd(target.root), preparedCwd(target.path)]);
+    const delta = relative(root, cwd);
+    if (root !== target.root || cwd !== target.path || delta === ".." || delta.startsWith(`..${sep}`) || isAbsolute(delta)) {
+      throw new CallError("forbidden", "Delegated directory is outside the authorized project root");
+    }
+    return cwd;
+  }
+  return args.cwd === undefined ? undefined : preparedCwd(args.cwd);
+}
+
 async function selectAdmissionProvider(ports: StewardPorts, principal: ContextCommand["principal"], args: Record<string, unknown>) {
   if (typeof args.parentRunId !== "string") return selectContextProvider(ports, principal, args);
   const parent = await ownedRun(ports.db, principal, args.parentRunId);
@@ -104,8 +117,8 @@ export async function admitContextPrimitive(ports: StewardPorts, rawPrincipal: A
   }
   const selection = name === "run" && !args.parentRunId ? await selectRunTools(ports, principal, args) : undefined;
   const answer = name === "respond" ? parseAnswer(args.answer) : undefined;
-  const cwd = name === "run" && args.cwd !== undefined ? await preparedCwd(args.cwd) : undefined;
-  const command: ContextCommand = { principal, name, args, settle, settledOutput, binding, selection, answer, cwd };
+  const cwd = name === "run" ? await prepareRunDirectory(args) : undefined;
+  const command: ContextCommand = { principal, name, args, settle, settledOutput, binding, selection, answer, cwd, delegationTarget: args.delegationTarget as ContextCommand["delegationTarget"] };
   const result = await ports.db.$transaction(tx => executeContextCommand(ports, tx, command));
   if (result.duplicate) return duplicateOutput(name, result.output);
   return applyEffects(ports, command, result.output);

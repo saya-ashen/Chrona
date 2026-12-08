@@ -9,6 +9,16 @@ const current = { name: "sample-app", entry: "index.ts", tests: ["test.ts"], kee
 
 const committedManifest = z.fromJSONSchema(manifestJson as unknown as Parameters<typeof z.fromJSONSchema>[0]);
 
+test("[SDK-042] manifests accept 64 tools and reject 65", () => {
+  const tools = Array.from({ length: 65 }, (_, index) => ({
+    name: `tool-${index}`, description: "A sample tool", parameters: { type: "object" }, output: {},
+  }));
+  for (const schema of [moduleManifestSchema, committedManifest]) {
+    expect(schema.safeParse({ ...current, tools: tools.slice(0, 64) }).success).toBe(true);
+    expect(schema.safeParse({ ...current, tools }).success).toBe(false);
+  }
+});
+
 test("[SDK-043] uses accepts exact, module-wide and global matches", () => {
   const uses = ["files.read", "notify.*", "*"];
   expect(moduleManifestSchema.parse({ ...current, uses }).uses).toEqual(uses);

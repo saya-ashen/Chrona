@@ -856,6 +856,40 @@
           "minimum": 1,
           "maximum": 1800
         },
+        "delegationTarget": {
+          "type": "object",
+          "properties": {
+            "root": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 8192
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 8192
+            },
+            "locality": {
+              "type": "string",
+              "enum": [
+                "local",
+                "remote"
+              ]
+            },
+            "providerRevision": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          "required": [
+            "root",
+            "path",
+            "locality",
+            "providerRevision"
+          ],
+          "additionalProperties": false
+        },
         "providerId": {
           "type": "string",
           "minLength": 1,
@@ -1399,6 +1433,10 @@
                       },
                       "args": {
                         "type": "string"
+                      },
+                      "output": {
+                        "type": "string",
+                        "maxLength": 24000
                       },
                       "subagent": {
                         "oneOf": [
@@ -2277,6 +2315,10 @@
                           },
                           "args": {
                             "type": "string"
+                          },
+                          "output": {
+                            "type": "string",
+                            "maxLength": 24000
                           },
                           "subagent": {
                             "oneOf": [

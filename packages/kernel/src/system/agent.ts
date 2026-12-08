@@ -37,6 +37,7 @@ function maskTranscript(items: Transcript, maxBytes: number) {
   const masked = maskProviderPayload(items, [], maxBytes) as Transcript;
   for (const item of masked) {
     if (item.kind !== "text" && item.subagent) item.subagent = clipSubagentProjection(item.subagent);
+    if (item.kind === "tool" && item.output) item.output = item.output.slice(0, 24_000);
   }
   return runtimeTranscriptSchema.parse(masked);
 }
@@ -58,12 +59,13 @@ async function readTranscriptPage(ports: StewardPorts, principal: ModulePrincipa
   const gaps = page.gaps.map(gap => gap.reason);
   const items = page.items.filter(item => item.kind !== "text" || !item.partial).map(item => {
     if (item.kind !== "tool") return item;
-    try { return { ...item, args: JSON.stringify(maskProviderPayload(JSON.parse(item.args), [], 512 * 1024)) }; }
+    const { output: _liveOutput, ...call } = item;
+    try { return { ...call, args: JSON.stringify(maskProviderPayload(JSON.parse(item.args), [], 512 * 1024)) }; }
     catch (error) {
       if (!(error instanceof SyntaxError) && !(error instanceof CallError && error.code === "invalid")) throw error;
       console.error(JSON.stringify({ component: "agent", event: "transcript.args_invalid", runId: run.id, error: error.name }));
       if (gaps.length < 100) gaps.push("unreadable_tool_arguments");
-      return { ...item, args: "[unavailable]" };
+      return { ...call, args: "[unavailable]" };
     }
   });
   return { transcriptPage: agentTranscriptPageSchema.parse({
@@ -96,7 +98,11 @@ async function read(ports: StewardPorts, principal: ModulePrincipal, args: Exclu
         // A normalized conversation is a collection of messages, not a native RPC reply.
         // Keep its complete bounded transcript below the 32 MiB module transport envelope.
         const records = runtimeTranscriptSchema.parse(raw).filter(item => item.kind !== "text" || !item.partial || (live && item.id === run.id));
-        transcript = maskTranscript(records, 16 * 1024 * 1024);
+        transcript = maskTranscript(records.map(item => {
+          if (live || item.kind !== "tool" || item.output === undefined) return item;
+          const { output: _liveOutput, ...call } = item;
+          return call;
+        }), 16 * 1024 * 1024);
         transcriptState = { status: "available" };
       }
     } catch (error) {

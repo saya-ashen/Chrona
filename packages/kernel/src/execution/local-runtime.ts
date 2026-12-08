@@ -1,3 +1,4 @@
+import { realpath } from "node:fs/promises";
 import type { ProviderAdapter, ProviderRunInput, RoutedTarget } from "@chrona/contracts/steward";
 import { beforeAgentStart } from "../agent/before-agent-start";
 import { runtimeOutcomeSchema, runtimeToolSchema } from "@chrona/contracts/steward";
@@ -68,6 +69,12 @@ function delegatedStartOptions(providerOptions: Record<string, unknown>, parentR
     ...(remote ? { chronaRestrictedParentRunId: parentRunId } : {}) } };
 }
 
+async function assertLocalDelegationDirectory(root: unknown, cwd: string) {
+  if (typeof root !== "string") return;
+  const [resolvedRoot, resolvedCwd] = await Promise.all([realpath(root), realpath(cwd)]);
+  if (resolvedRoot !== root || resolvedCwd !== cwd) throw new CallError("forbidden", "Delegated project directory changed before launch");
+}
+
 /** Only a recorded backend outcome proves completion; cancelling a launch gate never does. */
 export async function startLocalProvider(ports: StewardPorts, workspaceId: string, input: ProviderRunInput): Promise<ReturnType<ProviderAdapter["start"]>> {
   registerLocalRuntime();
@@ -78,8 +85,9 @@ export async function startLocalProvider(ports: StewardPorts, workspaceId: strin
     key?: string) => callProviderEndpoint<T>(ports, workspaceId, { ...binding, requestKey: key }, name, args);
   let settle!: (outcome: import("@chrona/contracts/steward").RuntimeEvent & { kind: "settled" }) => void;
   const completion = new Promise<import("@chrona/contracts/steward").RuntimeEvent & { kind: "settled" }>(resolve => { settle = resolve; });
+  const { __chronaTurnSource, __chronaParentRunId, __chronaLocalDelegationRoot, ...providerOptions } = binding.providerOptions as Record<string, unknown>;
+  await assertLocalDelegationDirectory(__chronaLocalDelegationRoot, input.cwd);
   const { tools, grants, targets } = await retainRunTools(ports, workspaceId, input, binding, declaration.startToolFields);
-  const { __chronaTurnSource, __chronaParentRunId, ...providerOptions } = binding.providerOptions as Record<string, unknown>;
   let contributions: ReturnType<typeof beforeAgentStart> | undefined;
   const assertActive = async () => {
     const authenticated = await authenticateRun(ports.db, input.token, ports.now());

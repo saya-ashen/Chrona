@@ -1,7 +1,7 @@
 import { agentTurnSource } from "@chrona/contracts/steward";
 import { join } from "node:path";
 import { Prisma } from "@chrona/db";
-import { moduleManifestSchema, type providerAnswerSchema } from "@chrona/contracts/steward";
+import { moduleManifestSchema, type agentRunInput, type providerAnswerSchema } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { CallError } from "../modules/module-call-error";
 import { createRuns } from "../execution/runs";
@@ -25,6 +25,7 @@ export type ContextCommand = {
   selection?: Awaited<ReturnType<typeof selectContextTools>>;
   binding?: ProviderBinding;
   cwd?: string;
+  delegationTarget?: ReturnType<typeof agentRunInput.parse>["delegationTarget"];
   answer?: ReturnType<typeof providerAnswerSchema.parse>;
 };
 type CommandReceipt = Prisma.AgentCommandGetPayload<Record<string, never>>;
@@ -109,13 +110,21 @@ async function reserveCompletion(ports: StewardPorts, tx: Prisma.TransactionClie
   return { reservationId: reservation.id, limits: reservation.effectiveHardLimits!, maxOutputTokens };
 }
 
+function providerOptionsForRun({ args, delegationTarget }: ContextCommand) {
+  const { __chronaTurnSource: _reserved, __chronaParentRunId: _parent, chronaRestrictedDelegation: _restricted,
+    chronaRestrictedParentRunId: _restrictedParent, chronaRestrictedRoot: _restrictedRoot,
+    __chronaLocalDelegationRoot: _localRoot, ...options } = (args.providerOptions ?? {}) as Record<string, unknown>;
+  if (args.parentRunId) options.__chronaParentRunId = args.parentRunId;
+  if (delegationTarget?.locality === "remote") options.chronaRestrictedRoot = delegationTarget.root;
+  if (delegationTarget?.locality === "local") options.__chronaLocalDelegationRoot = delegationTarget.root;
+  return options;
+}
+
 async function bindProviderRun(ports: StewardPorts, tx: Prisma.TransactionClient, runId: string, command: ContextCommand) {
   const { binding, args } = command;
   if (!binding) return;
   const completion = await reserveCompletion(ports, tx, command);
-  const { __chronaTurnSource: _reserved, __chronaParentRunId: _parent, chronaRestrictedDelegation: _restricted,
-    chronaRestrictedParentRunId: _restrictedParent, ...providerOptions } = (args.providerOptions ?? {}) as Record<string, unknown>;
-  if (args.parentRunId) providerOptions.__chronaParentRunId = args.parentRunId;
+  const providerOptions = providerOptionsForRun(command);
   if (args.turnSource && !completion) {
     const source = agentTurnSource.parse(args.turnSource);
     if (source.messageId !== args.requestKey) throw new CallError("invalid", "Turn source must match the request key");
@@ -142,25 +151,32 @@ function runToolBindings(entries: NonNullable<ContextCommand["selection"]>["entr
       activeHash: entry.module.activeHash, contractHash: moduleCallbackContractHash(entry.tool) } : {}) }));
 }
 
-function delegatedOptions(raw: unknown, parent: Record<string, unknown>) {
+function delegatedOptions(raw: unknown, defaults: Record<string, unknown>, cwd: unknown) {
   const requested = (raw ?? {}) as Record<string, unknown>;
-  const { model, thinking, remoteCwd } = requested;
-  if (remoteCwd !== undefined && remoteCwd !== parent.remoteCwd) {
+  const { model = defaults.model, thinking = defaults.thinking } = requested;
+  if (requested.remoteCwd !== undefined && requested.remoteCwd !== cwd) {
     throw new CallError("forbidden", "Delegation cannot replace the parent working directory");
   }
   return { ...(typeof model === "string" ? { model } : {}), ...(typeof thinking === "string" ? { thinking } : {}),
-    ...(parent.remoteCwd === undefined ? {} : { remoteCwd: parent.remoteCwd }) };
+    ...(cwd === undefined ? {} : { remoteCwd: cwd }) };
 }
 
-function assertDelegationProvider(binding: ProviderBinding | undefined, parent: ProviderBinding, remoteCwd: unknown) {
+function assertDelegationProvider(binding: ProviderBinding | undefined, parent: ProviderBinding, remoteCwd: unknown,
+  target: ContextCommand["delegationTarget"]) {
   if (!binding) throw new CallError("unsupported", "A delegated Run requires a registered Provider");
   const capabilities = providerSnapshot(binding.declaration).capabilities;
   if (!capabilities.restrictedDelegation) {
     throw new CallError("unsupported", "Provider cannot restrict delegated execution to its admitted tools");
   }
+  if (target) {
+    if (target.providerRevision !== binding.revision || (target.locality === "remote") !== Boolean(capabilities.remote)) {
+      throw new CallError("conflict", "Authorized delegation target no longer matches the Provider binding");
+    }
+    return;
+  }
+  // Provider revisions include the Provider ID, module identity, active hash and declaration.
   if ((capabilities.remote || providerSnapshot(parent.declaration).capabilities.remote || remoteCwd !== undefined) &&
-      (binding.providerId !== parent.providerId || binding.moduleId !== parent.moduleId || binding.hash !== parent.hash ||
-        binding.revision !== parent.revision)) {
+      binding.revision !== parent.revision) {
     throw new CallError("forbidden", "Delegation cannot change the parent remote provider binding");
   }
 }
@@ -174,8 +190,10 @@ async function inheritRun(ports: StewardPorts, tx: Prisma.TransactionClient, com
   const launch = await tx.agentRunProvider.findUniqueOrThrow({ where: { runId: parent.id } });
   const parentOptions = launch.providerOptions as Record<string, unknown>;
   if (parentOptions.__chronaParentRunId) throw new CallError("forbidden", "Maximum Agent delegation depth reached");
-  assertDelegationProvider(binding, launch, parentOptions.remoteCwd);
-  const options = delegatedOptions(args.providerOptions, parentOptions);
+  const target = command.delegationTarget;
+  assertDelegationProvider(binding, launch, parentOptions.remoteCwd, target);
+  const remoteCwd = target ? (target.locality === "remote" ? target.path : undefined) : parentOptions.remoteCwd;
+  const options = delegatedOptions(args.providerOptions, binding?.providerId === launch.providerId ? parentOptions : {}, remoteCwd);
   const actual = await contextRunTools({ db: tx }, parent);
   const requested = args.tools as AgentRunTool[];
   const entries = actual?.entries.flatMap(entry => {
@@ -186,7 +204,7 @@ async function inheritRun(ports: StewardPorts, tx: Prisma.TransactionClient, com
       target.moduleId === entry.module.id && target.tool === entry.tool.name);
     return selected ? [{ ...entry, expectedHash }] : [];
   }) ?? [];
-  return { cwd: parent.cwd, entries, options };
+  return { cwd: command.cwd ?? parent.cwd, entries, options };
 }
 
 async function assertIdleContext(tx: Prisma.TransactionClient, workspaceId: string, context: { id: string; status: string }) {

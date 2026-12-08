@@ -98,7 +98,7 @@ export const moduleManifestSchema = z.object({
   description: z.string().min(1).max(300).optional(),
   /** Existing script entry, or a fixed module-local native/interpreted artifact and literal arguments. */
   entry: moduleEntrySchema,
-  tools: z.array(moduleToolSchema).max(31).default([]),
+  tools: z.array(moduleToolSchema).max(64).default([]),
   /** Run from activation and restart on exit (long connections); otherwise started per event and stopped when idle. */
   beforeAgentStart: z.object({ tool: slug, scope: z.enum(["channel", "conversation"]) }).strict().optional(),
   keepAlive: z.boolean().default(false),

@@ -1,7 +1,7 @@
 import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import fc from "fast-check";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { agentReadOutput, moduleManifestSchema, type AgentProviderRegistration, type ProviderRunInput, type ProviderTranscriptItem } from "@chrona/contracts/steward";
@@ -180,6 +180,43 @@ test("[KERNEL-192] remote delegation without a cwd keeps the exact parent Provid
   await childHandle.abort();
   await parentHandle.abort();
   await Promise.all([childHandle.done, parentHandle.done]);
+}, 10_000);
+
+test("[KERNEL-193] explicit delegation fences the Provider and project directory at admission and launch", async () => {
+  const restricted = { ...declaration, capabilities: { ...declaration.capabilities, restrictedDelegation: true as const } };
+  const f = await fixture(undefined, restricted);
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, restricted);
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, { ...restricted, id: "remote-project",
+    capabilities: { ...restricted.capabilities, remote: true } });
+  const root = join(f.ports.dataDir, "project");
+  const path = join(root, "child");
+  await mkdir(path, { recursive: true });
+  const parent = await f.run("project-parent", { providerId: restricted.id, providerOptions: { model: "parent/model" } });
+  const parentHandle = await startLocalProvider(f.ports, f.workspaceId, await f.claim(parent.runId));
+  const revision = async (providerId: string) => (await f.db.agentProvider.findUniqueOrThrow({ where: { workspaceId_id: { workspaceId: f.workspaceId, id: providerId } } })).revision;
+  const local = { root, path, locality: "local", providerRevision: await revision(restricted.id) };
+  await expect(f.run("escape", { parentRunId: parent.runId, delegationTarget: { ...local, path: f.ports.dataDir } }))
+    .rejects.toMatchObject({ code: "forbidden" });
+  await expect(f.run("stale", { parentRunId: parent.runId, delegationTarget: { ...local, providerRevision: "stale" } }))
+    .rejects.toMatchObject({ code: "conflict" });
+  const child = await f.run("local-project-child", { parentRunId: parent.runId, delegationTarget: local });
+  const input = await f.claim(child.runId);
+  expect(input.cwd).toBe(path);
+  await rename(path, join(root, "moved"));
+  await symlink(f.ports.dataDir, path);
+  await expect(startLocalProvider(f.ports, f.workspaceId, input)).rejects.toMatchObject({ code: "forbidden" });
+  expect(f.requests.some(request => request.args.operationId === child.runId)).toBe(false);
+  const remote = await f.run("remote-project-child", { parentRunId: parent.runId, providerId: "remote-project",
+    delegationTarget: { root: "/project", path: "/project/src", locality: "remote", providerRevision: await revision("remote-project") },
+    providerOptions: { model: "remote/model", chronaRestrictedRoot: "/forged" } });
+  const remoteHandle = await startLocalProvider(f.ports, f.workspaceId, await f.claim(remote.runId));
+  expect(f.requests.find(request => request.name === "start" && request.args.operationId === remote.runId)?.args).toMatchObject({
+    resources: "minimal", providerOptions: { chronaRestrictedParentRunId: parent.runId, chronaRestrictedRoot: "/project",
+      remoteCwd: "/project/src", model: "remote/model" },
+  });
+  await remoteHandle.abort();
+  await parentHandle.abort();
+  await Promise.all([remoteHandle.done, parentHandle.done]);
 }, 10_000);
 
 test("bound Provider receives a hook contribution without changing the Run or write text", async () => {

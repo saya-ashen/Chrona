@@ -50,7 +50,7 @@
     },
     "tools": {
       "default": [],
-      "maxItems": 31,
+      "maxItems": 64,
       "type": "array",
       "items": {
         "type": "object",

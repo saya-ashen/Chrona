@@ -60,6 +60,8 @@ export const agentRunInput = z.object({
   turnSource: agentTurnSource.optional(),
   parentRunId: id.optional(),
   delegationTimeoutSeconds: z.number().int().min(1).max(1800).optional(),
+  delegationTarget: z.strictObject({ root: z.string().min(1).max(8192), path: z.string().min(1).max(8192),
+    locality: z.enum(["local", "remote"]), providerRevision: z.string().min(1).max(128) }).optional(),
   providerId: z.string().min(1).max(64).optional(), contextId: id.optional(), prompt: z.string().max(200_000),
   cwd: z.string().min(1).max(8192).optional(),
   content: z.array(z.string().min(1).max(1000)).max(10).default([]), lane: z.enum(["foreground", "background"]).default("background"),
@@ -69,8 +71,8 @@ export const agentRunInput = z.object({
 }).strict().refine(input => input.prompt.trim().length > 0 || input.kind === "conversation" && input.content.length > 0, {
   path: ["prompt"], message: "A prompt or conversation attachment is required",
 }).refine(input => input.parentRunId ? input.kind === "conversation" && input.lane === "background" && !input.cwd &&
-  !input.contextId && !input.turnSource && input.content.length === 0 : input.delegationTimeoutSeconds === undefined, {
-  path: ["parentRunId"], message: "Delegation requires a new background conversation with inherited directory and no attached content",
+  !input.contextId && !input.turnSource && input.content.length === 0 : input.delegationTimeoutSeconds === undefined && !input.delegationTarget, {
+  path: ["parentRunId"], message: "Delegation requires a new background conversation with no attachments or standalone cwd",
 });
 const agentEventReadInput = z.object({ runId: id, cursor: z.string().max(1000).optional(), limit: z.number().int().min(1).max(100).default(50), waitMs: z.number().int().min(0).max(30_000).default(0), view: z.enum(["normalized", "native"]).default("normalized"), live: z.literal(true).optional() }).strict();
 const transcriptPageInput = z.object({ runId: id, transcriptPage: z.object({
