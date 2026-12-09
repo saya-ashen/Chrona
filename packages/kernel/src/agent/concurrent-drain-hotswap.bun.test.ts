@@ -89,7 +89,7 @@ async function fixture() {
   const { id: workspaceId } = await db.workspace.create({ data: { name: "Concurrent drain" } });
   const makeApp = (name: string) => db.module.create({ data: { workspaceId, name } });
   const entry = await makeApp("drain-entry");
-  const hash = await installTestModuleVersion(ports, entry, moduleManifestSchema.parse({ name: entry.name, entry: "index.ts", tools: [scenarioTool("unused")], uses: ["agent.run", "agent.read", "agent.stop", "child-tool.run"] }));
+  const hash = await installTestModuleVersion(ports, entry, moduleManifestSchema.parse({ name: entry.name, entry: "index.ts", tools: [scenarioTool("unused")], uses: ["agent.providers", "agent.run", "agent.read", "agent.stop", "child-tool.run"] }));
   const tool = await makeApp("child-tool");
   await installTestModuleVersion(ports, tool, moduleManifestSchema.parse({ name: tool.name, entry: "index.ts", keepAlive: true, tools: [
     scenarioTool("run", { loseEvidence: { type: "boolean" } }), scenarioTool("stop"),
