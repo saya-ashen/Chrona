@@ -36,7 +36,7 @@ function maskTranscript(items: Transcript, maxBytes: number) {
   // Clip the already validated projections after masking, before re-validating the response.
   const masked = maskProviderPayload(items, [], maxBytes) as Transcript;
   for (const item of masked) {
-    if (item.kind !== "text" && item.subagent) item.subagent = clipSubagentProjection(item.subagent);
+    if ((item.kind === "tool" || item.kind === "result") && item.subagent) item.subagent = clipSubagentProjection(item.subagent);
     if (item.kind === "tool" && item.output) item.output = item.output.slice(0, 24_000);
   }
   return runtimeTranscriptSchema.parse(masked);
