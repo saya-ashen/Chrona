@@ -133,9 +133,18 @@ int main(int argc, char **argv) {
       break;
     }
   }
-  int signalled = kill(-task, SIGKILL) == 0 || errno == ESRCH;
+  int signal_error = kill(-task, SIGKILL) == 0 ? 0 : errno;
+  int can_confirm_group_stop = signal_error == 0 || signal_error == ESRCH;
+#ifdef __APPLE__
+  /* XNU can return EPERM for a group containing only a zombie leader.
+   * EPERM itself proves nothing: still require ESRCH after reaping below. */
+  if (signal_error == EPERM) can_confirm_group_stop = 1;
+#endif
   int code = -1, sig = 0;
   int empty = 0, descendants_stopped = 0;
+#ifndef __linux__
+  int reaped = 0;
+#endif
   /* Bound evidence collection. On Linux, repeatedly kill adopted children and
    * reap them until ECHILD. A child PID cannot be reused before we reap it.
    * Killing an escaped parent adopts its descendants here in the next pass. */
@@ -160,11 +169,12 @@ int main(int argc, char **argv) {
     fclose(children);
 #else
     int status;
-    if (waitpid(task, &status, WNOHANG) == task) {
+    if (!reaped && waitpid(task, &status, WNOHANG) == task) {
       code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
       sig = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+      reaped = 1;
     }
-    if (kill(-task, 0) < 0 && errno == ESRCH) { empty = 1; break; }
+    if (reaped && kill(-task, 0) < 0 && errno == ESRCH) { empty = 1; break; }
 #endif
     pause_ms();
   }
@@ -174,6 +184,6 @@ int main(int argc, char **argv) {
   if (receipt >= 0) close(receipt);
   if (receipt_dir >= 0) close(receipt_dir);
   dprintf(4, "{\"event\":\"exit\",\"code\":%d,\"signal\":%d,\"reason\":\"%s\",\"groupStopped\":%s,\"descendantsStopped\":%s,\"observedExit\":%s}\n",
-    code, sig, reason, signalled && empty ? "true" : "false", descendants_stopped ? "true" : "false", observed ? "true" : "false");
+    code, sig, reason, can_confirm_group_stop && empty ? "true" : "false", descendants_stopped ? "true" : "false", observed ? "true" : "false");
   return code >= 0 ? code : 128 + sig;
 }
