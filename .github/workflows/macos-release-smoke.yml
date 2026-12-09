@@ -39,7 +39,9 @@ jobs:
       - run: bun run db:generate
 
       - name: Verify native guardian, module material handling and staged SDK
-        run: bun test packages/process/src/darwin.bun.test.ts packages/kernel/src/modules/module-files.bun.test.ts scripts/build/build-binaries.bun.test.ts
+        run: |
+          bun test packages/process/src/darwin.bun.test.ts packages/kernel/src/modules/module-files.bun.test.ts scripts/build/build-binaries.bun.test.ts
+          bun test packages/kernel/src/secrets/oauth.bun.test.ts --test-name-pattern 'credential storage'
 
       - name: Stage pinned macOS Setup materials
         if: github.ref != 'refs/heads/test/macos-native-release' || vars.CHRONA_MACOS_ACCEPTANCE_SETUP_URL != ''

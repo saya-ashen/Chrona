@@ -1,6 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { testDb } from "../__testing__/test-db";
 import { handleModuleCall } from "../modules/module-effects";
@@ -71,6 +72,26 @@ function provider(replies: (body: URLSearchParams) => { status?: number; json: R
   }) as typeof fetch;
   return requests;
 }
+
+test.skipIf(process.platform !== "darwin")("[REL-015] credential storage accepts the macOS temporary root alias", async () => {
+  const data = await mkdtemp("/tmp/chrona-secret-storage-");
+  cleanups.push(() => rm(data, { recursive: true, force: true }));
+  expect(await realpath(data)).toBe(`/private${data}`);
+  const store = createSecrets(data);
+  await store.write("demo", { apiKey: "fixture" });
+  expect(await store.read("demo")).toEqual({ apiKey: "fixture" });
+  expect((await store.list()).map(secret => secret.name)).toEqual(["demo"]);
+  await store.remove("demo");
+  expect(await store.read("demo")).toBeNull();
+});
+
+test.skipIf(process.platform === "win32")("credential storage rejects caller-created data directory symlinks", async () => {
+  const data = await mkdtemp("/tmp/chrona-secret-storage-");
+  cleanups.push(() => rm(data, { recursive: true, force: true }));
+  const alias = join(data, "alias");
+  await symlink(await realpath(data), alias, "dir");
+  await expect(createSecrets(alias).list()).rejects.toThrow("Unsafe data directory");
+});
 
 test("manifest OAuth definitions require query-free HTTPS endpoints and cannot replace PKCE/state fields", () => {
   const parse = (oauth: unknown) => moduleManifestSchema.safeParse({ name: "mail", entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, secrets: [{ name: "mail_google", oauth }] }).success;
