@@ -1,21 +1,26 @@
-import { moduleMaterialEntryPath } from "../../../contracts/src/steward/module-material";
+import { MODULE_MATERIAL_FILE } from "../../../contracts/src/steward/module-material";
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { matchesUse, moduleManifestSchema } from "@chrona/contracts/steward";
+import { matchesUse } from "@chrona/contracts/steward";
 import { Prisma } from "@chrona/db";
 import { candidateAdmissionInputSchema, candidateCheckInputSchema, candidateReceiptSchema, candidateSourceInputSchema,
   candidateSubmitInputSchema, fixedCandidateSubmitInputSchema, type CandidateReceipt, type CandidateSubmitInput, type CandidateAdmissionOutput,
-  type CandidateSourceOutput } from "../../../contracts/src/steward/module-candidates";
+  type CandidateSourceInput, type CandidateSourceOutput } from "../../../contracts/src/steward/module-candidates";
 import type { Caller } from "./module-call-types";
 import { CallError } from "./module-call-error";
+import { assertExternalModule } from "./module-identity";
 import { currentCallerManifest } from "./module-owner";
 import type { StewardPorts } from "../ports";
 import { parseInput, StewardError } from "../errors";
-import { json, moduleContext, type ModuleContext } from "./module-context";
+import { json, legacyVersionGit, moduleContext, moduleVersionGit, type BuildReport, type ModuleContext } from "./module-context";
 import { checkoutModule } from "./module-files";
+import { assertPinnedCommit, createLocalGitBaseline, existingRepository, gitRef, moduleGit, moduleGitHash,
+  moduleRepository, recordedUpstream, releaseUpstream, retainGitSource, withGitChanges, type GitChanges } from "./module-git";
+import { materialManifest, readGitMaterial, readPinnedGitMaterial } from "./module-git-material";
+import { readVersionMaterial } from "./module-source";
 import { moduleMaterialDigest, snapshotModuleMaterial } from "./module-artifacts";
-import { storeVersionMaterial, readStoredVersionMaterial, withMaterialPublication } from "./module-artifacts";
+import { storeVersionMaterial, restoreModuleArtifacts, readStoredVersionSource, withMaterialPublication } from "./module-artifacts";
 import { assertCandidateAdmissionIn, assertCandidateIssuer, assertCandidateSubmitter, assertCandidateTargetIn, candidateDigest, candidateRequestId,
   readCandidateAdmissionIn, readCandidateSetIn, type CandidateAdmissionRecord, type CandidateDb,
   type CandidateSet } from "./module-candidate-records";
@@ -118,23 +123,23 @@ async function submissionRefusal<T>(proof: boolean, operation: () => Promise<T>)
     throw error;
   }
 }
-async function freezeItem(context: ModuleContext, admission: CandidateAdmissionRecord, input: CandidateSubmitInput) {
+async function freezeItem(context: ModuleContext, admission: CandidateAdmissionRecord, input: CandidateSubmitInput, changes: GitChanges) {
+  const item = input.item, target = admission.input.target;
   const root = await ownContent(context, admission.input.submitter.moduleId);
-  const item = input.item;
+  const moduleId = target.moduleId ?? randomUUID(), versionId = randomUUID();
+  if ("commit" in item) {
+    const sourceCommit = item.commit;
+    return retainGitSource(context, { moduleId, name: item.name, commit: sourceCommit, from: { root, dir: item.dir } }, changes, async repo => {
+      const { files, digest } = await readGitMaterial(repo, sourceCommit);
+      return { item, target, moduleId, versionId, sourceCommit, hash: moduleGitHash(moduleId, sourceCommit),
+        materialDigest: digest, manifest: materialManifest(files, item.name), files };
+    });
+  }
   const files = await snapshotModuleMaterial(root, item.dir);
   const materialDigest = moduleMaterialDigest(files);
   if (item.materialDigest !== undefined && item.materialDigest !== materialDigest) throw new StewardError("invalid", "Candidate material changed before submission");
-  const manifestFile = files.find(file => file.path === "module.json");
-  let rawManifest: unknown;
-  try { rawManifest = JSON.parse(Buffer.from(manifestFile?.bytes ?? []).toString("utf8")); }
-  catch (error) { throw new StewardError("invalid",
-    `Candidate module.json is missing or invalid: ${error instanceof SyntaxError ? "invalid JSON" : "missing manifest"}`); }
-  const manifest = parseInput(moduleManifestSchema, rawManifest);
-  if (manifest.name !== item.name || !files.some(file => file.path === moduleMaterialEntryPath(manifest.entry)) || (manifest.data.migrate &&
-    !files.some(file => file.path === manifest.data.migrate))) throw new StewardError("invalid",
-    "Candidate name, entry or migration material does not match its manifest");
-  const target = admission.input.target;
-  return { item, target, manifest, files, moduleId: target.moduleId ?? randomUUID(), versionId: randomUUID(), materialDigest };
+  return { item, target, manifest: materialManifest(files, item.name), files, moduleId, versionId, materialDigest,
+    hash: materialDigest, sourceCommit: undefined };
 }
 async function submissionInvocation(db: CandidateDb, workspaceId: string, caller: Caller, input: CandidateSubmitInput) {
   if (caller.kind !== "module") return null;
@@ -178,8 +183,15 @@ export async function submitCandidates(
     return { admission };
   });
   if (initial.previous) return initial.previous;
-  // Classify explicit material refusals before confinedMaterial translates raw I/O errors.
-  const frozen = await confinedMaterial(() => submissionRefusal(!!invocationId, () => freezeItem(context, initial.admission!, input)));
+  // Classify explicit refusals before confinedMaterial translates raw I/O errors.
+  const freeze = (changes: GitChanges) => confinedMaterial(() => submissionRefusal(!!invocationId,
+    () => freezeItem(context, initial.admission!, input, changes)));
+  if ("commit" in input.item) return withMaterialPublication(context.platform, () => withGitChanges(async changes => {
+    const previous = await replay(context, ports.db, caller, input);
+    if (previous) return previous;
+    return publishCandidate(context, caller, input, await freeze(changes), { invocationId, inline });
+  }));
+  const frozen = await freeze([]);
   // Identity can change while application content is being read. No runnable rows exist yet.
   const completed = inline ? null : await ports.db.$transaction(async tx => {
     const previous = await replay(context, tx, caller, input);
@@ -205,10 +217,17 @@ async function assertNewCandidate(db: CandidateDb, workspaceId: string, moduleId
   if (version || archived.length) throw new StewardError("conflict", "Candidate version already exists; terminal versions cannot be resubmitted");
 }
 
-function publishCandidate(context: ModuleContext, caller: Caller, input: CandidateSubmitInput,
+async function publishCandidate(context: ModuleContext, caller: Caller, input: CandidateSubmitInput,
   frozen: Awaited<ReturnType<typeof freezeItem>>,
   { invocationId, inline }: { invocationId?: string; inline?: CandidateAdmissionRecord }) {
   const { ports, workspaceId } = context;
+  const commit = frozen.sourceCommit;
+  const upstream = commit ? await releaseUpstream(context, frozen.item.name, commit) ??
+    (frozen.target.moduleId ? await recordedUpstream(context, frozen.target.moduleId) : undefined) : undefined;
+  const git = commit ? { commit, ...(upstream ? { upstream } : {}) } : undefined;
+  const source = git ? "git" : "candidate";
+  const report = { tests: [], ...(git ? { git } : {}) };
+  const sourceMetadata = git ? { sourceCommit: git.commit } : {};
   return ports.db.$transaction(async tx => {
     const previous = await replay(context, tx, caller, input);
     if (previous) return previous;
@@ -226,17 +245,17 @@ function publishCandidate(context: ModuleContext, caller: Caller, input: Candida
     const receiptId = candidateRequestId("submission", workspaceId, caller, input.requestKey);
     const set: CandidateSet = {
       receiptId, admissionId: input.admissionId, requestKey: input.requestKey,
-      submitter: admission.input.submitter, member: { name: frozen.item.name, moduleId: frozen.moduleId, hash: frozen.materialDigest,
-        versionId: frozen.versionId, materialDigest: frozen.materialDigest, expectedActiveHash: frozen.target.expectedActiveHash },
+      submitter: admission.input.submitter, member: { name: frozen.item.name, moduleId: frozen.moduleId, hash: frozen.hash,
+        versionId: frozen.versionId, materialDigest: frozen.materialDigest, expectedActiveHash: frozen.target.expectedActiveHash,
+        ...sourceMetadata },
         state: "submitted", approvalId: null,
     };
     {
       const item = frozen;
-      if (item.target.moduleId) await assertNewCandidate(tx, workspaceId, item.moduleId, item.materialDigest);
+      if (item.target.moduleId) await assertNewCandidate(tx, workspaceId, item.moduleId, item.hash);
       if (item.target.moduleId === null) await tx.module.create({ data: { id: item.moduleId, workspaceId, name: item.item.name } });
-      await tx.moduleVersion.create({ data: { id: item.versionId, moduleId: item.moduleId, hash: frozen.materialDigest,
-        manifest: json(item.manifest), intent: json(item.item.intent), report: json({ tests: [] }), status: "building", source: "candidate",
-        createdAt: ports.now() } });
+      await tx.moduleVersion.create({ data: { id: item.versionId, moduleId: item.moduleId, hash: item.hash, source,
+        manifest: json(item.manifest), intent: json(item.item.intent), report: json(report), status: "building", createdAt: ports.now() } });
     }
     await tx.candidateReceipt.create({ data: { id: receiptId, admissionId: input.admissionId, requestKey: input.requestKey,
       requestDigest: candidateDigest(input), state: set.state, approvalId: null, createdAt: ports.now(), members: json([set.member]),
@@ -247,6 +266,7 @@ function publishCandidate(context: ModuleContext, caller: Caller, input: Candida
 /** Export only the admitted active baseline into the fixed submitter's content. */
 export async function candidateSource(ports: StewardPorts, workspaceId: string, caller: Caller, raw: unknown): Promise<CandidateSourceOutput> {
   const input = parseInput(candidateSourceInputSchema, raw), context = moduleContext(ports, workspaceId);
+  if ("format" in input) return openGitSource(context, caller, input);
   const authorize = async (db: CandidateDb) => {
     const admission = await authorizedAdmission(context, db, caller, input.admissionId);
     if (admission.receiptId) throw new StewardError("conflict", "Candidate admission was already consumed");
@@ -261,7 +281,7 @@ export async function candidateSource(ports: StewardPorts, workspaceId: string, 
     return submitterId;
   };
   const submitterId = await ports.db.$transaction(authorize);
-  const files = await confinedMaterial(() => readStoredVersionMaterial(context.platform, input.hash));
+  const files = await confinedMaterial(() => readVersionMaterial(context, input.moduleId, input.hash, { runtime: true }));
   const root = await confinedMaterial(() => ownContent(context, submitterId));
   await ports.db.$transaction(async tx => {
     await authorize(tx);
@@ -270,6 +290,115 @@ export async function candidateSource(ports: StewardPorts, workspaceId: string, 
   });
   return { moduleId: input.moduleId, hash: input.hash, materialDigest: moduleMaterialDigest(files) };
 }
+async function openGitSource(context: ModuleContext, caller: Caller, input: Extract<CandidateSourceInput, { format: "git" }>) {
+  const { db, workspaceId, platform } = context, { moduleId, hash, admissionId, seed } = input;
+  const authorize = async (tx: CandidateDb) => {
+    await assertCandidateIssuer(tx, workspaceId, caller);
+    const module = await assertExternalModule(tx, workspaceId, moduleId, "propose");
+    const version = await tx.moduleVersion.findFirst({ where: { moduleId, hash, status: "approved" } });
+    if (!version) throw new StewardError("not_found", "Approved application source version not found");
+    if (caller.kind === "owner" && !admissionId && !seed) return { module, version };
+    if (!admissionId) throw new StewardError("forbidden", "A Git workspace import by an application requires an exact admission");
+    const admission = await authorizedAdmission(context, tx, caller, admissionId);
+    await assertCandidateAdmissionIn(context, tx, admission, caller);
+    if (admission.input.target.moduleId !== moduleId || admission.input.target.expectedActiveHash !== hash || admission.receiptId) {
+      throw new StewardError("forbidden", "Git workspace is outside this admission's exact target");
+    }
+    return { module, version, submitter: admission.input.submitter.moduleId };
+  };
+  return withMaterialPublication(platform, () => withGitChanges(async changes => {
+    const { module, version, submitter } = await db.$transaction(authorize);
+    const git = moduleVersionGit(version);
+    const baseline = legacyVersionGit(version);
+    const selected = await confinedMaterial(async () => {
+      if (git) {
+        if (seed) throw new StewardError("invalid", "This version already has a Git source commit");
+        return git;
+      }
+      if (module.activeHash !== hash) throw new StewardError("conflict", "Select the active material version for Git onboarding");
+      if (baseline && (!seed || seed.commit === baseline.commit)) return baseline;
+      if (baseline?.seeded) throw new StewardError("conflict", "Application material already has a verified Git seed");
+      const importSource = seed ? { ...seed, root: await ownContent(context, submitter!) } : undefined;
+      const commit = await onboardLegacySource(context, { ...module, hash }, changes, importSource);
+      const upstream = await releaseUpstream(context, module.name, commit);
+      return { commit, ...(importSource ? { seeded: true } : {}), ...(upstream ? { upstream } : {}) };
+    });
+    const sourceCommit = selected.commit;
+    const repository = moduleRepository(platform, moduleId);
+    const { digest: materialDigest } = await readPinnedGitMaterial(context, moduleId, sourceCommit, { allowMissingArtifacts: !git });
+    const upstream = selected.upstream ?? await recordedUpstream(context, moduleId);
+    await db.$transaction(async tx => {
+      const { module: current, version: latest } = await authorize(tx);
+      if (git || selected === baseline) return;
+      if (current.activeHash !== hash) throw new StewardError("conflict", "Select the active material version for Git onboarding");
+      const report = { ...(latest.report as BuildReport), legacyGit: selected };
+      await tx.moduleVersion.update({ where: { id: latest.id }, data: { report: json(report) } });
+    });
+    return { moduleId, hash, repository, sourceCommit, materialDigest, ...(upstream ? { upstream } : {}) };
+  }));
+}
+
+async function onboardLegacySource(context: ModuleContext, module: { id: string; name: string; hash: string }, changes: GitChanges,
+  seed?: { root: string; dir: string; commit: string }) {
+  const { id: moduleId, hash, name } = module, ref = `refs/chrona/baselines/${hash}`;
+  const current = await existingRepository(context, moduleId);
+  const baseline = current && await gitRef(current, ref);
+  if (seed && seed.commit !== baseline) {
+    const files = await retainedLegacySource(context.platform, hash, true);
+    return importLegacyGitSeed(context, { moduleId, name, ref: baseline ? undefined : ref }, files, seed, changes);
+  }
+  if (baseline) {
+    await assertPinnedCommit(context, moduleId, baseline);
+    const source = await retainedLegacySource(context.platform, hash, true);
+    const material = await readGitMaterial(current, baseline, { allowMissingArtifacts: true });
+    assertLegacyGitMatch(source, material.sourceFiles);
+    return baseline;
+  }
+  const files = await retainedLegacySource(context.platform, hash, false);
+  return createLocalGitBaseline(context, moduleId, ref, files, changes);
+}
+
+async function retainedLegacySource(platform: string, hash: string, sourceOnly: boolean) {
+  try {
+    const source = await readStoredVersionSource(platform, hash);
+    if (sourceOnly) return source;
+    try {
+      const files = await restoreModuleArtifacts(platform, source);
+      if (moduleMaterialDigest(files) !== hash) throw new StewardError("conflict", "Retained material differs from the active version");
+      return files;
+    }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      console.error(JSON.stringify({ component: "module-candidates", event: "legacy.artifact.missing", hash, error: String(error) }));
+      return source;
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    throw Object.assign(new StewardError("not_found", "Retained source is missing for this active material version"), { cause: error });
+  }
+}
+
+type LegacySource = Awaited<ReturnType<typeof readStoredVersionSource>>;
+function assertLegacyGitMatch(retained: LegacySource, git: LegacySource) {
+  const sourceDigest = (source: LegacySource) => moduleMaterialDigest(source.filter(file => file.path !== MODULE_MATERIAL_FILE));
+  if (sourceDigest(retained) !== sourceDigest(git)) throw new StewardError("conflict", "Git baseline does not match the retained active application source");
+}
+
+async function importLegacyGitSeed(context: ModuleContext, { moduleId, name, ref }: { moduleId: string; name: string; ref?: string },
+  files: LegacySource, seed: { root: string; dir: string; commit: string }, changes: GitChanges) {
+  const current = await existingRepository(context, moduleId);
+  return retainGitSource(context, { moduleId, name, commit: seed.commit, from: seed }, changes, async repo => {
+    const git = await readGitMaterial(repo, seed.commit, { allowMissingArtifacts: true });
+    assertLegacyGitMatch(files, git.sourceFiles);
+    if (ref) {
+      await moduleGit(repo, ["update-ref", ref, seed.commit, "0".repeat(seed.commit.length)]);
+      if (current) changes.push(() => moduleGit(repo, ["update-ref", "-d", ref, seed.commit]));
+    }
+    return seed.commit;
+  });
+}
+
+
 async function assertCandidateReceiptReader(tx: CandidateDb, workspaceId: string, caller: Caller, set: CandidateSet) {
   if (caller.kind === "owner") return;
   if (caller.kind === "module") {

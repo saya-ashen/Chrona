@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { resourceOutput, resourceState } from "./resource-contract";
-import { kernelAgentInputs, kernelAgentOutputs, APPROVAL_STATUSES, settingsSchema as kernelSettingsSchema, candidateAdmissionInputSchema, candidateAdmissionOutputSchema, candidateSourceInputSchema, candidateSourceOutputSchema, candidateSubmitInputSchema, fixedCandidateSubmitInputSchema, candidateSubmitOutputSchema, candidateCheckOutputSchema, modulesToolInputSchemas, pageInput, pageOutput, timerSetInput, timerViewSchema, lifecycleOperationSchema, updateSettingsSchema } from "@chrona/contracts/steward";
+import { kernelAgentInputs, kernelAgentOutputs, APPROVAL_STATUSES, settingsSchema as kernelSettingsSchema, candidateAdmissionInputSchema, candidateAdmissionOutputSchema, candidateSourceInputSchema, candidateSourceOutputSchema, candidateSubmitInputSchema, fixedCandidateSubmitInputSchema, moduleSourceCommitSchema, candidateSubmitOutputSchema, candidateCheckOutputSchema, modulesToolInputSchemas, pageInput, pageOutput, timerSetInput, timerViewSchema, lifecycleOperationSchema, updateSettingsSchema } from "@chrona/contracts/steward";
 import * as outputs from "./system-outputs";
 import { moduleDiagnosticsOutputSchema, moduleHealthSummarySchema } from "../modules/module-diagnostics";
 import { activityRecordsOutput } from "../activity";
@@ -69,15 +69,19 @@ export const publicSystemTools = {
     tool("tools", "Read declared interface metadata for application integrations. Metadata does not grant execution access.", {}, [], { agentCallable: false, idempotent: true, visibility: ["modules", "owner"], input: modulesToolInputSchemas.tools, output: z.union([pageOutput(outputs.modulesToolsOutput.element), pageOutput(outputs.modulesToolIndex), outputs.modulesReferenceOutput.options[1]]) }),
     tool("health", "Observed runtime and fault evidence; no business probes.", {}, [], { idempotent: true, visibility: [...readers], input: pageInput.extend({ moduleId: z.string().optional(), detail: z.boolean().default(false) }), output: pageOutput(z.union([moduleDiagnosticsOutputSchema.element, moduleHealthSummarySchema])) }),
     tool("admit", "Admit one exact submitter and application baseline; no model authority.", {}, [], { agentCallable: false, adminOnly: true, idempotent: true, visibility: ["modules", "owner"], input: candidateAdmissionInputSchema.omit({ requestKey: true }), output: candidateAdmissionOutputSchema }),
-    tool("source", "Export an exact active version into the caller's content under an exact admission.", {}, [], { agentCallable: false, adminOnly: true, idempotent: true, visibility: ["modules", "owner"], input: candidateSourceInputSchema, output: candidateSourceOutputSchema }),
-    tool("submit", "Freeze one application material under a durable receipt.", {}, [], { agentCallable: false, adminOnly: true, idempotent: true, visibility: ["modules", "owner"], input: z.union([candidateSubmitInputSchema.omit({ requestKey: true }), fixedCandidateSubmitInputSchema.omit({ requestKey: true })]), output: candidateSubmitOutputSchema }),
+    tool("source", "Export admitted active material, or open the exact application Git workspace.", {}, [], { agentCallable: false, adminOnly: true, idempotent: true, visibility: ["modules", "owner"], input: candidateSourceInputSchema, output: candidateSourceOutputSchema }),
+    tool("submit", "Freeze one application material or full Git commit under a durable receipt.", {}, [], { agentCallable: false, adminOnly: true, idempotent: true, visibility: ["modules", "owner"], input: z.union([candidateSubmitInputSchema.omit({ requestKey: true }), fixedCandidateSubmitInputSchema.omit({ requestKey: true })]), output: candidateSubmitOutputSchema }),
     tool("receipt", "Read one exact candidate receipt.", {}, [], { idempotent: true, visibility: ["modules", "owner"], input: z.union([
       z.object({ receiptId: z.string() }).strict(),
       z.object({ requestKey: z.string() }).strict(),
       z.object({ admissionId: z.string(), key: z.string() }).strict(),
       z.object({ admissionId: z.string(), requestKey: z.string() }).strict(),
     ]).describe("Use the receipt ID or the original submission key. Include the admission ID when querying by key outside the submitter's identity."), output: candidateCheckOutputSchema }),
-    ...(["enable", "disable", "rollback", "remove"] as const).map(name => tool(name, `Governed application ${name}.`, {}, [], { agentCallable: false, adminOnly: true, visibility: ["owner"], input: z.object({ moduleId: z.string().min(1), reason: z.string().min(1), ...(name === "rollback" ? { hash: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/) } : {}) }).strict(), output: lifecycleOperationSchema })),
+    ...(["enable", "disable", "rollback", "remove"] as const).map(name => {
+      const action = z.object({ moduleId: z.string().min(1), reason: z.string().min(1) }).strict();
+      const input = name === "rollback" ? z.union([action.extend({ hash: moduleSourceCommitSchema }), action.extend({ commit: moduleSourceCommitSchema })]) : action;
+      return tool(name, `Governed application ${name}.`, {}, [], { agentCallable: false, adminOnly: true, visibility: ["owner"], input, output: lifecycleOperationSchema });
+    }),
     tool("operation", "Read the durable result of a lifecycle operation.", {}, [], { agentCallable: false, adminOnly: true, idempotent: true, visibility: ["owner"], readOnly: true, input: z.union([z.object({ operationId: z.string() }).strict(), z.object({ moduleId: z.string(), action: z.enum(["enable", "disable", "rollback", "remove"]), key: z.string() }).strict()]), output: lifecycleOperationSchema }),
   ]),
   timers: declaredSystemTools("timers", [

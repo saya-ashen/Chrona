@@ -53,6 +53,18 @@ test("[SDK-034] runtime transcripts reject mixed variants and enforce the item c
   expect(runtimeTranscriptSchema.safeParse([{ ...items[1], text: "result" }]).success).toBe(false);
 });
 
+test("[SDK-034] transcript pages preserve thinking and ordered input fingerprints", () => {
+  const at = "2026-11-10T05:00:00Z";
+  const user = { kind: "user", id: "input-1", at, inputDigest: "ab".repeat(32) } as const;
+  const thinking = { kind: "text", at, thinking: true, text: "Considering the input" } as const;
+  const items: ProviderTranscriptItem[] = [user, thinking, { kind: "text", at, text: "Reply" }];
+  const page = { items, nextCursor: null, gaps: [] };
+  expect(agentTranscriptPageSchema.parse(JSON.parse(JSON.stringify(page)))).toEqual(page);
+  for (const invalid of [{ ...user, text: "Original input" }, { ...user, inputDigest: "invalid" }, { ...thinking, thinking: false }]) {
+    expect(runtimeTranscriptSchema.safeParse([invalid]).success).toBe(false);
+  }
+});
+
 test("[SDK-034] transcript reads preserve model output IDs and only bounded, typed batch details", () => {
   const at = "2026-11-10T05:00:00Z", messageId = "a.jsonl:20";
   const child = { index: 0, toolName: "read" as const, resultText: "fixture output", isError: false, truncated: false };

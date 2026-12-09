@@ -1,19 +1,21 @@
 import { Prisma } from "@chrona/db";
 import { lifecycleOperationSchema } from "@chrona/contracts/steward";
+import { moduleGitHash } from "./module-git";
 import type { StewardPorts } from "../ports";
 
 type Invocation = Prisma.ModuleInvocationGetPayload<object>;
 
 /** Use the same completion evidence and result for approval callbacks and operation queries. */
 export async function approvedOperationOutput(db: Prisma.TransactionClient, row: Invocation, approvalId: string | undefined) {
-  const { moduleId, hash } = row.args as { moduleId: string; hash?: string };
+  const { moduleId, hash, commit } = row.args as { moduleId: string; hash?: string; commit?: string };
+  const targetHash = commit ? moduleGitHash(moduleId, commit) : hash;
   const identity = { operationId: row.id, moduleId, approvalId };
   if (row.tool === "remove") {
     const removed = await db.moduleRemoval.findFirst({ where: { workspaceId: row.workspaceId, moduleId } });
     if (removed) return lifecycleOperationSchema.parse({ ...identity, status: "done", result: { moduleId, status: "removed" } });
   }
   const module = await db.module.findFirst({ where: { id: moduleId, workspaceId: row.workspaceId } });
-  if (row.tool === "rollback" && module?.status === "active" && module.activeHash === hash) {
+  if (row.tool === "rollback" && module?.status === "active" && module.activeHash === targetHash) {
     return lifecycleOperationSchema.parse({ ...identity, status: "done", result: { moduleId, status: module.status, activeHash: module.activeHash } });
   }
   if (module?.status === "migrating") return lifecycleOperationSchema.parse({ ...identity, status: "running" });

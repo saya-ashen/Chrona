@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { z } from "zod";
+import { gitUpstreamSchema, moduleSourceCommitSchema } from "@chrona/contracts/steward";
 import type { Prisma } from "@chrona/db";
 import type { StewardPorts } from "../ports";
 import { StewardError } from "../errors";
@@ -10,13 +11,16 @@ export const intentSchema = z.object({ changes: z.array(z.string().trim().min(1)
   preserves: z.array(z.string().trim().min(1).max(500)).max(20).default([]) }).strict();
 export type TestReport = { stdout: string; stderr: string; exitCode: number }[];
 export type ContinuityReport = { status: "passed" | "failed" | "skipped"; reason?: string; fromSchema: number | null; toSchema: number; migrated: boolean };
-export type BuildReport = { exactReleaseUpdate?: import("./module-install-types").ExactReleaseBaseline; tests: TestReport;
+const gitSourceSchema = z.object({ commit: moduleSourceCommitSchema, upstream: gitUpstreamSchema.optional() }).strict();
+const legacyGitSchema = gitSourceSchema.extend({ seeded: z.boolean().optional() });
+const gitVersionSchema = gitSourceSchema.extend({ runtimeDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() });
+export type BuildReport = { git?: z.infer<typeof gitVersionSchema>; legacyGit?: z.infer<typeof legacyGitSchema>; exactReleaseUpdate?: import("./module-install-types").ExactReleaseBaseline; tests: TestReport;
   continuity?: ContinuityReport; migration?: TestReport[number]; errors?: string[];
   checkedActivation?: { activeHash: string | null; activationId: string | null };
   activationWait?: { activeHash: string | null; activationId: string | null };
   /** v2-6: what Chrona installed (lockfile libraries; system programs → store or host paths). */
   dependencies?: { npm: boolean; python: boolean; packages: Record<string, string[]> } };
-export function publicBuildReport({ checkedActivation: _checked, activationWait: _wait, ...report }: BuildReport) {
+export function publicBuildReport({ checkedActivation: _checked, activationWait: _wait, git: _git, legacyGit: _legacyGit, ...report }: BuildReport) {
   return report;
 }
 export type Proposal = { moduleId: string | null; hash: string; status: "building" | "testing" | "rejected" | "pending_review" | "approved";
@@ -29,6 +33,22 @@ export function moduleContext(ports: StewardPorts, workspaceId: string) {
 }
 export type ModuleContext = ReturnType<typeof moduleContext>;
 export type ModuleVersion = Awaited<ReturnType<ModuleContext["db"]["moduleVersion"]["findFirstOrThrow"]>>;
+export function moduleVersionGit(version: Pick<ModuleVersion, "source" | "report">) {
+  if (version.source !== "git") return;
+  const git = gitVersionSchema.safeParse((version.report as BuildReport | null)?.git);
+  if (!git.success) throw new StewardError("conflict", "Git application version metadata is missing or invalid");
+  return git.data;
+}
+export function legacyVersionGit(version: Pick<ModuleVersion, "source" | "report">) {
+  const legacy = (version.report as BuildReport | null)?.legacyGit;
+  if (version.source === "git" || !legacy) return;
+  return parseLegacyGit(legacy);
+}
+function parseLegacyGit(input: unknown) {
+  const git = legacyGitSchema.safeParse(input);
+  if (!git.success) throw new StewardError("conflict", "Application Git baseline metadata is invalid");
+  return git.data;
+}
 export async function requireModule(context: ModuleContext, tx: Prisma.TransactionClient, id: string) {
   const row = await tx.module.findFirst({ where: { id, workspaceId: context.workspaceId } });
   if (!row) throw new StewardError("not_found", "Module not found");

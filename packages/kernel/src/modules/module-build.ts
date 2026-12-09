@@ -3,34 +3,39 @@ import { installDependencies } from "./checks/module-dependencies";
 import { assertBuildOwnership, buildOwnershipError } from "./checks/module-build-ownership";
 import { StewardError } from "../errors";
 import { checkoutModule, moduleRelativePath } from "./module-files";
-import { publishRestoredMaterial, versionMaterial } from "./module-source";
+import { publishGitRuntime, publishRestoredMaterial, versionMaterial } from "./module-source";
 import { moduleModelSettings } from "../settings";
 import { assertExternalModule, ModuleIdentityError } from "./module-identity";
-import { chmod, mkdir, rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { notifyLifecycle } from "../notify-user";
-import { intentSchema, json, requireModule, type ModuleContext, type ModuleVersion, type BuildReport, type Proposal } from "./module-context";
+import { intentSchema, json, moduleVersionGit, requireModule, type ModuleContext, type ModuleVersion, type BuildReport, type Proposal } from "./module-context";
 import { checkContinuity } from "./checks/module-continuity";
-import { CandidateIdentityError, assertCandidateVersionIn, refreshCandidateReceipt } from "./module-candidate-records";
+import { CandidateIdentityError, assertCandidateVersionIn, refreshCandidateReceipt, type CandidateSet } from "./module-candidate-records";
 import { audit } from "../audit";
 import { smokeRun } from "./checks/module-probe";
 import { moduleToolExampleError } from "./module-tool-contract";
+import { prepareGitRuntime, lockModuleFiles } from "./checks/module-git-build";
 
 import { assertExactReleaseUpdateIn, ExactReleaseUpdateError } from "./module-exact-release";
 import { requestReview, recoverReviews, superseded } from "./module-build-review";
 
-async function stagingFiles(context: ModuleContext, version: ModuleVersion, report: BuildReport) {
+async function stagingFiles(context: ModuleContext, version: ModuleVersion, report: BuildReport, receipt: CandidateSet | null) {
   try {
     const staging = join(context.platform, "staging", version.id);
     assertBuildOwnership(context, staging);
     const source = await versionMaterial(context, version);
+    if (version.source === "git" && (!receipt || moduleMaterialDigest(source.files) !== receipt.member.materialDigest)) {
+      throw new StewardError("conflict", "Git source differs from the fixed submission");
+    }
     await rm(staging, { recursive: true, force: true });
     await checkoutModule(context.platform, `staging/${version.id}`, source.files);
+    if (version.source === "git") return source.sourceFiles;
     const checked = await snapshotModuleMaterial(context.platform, `staging/${version.id}`, { verifyTree: true });
     if (moduleMaterialDigest(checked) !== moduleMaterialDigest(source.files)) throw new StewardError("conflict",
       "Module staging differs from its immutable material");
-    await Promise.all(source.files.map(file => chmod(join(staging, file.path), file.executable ? 0o555 : 0o444)));
+    await lockModuleFiles(staging, source.files);
     return source.sourceFiles;
   }
   catch (error) {
@@ -41,11 +46,13 @@ async function stagingFiles(context: ModuleContext, version: ModuleVersion, repo
     return null;
   }
 }
-async function installBuild(context: ModuleContext, staging: string, version: ModuleVersion) {
-  if (moduleMaterialDigest(await snapshotModuleMaterial(context.platform, moduleRelativePath(context.platform, staging), {
-    verifyTree: true })) !== version.hash) throw new StewardError("conflict",
-    "Checked material changed before installation; existing files preserved");
+async function installBuild(context: ModuleContext, staging: string, version: ModuleVersion, runtimeHash?: string) {
+  const files = await snapshotModuleMaterial(context.platform, moduleRelativePath(context.platform, staging), { verifyTree: true });
+  if (runtimeHash && moduleMaterialDigest(files) !== runtimeHash) throw new StewardError("conflict", "Git runtime changed after its startup check");
   await mkdir(context.store, { recursive: true });
+  if (version.source === "git") return publishGitRuntime(context, version, staging, files);
+  if (moduleMaterialDigest(files) !== version.hash) throw new StewardError("conflict",
+    "Checked material changed before installation; existing files preserved");
   await publishRestoredMaterial(context.store, staging, version.hash);
   if (moduleMaterialDigest(await snapshotModuleMaterial(context.platform, moduleRelativePath(context.platform, join(context.store, version.hash)), {
     verifyTree: true })) !== version.hash) throw new StewardError("conflict",
@@ -70,14 +77,25 @@ async function validateBuildManifest(context: ModuleContext, version: ModuleVers
   return { moduleId: version.moduleId, hash: version.hash, status: "rejected" as const, report };
 }
 function buildHasErrors(report: BuildReport) { return Boolean(report.errors?.length); }
-async function checkBuildCandidate({ context, module, version, manifest, staging, report }: { context: ModuleContext;
+async function checkBuildCandidate({ context, module, version, manifest, staging, report, files }: { context: ModuleContext;
   module: Awaited<ReturnType<typeof requireModule>>; version: ModuleVersion; manifest: ReturnType<typeof moduleManifestSchema.parse>;
-  staging: string; report: BuildReport }): Promise<{ passed: boolean; needsMigration: boolean }> {
+  staging: string; report: BuildReport; files: NonNullable<Awaited<ReturnType<typeof stagingFiles>>> }): Promise<{ passed: boolean; needsMigration: boolean }> {
   const dependencies = await installDependencies(context, staging, manifest);
   if (dependencies) report.dependencies = dependencies.installed;
   if (dependencies?.errors.length) {
     report.errors = dependencies.errors.map(error => error.slice(0, 4000));
     return { passed: false, needsMigration: false };
+  }
+  let runtimeHash: string | undefined;
+  if (version.source === "git") {
+    try {
+      runtimeHash = moduleMaterialDigest(await prepareGitRuntime(context, staging, files, manifest.name));
+    } catch (error) {
+      if (!(error instanceof StewardError)) throw error;
+      console.error(JSON.stringify({ component: "module-build", event: "git_runtime.failed", versionId: version.id, error: error.message }));
+      report.errors = [error.message];
+      return { passed: false, needsMigration: false };
+    }
   }
   const continuity = { status: "skipped" as const, reason: "no data", fromSchema: module.dataSchema, toSchema: manifest.data.schema, migrated: false };
   report.continuity = continuity;
@@ -88,7 +106,7 @@ async function checkBuildCandidate({ context, module, version, manifest, staging
   if (buildHasErrors(report)) passed = false; else delete report.errors;
   // Only engine-owned immutable copies are tested, hashed and installed.
   if (passed) {
-    try { await installBuild(context, staging, version); }
+    try { await installBuild(context, staging, version, runtimeHash); }
     catch (error) {
       if (!(error instanceof StewardError)) throw error;
       passed = false; report.errors = [error.message];
@@ -105,6 +123,7 @@ async function finishBuild(input: { context: ModuleContext; module: Awaited<Retu
   const { needsMigration } = checks;
   const status = passed ? "pending_review" : "rejected";
   if (passed) report.checkedActivation = { activeHash: module.activeHash, activationId: module.activationId };
+  if (report.git) report.git = moduleVersionGit(version);
   await db.moduleVersion.update({ where: { id: version.id }, data: { report: json(report), status } });
   if (!passed) return { moduleId: module.id, hash, status, report };
   return requestReview(context, { version, module, report, files, needsMigration });
@@ -113,20 +132,21 @@ async function buildVersion(context: ModuleContext, version: ModuleVersion): Pro
   const { db, platform } = context, { hash } = version;
   const staging = join(platform, "staging", version.id);
   const { exactReleaseUpdate } = version.report as BuildReport;
-  const report: BuildReport = { tests: [], ...(exactReleaseUpdate ? { exactReleaseUpdate } : {}) };
+  const git = moduleVersionGit(version);
+  const report: BuildReport = { tests: [], ...(exactReleaseUpdate ? { exactReleaseUpdate } : {}), ...(git ? { git } : {}) };
   assertBuildOwnership(context, staging);
   try {
     const module = await assertExternalModule(db, context.workspaceId, version.moduleId, "build");
     await assertExactReleaseUpdateIn(context, db, module.id, report, module);
-    await assertCandidateVersionIn(context, db, version);
+    const receipt = await assertCandidateVersionIn(context, db, version);
     const manifest = moduleManifestSchema.parse(version.manifest);
     intentSchema.parse(version.intent);
-    const files = await stagingFiles(context, version, report);
+    const files = await stagingFiles(context, version, report, receipt);
     if (!files) return { moduleId: module.id, hash, status: "rejected", report };
     // Manifest capabilities are checked before dependencies or code can run.
     const invalidManifest = await validateBuildManifest(context, version, manifest, report);
     if (invalidManifest) return invalidManifest;
-    const checks = await checkBuildCandidate({ context, module, version, manifest, staging, report });
+    const checks = await checkBuildCandidate({ context, module, version, manifest, staging, report, files });
     return await finishBuild({ context, module, version, manifest, report, checks, files });
   } finally { if (!buildOwnershipError(context, staging)) await rm(staging, { recursive: true, force: true }); }
 }

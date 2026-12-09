@@ -12,7 +12,8 @@ import { moduleSupervisor } from "./module-supervisor";
 import { setStatusIn } from "./module-status";
 import type { ApprovedAction } from "../ports";
 import { assertModuleOperation } from "./module-identity";
-import { readStoredVersionMaterial } from "./module-artifacts";
+import { readVersionMaterial } from "./module-source";
+import { moduleRepository } from "./module-git";
 import { checkoutModule, moduleRelativePath } from "./module-files";
 import { assertExecutionModuleIdle } from "../execution/execution-module-guard";
 
@@ -81,8 +82,8 @@ export async function removeApproved(context: ModuleContext, action: ApprovedAct
   await moduleSupervisor(ports).reconcile();
   await moduleSupervisor(ports).settleModule(moduleId);
   const backup = join(platform, "removed", `${name}-${ports.now().toISOString().replace(/[:.]/g, "-")}`);
-  const parts = [[join(platform, "data", moduleId), "data"], [join(platform, "content", moduleId), "content"], [join(platform, "store", hash), "code"]] as const;
-  const material = await readStoredVersionMaterial(platform, hash);
+  const parts = [[join(platform, "data", moduleId), "data"], [join(platform, "content", moduleId), "content"], [moduleRepository(platform, moduleId), "repository"], [join(platform, "store", hash), "code"]] as const;
+  const material = await readVersionMaterial(context, moduleId, hash);
   await mkdir(backup, { recursive: true });
   await checkoutModule(platform, moduleRelativePath(platform, join(backup, "material")), material);
   for (const [from, to] of parts) if (await exists(from)) await cp(from, join(backup, to), { recursive: true });
@@ -101,5 +102,5 @@ export async function removeApproved(context: ModuleContext, action: ApprovedAct
     await tx.module.delete({ where: { id: moduleId } });
     await audit(tx, { workspaceId, actor: "user", kind: "module_removed", subjectId: moduleId, details: { name, hash, backup } });
   });
-  for (const [from] of parts.slice(0, 2)) await rm(from, { recursive: true, force: true });
+  for (const [from] of parts.slice(0, 3)) await rm(from, { recursive: true, force: true });
 }

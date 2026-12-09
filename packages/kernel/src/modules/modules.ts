@@ -10,7 +10,7 @@ import { checkoutModule } from "./module-files";
 import { StewardError } from "../errors";
 import { requestStatus, setStatusIn } from "./module-status";
 import { requestRemove } from "./module-remove";
-import { moduleContext, requireModule, type ModuleContext, type ModuleSource } from "./module-context";
+import { moduleContext, moduleVersionGit, requireModule, type ModuleContext, type ModuleSource } from "./module-context";
 import { propose } from "./module-proposal";
 import { buildPending } from "./module-build";
 import { onApproved, rollback } from "./module-activation";
@@ -116,7 +116,8 @@ async function list(context: ModuleContext, position?: ModuleListPosition) {
   return Promise.all(rows.map(async row => {
     const [versions, runs, active] = await Promise.all([
       db.moduleVersion.findMany({ where: { moduleId: row.id }, take: 5,
-        orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { hash: true, status: true, createdAt: true, report: true } }),
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        select: { hash: true, source: true, status: true, createdAt: true, report: true } }),
       db.moduleRun.findMany({ where: { moduleId: row.id }, take: 5, orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         select: { id: true, hash: true, triggerId: true, firedAt: true, exitCode: true, error: true, createdAt: true } }),
       row.activeHash ? db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: row.id, hash: row.activeHash } }, select: { manifest: true } }) : null,
@@ -124,10 +125,12 @@ async function list(context: ModuleContext, position?: ModuleListPosition) {
     const manifest = moduleManifestSchema.safeParse(active?.manifest).data;
     return { id: row.id, name: row.name, status: row.status, activeHash: row.activeHash, ...moduleIdentity(row), description: manifest?.description ?? null,
       health: await moduleHealthSummary(context.ports, workspaceId, row, active),
-      versions: versions.map(({ report, ...version }) => {
+      versions: versions.map(({ report, source, ...version }) => {
+        const sourceCommit = moduleVersionGit({ source, report })?.commit;
         const metadata = z.object({ errors: z.array(z.string()).optional() }).safeParse(report).data;
         const errors = metadata?.errors?.length ? metadata.errors : metadata && version.status === "rejected" ? [rejectionSummary(report)] : null;
-        return { ...version, errors: errors?.slice(0, 5).map(error => diagnosticText(error, 300).slice(0, 300)) ?? null };
+        return { ...version, ...(sourceCommit ? { sourceCommit } : {}),
+          errors: errors?.slice(0, 5).map(error => diagnosticText(error, 300).slice(0, 300)) ?? null };
       }),
       runs: runs.map(run => ({ ...run, error: run.error === null ? null : diagnosticText(run.error, 1000).slice(0, 1000) })),
     };
@@ -176,7 +179,7 @@ export function createModules(ports: StewardPorts, workspaceId: string) {
       return ports.db.$transaction(tx => setStatusIn(context, tx, moduleId, "paused", source)); })()),
     /** User lifecycle actions apply directly; Provider removal always requests approval. */
     lifecycle: (name: string, moduleId: string, args: Record<string, unknown>, asUser: boolean) => {
-      if (name === "rollback") return reconcile(rollback(context, moduleId, String(args.hash)));
+      if (name === "rollback") return reconcile(rollback(context, moduleId, args.commit ? { commit: String(args.commit) } : String(args.hash)));
       if (name === "remove") return requestRemove(context, moduleId, String(args.reason ?? ""));
       const status = name === "disable" ? "paused" : "active";
       return asUser ? reconcile((async () => { if (status === "paused") await fenceAgentModule(ports, workspaceId, moduleId);

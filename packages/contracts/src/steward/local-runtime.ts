@@ -22,7 +22,8 @@ const messageId = z.string().min(1).optional();
 function transcriptSchema<T extends z.ZodType>(projection: T) {
   const subagent = projection.optional();
   return z.array(z.discriminatedUnion("kind", [
-    z.object({ id: z.string().optional(), messageId, at: z.string(), kind: z.literal("text"), text: z.string(), partial: z.literal(true).optional() }).strict(),
+    z.object({ id: z.string().optional(), messageId, at: z.string(), kind: z.literal("text"), text: z.string(), thinking: z.literal(true).optional(), partial: z.literal(true).optional() }).strict(),
+    z.object({ id: z.string().optional(), at: z.string(), kind: z.literal("user"), inputDigest: z.string().regex(/^[0-9a-f]{64}$/) }).strict(),
     z.object({ id: z.string().optional(), messageId, at: z.string(), kind: z.literal("tool"), callId: z.string().optional(), tool: z.string(), args: z.string(), output: z.string().max(24_000).optional(), subagent }).strict(),
     z.object({ id: z.string().optional(), at: z.string(), kind: z.literal("result"), callId: z.string().optional(), tool: z.string(), text: z.string(), error: z.boolean(), batchDetails: runtimeBatchDetailsSchema.optional(), subagent }).strict(),
   ])).max(300);

@@ -15,6 +15,7 @@ async function expireVersions(db: StewardPorts["db"], cutoff: Date, live: Set<st
   return db.$executeRaw(Prisma.sql`DELETE FROM "ModuleVersion" WHERE "id" IN (
     SELECT v."id" FROM "ModuleVersion" v JOIN "Module" m ON m."id" = v."moduleId"
     WHERE v."createdAt" < ${cutoff} AND v."status" IN ('approved', 'rejected', 'cancelled', 'failed')
+      AND (v."source" != 'git' OR v."status" != 'approved')
       AND v."hash" IS NOT m."activeHash"
       ${live.size ? Prisma.sql`AND v."hash" NOT IN (${Prisma.join([...live])})` : Prisma.empty}
       AND NOT EXISTS (SELECT 1 FROM "ModuleMigration" g WHERE m."status" = 'migrating'
@@ -48,16 +49,20 @@ export async function collectStore(ports: StewardPorts, now: Date) {
   return withMaterialPublication(platform, async () => {
     const live = moduleSupervisor(ports).liveHashes();
     const versionsRemoved = await expireVersions(ports.db, new Date(at - VERSION_RETENTION_MS), live);
-    const [versions, modules] = await Promise.all([
-      ports.db.moduleVersion.findMany({ distinct: ["hash"], select: { hash: true } }),
+    const cutoff = new Date(at - VERSION_RETENTION_MS);
+    const [legacy, gitRuntime, modules] = await Promise.all([
+      ports.db.moduleVersion.findMany({ where: { source: { not: "git" } }, distinct: ["hash"], select: { hash: true } }),
+      ports.db.moduleVersion.findMany({ where: { source: "git", OR: [{ status: { not: "approved" } },
+        { createdAt: { gte: cutoff } }, { module: { status: "migrating" } }] }, select: { hash: true } }),
       ports.db.module.findMany({ where: { activeHash: { not: null } }, select: { activeHash: true } }),
     ]);
-    const retained = new Set([...live, ...versions.map(version => version.hash)]);
+    const materials = new Set(legacy.map(version => version.hash));
+    const retained = new Set([...live, ...materials, ...gitRuntime.map(version => version.hash)]);
     for (const module of modules) retained.add(module.activeHash!);
     const checkoutsRemoved = await sweepModuleDirectories(platform, "store", retained);
-    const materials = await collectMaterialObjects(platform, retained);
+    const objects = await collectMaterialObjects(platform, materials);
     const dependenciesRemoved = await ports.packages?.collectUnusedNpmDependencies?.(restoringModuleCheckouts, now);
-    const result = { versionsRemoved, checkoutsRemoved, ...materials, ...(dependenciesRemoved === undefined ? {} : { dependenciesRemoved }) };
+    const result = { versionsRemoved, checkoutsRemoved, ...objects, ...(dependenciesRemoved === undefined ? {} : { dependenciesRemoved }) };
     if (Object.values(result).some(Boolean)) console.info(JSON.stringify({ component: "store-gc", event: "store_gc.collected", ...result }));
     return result;
   });
