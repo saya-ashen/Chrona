@@ -34,7 +34,7 @@
 | `FOUND-003` | JS 宿主进程异常退出或被 `SIGKILL` | 观察原生生命周期管道与子进程树 | 内核关闭私有生命周期管道后 guardian 自动终止任务进程组 | guardian 自身被 `SIGKILL` 时状态必须标为 `unknown`，不伪造树清理成功且不卡死在继承管道 | `Integration` ([`packages/process/src/process.bun.test.ts`](../../packages/process/src/process.bun.test.ts)，`owner $mode closes the native lifetime pipe and kills the task group`、`guardian SIGKILL is unknown, never successful tree cleanup`) | `tested` |
 | `FOUND-004` | 私有双工控制/状态传输经历任意字节拆包与粘包 | 解析 readiness 与 exit 记录 | 保持帧顺序与完整停止证据；子进程延迟关闭 `stdout` 不破坏已收到的私有停止记录 | 控制流异常、PID/PGID 不一致或非完整 `descendants` 证据均不能放行后代容量 | `Unit` ([`packages/process/src/protocol.bun.test.ts`](../../packages/process/src/protocol.bun.test.ts)，`legal frame sequences preserve readiness and exit evidence across generated splits and joins`、`a delayed stdout close keeps the complete private stop record`) | `tested` |
 | `FOUND-005` | 宿主失联后通过持久停止回执核对进程代次 | `readStopReceipt` | 仅 `0600` 权限、无硬链接/符号链接、≤512 字节且精确匹配 64 位 `generation` 的普通文件可证明后代已停止 | 权限过宽、超长、目录/软硬链接、代次不符或字段矛盾一律拒绝；重用同一回执路径启动新进程返回 `unknown` | `Integration` ([`packages/process/src/receipt.bun.test.ts`](../../packages/process/src/receipt.bun.test.ts)，`owner loss leaves generation-bound descendant stop proof without replay`、`only a private regular receipt at or below 512 bytes can prove stop`) | `tested` |
-| `FOUND-006` | macOS（darwin）使用进程组监督后端 | 子进程执行 `setsid` 等脱离进程组操作后停止 | 报告 `scope: "process-group", treeClean: false`，不宣称逃逸后代已清空 | `requireDescendantStop` 对仅进程组级清理拒绝释放后代容量 | `Integration` ([`packages/process/src/darwin.bun.test.ts`](../../packages/process/src/darwin.bun.test.ts)，`a detached child escapes the group; group cleanup cannot release descendant capacity`) | `tested` |
+| `FOUND-006` | macOS（darwin）使用进程组监督后端 | 子进程执行 `setsid` 等脱离进程组操作后停止 | 报告 `scope: "process-group", treeClean: false`，不宣称逃逸后代已清空 | `requireSupervisedStop` 允许原生 macOS 已确认的组内停止完成普通执行；`requireDescendantStop` 仍拒绝组级证据，未知停止不放行 | `Integration` ([`packages/process/src/darwin.bun.test.ts`](../../packages/process/src/darwin.bun.test.ts)，`a detached child escapes the group; group cleanup cannot release descendant capacity`) | `tested` |
 | `FOUND-007` | Windows 使用原生 Job Object guardian | 启动含脱离标志或嵌套 Job 的多层子进程并取消/退出 | 拒绝显式 breakaway，外层 Job 清理三代脱离进程并返回 `descendants` 停止证据；保留 Unicode/引号/反斜杠 argv 边界 | 可执行文件缺失在 readiness 前失败且不宣称后代停止；跨平台常规 CI 仍待独立真机 `verified` 标记 | `Integration` ([`packages/process/src/windows.bun.test.ts`](../../packages/process/src/windows.bun.test.ts)，`explicit breakaway denied; nested Job survives leader until outer cleanup`、`argv Unicode/empty/quotes/backslashes and status-like output`) | `tested` |
 
 ### 2.2 敏感信息与结构化日志脱敏（`packages/logging`）
@@ -64,7 +64,7 @@
 
 ## 3. 模块级不变量与状态转换
 
-- 后代停止证据必须同时满足 `state === "stopped"`、`scope === "descendants"` 与 `treeClean === true` 才可释放执行或文件清理守卫（`FOUND-002`–`FOUND-007`）。
+- Linux/Windows 执行结束要求 `state === "stopped"`、`scope === "descendants"` 与 `treeClean === true`。macOS trusted-local 的普通执行接受原生 `state === "stopped"`、`scope === "process-group"` 与 `treeClean === false`，脱组工作不受此保证。未知停止和持久后代回执仍严格核验（`FOUND-002`–`FOUND-007`）。
 - 日志与错误脱敏有界且对循环引用安全，任何情况下不因日志序列化抛出二次未捕获异常（`FOUND-010`–`FOUND-012`）。
 - **主要待补证据**：Windows Job Object 与 macOS 进程组边界需在对应原生 CI/真机持续核验；`local-day` 属性测试（PBT）按测试补全计划批次推进。
 - **关联全局不变量**：[系统不变量](invariants.md)（`INV-001`、`INV-005`、`INV-012`）。

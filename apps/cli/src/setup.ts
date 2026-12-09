@@ -9,7 +9,8 @@ import { ensurePrivateDirectory, secureGeneratedPrivateFile } from "@chrona/db/s
 import { assertSafeBind, readEnv, resolvePort } from "@server/config/env";
 import { applyChronaRuntimeConfigToEnv } from "@chrona/runtime-config";
 import { prepareChronaRuntime } from "./runtime";
-import { applyStartOptions, chronaLocalUrl, findResourceDir, getChronaDataDir, resolveMigrationsDir, startupError, useBundledBun, type ChronaStartOptions } from "./start-server";
+import { bunCommand } from "@chrona/host";
+import { applyStartOptions, chronaLocalUrl, findResourceDir, getChronaDataDir, resolveMigrationsDir, startupError, type ChronaStartOptions } from "./start-server";
 
 type SetupCandidate = { name: string; hash: string; approvalId: string; detail: string };
 type SetupApproval = (candidate: SetupCandidate) => Promise<boolean>;
@@ -87,10 +88,9 @@ type SetupOptions = Pick<ChronaStartOptions, "host" | "port"> & { retry?: boolea
 export async function runSetup({ retry = false, loginLink = false, host, port: requestedPort }: SetupOptions = {}): Promise<string | boolean> {
   const resources = findResourceDir();
   const entry = setupEntry(resources);
-  useBundledBun(resources);
-  if (!Bun.which("bun", { PATH: process.env.PATH })) {
+  if (!bunCommand()) {
     const install = process.platform === "win32" ? "winget install --id Oven-sh.Bun -e" : 'curl -fsSL https://bun.sh/install | bash';
-    console.error(`此发行包需要 Bun。运行 ${install}，重新打开终端，确认 bun --version 可运行后，再执行 chrona setup。`);
+    console.error(`从源码运行 Setup 需要 Bun。运行 ${install}，重新打开终端，确认 bun --version 可运行后，再执行 chrona setup。`);
     process.exitCode = 1;
     return false;
   }

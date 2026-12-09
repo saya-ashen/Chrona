@@ -1,4 +1,4 @@
-import { requireDescendantStop, spawnSupervised } from "./process";
+import { requireSupervisedStop, spawnSupervised } from "./process";
 import { existsSync } from "node:fs";
 import { explicitModuleCommand, type ExplicitModuleEntry } from "./module-entry";
 import { readFile } from "node:fs/promises";
@@ -128,7 +128,7 @@ export async function startModule(entry: string | ExplicitModuleEntry, { stubs =
     task.process.stdin.end();
     task.process.stdout.resume(); task.process.stderr.resume();
   } catch (error) { await channel.close(); throw error; }
-  const exited = task.exited.then(requireDescendantStop).then(async () => {
+  const exited = task.exited.then(exit => requireSupervisedStop(exit)).then(async () => {
     fail(); await channel.close();
   }).catch(error => { fail(error); throw error; });
   // Tests may only use send()/stop(). Keep a natural unknown exit observable by

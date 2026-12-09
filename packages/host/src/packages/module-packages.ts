@@ -1,4 +1,4 @@
-import { ProcessStopUnknownError, requireDescendantStop, spawnSupervised } from "@chrona/process";
+import { bunCommand, ProcessStopUnknownError, requireSupervisedStop, spawnSupervised } from "@chrona/process";
 import { existsSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -16,7 +16,7 @@ async function run(command: string[], cwd: string, timeoutMs: number, processHel
   const keep = (chunk: Buffer) => { output = (output + chunk.toString("utf8")).slice(-4000); };
   task.process.stdout.on("data", keep); task.process.stderr.on("data", keep);
   // Unknown cleanup must reject the install, before another installer or a build can run.
-  const exit = requireDescendantStop(await task.exited);
+  const exit = requireSupervisedStop(await task.exited);
   return { code: exit.signal || exit.stop.reason !== "exit" ? 1 : exit.code, output };
 }
 
@@ -32,13 +32,14 @@ function installFailure(command: string, output: string) {
 async function installNpm(dir: string, timeoutMs: number, has: (file: string) => boolean, processHelper?: string, cache?: string) {
   if (!has("package.json")) return undefined;
   if (!has("bun.lock")) return "package.json needs bun.lock: run bun install and submit the lockfile";
-  const bun = Bun.which("bun", { PATH: process.env.PATH });
+  const bun = bunCommand();
   if (!bun) return "bun is not available on this host";
   // Bun's isolated linker hardlinks local directory dependencies despite --backend=copyfile.
   const local = cache && /["@](?:file:|link:|workspace:)/.test(await readFile(join(dir, "bun.lock"), "utf8"));
   const args = cache ? ["--linker", local ? "hoisted" : "isolated"] : [];
-  const env = cache && !local ? { BUN_INSTALL_CACHE_DIR: cache, BUN_INSTALL_GLOBAL_STORE: "1" } : undefined;
-  const result = await run([bun, "install", "--frozen-lockfile", "--ignore-scripts", "--no-progress", "--backend=copyfile", ...args], dir, timeoutMs, processHelper, env);
+  const env = { ...bun.env, ...(cache && !local ? { BUN_INSTALL_CACHE_DIR: cache, BUN_INSTALL_GLOBAL_STORE: "1" } : {}) };
+  const result = await run([bun.program, "install", "--frozen-lockfile", "--ignore-scripts", "--no-progress", "--backend=copyfile", ...args],
+    dir, timeoutMs, processHelper, env);
   if (result.code !== 0) return installFailure("bun install --frozen-lockfile", result.output);
   await mkdir(join(dir, "node_modules"), { recursive: true });
   await recordNpmDependencies(dir);

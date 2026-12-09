@@ -3,21 +3,13 @@ import { applyChronaRuntimeConfigToEnv, chronaDataDir } from "@chrona/runtime-co
 import { homedir, tmpdir } from "node:os";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { ensurePrivateDirectory, secureGeneratedPrivateFile } from "@chrona/db/sqlite-url";
 
 
 export type ChronaStartOptions = { host?: string; port?: string; open?: boolean; setupUrl?: string; explicitSetup?: boolean };
 export type BootChronaServer = (offerSetup?: () => Promise<boolean>) => Promise<void | "setup">;
-
-export function useBundledBun(resources: string) {
-  const directory = resolve(resources, "setup", "bin");
-  const executable = join(directory, process.platform === "win32" ? "bun.exe" : "bun");
-  if (!existsSync(executable)) return;
-  const path = process.env.PATH?.split(delimiter) ?? [];
-  process.env.PATH = [directory, ...path.filter(entry => entry !== directory)].join(delimiter);
-}
 
 const packageDir = process.env.CHRONA_PACKAGE_DIR
   ?? resolve(import.meta.dirname, "../../..");
@@ -155,7 +147,6 @@ export async function startChronaServer(bootServer: BootChronaServer, options: C
   const resourceDir = findResourceDir();
   const migrationsDir = resolveMigrationsDir(resourceDir);
   ensureEnv(resourceDir);
-  useBundledBun(resourceDir);
 
   process.env.CHRONA_MIGRATIONS_DIR ??= migrationsDir;
   process.env.DATABASE_URL ??= `file:${join(getChronaDataDir(), "chrona.db")}`;

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   processCapability, ProcessStopUnknownError, ProcessSupervisionUnavailableError,
-  requireDescendantStop, spawnSupervised, type SupervisedExit,
+  requireDescendantStop, requireSupervisedStop, spawnSupervised, type SupervisedExit,
 } from "./process";
 
 const clean: SupervisedExit = { code: 7, signal: null, stop: { state: "stopped", scope: "descendants", treeClean: true, reason: "fixture" } };
@@ -15,6 +15,15 @@ test("only complete descendant evidence permits release regardless of command st
     const exit: SupervisedExit = { ...clean, stop: { ...clean.stop, ...patch } };
     expect(() => requireDescendantStop(exit)).toThrow(new ProcessStopUnknownError(exit.stop));
   }
+});
+
+test("[SDK-061] group stop is accepted only for the group contract and unknown evidence always fails", () => {
+  const group: SupervisedExit = { ...clean, stop: { ...clean.stop, scope: "process-group", treeClean: false } };
+  expect(requireSupervisedStop(group, "process-group")).toBe(group);
+  expect(() => requireSupervisedStop(group, "descendants")).toThrow(ProcessStopUnknownError);
+  expect(() => requireSupervisedStop({ ...group, stop: { ...group.stop, state: "unknown" } }, "process-group")).toThrow(ProcessStopUnknownError);
+  expect(() => requireSupervisedStop({ ...group, stop: { ...group.stop, treeClean: true } }, "process-group")).toThrow(ProcessStopUnknownError);
+  if (process.platform !== "darwin") expect(() => requireSupervisedStop(group)).toThrow(ProcessStopUnknownError);
 });
 
 test("invalid process options and unsupported guardians fail before launch", () => {
@@ -28,14 +37,15 @@ test("invalid process options and unsupported guardians fail before launch", () 
   expect(() => spawnSupervised(process.execPath, [], { helperPath, signal: AbortSignal.abort(reason) })).toThrow(reason);
   expect(() => spawnSupervised(process.execPath, [], { helperPath })).toThrow(ProcessSupervisionUnavailableError);
 });
-test.skipIf(process.platform !== "linux" && process.platform !== "win32")("native SDK process maps nonzero exit and cancellation to descendant-stop evidence", async () => {
+test.skipIf(!["linux", "win32", "darwin"].includes(process.platform))("[SDK-061] native SDK process maps nonzero exit and cancellation to platform stop evidence", async () => {
+  const expected = { state: "stopped", scope: process.platform === "darwin" ? "process-group" : "descendants", treeClean: process.platform !== "darwin" };
   const task = spawnSupervised(process.execPath, ["-e", "process.exit(7)"]);
   task.process.stdout.resume();
   task.process.stderr.resume();
   try {
     const ready = await task.ready;
     expect(ready.pid).toBeGreaterThan(0);
-    expect(requireDescendantStop(await task.exited)).toMatchObject({ code: 7, signal: null, stop: { state: "stopped", treeClean: true } });
+    expect(requireSupervisedStop(await task.exited)).toMatchObject({ code: 7, signal: null, stop: expected });
   } finally { task.stop(); await task.exited; }
 
   const controller = new AbortController();
@@ -47,7 +57,7 @@ test.skipIf(process.platform !== "linux" && process.platform !== "win32")("nativ
     controller.abort();
     running.stop();
     running.stop();
-    expect(requireDescendantStop(await running.exited).stop).toMatchObject({ state: "stopped", scope: "descendants", treeClean: true });
+    expect(requireSupervisedStop(await running.exited).stop).toMatchObject(expected);
   } finally { running.stop(); await running.exited; }
 });
 

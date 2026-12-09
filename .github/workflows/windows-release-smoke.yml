@@ -38,8 +38,8 @@ jobs:
 
       - run: bun run db:generate
 
-      - name: Verify source Windows ACL bridge
-        run: bun test packages/db/src/sqlite-url.bun.test.ts
+      - name: Verify Windows ACL bridge and module material handling
+        run: bun test packages/db/src/sqlite-url.bun.test.ts packages/kernel/src/modules/module-files.bun.test.ts
 
       - name: Prepare Windows native compiler
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756

@@ -9,7 +9,7 @@ import { createScriptSandbox, ProcessStopUnknownError } from "./script-sandbox";
 
 let buildDir: string, helper: string;
 beforeAll(() => {
-  if (process.platform !== "linux") return;
+  if (process.platform !== "linux" && process.platform !== "darwin") return;
   buildDir = mkdtempSync(join(tmpdir(), "chrona-sandbox-process-build-"));
   helper = buildProcessHelper(join(buildDir, "guardian"));
 });
@@ -38,6 +38,22 @@ test("missing native backend reports unavailable instead of silently launching u
     const sandbox = createScriptSandbox({ processHelper: "/no/such/native/guardian" });
     expect(sandbox.health).toEqual({ available: false, isolated: false });
     expect(await sandbox.runModule({ ...f, entry: "test.ts", input: {} })).toMatchObject({ status: "unavailable", output: "" });
+  } finally { cleanup(f.root, f.dataDir); }
+});
+
+test.skipIf(process.platform !== "darwin")("[HOST-004] native macOS starts a module and runs one-shot tests with group evidence", async () => {
+  const f = fixture();
+  const sandbox = createScriptSandbox({ dataDir: f.root, processHelper: helper });
+  try {
+    expect(sandbox.health.available).toBe(true);
+    writeFileSync(join(f.codeDir, "test.ts"), "console.log(42)");
+    expect(await sandbox.runModule({ ...f, entry: "test.ts", input: {} })).toMatchObject({ status: "succeeded", output: "42\n", stopEvidence: { state: "stopped", scope: "process-group", treeClean: false } });
+    writeFileSync(join(f.codeDir, "index.ts"), "setInterval(() => {}, 1000)");
+    const task = sandbox.startModule({ ...f, entry: "index.ts", ipcEndpoint: "tcp://127.0.0.1:1", ipcToken: "a".repeat(64) });
+    try { await task.ready; } finally { task.kill(); }
+    await task.exited;
+    expect(await task.stopEvidence).toMatchObject({ state: "stopped", scope: "process-group", treeClean: false });
+    expect(existsSync(join(f.root, "platform", "host-stops"))).toBe(false);
   } finally { cleanup(f.root, f.dataDir); }
 });
 

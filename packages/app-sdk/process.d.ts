@@ -25,12 +25,23 @@ export type SupervisedProcessOptions = {
         path: string;
         generation: string;
     };
+    accountingProcs?: string;
     cwd?: string;
     env?: NodeJS.ProcessEnv;
     helperPath?: string;
     signal?: AbortSignal;
     timeoutMs?: number;
 };
+/** Resolve Bun for a child without changing the host process environment. */
+export declare function bunCommand(): {
+    program: string;
+    env: {
+        BUN_BE_BUN: string;
+    };
+} | {
+    program: string;
+    env?: undefined;
+} | null;
 /** Capability is checked on demand, so an unsupported backend never blocks startup. */
 export declare function processCapability({ helperPath, platform }?: {
     helperPath?: string;
@@ -45,6 +56,8 @@ export declare class ProcessStopUnknownError extends Error {
 }
 /** Use at boundaries where a completed result can release execution capacity. */
 export declare function requireDescendantStop(exit: SupervisedExit): SupervisedExit;
+/** Accept a confirmed stop within the native supervision scope. Group evidence never proves descendant cleanup. */
+export declare function requireSupervisedStop(exit: SupervisedExit, scope?: ProcessCapability["scope"]): SupervisedExit;
 /**
  * Run an argv directly under an independent native guardian. The returned Node
  * process is the guardian: its PID is NOT the task PID (available through ready).
@@ -57,6 +70,7 @@ export declare function spawnSupervised(command: string, args?: readonly string[
     ready: Promise<{
         pid: number;
         groupId: number;
+        accounting?: boolean;
     }>;
     exited: Promise<SupervisedExit>;
     stop: () => void;

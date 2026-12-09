@@ -1,11 +1,11 @@
-import { basename, dirname, join, relative } from "node:path";
-import { constants, renameSync } from "node:fs";
-import { chmod, lstat, mkdtemp, open, rm } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { renameSync } from "node:fs";
+import { chmod, lstat, mkdtemp, rm } from "node:fs/promises";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { StewardError } from "../errors";
 import type { ModuleContext, ModuleVersion } from "./module-context";
 import { readStoredVersionMaterial, moduleMaterialDigest, moduleSourceFiles, snapshotModuleMaterial } from "./module-artifacts";
-import { checkoutModule, openModuleDirectory, publishModuleDirectory } from "./module-files";
+import { checkoutModule, moduleRelativePath, openModuleDirectory } from "./module-files";
 import { installDependencies } from "./checks/module-dependencies";
 import { buildOwnershipError } from "./checks/module-build-ownership";
 import { processUsesModule } from "./module-supervisor-state";
@@ -28,13 +28,11 @@ export async function versionMaterial(context: ModuleContext, version: ModuleVer
 }
 /** Same no-replace directory publication used by the CAS; even an empty winner is preserved. */
 export async function publishRestoredMaterial(store: string, staging: string, hash: string) {
-  const parent = await open(store, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  const parent = await openModuleDirectory(store);
   try {
-    const source = await open(dirname(staging), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-    try {
-      publishModuleDirectory(parent, basename(staging), hash, source);
-      await parent.sync();
-    } finally { await source.close(); }
+    const source = await openModuleDirectory(dirname(staging));
+    try { await parent.publish(basename(staging), hash, source); }
+    finally { await source.close(); }
   } finally { await parent.close(); }
 }
 const dependencyRepairs = new Map<string, Promise<void>>();
@@ -56,12 +54,12 @@ function publishNpmDependencies(staging: string, destination: string) {
 
 async function prepareVersionCheckout(context: ModuleContext, version: ModuleVersion, source: Awaited<ReturnType<typeof versionMaterial>>,
   verify: (path: string) => Promise<void>, existing?: string) {
-  const store = await openModuleDirectory(context.platform, relative(context.platform, context.store), true);
+  const store = await openModuleDirectory(context.platform, moduleRelativePath(context.platform, context.store), true);
   await store.close();
   const staging = await mkdtemp(join(context.store, ".restore-"));
   ownedRestorations.add(staging);
   try {
-    const stagingPath = relative(context.platform, staging);
+    const stagingPath = moduleRelativePath(context.platform, staging);
     await checkoutModule(context.platform, stagingPath, source.files);
     const dependencies = await installDependencies(context, staging, moduleManifestSchema.parse(version.manifest), existing ? "npm" : undefined);
     if (dependencies?.errors.length) throw new StewardError("conflict", `Material dependency restoration failed: ${dependencies.errors.join("; ")}`);
@@ -86,7 +84,7 @@ async function prepareVersionCheckout(context: ModuleContext, version: ModuleVer
 
 export async function ensureVersionMaterial(context: ModuleContext, version: ModuleVersion, { prepare = true } = {}) {
   const source = await versionMaterial(context, version);
-  const destination = join(context.store, version.hash), path = relative(context.platform, destination);
+  const destination = join(context.store, version.hash), path = moduleRelativePath(context.platform, destination);
   let exists = true;
   try { await lstat(destination); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; exists = false; }

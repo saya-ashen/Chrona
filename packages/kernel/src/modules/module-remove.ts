@@ -1,6 +1,6 @@
 import { fenceAgentModule } from "../agent/module-drain";
 import { cp, mkdir, rm, stat } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { join } from "node:path";
 import type { Prisma } from "@chrona/db";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { audit } from "../audit";
@@ -13,7 +13,7 @@ import { setStatusIn } from "./module-status";
 import type { ApprovedAction } from "../ports";
 import { assertModuleOperation } from "./module-identity";
 import { readStoredVersionMaterial } from "./module-artifacts";
-import { checkoutModule } from "./module-files";
+import { checkoutModule, moduleRelativePath } from "./module-files";
 import { assertExecutionModuleIdle } from "../execution/execution-module-guard";
 
 /**
@@ -84,7 +84,7 @@ export async function removeApproved(context: ModuleContext, action: ApprovedAct
   const parts = [[join(platform, "data", moduleId), "data"], [join(platform, "content", moduleId), "content"], [join(platform, "store", hash), "code"]] as const;
   const material = await readStoredVersionMaterial(platform, hash);
   await mkdir(backup, { recursive: true });
-  await checkoutModule(platform, relative(platform, join(backup, "material")), material);
+  await checkoutModule(platform, moduleRelativePath(platform, join(backup, "material")), material);
   for (const [from, to] of parts) if (await exists(from)) await cp(from, join(backup, to), { recursive: true });
   await context.db.$transaction(async tx => {
     const current = await requireModule(context, tx, moduleId);

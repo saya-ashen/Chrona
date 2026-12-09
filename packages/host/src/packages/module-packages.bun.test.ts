@@ -90,9 +90,13 @@ test("tools are resolved at install time, only as needed, without Nix or package
   const w = await workspace(), which = spyOn(Bun, "which").mockReturnValue(null);
   try {
     const packages = createModulePackages();
-    await writeFile(join(w.dir, "package.json"), "{}");
-    await writeFile(join(w.dir, "bun.lock"), "{}");
-    expect((await packages.install({ dir: w.dir, packages: [] })).errors).toEqual(["bun is not available on this host"]);
+    const dep = join(w.root, "fixture-dependency");
+    await mkdir(dep);
+    await writeFile(join(dep, "package.json"), JSON.stringify({ name: "fixture-dependency", version: "1.0.0" }));
+    await writeFile(join(w.dir, "package.json"), JSON.stringify({ name: "fixture", dependencies: { "fixture-dependency": `file:${dep}` } }));
+    const lock = Bun.spawnSync([process.execPath, "install", "--ignore-scripts"], { cwd: w.dir });
+    expect(lock.exitCode, lock.stderr.toString()).toBe(0);
+    expect(await packages.install({ dir: w.dir, packages: [] })).toEqual({ errors: [], installed: { npm: true, python: false, packages: {} } });
     expect(which.mock.calls).toEqual([["bun", { PATH: process.env.PATH }]]);
     which.mockClear();
     await rm(join(w.dir, "package.json"));

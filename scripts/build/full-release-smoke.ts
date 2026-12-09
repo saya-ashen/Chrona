@@ -1,0 +1,196 @@
+import { strict as assert } from "node:assert";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { requireSupervisedStop, spawnSupervised } from "../../packages/process/src/index";
+import { releaseSmokeEnvironment } from "./release-smoke";
+import { verifyReleaseIdentity } from "./release-identity";
+
+const message = "Hello from the full release smoke";
+const reply = "A reply from the full release smoke model.";
+const key = "synthetic-release-direct-key";
+const windows = process.platform === "win32";
+const macos = process.platform === "darwin";
+
+function startSetup(binary: string, cwd: string, env: NodeJS.ProcessEnv, origin: URL) {
+  const prompts = [
+    ["选择 [1]", ""], ["Provider [1]", ""],
+    ["n 暂停：", "y"], ["n 暂停：", "y"],
+  ];
+  const decoder = new TextDecoder();
+  let output = "", consumed = 0;
+  const link = Promise.withResolvers<URL>();
+  const server = Bun.spawn([binary, "setup", "--no-open", "--host", origin.hostname, "--port", origin.port], {
+    cwd, env,
+    terminal: { cols: 200, rows: 30, data(terminal, bytes) {
+      output += decoder.decode(bytes, { stream: true }).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ""); // eslint-disable-line no-control-regex
+      const prompt = prompts.at(0);
+      if (prompt) {
+        const index = output.indexOf(prompt[0]!, consumed);
+        if (index !== -1) {
+          prompts.shift();
+          consumed = index + prompt[0]!.length;
+          terminal.write(`${prompt[1]}\r`);
+        }
+      }
+      const line = output.split(/\r?\n/).slice(0, -1).find(value => value.startsWith(origin.origin + "/") && value.includes("#setup="));
+      if (line) link.resolve(new URL(line));
+    } },
+  });
+  function diagnostics() {
+    return output.replaceAll(env.API_KEY!, "[REDACTED]").replace(/#setup=[^\s]+/g, "#setup=[REDACTED]");
+  }
+  const timer = setTimeout(() => link.reject(new Error(`Setup link timed out:\n${diagnostics()}`)), 180_000);
+  void server.exited.then(code => link.reject(new Error(`Setup exited (${code}):\n${diagnostics()}`)));
+  return { link: link.promise.finally(() => clearTimeout(timer)), diagnostics, async stop() {
+    if (server.exitCode === null) server.kill("SIGKILL");
+    server.terminal?.close();
+    await server.exited;
+  } };
+}
+
+function api(origin: string, cookie = "") {
+  return async function request(path: string, body?: object) {
+    // Read each response before reusing the connection, including writes whose JSON is ignored.
+    const response = await fetch(`${origin}/api/web/${path}`, {
+      method: body ? "POST" : "GET",
+      headers: { Origin: origin, "Content-Type": "application/json", Cookie: cookie },
+      body: body && JSON.stringify(body), signal: AbortSignal.timeout(10_000),
+    });
+    assert(response.ok, `${path} returned HTTP ${response.status}`);
+    const content = await response.text();
+    return { headers: response.headers, json: () => JSON.parse(content) };
+  };
+}
+
+async function checkWebRuntime(origin: string) {
+  async function load(name: string) {
+    const response = await fetch(`${origin}/runtime/${name}`, { signal: AbortSignal.timeout(10_000) });
+    assert(response.ok, `Web runtime ${name} returned HTTP ${response.status}`);
+    assert.match(response.headers.get("content-type") ?? "", /^text\/javascript\b/);
+    return await response.text();
+  }
+  const main = await load("main.js");
+  const chunks = new Set(main.match(/\.\/chunk-[a-z0-9]+\.js/g));
+  assert(chunks.size > 0, "The Web runtime entry should reference generated chunks");
+  await Promise.all([...chunks].map(chunk => load(chunk.slice(2))));
+}
+
+async function firstLogin(link: URL) {
+  assert.equal(link.searchParams.get("provider"), "direct");
+  const token = new URLSearchParams(link.hash.slice(1)).get("setup");
+  assert(token);
+  const grant = await api(link.origin)("auth/setup-link", { token });
+  const setupCookie = grant.headers.getSetCookie()[0]?.split(";")[0];
+  assert(setupCookie);
+  const password = await api(link.origin, setupCookie)("auth/setup", { password: crypto.randomUUID() });
+  const session = password.headers.getSetCookie()[0]?.split(";")[0];
+  assert(session);
+  const call = api(link.origin, session);
+  const status = await call("auth/status");
+  assert.equal((await status.json() as { authenticated: boolean }).authenticated, true);
+  return call;
+}
+
+async function waitForChatPage(call: ReturnType<typeof api>) {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    const pages = await (await call("pages")).json() as { module: string; id: string; revision: string }[];
+    const page = pages.find(entry => entry.module === "chat" && entry.id === "main");
+    if (page) return { module: page.module, id: page.id, revision: page.revision };
+    await Bun.sleep(250);
+  }
+  throw new Error("Chat did not register its Web page");
+}
+
+async function chat(call: ReturnType<typeof api>, baseUrl: string) {
+  const modules = await (await call("modules")).json() as { id: string; name: string; status: string }[];
+  for (const name of ["web", "direct", "chat", "store"]) {
+    assert(modules.some(module => module.name === name && module.status === "active"), `${name} is not active`);
+  }
+  const direct = modules.find(module => module.name === "direct")!;
+  const page = await waitForChatPage(call);
+  const settings = `modules/${direct.id}/settings`;
+  await call("secrets/direct_model_api", { value: { apiKey: key } });
+  await call(settings, { action: "write", values: { model: "fixture-model", baseUrl } });
+  assert.equal((await (await call(settings, { action: "test-connection" })).json() as { ok: boolean }).ok, true);
+  async function tool<T>(name: string, args: object): Promise<T> {
+    const result = await (await call("call", { target: `chat.${name}`, args, page })).json() as { json: string };
+    return JSON.parse(result.json);
+  }
+  const { id, revision } = await tool<{ id: string; revision: number }>("create", {
+    requestKey: crypto.randomUUID(), providerId: "direct", emptyTools: true,
+  });
+  await tool("draft", { id, revision, patch: JSON.stringify({ draft: message }) });
+  await tool("execute", { id, kind: "send", key: crypto.randomUUID(), input: {} });
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    const result = await tool("read", { id });
+    if (JSON.stringify(result).includes(reply)) return;
+    await Bun.sleep(250);
+  }
+  throw new Error("Chat did not return the mock model reply");
+}
+
+async function checkPackagedGuardian(release: string, binary: string, cwd: string, env: NodeJS.ProcessEnv) {
+  const executable = windows ? "chrona-process-guardian.exe" : "chrona-process-guardian";
+  const helperPath = join(release, "resources", "process", `${process.platform}-${process.arch}`, executable);
+  const child = spawnSupervised(binary, ["--help"], { helperPath, cwd, env, timeoutMs: 10_000 });
+  child.process.stdin.end();
+  child.process.stdout.resume();
+  child.process.stderr.resume();
+  const scope = macos ? "process-group" : "descendants";
+  const exit = requireSupervisedStop(await child.exited, scope);
+  assert.equal(exit.code, 0);
+  console.log(`Packaged guardian provided ${scope} stop evidence`);
+}
+
+async function main() {
+  const [releasePath] = process.argv.slice(2);
+  assert(releasePath, "Pass the extracted release directory");
+  const release = resolve(releasePath), binary = join(release, windows ? "chrona.exe" : "chrona");
+  await verifyReleaseIdentity(release);
+  const root = await mkdtemp(join(tmpdir(), "chrona-full-smoke-"));
+  const model = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    if (new URL(request.url).pathname !== "/v1/chat/completions") return new Response(null, { status: 404 });
+    if (request.headers.get("authorization") !== `Bearer ${key}`) return new Response(null, { status: 401 });
+    const input = await request.json() as { model: string; messages: { content: string }[] };
+    if (input.model !== "fixture-model") return new Response(null, { status: 400 });
+    const content = input.messages.at(-1)?.content.startsWith(message) ? reply : "OK";
+    return Response.json({ choices: [{ message: { content } }], usage: { prompt_tokens: 10, completion_tokens: 8 } });
+  } });
+  try {
+    const env = releaseSmokeEnvironment(join(root, "data"), join(root, "config"));
+    const system = process.env.SystemRoot ?? "C:\\Windows";
+    env.PATH = windows ? [join(system, "System32"), join(system, "System32", "WindowsPowerShell", "v1.0")].join(";") : "/usr/bin:/bin";
+    assert.equal(Bun.which("bun", { PATH: env.PATH }), null);
+    env.CHRONA_STEWARD_TICK_SECONDS = "1";
+    if (windows || macos) await checkPackagedGuardian(release, binary, root, env);
+    const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const origin = new URL(reservation.url.href);
+    reservation.stop(true);
+    const server = startSetup(binary, root, env, origin);
+    try {
+      const link = await server.link;
+      if (windows || macos) {
+        await checkWebRuntime(link.origin);
+        console.log("Web served its browser runtime and chunks");
+      }
+      const call = await firstLogin(link);
+      console.log("Setup approved the bundled apps and first login succeeded");
+      await chat(call, new URL("/v1", model.url).href);
+      console.log("Chat received the model reply");
+    }
+    catch (error) {
+      console.error(server.diagnostics());
+      throw error;
+    } finally { await server.stop(); }
+  } finally {
+    model.stop(true);
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+  const behavior = windows ? "REL-013" : macos ? "REL-015" : "REL-014";
+  console.log(`[${behavior}] Setup, first login and Direct Chat passed on ${process.platform} without Bun on PATH`);
+}
+
+await main();

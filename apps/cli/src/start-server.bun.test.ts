@@ -205,7 +205,7 @@ describe("CLI runtime startup", () => {
       await expectCleanShutdown(first, "SIGTERM", databaseUrl);
 
       {
-        using db = new Database(databasePath, { create: false });
+        using db = new Database(databasePath, { readwrite: true });
         expect(db.query("SELECT id, name FROM Workspace").all()).toEqual([{ id: "ws_default", name: "Personal" }]);
         expect(db.query("SELECT name FROM Module").all()).toEqual([]);
         db.run("UPDATE Workspace SET name = 'My workspace' WHERE id = 'ws_default'");

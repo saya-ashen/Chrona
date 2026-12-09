@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { accessSync, chmodSync, constants, cpSync, existsSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { basename, delimiter, dirname, extname, join, parse, resolve } from "node:path";
-import { processCapability, requireDescendantStop, spawnSupervised, type ProcessStopEvidence } from "@chrona/process";
+import { bunCommand, processCapability, requireSupervisedStop, spawnSupervised, type ProcessStopEvidence } from "@chrona/process";
 export { ProcessStopUnknownError } from "@chrona/process";
 import { fileURLToPath } from "node:url";
 import { StringDecoder } from "node:string_decoder";
@@ -16,7 +16,7 @@ type Runtime = { extensions: string[]; programs: { default: string[]; win32?: st
 export type ScriptSandboxResult = { status: "succeeded" | "failed" | "timed_out" | "unavailable"; output: string; error: string | null;
   exitCode?: number; stopEvidence?: ProcessStopEvidence };
 function confirmedExit(exit: Awaited<ReturnType<typeof spawnSupervised>["exited"]>) {
-  const { code, signal } = requireDescendantStop(exit);
+  const { code, signal } = requireSupervisedStop(exit);
   return { code, signal };
 }
 type ModuleTransport = { ipcEndpoint: string; ipcToken: string };
@@ -55,15 +55,16 @@ function runtimeInterpreter(declared: Runtime, code: string) {
   const platform = process.platform === "win32";
   const venv = declared.venv && join(code, platform ? declared.venv.win32 ?? declared.venv.default : declared.venv.default);
   const programs = platform ? declared.programs.win32 ?? declared.programs.default : declared.programs.default;
-  const interpreter = venv && existsSync(venv) ? executable(venv)
-    : programs.map(program => executable(Bun.which(program, { PATH: process.env.PATH }))).find(Boolean);
-  if (!interpreter) throw new Error(`模块运行环境不可用：需要 ${programs.join(" / ")}`);
-  return interpreter;
+  const interpreter = venv && existsSync(venv) ? { program: executable(venv) }
+    : programs.map(program => program === "bun" ? bunCommand() : { program: executable(Bun.which(program, { PATH: process.env.PATH })) })
+      .find(candidate => candidate?.program);
+  if (!interpreter?.program) throw new Error(`模块运行环境不可用：需要 ${programs.join(" / ")}`);
+  return { ...interpreter, program: interpreter.program };
 }
-function moduleCommand(code: string, entry: ModuleEntry, sdk: string): { program: string; argv: string[]; sdk?: boolean } {
+function moduleCommand(code: string, entry: ModuleEntry, sdk: string): { program: string; argv: string[]; sdk?: boolean; env?: Record<string, string> } {
   if (typeof entry !== "string") return explicitModuleCommand(code, entry);
   const declared = runtime(entry);
-  return { program: runtimeInterpreter(declared, code), sdk: declared.sdk,
+  return { ...runtimeInterpreter(declared, code), sdk: declared.sdk,
     argv: [...declared.argv, ...(declared.preload ? ["--preload", join(sdk, declared.preload)] : []), moduleEntryFile(code, entry)] };
 }
 function moduleEnvironment(dirs: ModuleDirs, sdkEnabled: boolean, interpreter: string, sdk: string, helper: string): Record<string, string> {
@@ -133,16 +134,16 @@ export function createScriptSandbox({ executionMode = "trusted-local", dataDir, 
     const interpreter = command.program;
     const helper = processHelper ?? process.env.CHRONA_PROCESS_HELPER ?? fileURLToPath(new URL(`../../../process/bin/${process.platform}-${process.arch}/chrona-process-guardian${process.platform === "win32" ? ".exe" : ""}`, import.meta.url));
     const env = moduleEnvironment({ ...dirs, codeDir: code, dataDir: data, contentDir: content }, command.sdk === true, interpreter, sdk, helper);
+    Object.assign(env, command.env);
     if (command.sdk) env.CHRONA_SDK_LOADER = join(sdk, "chrona-sdk-loader.ts");
     const supervision = processCapability({ helperPath: processHelper });
-    if (!supervision.available ||
-      supervision.scope !== "descendants") throw new Error(supervision.reason ?? "Full descendant supervision is not verified for this platform");
+    if (!supervision.available) throw new Error(supervision.reason ?? "Native process supervision unavailable");
     const stopReceipt = dirs.ipcEndpoint ? moduleHostReceipt(dataDir ?? dirname(data), env) : undefined;
     return spawnAccounted(interpreter, command.argv, { cwd: code, env, helperPath: processHelper, stopReceipt }, dirs, resources);
   }
   const supervision = processCapability({ helperPath: processHelper });
   return {
-    health: { available: supervision.available && supervision.scope === "descendants", isolated: false },
+    health: { available: supervision.available, isolated: false },
     supervision,
     startModule({ codeDir, dataDir: moduleData, contentDir, env, entry, ipcEndpoint, ipcToken, identity, workspaceId }: {
       codeDir: string; dataDir: string; workspaceId?: string;

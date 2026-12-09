@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createProgram, type StartCommandOptions } from "./program";
@@ -47,7 +47,7 @@ test.each(["start", "setup"])("[CLI-003] unpackaged %s exits with packaged-binar
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("[CLI-009] packaged Setup reports missing resources and requires Bun before opening the workspace", () => {
+test("[CLI-009] Setup reports missing resources and loads the entry when the running Bun is absent from PATH", () => {
   const root = mkdtempSync(join(tmpdir(), "chrona-cli-setup-resources-"));
   const env: NodeJS.ProcessEnv = { ...cliTestEnv(root), PATH: root, CHRONA_RESOURCE_DIR: root };
   const run = (...args: string[]) => spawnSync(process.execPath, ["--no-env-file", resolve(import.meta.dir, "bun-entry.ts"), "setup", ...args], {
@@ -59,19 +59,13 @@ test("[CLI-009] packaged Setup reports missing resources and requires Bun before
     expect(missing.status).toBe(1);
     expect(missing.stderr).toContain("当前发行包没有内附 Setup");
     mkdirSync(join(root, "setup"));
-    writeFileSync(join(root, "setup", "setup.mjs"), `throw new Error("Setup should not load before Bun is confirmed");\n`);
+    writeFileSync(join(root, "setup", "setup.mjs"), `throw new Error("Setup reached the packaged entry");\n`);
     for (const option of ["--retry", "--login-link"]) {
-      const noBun = run(option);
-      expect(noBun.status).toBe(1);
-      expect(noBun.stderr).toContain("确认 bun --version 可运行后");
-      expect(noBun.stderr).not.toContain("Setup should not load");
+      const result = run(option);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("Setup reached the packaged entry");
       expect(existsSync(env.CHRONA_DATA_DIR!)).toBe(false);
     }
-    const bin = join(root, "setup", "bin");
-    mkdirSync(bin);
-    copyFileSync(process.execPath, join(bin, process.platform === "win32" ? "bun.exe" : "bun"));
-    const bundled = run("--host", "127.0.0.1", "--port", "4310", "--no-open");
-    expect(bundled.stderr).toContain("Setup should not load before Bun is confirmed");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

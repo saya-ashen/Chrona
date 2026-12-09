@@ -1,4 +1,4 @@
-import { requireDescendantStop, spawnSupervised } from "./process";
+import { requireSupervisedStop, spawnSupervised } from "./process";
 import { existsSync, promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -223,7 +223,7 @@ export const chrona = {
         child.stdin.on("error", () => {});
         child.stdin.end(options.stdin ?? "");
         const exit = await task.exited.catch(() => { throw new Error("Command failed to start"); });
-        const { code, signal } = requireDescendantStop(exit);
+        const { code, signal } = requireSupervisedStop(exit);
         options.signal?.throwIfAborted();
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- IPC disconnect can change this state while native stop evidence is awaited.
         if (stopped) throw new Error("Chrona disconnected");

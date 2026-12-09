@@ -42,6 +42,15 @@ function helperLocation(helperPath?: string, platform = process.platform) {
   return helperPath ?? process.env.CHRONA_PROCESS_HELPER ?? fileURLToPath(new URL(`../bin/${platform}-${process.arch}/chrona-process-guardian${platform === "win32" ? ".exe" : ""}`, import.meta.url));
 }
 
+/** Resolve Bun for a child without changing the host process environment. */
+export function bunCommand() {
+  if ("isStandaloneExecutable" in Bun && Bun.isStandaloneExecutable === true) {
+    return { program: process.execPath, env: { BUN_BE_BUN: "1" } };
+  }
+  const program = Bun.which("bun", { PATH: process.env.PATH }) ?? process.execPath;
+  return program ? { program } : null;
+}
+
 /** Capability is checked on demand, so an unsupported backend never blocks startup. */
 export function processCapability({ helperPath, platform = process.platform }: { helperPath?: string; platform?: string } = {}): ProcessCapability {
   const base = { platform, validation: platform === "linux" ? "linux-local" as const : "pending" as const, scope: platform === "linux" || platform === "win32" ? "descendants" as const : "process-group" as const, treeClean: false as const };
@@ -65,6 +74,13 @@ export class ProcessStopUnknownError extends Error {
 /** Use at boundaries where a completed result can release execution capacity. */
 export function requireDescendantStop(exit: SupervisedExit): SupervisedExit {
   if (exit.stop.state !== "stopped" || exit.stop.scope !== "descendants" || !exit.stop.treeClean) throw new ProcessStopUnknownError(exit.stop);
+  return exit;
+}
+
+/** Accept a confirmed stop within the native supervision scope. Group evidence never proves descendant cleanup. */
+export function requireSupervisedStop(exit: SupervisedExit, scope: ProcessCapability["scope"] = process.platform === "darwin" ? "process-group" : "descendants"): SupervisedExit {
+  if (scope === "descendants") return requireDescendantStop(exit);
+  if (exit.stop.state !== "stopped" || exit.stop.scope !== "process-group" || exit.stop.treeClean) throw new ProcessStopUnknownError(exit.stop);
   return exit;
 }
 

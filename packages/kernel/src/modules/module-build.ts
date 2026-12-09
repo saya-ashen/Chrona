@@ -2,12 +2,12 @@ import { moduleMaterialDigest, snapshotModuleMaterial } from "./module-artifacts
 import { installDependencies } from "./checks/module-dependencies";
 import { assertBuildOwnership, buildOwnershipError } from "./checks/module-build-ownership";
 import { StewardError } from "../errors";
-import { checkoutModule } from "./module-files";
+import { checkoutModule, moduleRelativePath } from "./module-files";
 import { publishRestoredMaterial, versionMaterial } from "./module-source";
 import { moduleModelSettings } from "../settings";
 import { assertExternalModule, ModuleIdentityError } from "./module-identity";
 import { chmod, mkdir, rm } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { notifyLifecycle } from "../notify-user";
 import { intentSchema, json, requireModule, type ModuleContext, type ModuleVersion, type BuildReport, type Proposal } from "./module-context";
@@ -42,12 +42,12 @@ async function stagingFiles(context: ModuleContext, version: ModuleVersion, repo
   }
 }
 async function installBuild(context: ModuleContext, staging: string, version: ModuleVersion) {
-  if (moduleMaterialDigest(await snapshotModuleMaterial(context.platform, relative(context.platform, staging), {
+  if (moduleMaterialDigest(await snapshotModuleMaterial(context.platform, moduleRelativePath(context.platform, staging), {
     verifyTree: true })) !== version.hash) throw new StewardError("conflict",
     "Checked material changed before installation; existing files preserved");
   await mkdir(context.store, { recursive: true });
   await publishRestoredMaterial(context.store, staging, version.hash);
-  if (moduleMaterialDigest(await snapshotModuleMaterial(context.platform, relative(context.platform, join(context.store, version.hash)), {
+  if (moduleMaterialDigest(await snapshotModuleMaterial(context.platform, moduleRelativePath(context.platform, join(context.store, version.hash)), {
     verifyTree: true })) !== version.hash) throw new StewardError("conflict",
     "Installed material differs from its SHA256 identity; existing files preserved");
 }

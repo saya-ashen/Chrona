@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 import { $ } from "bun";
-import { chmod, cp, mkdir, realpath, rm, stat } from "node:fs/promises";
+import { chmod, cp, mkdir, rm, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
 import { buildArtifacts, buildTargets, currentBuildTarget, parseBuildTarget, type BuildTargetName, type ReleaseResource } from "./manifest";
@@ -82,7 +82,7 @@ export async function prepareReleaseProcessHelper(resourcesRoot: string): Promis
     await removeElfLibraryPathsFile(helper);
   }
   log("process", `Prepared ${helper}`);
-  if (process.platform === "darwin") log("process", "macOS runtime supervision backend is unavailable; packaging does not establish native acceptance");
+  if (process.platform === "darwin") log("process", "macOS guardian supervises the original process group");
   if (process.platform === "win32") log("process", "Windows Job backend requires native acceptance; no platform result is implied by packaging");
   return helper;
 }
@@ -95,16 +95,9 @@ export async function prepareReleaseResources(releaseDir: string) {
   const modules = process.env.CHRONA_RELEASE_SETUP_MODULES_DIR?.trim();
   if (modules && !setup) throw new Error("CHRONA_RELEASE_SETUP_MODULES_DIR requires CHRONA_RELEASE_SETUP_DIR");
   if (setup) {
+    await rm(resolve(resourcesRoot, "setup/bin"), { recursive: true, force: true });
     for (const name of ["setup.mjs", "catalog.json"]) {
       await copyResource({ from: resolve(setup, name), to: `${buildArtifacts.resourcesRoot}/setup/${name}`, required: true }, releaseDir);
-    }
-    const bun = `${buildArtifacts.resourcesRoot}/setup/bin/${process.platform === "win32" ? "bun.exe" : "bun"}`;
-    await copyResource({ from: await realpath(process.execPath), to: bun, required: true }, releaseDir);
-    if (process.platform !== "win32") await chmod(resolve(releaseDir, bun), 0o755);
-    const target = buildTargets[currentBuildTarget()];
-    if ("linuxInterpreter" in target) {
-      await normalizeElfInterpreterFile(resolve(releaseDir, bun), target.linuxInterpreter);
-      await removeElfLibraryPathsFile(resolve(releaseDir, bun));
     }
   }
   if (modules) {
