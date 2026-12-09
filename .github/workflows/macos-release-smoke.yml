@@ -42,12 +42,12 @@ jobs:
         run: bun test packages/process/src/darwin.bun.test.ts packages/kernel/src/modules/module-files.bun.test.ts scripts/build/build-binaries.bun.test.ts
 
       - name: Stage pinned macOS Setup materials
-        if: github.event_name != 'push' || github.ref != 'refs/heads/test/macos-native-release'
+        if: github.ref != 'refs/heads/test/macos-native-release' || vars.CHRONA_MACOS_ACCEPTANCE_SETUP_URL != ''
         shell: bash
         env:
-          SETUP_VARIABLE: ${{ matrix.setup_variable }}
-          SETUP_URL: ${{ vars[format('{0}_URL', matrix.setup_variable)] }}
-          SETUP_SHA256: ${{ vars[format('{0}_SHA256', matrix.setup_variable)] }}
+          SETUP_VARIABLE: ${{ github.ref == 'refs/heads/test/macos-native-release' && 'CHRONA_MACOS_ACCEPTANCE_SETUP' || matrix.setup_variable }}
+          SETUP_URL: ${{ vars[format('{0}_URL', github.ref == 'refs/heads/test/macos-native-release' && 'CHRONA_MACOS_ACCEPTANCE_SETUP' || matrix.setup_variable)] }}
+          SETUP_SHA256: ${{ vars[format('{0}_SHA256', github.ref == 'refs/heads/test/macos-native-release' && 'CHRONA_MACOS_ACCEPTANCE_SETUP' || matrix.setup_variable)] }}
         run: |
           if [[ "$SETUP_URL" != https://* || ! "$SETUP_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
             echo "Configure ${SETUP_VARIABLE}_URL and ${SETUP_VARIABLE}_SHA256." >&2
