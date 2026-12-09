@@ -2,7 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import { chmod, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { renderCallsDeclaration, tsType, writeCallsDeclaration, type CallContracts, type JsonSchema } from "./calls";
+import fc from "fast-check";
+import { renderCallsDeclaration, selectCallContracts, tsType, writeCallsDeclaration, type CallContracts, type JsonSchema } from "./calls";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -48,7 +49,7 @@ const schemas: [string, JsonSchema | null | undefined, string][] = [
   ["boolean fields", { type: "object", properties: { impossible: false, anything: true }, required: ["impossible"] }, '{ "impossible": never; "anything"?: unknown }'],
   ["schema index", { type: "object", additionalProperties: { type: "boolean" } }, "{ [key: string]: boolean }"],
   ["open object", { type: "object", additionalProperties: true }, "{ [key: string]: unknown }"],
-  ["closed object", { type: "object", additionalProperties: false }, "{  }"],
+  ["closed object", { type: "object", additionalProperties: false }, "Record<string, never>"],
   ["nested false index values", { type: "object", additionalProperties: { type: "array", items: false } }, "{ [key: string]: Array<never> }"],
 ];
 test.each(schemas)("JSON Schema rendering: %s", (_name, schema, expected) => {
@@ -121,22 +122,42 @@ test("calls CLI reports usage, missing JSON, malformed JSON and write failures a
   expect(unwritable.stderr).toContain("calls.d.ts");
 });
 
-test("check generates fresh contracts before checking and preserves diagnostics and guessed-result checks", async () => {
+test("[SDK-021] call signatures match uses and exclude kernel-only and unauthorized governance tools", () => {
+  const normal = { input: null, output: null };
+  const contracts = {
+    "files.read": normal, "files.write": normal, "settings.get": normal,
+    "files.hook": { ...normal, visibility: ["kernel"] },
+    "settings.update": { ...normal, adminOnly: true },
+  };
+  for (const [manifest, targets] of [
+    [{}, []],
+    [{ uses: ["files.read"] }, ["files.read"]],
+    [{ uses: ["files.*"], admin: true }, ["files.read", "files.write"]],
+    [{ uses: ["*"] }, ["files.read", "files.write", "settings.get"]],
+    [{ uses: ["*"], admin: true }, ["files.read", "files.write", "settings.get", "settings.update"]],
+  ] as const) {
+    expect(Object.keys(selectCallContracts(contracts, manifest))).toEqual([...targets]);
+  }
+});
+
+test("[SDK-021] check generates fresh contracts before checking and preserves diagnostics and guessed-result checks", async () => {
   const directory = await fixture(), sdk = join(directory, "sdk"), module = join(directory, "module");
   await cp(resolve(import.meta.dir, ".."), sdk, { recursive: true });
   await mkdir(module);
-  await writeFile(join(module, "module.json"), JSON.stringify({ entry: "index.ts" }));
+  await writeFile(join(module, "module.json"), JSON.stringify({ entry: "index.ts", uses: ["settings.*", "modules.read", "activity.read", "files.*"] }));
   const contracts: CallContracts = {
     "settings.read": { input: { type: "object", properties: { id: { type: "string" } }, required: ["id"] }, output: { type: "object", properties: { value: { type: "string" } }, required: ["value"] } },
     "settings.impossible": { input: null, output: false },
     "modules.read": { input: null, output: null },
     "activity.read": { input: true, output: true },
+    "files.read": { input: { type: "object", properties: { path: { type: "string" } }, required: ["path"] }, output: { type: "string" } },
   };
   await writeFile(join(sdk, "calls.json"), JSON.stringify(contracts));
   await rm(join(sdk, "calls.d.ts"));
-  await writeFile(join(module, "index.ts"), `import { chrona } from "chrona";
+  await writeFile(join(module, "index.ts"), `import { applicationCall, chrona } from "chrona";
 const result = await chrona.call("settings.read", { id: "x" });
 const value: string = result.value;
+const file: string = await applicationCall("files.read", { path: "note.txt" });
 const impossible: never = await chrona.call("settings.impossible");
 await chrona.call<{ guessed: true }>("modules.read");
 await chrona.call<{ guessed: true }>("activity.read");
@@ -160,12 +181,18 @@ await chrona.call<{ guessed: true }>("settings.read");
 await chrona.call<{ guessed: true }>("settings.impossible");
 await chrona.call<{ guessed: true }>("modules.read");
 `);
+  await writeFile(join(module, "nested.ts"), `import { chrona } from "chrona";
+await chrona.call("settings.read", { id: true });
+await chrona.call("missingTarget");
+`);
+  await writeFile(join(module, "index.ts"), `${await readFile(join(module, "index.ts"), "utf8")}import "./nested";\n`);
   const bad = await run("check.ts", [module, sdk], directory);
   expect(bad.stderr).toBe("");
   expect(bad.code).toBe(1);
   const report = JSON.parse(bad.stdout) as { errors: { file: string; line: number; code: number; message: string }[]; total: number };
   expect(report.errors.map(error => [error.file, error.line, error.code])).toEqual(expect.arrayContaining([
     ["index.ts", 3, 2322], ["index.ts", 4, 2339], ["index.ts", 5, 2769], ["index.ts", 6, 90001], ["index.ts", 7, 90001],
+    ["nested.ts", 2, 2769], ["nested.ts", 3, 2769],
   ]));
   expect(report.errors.filter(error => error.code === 90001).map(error => error.message)).toEqual([
     "settings.read has a declared contract: remove the type argument and use the declared result type",
@@ -174,3 +201,33 @@ await chrona.call<{ guessed: true }>("modules.read");
   expect(report.total).toBe(report.errors.length);
   expect(await readFile(join(sdk, "calls.d.ts"), "utf8")).toBe(renderCallsDeclaration(contracts));
 }, 30_000);
+
+test("generated valid contracts survive JSON and declaration generation without losing target or field names", () => {
+  const schema = fc.oneof(fc.boolean(), fc.constant(null), fc.string({ maxLength: 24 }).map(value => ({ const: value })));
+  const target = fc.string({ minLength: 1, maxLength: 24 }).map(name => `settings.${name}`);
+  fc.assert(fc.property(fc.dictionary(target, fc.tuple(fc.string({ maxLength: 24 }), schema)), entries => {
+    const contracts: CallContracts = Object.fromEntries(Object.entries(entries).map(([name, [field, output]]) => [name, {
+      input: { type: "object", properties: { [field]: { type: "string" } }, required: [field] }, output,
+    }]));
+    const declaration = renderCallsDeclaration(contracts);
+    expect(renderCallsDeclaration(JSON.parse(JSON.stringify(contracts)) as CallContracts)).toBe(declaration);
+    for (const [name, [field, output]] of Object.entries(entries)) {
+      const expected = typeof output === "boolean" ? output ? "unknown" : "never" : output === null ? "unknown" : JSON.stringify(output.const);
+      expect(declaration).toContain(`${JSON.stringify(name)}: { args: { ${JSON.stringify(field)}: string }; output: ${expected} };`);
+    }
+  }));
+});
+
+test("generated truncated JSON cannot replace the last declaration", async () => {
+  const sdk = await fixture();
+  const json = join(sdk, "calls.json"), declaration = join(sdk, "calls.d.ts");
+  await writeFile(json, '{"settings.read":{"input":null,"output":null}}');
+  await writeCallsDeclaration(sdk);
+  const before = await readFile(declaration, "utf8");
+  const malformed = fc.string({ maxLength: 50 }).map(name => JSON.stringify({ [`settings.${name}`]: { input: null, output: null } }).slice(0, -1));
+  await fc.assert(fc.asyncProperty(malformed, async input => {
+    await writeFile(json, input);
+    await expect(writeCallsDeclaration(sdk)).rejects.toBeInstanceOf(SyntaxError);
+    expect(await readFile(declaration, "utf8")).toBe(before);
+  }), { numRuns: 20 });
+});

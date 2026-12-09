@@ -1,23 +1,29 @@
 import { constants } from "node:fs";
 import { chmod, lstat, mkdir, open, readdir, realpath, rename, unlink } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 
 /** Engine-only storage. Never pass these values to projections, activity or audit. */
 export function createSecrets(dataDir: string) {
-  const root = resolve(dataDir), dir = join(root, "secrets");
-  async function path(id: string) {
-    if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(id)) throw new Error("Invalid secret id");
+  const root = resolve(dataDir);
+  async function directory() {
     await mkdir(root, { recursive: true });
-    if (await realpath(root) !== root) throw new Error("Unsafe data directory");
+    const canonical = await realpath(root);
+    const systemAlias = process.platform === "darwin" && /^\/(?:tmp|var|etc)(?:\/|$)/.test(root) && canonical === `/private${root}`;
+    if (canonical !== root && !systemAlias) throw new Error("Unsafe data directory");
+    const dir = join(canonical, "secrets");
     await mkdir(dir, { mode: 0o700, recursive: true });
     if (!(await lstat(dir)).isDirectory() || await realpath(dir) !== dir) throw new Error("Unsafe secrets directory");
     await chmod(dir, 0o700);
-    return join(dir, `${id}.json`);
+    return dir;
+  }
+  async function path(id: string) {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(id)) throw new Error("Invalid secret id");
+    return join(await directory(), `${id}.json`);
   }
   return {
     async write(id: string, secret: Record<string, string>) {
-      const target = await path(id), temporary = join(dir, `.${randomUUID()}.tmp`);
+      const target = await path(id), temporary = join(dirname(target), `.${randomUUID()}.tmp`);
       const file = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
       try {
         await file.chmod(0o600);
@@ -44,7 +50,7 @@ export function createSecrets(dataDir: string) {
     },
     /** Names and update times only: values never leave `read`. */
     async list() {
-      await path("probe");
+      const dir = await directory();
       const names = (await readdir(dir)).filter(file => /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}\.json$/.test(file));
       return Promise.all(names.map(async file => ({ name: file.slice(0, -5), updatedAt: (await lstat(join(dir, file))).mtime.toISOString() })));
     },

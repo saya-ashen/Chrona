@@ -1,10 +1,10 @@
 import { fenceAgentModule } from "../agent/module-drain";
 import { cp, mkdir, rm, stat } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { join } from "node:path";
 import type { Prisma } from "@chrona/db";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { audit } from "../audit";
-import { createApprovals } from "../approvals";
+import { createApprovals, withdrawApplicationRequests } from "../approvals";
 import { moduleRemovePayloadSchema } from "./module-remove-payload";
 import { StewardError } from "../errors";
 import { requireModule, type ModuleContext } from "./module-context";
@@ -13,7 +13,7 @@ import { setStatusIn } from "./module-status";
 import type { ApprovedAction } from "../ports";
 import { assertModuleOperation } from "./module-identity";
 import { readStoredVersionMaterial } from "./module-artifacts";
-import { checkoutModule } from "./module-files";
+import { checkoutModule, moduleRelativePath } from "./module-files";
 import { assertExecutionModuleIdle } from "../execution/execution-module-guard";
 
 /**
@@ -43,6 +43,8 @@ async function assertNoPendingWork(db: Db, module: Row) {
   if (await db.moduleInvocation.count({ where: { workspaceId: module.workspaceId, AND: [
     { OR: [{ callerModuleId: module.id }, { target: module.name }] },
     { OR: [{ status: { in: ["queued", "running", "waiting", "unknown"] } }, { reply: true, repliedAt: null }] },
+    // Removal settles the app's own pending decisions in the deletion transaction.
+    { NOT: { callerModuleId: module.id, status: 'waiting', targetIdentity: 'system:approvals', tool: 'request' } },
   ] } })) throw new StewardError("conflict", "应用仍有未结束、结果未知的调用或未处理回调，请先核对调用结果");
   if (await db.moduleCall.count({ where: { moduleId: module.id, OR: [{ status: { in: ["pending", "queued", "running", "waiting", "unknown"] } }, { status: "failed", error: { in: ["unknown", "internal"] } }] } })) throw new StewardError("conflict", "应用仍有未核实的执行记录，请先核对已有结果");
 }
@@ -82,7 +84,7 @@ export async function removeApproved(context: ModuleContext, action: ApprovedAct
   const parts = [[join(platform, "data", moduleId), "data"], [join(platform, "content", moduleId), "content"], [join(platform, "store", hash), "code"]] as const;
   const material = await readStoredVersionMaterial(platform, hash);
   await mkdir(backup, { recursive: true });
-  await checkoutModule(platform, relative(platform, join(backup, "material")), material);
+  await checkoutModule(platform, moduleRelativePath(platform, join(backup, "material")), material);
   for (const [from, to] of parts) if (await exists(from)) await cp(from, join(backup, to), { recursive: true });
   await context.db.$transaction(async tx => {
     const current = await requireModule(context, tx, moduleId);
@@ -95,6 +97,7 @@ export async function removeApproved(context: ModuleContext, action: ApprovedAct
       await tx.workspace.update({ where: { id: workspaceId }, data: { settings: { ...settings, moduleSettings: rest } as Prisma.InputJsonValue } });
     }
     await tx.moduleRemoval.create({ data: { moduleId, workspaceId, name, hash, createdAt: ports.now() } });
+    await withdrawApplicationRequests(tx, current, 'Requesting application removed', ports.now());
     await tx.module.delete({ where: { id: moduleId } });
     await audit(tx, { workspaceId, actor: "user", kind: "module_removed", subjectId: moduleId, details: { name, hash, backup } });
   });

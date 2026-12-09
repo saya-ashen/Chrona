@@ -9,6 +9,7 @@ import { assertDynamicModuleActivation, expireModuleApprovals, requireModule, ty
 import { dataEmpty, snapshotAt, type Restore } from "./module-data";
 import { activateIn, startMigration } from "./module-generation";
 import { withMaterialPublication } from "./module-artifacts";
+import { ensureVersionMaterial } from "./module-source";
 import { migrateData } from "./module-migration";
 import { assertCandidateVersionIn, setCandidateSetStateIn } from "./module-candidate-records";
 import { removeApproved } from "./module-remove";
@@ -46,11 +47,11 @@ async function prepareApproved(context: ModuleContext, tx: Prisma.TransactionCli
   const receipt = await approvedCandidate(context, tx, action, { module, version, restore });
   await assertDynamicModuleActivation(tx, context.workspaceId, moduleId);
   const manifest = moduleManifestSchema.parse(version.manifest), from = module.dataSchema, to = manifest.data.schema;
-  if (restore && (restore.schema !== to || await snapshotAt(context, moduleId,
+  if (restore && (restore.schema !== to || snapshotAt(context, moduleId,
     to) !== restore.snapshotAt)) throw new StewardError("conflict", "Module restore snapshot is missing or changed");
   if (restore || (from !== null && to > from && !await dataEmpty(join(context.platform, "data", moduleId)))) {
-    await startMigration(context, tx, moduleId, hash, { from, to });
-    return { module, version, manifest, from, to };
+    const startedAt = await startMigration(context, tx, moduleId, hash, { from, to });
+    return { module, version, manifest, from, to, startedAt };
   }
   await tx.moduleVersion.update({ where: { id: version.id }, data: { status: "approved" } });
   await tx.module.update({ where: { id: moduleId }, data: { dataSchema: to } });
@@ -80,9 +81,15 @@ async function applyApproved(context: ModuleContext, action: ApprovedAction) {
     JSON.stringify(approval.payload) !== JSON.stringify(action.payload)) throw new StewardError("conflict", "Module approval does not match");
   const versions = approvalVersions(action.payload);
   for (const target of versions) {
-    const version = await context.db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: target.moduleId, hash: target.hash } } });
+    const module = await requireModule(context, context.db, target.moduleId);
+    await checkApproval(context, context.db, action, module.id);
+    if (module.activeHash === target.hash) continue;
+    const payload = action.payload as Prisma.JsonObject, restore = parseRestore(payload.restore);
+    const version = await approvedVersion(context.db, module.id, target.hash, restore);
+    await approvedCandidate(context, context.db, action, { module, version, restore });
+    await ensureVersionMaterial(context, version);
     await fenceAgentVersionChange(context.ports, context.workspaceId, target.moduleId, target.hash,
-      version?.status === "pending_review"
+      version.status === "pending_review"
         ? async (tx, current) => {
           const receipt = await assertCandidateVersionIn(context, tx, version);
           if (receipt && receipt.approvalId !== action.approvalId) throw new StewardError("conflict", "Approval does not bind this fixed receipt");
@@ -108,17 +115,18 @@ async function prepareRollback(context: ModuleContext, tx: Prisma.TransactionCli
     return { activation: await activateIn(context, tx, { moduleId, hash, reason: "rollback" }) };
   }
   if (from !== null && to < from) {
-    const at = await snapshotAt(context, moduleId, to);
+    const at = snapshotAt(context, moduleId, to);
     if (!at) throw new StewardError("conflict", `没有 schema ${to} 的数据快照，无法回滚到该版本`);
     return { restore: { schema: to, snapshotAt: at }, module };
   }
-  await startMigration(context, tx, moduleId, hash, { from, to });
-  return { migration: { module, version, manifest, from, to } };
+  const startedAt = await startMigration(context, tx, moduleId, hash, { from, to });
+  return { migration: { module, version, manifest, from, to, startedAt } };
 }
 async function prepareRollbackRequest(context: ModuleContext, moduleId: string, hash: string) {
   await assertExternalModule(context.db, context.workspaceId, moduleId, "rollback");
   const version = await context.db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } } });
   if (!version || version.status !== "approved") throw new StewardError("conflict", "Module version is not approved");
+  await ensureVersionMaterial(context, version);
   await fenceAgentVersionChange(context.ports, context.workspaceId, moduleId, hash);
   const prepared = await context.db.$transaction(tx => prepareRollback(context, tx, moduleId, hash));
   if (prepared.restore) {

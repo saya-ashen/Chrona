@@ -5,6 +5,7 @@ import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { testDb } from "../__testing__/test-db";
 import { moduleContext } from "./module-context";
 import { activateIn } from "./module-generation";
+import { ensureVersionMaterial } from "./module-source";
 import { moduleEvolutionOutcomes } from "./module-evolution";
 import { propose } from "./module-proposal";
 import { seedTestModuleRelease, storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
@@ -25,6 +26,7 @@ async function fixture(name = "example", status = "active") {
 test("approved application activation returns its own activation without creating calendar work", async () => {
   const f = await fixture();
   await f.db.moduleVersion.create({ data: { moduleId: f.module.id, hash: f.hash, manifest: f.manifest, source: "user", status: "approved", intent: {}, report: {} } });
+  await ensureVersionMaterial(f.context, await f.db.moduleVersion.findFirstOrThrow({ where: { moduleId: f.module.id } }));
   const activation = await f.db.$transaction(tx => activateIn(f.context, tx, { moduleId: f.module.id, hash: f.hash, reason: "activate" }));
   expect(activation).toMatchObject({ moduleId: f.module.id, previousHash: null, candidateHash: f.hash, status: "awaiting-verification" });
   expect(activation).not.toHaveProperty("generationId");
@@ -38,6 +40,7 @@ test("activation preserves app and timer pause without parsing a dormant rule", 
   const f = await fixture("example", "paused");
   const timer = await f.db.timer.create({ data: { workspaceId: f.workspace.id, moduleId: f.module.id, status: "paused", rule: {}, timerId: "retired calendar",} });
   await f.db.moduleVersion.create({ data: { moduleId: f.module.id, hash: f.hash, manifest: f.manifest, source: "user", status: "approved", intent: {}, report: {} } });
+  await ensureVersionMaterial(f.context, await f.db.moduleVersion.findFirstOrThrow({ where: { moduleId: f.module.id } }));
   await f.db.$transaction(tx => activateIn(f.context, tx, { moduleId: f.module.id, hash: f.hash, reason: "activate" }));
   expect(await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).toMatchObject({ status: "paused", activeHash: f.hash });
   expect(await f.db.timer.findMany()).toEqual([expect.objectContaining({ id: timer.id, status: "paused" })]);

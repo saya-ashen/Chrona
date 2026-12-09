@@ -269,6 +269,7 @@ model AgentContext {
   providerId String?
   providerRevision String?
   providerSessionId String?
+  toolAllowances Json?
   status String @default("active")
   createdAt DateTime @default(now())
   lastActivityAt DateTime @default(now())

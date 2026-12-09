@@ -144,10 +144,10 @@ test("HTTP Agent Runs retain auth, actual SDK caller identity, private fences, q
   expect(await db.agentContext.findUniqueOrThrow({ where: { id: view.contextId } })).toMatchObject({ workspaceId, moduleId: entry.id, hash: entry.hash, providerId: fake.provider.name });
   const providerModule = await db.module.findUniqueOrThrow({ where: { workspaceId_name: { workspaceId, name: "test-provider" } } });
   expect(await db.agentRunProvider.findUniqueOrThrow({ where: { runId: view.runId } })).toMatchObject({ moduleId: providerModule.id, hash: providerModule.activeHash });
-  for (const who of [{ kind: "owner" as const, via: null }, { kind: "provider" as const, runId: view.runId }, { kind: "kernel" as const }]) {
+  for (const who of [{ kind: "owner" as const, via: null }, { kind: "kernel" as const }]) {
     await expect(direct(who, "agent.read", target(view))).rejects.toMatchObject({ code: "forbidden" });
   }
-  await expect(direct({ kind: "provider", runId: view.runId }, "execution-test.dispatch", { tool: "read", input: JSON.stringify(target(view)) })).rejects.toMatchObject({ code: "forbidden" });
+  await expect(direct({ kind: "system", module: "agent" }, "execution-test.dispatch", { tool: "read", input: JSON.stringify(target(view)) })).rejects.toMatchObject({ code: "forbidden" });
   expect((await direct({ kind: "owner", via: null }, "execution-test.dispatch", { tool: "read", input: JSON.stringify(target(view)) })).output).toMatchObject({ run: { runId: view.runId } });
   // Owner and module callers cannot reach the Provider's kernel-only operation endpoints.
   for (const who of [{ kind: "owner" as const, via: null }, caller()]) {
@@ -232,7 +232,7 @@ test("HTTP stop completes without a handler deadlock when the ordinary Provider 
   expect(errors).toEqual([]);
 }, 30_000);
 
-test("unknown stop survives a fresh HTTP runtime, retains queue capacity and lifecycle evidence, and rejects stale callers", async () => {
+test("unknown stop survives a fresh HTTP runtime, allows independent work, retains lifecycle evidence, and rejects stale callers", async () => {
   const { view, run } = await start("restart");
   await run.input.events!.progress({ phase: "reading", tool: "read" });
   const before = await command("read", { ...target(view), limit: 1 });
@@ -246,9 +246,9 @@ test("unknown stop survives a fresh HTTP runtime, retains queue capacity and lif
   expect((await command("read", target(view))).run).toMatchObject({ status: "unknown", active: true });
   const retainedLaunch = await db.providerLaunch.findUniqueOrThrow({ where: { runId: view.runId } });
   const retainedBinding = await db.agentRunProvider.findUniqueOrThrow({ where: { runId: view.runId } });
-  const queued = await command("run", startInput(), "queued-behind-unknown") as RunView;
-  expect(queued.status).toBe("queued");
-  await runtime.tickOnce(); expect(fake.started).toHaveLength(1);
+  const { view: independent, run: independentRun } = await start("independent-of-unknown");
+  independentRun.finish({ outcome: "finished", sessionId: "independent-session", error: null });
+  await until(() => command("read", target(independent)), result => result.ended, "independent completion");
   await runtime.stop(); await db.$disconnect();
   db = registerTestProvider(new PrismaClient({ adapter: new PrismaBunSqlite({ url: `file:${databaseFile}` }) }));
   await boot(); await runtime.tickOnce();
@@ -260,14 +260,14 @@ test("unknown stop survives a fresh HTTP runtime, retains queue capacity and lif
   expect(replay.items).toContainEqual(expect.objectContaining({ kind: "progress", payload: expect.objectContaining({ value: { phase: "waiting", tool: null } }) }));
   expect(replay.items.every((item: { sequence: number }) => item.sequence > before.items[0].sequence)).toBe(true);
   expect((await command("read", target(view))).items).toContainEqual(expect.objectContaining({ kind: "progress", payload: expect.objectContaining({ value: { phase: "reading", tool: "read" } }) }));
-  expect((await command("read", target(queued))).run).toMatchObject({ status: "queued", active: true });
-  await refused("read", { ...target(queued), cursor: before.nextCursor }, "invalid");
+  expect((await command("read", target(independent))).run).toMatchObject({ status: "finished", active: false });
+  await refused("read", { ...target(independent), cursor: before.nextCursor }, "invalid");
   await refused("run", startInput({ contextId: view.contextId }), "conflict", "retry-unknown");
   expect(await command("run", startInput(), "restart")).toEqual(view);
   expect(await command("stop", target(view), "stop-before-restart")).toEqual({ ...view, status: "unknown", active: true, stopConfirmed: false });
   expect(run.aborted).toBe(aborted);
   expect((await command("read", target(view))).run).toMatchObject({ status: "unknown", active: true });
-  expect(fake.started).toHaveLength(1);
+  expect(fake.started.map(started => started.input.runId)).toEqual([view.runId, independent.runId]);
   const oldCaller = caller();
   await db.module.update({ where: { id: entry.id }, data: { activeHash: "externally-stale" } });
   await expect(direct(oldCaller, "agent.read", target(view))).rejects.toMatchObject({ code: "forbidden" });
@@ -276,5 +276,5 @@ test("unknown stop survives a fresh HTTP runtime, retains queue capacity and lif
   expect((await direct(caller(), "agent.read", target(view))).output).toMatchObject({ run: { status: "unknown", active: true } });
   expect(await db.run.findUniqueOrThrow({ where: { id: view.runId } })).toMatchObject({ stopStatus: "unknown", cancelRequestedAt: expect.any(Date) });
   expect(await db.providerLaunch.findUniqueOrThrow({ where: { runId: view.runId } })).toEqual(retainedLaunch);
-  expect(fake.started).toHaveLength(1); expect(errors).toEqual([]);
+  expect(fake.started).toHaveLength(2); expect(errors).toEqual([]);
 }, 30_000);

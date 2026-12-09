@@ -24,7 +24,7 @@ async function fixture() {
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-05T12:00:00Z"), sandbox: { available: true, isolated: true, startModule: peer.startModule } };
   cleanups.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   async function app(name: string, uses: string[] = [], offlineRelease = false) {
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses, authority: uses.includes("*") ? "owner" : undefined });
+    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses, admin: uses.includes("*") });
     let module;
     if (offlineRelease) {
       const resources = join(dataDir, "external"), code = join(resources, name);
@@ -73,7 +73,7 @@ test("ordinary web owner controls pause and resume, audits the user and keeps re
 test("ordinary modules and Provider cannot acquire owner lifecycle access; internal status changes audit Chrona", async () => {
   const f = await fixture(), ordinary = await f.app("ordinary", ["modules.disable"]);
   await expect(f.call("modules.disable", { moduleId: f.target.id, reason: "try" }, ordinary.caller)).rejects.toMatchObject({ code: "forbidden" });
-  await expect(f.call("modules.disable", { moduleId: f.target.id, reason: "try" }, { kind: "provider", runId: "fixture" })).rejects.toMatchObject({ code: "forbidden" });
+  await expect(f.call("modules.disable", { moduleId: f.target.id, reason: "try" }, { kind: "system" as const, module: "agent" })).rejects.toMatchObject({ code: "forbidden" });
   expect(await f.db.module.findUniqueOrThrow({ where: { id: f.target.id } })).toMatchObject({ status: "active" });
   await createModules(f.ports, f.workspace.id).lifecycle("disable", f.target.id, { reason: "maintenance" }, false);
   expect(await f.db.audit.findFirstOrThrow({ where: { subjectId: f.target.id, kind: "module_disabled" } })).toMatchObject({ actorKey: "chrona", details: { source: "chrona", reason: "maintenance" } });

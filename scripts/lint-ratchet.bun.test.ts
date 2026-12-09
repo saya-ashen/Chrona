@@ -32,6 +32,10 @@ test("renamed and split files share the original lint budget, then use their own
     git(["add", "."]);
     git(["-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "baseline"]);
     const original = git(["rev-parse", "HEAD"]);
+    for (const result of [lint(original), lint(original, ["missing.js", "package.json"])]) {
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      expect(result.stdout.toString()).toContain("no changed lintable files");
+    }
     await rm(join(fixture, "old.js"));
     await writeFile(join(fixture, "left.js"), line);
     await writeFile(join(fixture, "right.js"), line);

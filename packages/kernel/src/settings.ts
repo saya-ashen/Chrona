@@ -2,10 +2,16 @@ import { settingsSchema, updateSettingsSchema, moduleModelSettingsSchema } from 
 
 export const kernelModuleModelSettingsSchema = moduleModelSettingsSchema;
 export const kernelSettingsSchema = settingsSchema;
+const storedWakeSchema = settingsSchema.shape.wake.unwrap().strip();
+export function timerWakeSettings(settings: unknown) {
+  return storedWakeSchema.parse((settings as { wake?: unknown } | null)?.wake ?? {});
+}
 const kernelUpdateSettingsSchema = updateSettingsSchema;
 import type { StewardPorts } from "./ports";
 import { localDayKey } from "@chrona/domain/steward/local-day";
-type RecordContext = Pick<StewardPorts, "db" | "now"> & { workspaceId: string };
+import type { Caller } from "./modules/module-call-types";
+import { isAdminCaller } from "./modules/module-owner";
+type RecordContext = Pick<StewardPorts, "db" | "now"> & { workspaceId: string; caller?: Caller };
 import { audit } from "./audit";
 import { parseInput, StewardError } from "./errors";
 export function moduleModelSettings(settings: unknown) {
@@ -40,21 +46,25 @@ export async function modelUsage(db: StewardPorts["db"], workspaceId: string, se
   return [...usage.values()].sort((a, b) => a.module.localeCompare(b.module));
 }
 /** Kernel settings facts only; application readiness is composed by the entry application. */
-export function createSettings({ db, workspaceId, now }: RecordContext) {
+export function createSettings({ db, workspaceId, now, caller }: RecordContext) {
   async function get() {
     const row = await db.workspace.findUnique({ where: { id: workspaceId } });
     if (!row) throw new StewardError("not_found", "Workspace not found");
-    return { wake: kernelSettingsSchema.shape.wake.parse((row.settings as { wake?: unknown } | null)?.wake), timezone: budgetTimezone(row.settings), runTimeoutMinutes: runTimeoutMinutes(row.settings), moduleModel: moduleModelSettings(row.settings) };
+    return { wake: timerWakeSettings(row.settings), timezone: budgetTimezone(row.settings),
+      runTimeoutMinutes: runTimeoutMinutes(row.settings), moduleModel: moduleModelSettings(row.settings) };
   }
   return { get, update: async (raw: unknown) => {
     const input = parseInput(kernelUpdateSettingsSchema, raw);
     await db.$transaction(async tx => {
+      if (caller && !await isAdminCaller(tx, workspaceId, caller)) {
+        throw new StewardError("forbidden", "Kernel admin authority required");
+      }
       const row = await tx.workspace.findUnique({ where: { id: workspaceId } });
       if (!row) throw new StewardError("not_found", "Workspace not found");
       const timezone = input.timezone ?? budgetTimezone(row.settings);
       validateTimezone(timezone, now());
       const previous = row.settings && typeof row.settings === "object" && !Array.isArray(row.settings) ? row.settings : {};
-      await tx.workspace.update({ where: { id: workspaceId }, data: { settings: { ...previous, timezone, ...(input.wake ? { wake: input.wake } : {}), runTimeoutMinutes: input.runTimeoutMinutes === undefined ? runTimeoutMinutes(row.settings) : input.runTimeoutMinutes, moduleModel: input.moduleModel === undefined ? moduleModelSettings(row.settings) : input.moduleModel } } });
+      await tx.workspace.update({ where: { id: workspaceId }, data: { settings: { ...previous, ...input, timezone } } });
       await audit(tx, { workspaceId, kind: "settings_updated", actor: "user", subjectId: workspaceId, details: input });
     });
     return get();

@@ -37,6 +37,7 @@
     "postinstall": "prisma generate && bun run scripts/install-git-hooks.ts",
     "check:boundaries": "bun scripts/chrona.ts check boundaries",
     "check:guardrails": "bun run scripts/check-guardrails.ts",
+    "check:specs": "bun run scripts/check-behavior-specs.ts",
     "verify:slice": "bun run scripts/verify-slice.ts",
     "verify:release": "bun run scripts/build/verify-release.ts",
     "deployment:preflight": "bun scripts/deployment-controls.ts preflight",
@@ -60,6 +61,7 @@
     "enhanced-resolve": "^5.24.5",
     "eslint": "^10.8.0",
     "eslint-plugin-unused-imports": "^4.4.1",
+    "fast-check": "3.23.2",
     "globals": "^17.11.0",
     "knip": "^6.32.0",
     "lefthook": "^2.1.10",
@@ -69,6 +71,7 @@
   },
   "overrides": {
     "brace-expansion": "5.0.12",
+    "cross-spawn": "7.1.2",
     "deepmerge-ts": "8.0.0",
     "effect": "3.22.1",
     "fast-uri": "3.1.7",

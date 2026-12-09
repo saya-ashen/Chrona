@@ -27,7 +27,7 @@ test("app and internal interface metadata use strict manifests without central c
   const f = await fixture(); registerSystemModules();
   const app = (await createModules(f.ports, f.workspaceId).list())[0]!;
   expect(app).toMatchObject({ id: f.module.id, name: "example", description: f.manifest.description, status: "active", activeHash: "active", origin: "external", capabilities: { configure: false } });
-  const described = await callSync(f.ports, { workspaceId: f.workspaceId, caller: { kind: "owner", via: null }, chain: [], path: [] }, "modules.describe", { target: { moduleId: f.module.id, tool: "settings" } });
+  const described = await callSync(f.ports, { workspaceId: f.workspaceId, caller: { kind: "owner", via: null }, chain: [], path: [] }, "modules.tools", { target: { moduleId: f.module.id, tool: "settings" } });
   expect(described.output).toMatchObject({ target: { moduleId: f.module.id, tool: "settings" }, label: "example.settings", admission: { visibility: ["owner"] } });
   const internal = listSystemModules();
   for (const host of ["runtime-callback", "workspace-local", "content-local"]) expect(internal.map(item => item.name)).not.toContain(host);
@@ -105,6 +105,6 @@ test("modules.list metadata integrates with its declared routed output schema", 
   const f = await fixture(); registerSystemModules();
   const expected = JSON.parse(JSON.stringify(await createModules(f.ports, f.workspaceId).list()));
   expect(modulesListOutput.parse(expected)).toEqual(expected);
-  const result = await callSync(f.ports, { workspaceId: f.workspaceId, caller: { kind: "owner", via: null }, chain: [], path: [] }, "modules.list", {});
+  const result = await callSync(f.ports, { workspaceId: f.workspaceId, caller: { kind: "owner", via: null }, chain: [], path: [] }, "modules.list", { detail: true });
   expect(result.output).toEqual({ items: expected, nextCursor: null });
 });

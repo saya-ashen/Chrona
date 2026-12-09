@@ -1,4 +1,4 @@
-import { requireDescendantStop, spawnSupervised } from "./process";
+import { requireSupervisedStop, spawnSupervised } from "./process";
 import { existsSync } from "node:fs";
 import { explicitModuleCommand, type ExplicitModuleEntry } from "./module-entry";
 import { readFile } from "node:fs/promises";
@@ -28,7 +28,7 @@ async function effectReply(target: string, args: Record<string, unknown>, stubs:
 }
 type TestState = { stubs: Record<string, Stub>; manifest: { secrets?: (string | { name: string })[] }; receipts: Map<string, CallState>; completions: Map<string, unknown>; bindings: Record<string, string> };
 function updateBindings(target: string, reply: unknown, bindings: Record<string, string>) {
-  if (target !== "modules.list" && target !== "modules.describe") return;
+  if (target !== "modules.list" && target !== "modules.tools") return;
   const output = (reply as { result: { output: { items: { id: string; name: string; moduleId?: string; target?: unknown }[] } | null } }).result.output;
   if (!Array.isArray(output?.items)) return;
   for (const row of output.items) {
@@ -54,7 +54,7 @@ async function callReply(call: Call, { stubs, manifest, receipts, completions, b
   const address = call.params.target as string | { moduleId: string; tool: string };
   const target = boundTarget(address, bindings), args = (call.params.args ?? {}) as Record<string, unknown>;
   // Match the host before either Agent fixtures or caller stubs can hide an invalid mode.
-  if (call.params.mode === "async" && ["agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native"].some(name => name === address)) return { error: { code: "invalid", message: `${address} is called synchronously (its arguments are never stored)` } };
+  if (call.params.mode === "async" && ["agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover"].some(name => name === address)) return { error: { code: "invalid", message: `${address} is called synchronously (its arguments are never stored)` } };
   if (typeof address === "string" && target.startsWith("agent.") && !findStub(stubs, target)) {
     const result = await agentReply(target, args, completions, call.params.key);
     if (result) return result;
@@ -75,7 +75,7 @@ async function callReply(call: Call, { stubs, manifest, receipts, completions, b
  * `stubs["<module>.<tool>"]` (sync: its value is the output), kernel Agent fixtures, or a queued call.
  * `stubs.secret` also supplies secrets.get.
  */
-export async function startModule(entry: string | ExplicitModuleEntry, { stubs = {} }: { stubs?: Record<string, Stub> } = {}) {
+export async function startModule(entry: string | ExplicitModuleEntry, { stubs = {}, self }: { stubs?: Record<string, Stub>; self?: typeof import("./sdk").chrona.self } = {}) {
   const manifest = JSON.parse(await readFile(join(process.env.CHRONA_MODULE ?? process.cwd(), "module.json"), "utf8")) as { name?: string; effects: string[]; uses?: string[]; secrets?: (string | { name: string })[] };
   const bindings = initialBindings(manifest.uses, Object.keys(stubs), manifest.name);
   const calls: Call[] = [], receipts = new Map<string, CallState>(), completions = new Map<string, unknown>();
@@ -115,6 +115,9 @@ export async function startModule(entry: string | ExplicitModuleEntry, { stubs =
     const env: NodeJS.ProcessEnv = {
       ...process.env, CHRONA_IPC_ENDPOINT: channel.endpoint, CHRONA_IPC_TOKEN: channel.token,
       CHRONA_MODULE_BINDINGS: JSON.stringify(bindings),
+      CHRONA_MODULE_ID: self?.moduleId ?? `test-${manifest.name ?? "module"}`,
+      CHRONA_MODULE_NAME: self?.name ?? manifest.name ?? "test-module",
+      CHRONA_MODULE_HASH: self?.hash ?? "test-hash",
     };
     if (loader) env.CHRONA_SDK ??= import.meta.dirname;
     delete env.CHRONA_SOCKET; delete env.CHRONA_HTTP_SOCKET;
@@ -125,7 +128,7 @@ export async function startModule(entry: string | ExplicitModuleEntry, { stubs =
     task.process.stdin.end();
     task.process.stdout.resume(); task.process.stderr.resume();
   } catch (error) { await channel.close(); throw error; }
-  const exited = task.exited.then(requireDescendantStop).then(async () => {
+  const exited = task.exited.then(exit => requireSupervisedStop(exit)).then(async () => {
     fail(); await channel.close();
   }).catch(error => { fail(error); throw error; });
   // Tests may only use send()/stop(). Keep a natural unknown exit observable by

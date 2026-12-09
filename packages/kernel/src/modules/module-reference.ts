@@ -5,7 +5,7 @@ import { listSystemModules, type Caller, type SystemTool, type Tool } from "./mo
 import { discoveryAdmission } from "./module-call-admission";
 import { StewardError } from "../errors";
 
-type Reference = { target: string; source: { kind: "system" | "module"; hash: string | null }; tool: SystemTool | Tool };
+type Reference = { target: string; moduleId?: string; source: { kind: "system" | "module"; hash: string | null }; tool: SystemTool | Tool };
 /** Batch only current approved versions, without loading historical manifests or runtime evidence. */
 export async function activeModuleReferences(ports: StewardPorts, workspaceId: string) {
   const modules = (await ports.db.module.findMany({ where: { workspaceId, status: "active", activeHash: { not: null } }, orderBy: {
@@ -45,7 +45,7 @@ async function exactReference(ports: StewardPorts, workspaceId: string, target: 
     select: { status: true, manifest: true } });
   if (version?.status !== "approved") return;
   const tool = moduleManifestSchema.safeParse(version.manifest).data?.tools.find(tool => tool.name === toolName);
-  return tool ? { target, source: { kind: "module", hash: module.activeHash }, tool } : undefined;
+  return tool ? { target, source: { kind: "module", hash: module.activeHash }, moduleId: module.id, tool } : undefined;
 }
 
 function retryDescription(idempotent: boolean) {
@@ -55,18 +55,23 @@ function referenceContract(target: string, { tool, source }: Reference) {
   return { target, source, description: tool.description, inputSchema: moduleToolContract(tool).input, outputSchema: moduleToolContract(tool).output,
     documentation: "documentation" in tool ? tool.documentation ?? null : null, examples: "examples" in tool ? tool.examples ?? null : null,
     sideEffects: "sideEffects" in tool ? tool.sideEffects ?? null : null, errors: "errors" in tool ? tool.errors ?? null : null,
-    retry: retryDescription(tool.idempotent), admission: { visibility: tool.visibility, uses: target, idempotent: tool.idempotent },
+    retry: retryDescription(tool.idempotent), admission: { visibility: tool.visibility, uses: target, policy: tool.policy, idempotent: tool.idempotent,
+      ...("readOnly" in tool && tool.readOnly === true ? { readOnly: true } : {}) },
     routingErrors: ["forbidden", "not_found", "conflict", "cycle", "invalid", "unknown", "failed", "unavailable"] };
 }
 /** Code metadata only: never call a handler, inspect settings, read incidents or start a module. */
 export async function interfaceReference(ports: StewardPorts, workspaceId: string, target?: string, caller?: Caller) {
   const canRead = caller ? await discoveryAdmission(ports.db, caller, workspaceId) : () => true;
+  const visible = (entry: Reference) => {
+    const name = entry.target.split(".")[0]!;
+    return canRead(entry.tool, { name, id: entry.moduleId ?? `system:${name}` });
+  };
   if (target) {
     const entry = await exactReference(ports, workspaceId, target);
-    if (!entry || !canRead(entry.tool)) throw new StewardError("not_found", "Interface reference not found");
+    if (!entry || !visible(entry)) throw new StewardError("not_found", "Interface reference not found");
     return referenceContract(target, entry);
   }
   // The index names interfaces; contracts come one target at a time (all of them overflowed the Provider's tool result).
-  return (await references(ports, workspaceId)).filter(entry => canRead(entry.tool)).map(({ target, source, tool }) => ({ target, source,
+  return (await references(ports, workspaceId)).filter(visible).map(({ target, source, tool }) => ({ target, source,
     description: tool.description }));
 }

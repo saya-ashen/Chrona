@@ -62,7 +62,7 @@ Primary references consulted:
 
 ## macOS: no descendant claim
 
-The existing POSIX process-group primitive remains available, with `scope: "process-group"`, `validation: "pending"`, and `treeClean: false`. `requireDescendantStop` rejects its evidence. A caller needing descendant cleanup must fail closed before execution when capability scope is only a group. The package exposes a group primitive deliberately; it does not upgrade group cleanup to descendant cleanup.
+The existing POSIX process-group primitive remains available, with `scope: "process-group"`, `validation: "pending"`, and `treeClean: false`. The native macOS application path now accepts confirmed group stops via `requireSupervisedStop`, under the documented trusted-local process-group boundary. Callers explicitly requiring descendant cleanup continue to use `requireDescendantStop` and reject this evidence. Unknown stops remain unknown.
 
 The researched unprivileged mechanisms do not establish complete descendant containment:
 

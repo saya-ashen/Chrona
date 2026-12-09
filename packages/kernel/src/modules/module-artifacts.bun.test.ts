@@ -159,7 +159,7 @@ test.each([true, false])("candidate receipts freeze materials, replay and export
   const authorHash = await storeVersionMaterial(f.repository.platform, authorMaterial);
   const author = await db.module.create({ data: { workspaceId: workspace.id, name: "author", activeHash: authorHash } });
   await db.moduleVersion.create({ data: { moduleId: author.id, hash: authorHash, manifest: { ...f.manifest, name: "author", uses: ["*"],
-      authority: "owner"
+      admin: true
 }, intent: {}, report: {}, source: "user", status: "approved" } });
   const ports = { db, dataDir: f.root, publicUrl: null, now: () => new Date() }, owner = { kind: "owner" as const, via: null };
   const caller = { kind: "module" as const, module: "author", moduleId: author.id, hash: authorHash };
@@ -292,7 +292,7 @@ test.each(["mixed", "mode", "replacement", "ancestor", "artifact", "root"] as co
       changed = true;
       if (change === "mixed") {
         await writeFile(join(f.dir, "module.json"), JSON.stringify({ ...f.manifest, uses: ["*"],
-            authority: "owner"
+            admin: true
         }));
         await writeFile(join(f.dir, "index.ts"), "export const newCode = true;");
       } else if (change === "artifact") await writeFile(join(f.dir, "bin/program"), "changed after read");

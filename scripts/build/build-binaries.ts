@@ -82,7 +82,7 @@ export async function prepareReleaseProcessHelper(resourcesRoot: string): Promis
     await removeElfLibraryPathsFile(helper);
   }
   log("process", `Prepared ${helper}`);
-  if (process.platform === "darwin") log("process", "macOS runtime supervision backend is unavailable; packaging does not establish native acceptance");
+  if (process.platform === "darwin") log("process", "macOS guardian supervises the original process group");
   if (process.platform === "win32") log("process", "Windows Job backend requires native acceptance; no platform result is implied by packaging");
   return helper;
 }
@@ -91,6 +91,18 @@ export async function prepareReleaseResources(releaseDir: string) {
   for (const resource of buildArtifacts.resources) await copyResource(resource, releaseDir);
   const resourcesRoot = resolve(releaseDir, buildArtifacts.resourcesRoot);
   await prepareReleaseProcessHelper(resourcesRoot);
+  const setup = process.env.CHRONA_RELEASE_SETUP_DIR?.trim();
+  const modules = process.env.CHRONA_RELEASE_SETUP_MODULES_DIR?.trim();
+  if (modules && !setup) throw new Error("CHRONA_RELEASE_SETUP_MODULES_DIR requires CHRONA_RELEASE_SETUP_DIR");
+  if (setup) {
+    await rm(resolve(resourcesRoot, "setup/bin"), { recursive: true, force: true });
+    for (const name of ["setup.mjs", "catalog.json"]) {
+      await copyResource({ from: resolve(setup, name), to: `${buildArtifacts.resourcesRoot}/setup/${name}`, required: true }, releaseDir);
+    }
+  }
+  if (modules) {
+    await copyResource({ from: resolve(modules), to: `${buildArtifacts.resourcesRoot}/setup/modules`, required: true }, releaseDir);
+  }
 }
 
 export async function buildBinary(target: BuildTargetName) {

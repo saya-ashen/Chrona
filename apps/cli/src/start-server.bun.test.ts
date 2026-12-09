@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { findResourceDir, getChronaDataDir, resolveMigrationsDir, startChronaServer } from "./start-server";
+import { Database } from "bun:sqlite";
+import { inspectSqliteRuntimeLock } from "@chrona/db/sqlite-runtime-lock";
+import { cliMigrationsDir, cliTestEnv, spawnCli } from "./cli-process.fixture";
+import { chronaLocalUrl, findResourceDir, getChronaDataDir, resolveMigrationsDir, startChronaServer } from "./start-server";
 
 const ORIGINAL_ENV = { ...process.env };
 
@@ -11,6 +15,34 @@ afterEach(() => {
     if (!(key in ORIGINAL_ENV)) delete process.env[key];
   }
   process.env = { ...ORIGINAL_ENV };
+});
+
+it.skipIf(process.platform === "win32")("[CLI-004] bare Chrona offers Setup in an interactive terminal", async () => {
+  const root = mkdtempSync(join(tmpdir(), "chrona-start-offer-"));
+  const resources = join(root, "resources");
+  mkdirSync(join(resources, "setup"), { recursive: true });
+  mkdirSync(join(resources, "prisma"));
+  symlinkSync(cliMigrationsDir, join(resources, "prisma", "migrations"), "dir");
+  symlinkSync(resolve(import.meta.dir, "../../../packages/app-sdk"), join(resources, "module-sdk"), "dir");
+  writeFileSync(join(resources, "setup", "setup.mjs"), 'export async function setup() { console.log("Interactive Setup entered"); return false; }');
+  const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const port = reservation.port!;
+  reservation.stop(true);
+  const prompt = "尚未完成首次初始化，是否立即运行安装向导？[Y/n]";
+  const decoder = new TextDecoder();
+  let output = "", answered = false;
+  const child = Bun.spawn([process.execPath, "--no-env-file", resolve(import.meta.dir, "bun-entry.ts")], {
+    cwd: root, env: { ...cliTestEnv(root), CHRONA_RESOURCE_DIR: resources, PORT: String(port) }, timeout: 8_000, killSignal: "SIGKILL",
+    terminal: { cols: 160, data(terminal, bytes) {
+      output += decoder.decode(bytes, { stream: true });
+      if (!answered && output.includes(prompt)) { answered = true; terminal.write("\r"); }
+    } },
+  });
+  try {
+    expect(await child.exited, output).toBe(0);
+    expect(output).toContain(prompt);
+    expect(output).toContain("Interactive Setup entered");
+  } finally { child.terminal?.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
 describe("findResourceDir", () => {
@@ -47,6 +79,15 @@ describe("findResourceDir", () => {
   it("preserves no-argument resolution for a relative resource override", () => {
     process.env.CHRONA_RESOURCE_DIR = "prisma/..";
     expect(findResourceDir()).toBe("prisma/..");
+  });
+});
+
+describe("chronaLocalUrl", () => {
+  it.each([
+    ["127.0.0.1", "127.0.0.1"], ["0.0.0.0", "localhost"], ["::", "localhost"],
+    ["[::]", "localhost"], ["::1", "[::1]"], ["[::1]", "[::1]"],
+  ])("formats host %s as %s", (host, urlHost) => {
+    expect(chronaLocalUrl(host, 4310)).toBe(`http://${urlHost}:4310`);
   });
 });
 
@@ -91,4 +132,191 @@ describe("startChronaServer", () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+});
+
+function occupyLoopbackPort() {
+  return Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("port fixture") });
+}
+
+async function waitForReadiness(cli: ReturnType<typeof spawnCli>, address: string) {
+  const deadline = performance.now() + 8_000;
+  let failure: unknown;
+  while (performance.now() < deadline && cli.child.exitCode === null) {
+    const ready = await fetch(`${address}/ready`, { signal: AbortSignal.timeout(250) }).catch((error: unknown) => {
+      failure = error;
+      return null;
+    });
+    if (ready?.ok) {
+      expect(await ready.json()).toEqual({ status: "ready" });
+      return;
+    }
+    if (ready) failure = `${ready.status} ${await ready.text()}`;
+    await Bun.sleep(50);
+  }
+  cli.child.kill("SIGKILL");
+  const { code, stdout, stderr } = await cli.result;
+  throw new Error(`Chrona did not become ready (exit ${code}):\n${stdout}\n${stderr}`, { cause: failure });
+}
+
+async function expectCleanShutdown(cli: ReturnType<typeof spawnCli>, signal: "SIGTERM" | "SIGINT", databaseUrl: string) {
+  cli.child.kill(signal);
+  const { code, stdout, stderr } = await cli.result;
+  expect(code, `${stdout}\n${stderr}`).toBe(0);
+  expect(stdout.split("\n").filter(line => line.includes('"event":"shutdown complete"'))).toEqual([
+    expect.stringContaining(`"signal":"${signal}"`),
+  ]);
+  expect(inspectSqliteRuntimeLock(databaseUrl).state).toBe("missing");
+}
+
+describe("CLI runtime startup", () => {
+  it.skipIf(process.platform === "win32")("starts an empty kernel, rejects a second process and restarts after both shutdown signals", async () => {
+    const root = mkdtempSync(join(tmpdir(), "chrona-cli-runtime-"));
+    const env = cliTestEnv(root);
+    const databasePath = join(root, "storage", "chrona.db");
+    const databaseUrl = `file:${databasePath}`;
+    const reservation = occupyLoopbackPort();
+    const port = reservation.port!;
+    const address = `http://127.0.0.1:${port}`;
+    reservation.stop(true);
+    const filePort = port === 65535 ? port - 1 : port + 1;
+    const writeConfig = (url: string) => writeFileSync(env.CHRONA_CONFIG_FILE!, JSON.stringify({
+      server: { host: "0.0.0.0", port: filePort }, database: { url, migrationsDir: cliMigrationsDir },
+    }));
+    const runEnv = { ...env, HOST: "127.0.0.1", PORT: String(port) };
+    const children: ReturnType<typeof spawnCli>[] = [];
+    try {
+      writeConfig(databaseUrl);
+      const first = spawnCli(root, runEnv, "run.ts");
+      children.push(first);
+      await waitForReadiness(first, address);
+      const health = await fetch(`${address}/health`, { signal: AbortSignal.timeout(2_000) });
+      expect(health.status).toBe(200);
+      expect(await health.json()).toMatchObject({ status: "ok", server: "chrona-hono", provider: { available: false } });
+      const home = await fetch(address, { signal: AbortSignal.timeout(2_000) });
+      expect(home.status).toBe(404);
+      expect(await home.json()).toEqual({ error: "Not found" });
+      expect(inspectSqliteRuntimeLock(databaseUrl)).toMatchObject({ state: "live", pid: first.child.pid });
+
+      const contender = await spawnCli(root, runEnv, "run.ts").result;
+      expect(contender.code).toBe(1);
+      expect(contender.stderr).toContain("database is already in use by another running process");
+      expect(inspectSqliteRuntimeLock(databaseUrl)).toMatchObject({ state: "live", pid: first.child.pid });
+      await waitForReadiness(first, address);
+      await expectCleanShutdown(first, "SIGTERM", databaseUrl);
+
+      {
+        using db = new Database(databasePath, { readwrite: true });
+        expect(db.query("SELECT id, name FROM Workspace").all()).toEqual([{ id: "ws_default", name: "Personal" }]);
+        expect(db.query("SELECT name FROM Module").all()).toEqual([]);
+        db.run("UPDATE Workspace SET name = 'My workspace' WHERE id = 'ws_default'");
+      }
+
+      const unusedDb = join(root, "ignored.db");
+      writeConfig(`file:${unusedDb}`);
+      const restart = spawnCli(root, { ...env, HOST: "0.0.0.0", PORT: "invalid", DATABASE_URL: databaseUrl },
+        "bun-entry.ts", "start", "--host", "127.0.0.1", "--port", String(port), "--no-open");
+      children.push(restart);
+      await waitForReadiness(restart, address);
+      await expectCleanShutdown(restart, "SIGINT", databaseUrl);
+      const rebound = Bun.serve({ hostname: "127.0.0.1", port, fetch: () => new Response() });
+      rebound.stop(true);
+      using db = new Database(databasePath, { readonly: true });
+      expect(db.query("SELECT id, name FROM Workspace").all()).toEqual([{ id: "ws_default", name: "My workspace" }]);
+      expect(existsSync(unusedDb)).toBe(false);
+      expect(existsSync(join(env.CHRONA_DATA_DIR!, "chrona.db"))).toBe(false);
+    } finally {
+      for (const cli of children) cli.child.kill("SIGKILL");
+      await Promise.all(children.map(cli => cli.result));
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it.each([
+    ["invalid JSON", '{"server":'],
+    ["server.port", JSON.stringify({ server: { port: 65536 } })],
+  ])("rejects bad configuration (%s) before touching runtime storage", async (reason, contents) => {
+    const root = mkdtempSync(join(tmpdir(), "chrona-cli-bad-config-"));
+    const env = cliTestEnv(root);
+    try {
+      writeFileSync(env.CHRONA_CONFIG_FILE!, contents);
+      const result = await spawnCli(root, env, "run.ts").result;
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain(`Invalid Chrona config ${env.CHRONA_CONFIG_FILE!}`);
+      if (reason === "server.port") expect(result.stderr).toContain("server.port");
+      expect(existsSync(env.CHRONA_DATA_DIR!)).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 15_000);
+
+  it("releases the runtime lock when configured migrations cannot initialize storage", async () => {
+    const root = mkdtempSync(join(tmpdir(), "chrona-cli-bad-migrations-"));
+    const env = cliTestEnv(root);
+    const migrationsDir = join(root, "empty-migrations");
+    const databasePath = join(env.CHRONA_DATA_DIR!, "chrona.db");
+    try {
+      mkdirSync(migrationsDir);
+      writeFileSync(env.CHRONA_CONFIG_FILE!, JSON.stringify({ database: { migrationsDir } }));
+      const result = await spawnCli(root, env, "run.ts").result;
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain(`No migrations found in: ${migrationsDir}`);
+      expect(existsSync(databasePath)).toBe(false);
+      expect(inspectSqliteRuntimeLock(`file:${databasePath}`).state).toBe("missing");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 15_000);
+
+  it("reports an occupied configured port and releases ownership of the migrated database", async () => {
+    const root = mkdtempSync(join(tmpdir(), "chrona-cli-occupied-port-"));
+    const env = cliTestEnv(root);
+    const server = occupyLoopbackPort();
+    const databasePath = join(env.CHRONA_DATA_DIR!, "chrona.db");
+    try {
+      writeFileSync(env.CHRONA_CONFIG_FILE!, JSON.stringify({
+        server: { port: server.port }, database: { migrationsDir: cliMigrationsDir },
+      }));
+      const result = await spawnCli(root, env, "run.ts").result;
+      expect(result.code).toBe(1);
+      expect(result.stderr).toMatch(/EADDRINUSE|address already in use/i);
+      expect(result.stderr).toContain(String(server.port));
+      expect(inspectSqliteRuntimeLock(`file:${databasePath}`).state).toBe("missing");
+      using db = new Database(databasePath, { readonly: true });
+      expect(db.query("SELECT id, name FROM Workspace").all()).toEqual([{ id: "ws_default", name: "Personal" }]);
+      const response = await fetch(server.url, { signal: AbortSignal.timeout(2_000) });
+      expect(await response.text()).toBe("port fixture");
+    } finally {
+      server.stop(true);
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  for (const source of ["env", "config"] as const) it.skipIf(process.platform === "win32")(`[CLI-029] packaged start with no bind flags honors ${source} bind settings and the configured database URL`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "chrona-cli-packaged-bind-"));
+    const env = cliTestEnv(root);
+    const reservation = occupyLoopbackPort();
+    const port = reservation.port!;
+    reservation.stop(true);
+    const databaseUrl = `file:${join(root, "storage", "selected.db")}`;
+    const config = { server: { host: "localhost", port }, database: { url: databaseUrl, migrationsDir: cliMigrationsDir } };
+    if (source === "env") {
+      env.HOST = "localhost";
+      env.PORT = String(port);
+      env.DATABASE_URL = databaseUrl;
+      config.server.host = "127.0.0.1";
+      config.server.port = port === 65535 ? port - 1 : port + 1;
+      config.database.url = `file:${join(root, "ignored.db")}`;
+    }
+    writeFileSync(env.CHRONA_CONFIG_FILE!, JSON.stringify(config));
+    const cli = spawnCli(root, env, "bun-entry.ts", "start", "--no-open");
+    try {
+      await waitForReadiness(cli, `http://localhost:${port}`);
+      expect(inspectSqliteRuntimeLock(databaseUrl)).toMatchObject({ state: "live", pid: cli.child.pid });
+      await expectCleanShutdown(cli, "SIGTERM", databaseUrl);
+      expect((await cli.result).stdout).toContain(`🚀 Starting Chrona on http://localhost:${port}`);
+      expect(existsSync(join(root, "storage", "selected.db"))).toBe(true);
+      expect(existsSync(join(root, "ignored.db"))).toBe(false);
+      expect(existsSync(join(env.CHRONA_DATA_DIR!, "chrona.db"))).toBe(false);
+    } finally {
+      cli.child.kill("SIGKILL");
+      await cli.result;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 15_000);
 });

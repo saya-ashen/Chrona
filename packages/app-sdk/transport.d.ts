@@ -1,0 +1,34 @@
+export type LoopbackHttpEndpoint = {
+    endpoint: string;
+    token: string;
+};
+export type LoopbackChannelOptions = {
+    onMessage(value: unknown): void;
+    onDisconnect?(error: Error): void;
+    authTimeoutMs?: number;
+    maxPendingConnections?: number;
+};
+export type LoopbackChannel = {
+    endpoint: string;
+    token: string;
+    ready: Promise<void>;
+    closedWithError: Promise<Error>;
+    httpReady: Promise<LoopbackHttpEndpoint>;
+    connected(): boolean;
+    send(value: unknown): void;
+    close(): Promise<void>;
+};
+export type LoopbackConnection = {
+    ready: Promise<void>;
+    send(value: unknown): void;
+    close(): Promise<void>;
+};
+/** A single authenticated module connection; unauthenticated peers cannot claim its identity. */
+export declare function createLoopbackChannel({ onMessage, onDisconnect, authTimeoutMs, maxPendingConnections }: LoopbackChannelOptions): Promise<LoopbackChannel>;
+/** SDK side of the identical protocol. Application sends wait for the server's ready ACK. */
+export declare function connectLoopbackChannel({ endpoint, token, onMessage, onDisconnect }: {
+    endpoint: string;
+    token: string;
+    onMessage(value: unknown): void;
+    onDisconnect?(error: Error): void;
+}): LoopbackConnection;

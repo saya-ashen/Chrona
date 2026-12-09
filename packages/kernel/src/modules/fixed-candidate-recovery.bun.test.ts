@@ -3,29 +3,32 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
-import { onApproved } from "./module-activation";
+import { onApproved, rollback } from "./module-activation";
 import { createApprovals } from "../approvals";
+import { StewardError } from "../errors";
 import type { StewardPorts } from "../ports";
 import type { Caller } from "./module-calls";
 import { admitCandidates, checkCandidates, submitCandidates } from "./module-candidates";
 import { moduleContext } from "./module-context";
 import { buildPending } from "./module-build";
 import { storeVersionMaterial } from "./module-artifacts";
-import { seedTestModuleRelease } from "../__testing__/module-release-test-fixture";
+import { seedTestModuleRelease, storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
 import { testModuleSandbox } from "../__testing__/module-test-process";
-import { createRuns } from "../execution/runs";
+import { createRuns, liveRuns } from "../execution/runs";
 import { testDb } from "../__testing__/test-db";
+import { assertInterleavedSettlementConverges } from "../__testing__/state-machine-invariants";
+import { propose } from "./module-proposal";
 
 const closes: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close(); });
 const authorHash = "a".repeat(64);
-const manifest = (name: string, authority?: "owner", migration = false) => moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], authority, data: { schema: migration ? 2 : 1, ...(migration ? { migrate: "migrate.ts" } : {}) } });
-async function fixture(migration = false, capability = true) {
+const manifest = (name: string, admin = false, migration = false) => moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], admin, uses: admin ? ["modules.*"] : [], data: { schema: migration ? 2 : 1, ...(migration ? { migrate: "migrate.ts" } : {}) } });
+async function fixture(migration = false, capability = true, hasData = migration) {
   const db = testDb(), dataDir = await mkdtemp(join(tmpdir(), "chrona-fixed-recovery-"));
   closes.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "fixed recovery" } });
   const author = await db.module.create({ data: { workspaceId: workspace.id, name: "author", activeHash: authorHash } });
-  await db.moduleVersion.create({ data: { moduleId: author.id, hash: authorHash, manifest: manifest("author", "owner"), intent: {}, report: {}, source: "user", status: "approved" } });
+  await db.moduleVersion.create({ data: { moduleId: author.id, hash: authorHash, manifest: manifest("author", true), intent: {}, report: {}, source: "user", status: "approved" } });
   const caller: Caller = { kind: "module", module: "author", moduleId: author.id, hash: authorHash };
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-08T12:00:00Z"), sandbox: testModuleSandbox(async () => ({ status: "succeeded", exitCode: 0, output: "{}", error: null })) };
   const context = moduleContext(ports, workspace.id);
@@ -37,11 +40,11 @@ async function fixture(migration = false, capability = true) {
   await db.module.update({ where: { id: module.id }, data: { activeHash: baselineHash } });
   const dir = join(context.platform, "content", author.id, "alpha");
   await mkdir(dir, { recursive: true });
-  await writeFile(join(dir, "module.json"), JSON.stringify(manifest("alpha", capability ? "owner" : undefined, migration)));
+  await writeFile(join(dir, "module.json"), JSON.stringify(manifest("alpha", capability, migration)));
   await writeFile(join(dir, "index.ts"), "export const candidate = true;");
   await writeFile(join(dir, "test.ts"), "throw new Error('application test must not run');");
-  if (migration) {
-    await writeFile(join(dir, "migrate.ts"), "export {};");
+  if (migration) await writeFile(join(dir, "migrate.ts"), "export {};");
+  if (hasData) {
     await mkdir(join(context.platform, "data", module.id), { recursive: true });
     await writeFile(join(context.platform, "data", module.id, "state"), "original");
   }
@@ -114,6 +117,27 @@ test("fixed migration runs only after approval and retains original data until t
   expect(await f.check()).toMatchObject({ state: "approved", member: { selected: true } });
 });
 
+test("a fixed data schema upgrade is reviewed even when the old version has not written data yet", async () => {
+  const f = await fixture(true, false, false);
+  const entries: string[] = [];
+  f.ports.sandbox = { ...f.ports.sandbox!, runModule: async input => {
+    entries.push(String(input.entry));
+    return { status: "succeeded", exitCode: 0, output: "{}", error: null };
+  } };
+  await buildPending(f.context);
+  const receipt = await f.check();
+  expect(receipt).toMatchObject({ state: "pending_approval", member: { selected: false } });
+  expect(typeof receipt.approvalId).toBe("string");
+  const approvals = createApprovals(f.context, action => onApproved(f.context, action));
+  const data = join(f.context.platform, "data", f.module.id);
+  await mkdir(data, { recursive: true });
+  await writeFile(join(data, "state"), "written while awaiting approval");
+  expect(entries).toEqual([]);
+  await approvals.resolve(receipt.approvalId!, { decision: "approve" }, "test");
+  expect(entries).toEqual(["migrate.ts"]);
+  expect(await f.check()).toMatchObject({ state: "approved", member: { selected: true } });
+});
+
 test("automatic fixed activation waits for unknown Agent stop and resumes the same receipt after actual stop", async () => {
   const f = await fixture(false, false);
   const session = await f.db.agentContext.create({ data: { workspaceId: f.workspace.id, ownerId: "owner", moduleId: f.module.id, hash: f.baselineHash } });
@@ -128,4 +152,177 @@ test("automatic fixed activation waits for unknown Agent stop and resumes the sa
   await runs.finish(run.id, { outcome: "finished", sessionId: null, error: null }, { stopEvidence: "provider_exited" });
   await buildPending(f.context);
   expect(await f.check()).toMatchObject({ state: "approved", member: { selected: true } });
+});
+
+test("switching the active version expires the outstanding fixed-candidate approval", async () => {
+  const f = await approvalFixture();
+  const pending = await f.check();
+  const starts: string[] = [];
+  const sandbox = f.ports.sandbox!;
+  f.ports.sandbox = { ...sandbox, startModule: input => {
+    starts.push(input.identity!.hash);
+    return sandbox.startModule!(input);
+  } };
+  const dir = join(f.ports.dataDir, "replacement", "alpha");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "module.json"), JSON.stringify(manifest("alpha")));
+  await writeFile(join(dir, "index.ts"), "export const replacement = true;");
+  await writeFile(join(dir, "test.ts"), "export {};");
+  const root = join(f.ports.dataDir, "replacement");
+  await seedTestModuleRelease(root, "alpha");
+  const replacement = await propose(f.context, { root, dir: "alpha", intent: { changes: ["Replace active version"] } }, "user");
+  await buildPending(f.context);
+  expect(starts).toEqual([replacement.hash]);
+  expect(await f.approvals.list()).toEqual([expect.objectContaining({ id: pending.approvalId, status: "expired" })]);
+  await expect(f.approvals.resolve(f.approval.id, { decision: "approve" }, "test")).rejects.toMatchObject({ code: "conflict" });
+  await buildPending(f.context);
+  expect(await f.check()).toEqual({ ...pending, state: "rejected", member: { ...pending.member, status: "rejected" } });
+  expect((await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).activeHash).toBe(replacement.hash);
+  expect(starts).toEqual([replacement.hash]);
+});
+
+type FixedFixture = Awaited<ReturnType<typeof fixture>>;
+const providerFinished = { outcome: "finished", sessionId: null, error: null } as const;
+
+async function localProvider(f: FixedFixture) {
+  const session = await f.db.agentContext.create({ data: { workspaceId: f.workspace.id, ownerId: "owner", moduleId: f.module.id, hash: f.baselineHash } });
+  const run = await f.db.run.create({ data: { workspaceId: f.workspace.id, sessionId: session.id, lane: "background", trigger: "module", provider: "fixture", tokenHash: crypto.randomUUID(), prompt: "offline", cwd: f.ports.dataDir, status: "running", startedAt: f.ports.now() } });
+  await f.db.providerLaunch.create({ data: { runId: run.id, digest: "local-provider-launch" } });
+  const runs = createRuns(f.ports, f.workspace.id);
+  const reportExit = () => runs.finish(run.id, providerFinished, { stopEvidence: "provider_exited" });
+  const child = Bun.spawn([process.execPath, "-e", "await Bun.stdin.text()"], { stdin: "pipe", stdout: "ignore", stderr: "ignore" });
+  closes.push(async () => { liveRuns.delete(run.id); child.kill(); await child.exited; });
+  let aborts = 0;
+  liveRuns.set(run.id, { abort: async () => { aborts++; }, inject: async () => { throw new Error("Unexpected Provider input"); },
+    done: child.exited.then(() => providerFinished) });
+  async function exit() {
+    child.stdin.end();
+    expect(await child.exited).toBe(0);
+    await reportExit();
+  }
+  return { run, child, exit, reportExit, aborts: () => aborts };
+}
+
+test("fixed activation drains a running Provider and converges when actual exit arrives around recovery", async () => {
+  await assertInterleavedSettlementConverges({
+    async beginRequest() {
+      const f = await fixture(false, false);
+      const provider = await localProvider(f);
+      let checks = 0;
+      const sandbox = f.ports.sandbox!;
+      f.ports.sandbox = { ...sandbox, startModule: input => { checks++; return sandbox.startModule!(input); } };
+      await buildPending(f.context);
+      const pending = await f.check();
+      expect(pending).toMatchObject({ receiptId: f.receipt.receiptId, state: "submitted", approvalId: null, member: { status: "pending_review", selected: false } });
+      expect(provider.child.exitCode).toBeNull();
+      expect(provider.aborts()).toBe(1);
+      return { ...f, ...provider, pending, checks: () => checks };
+    },
+    async enterWaiting(f, scenario) {
+      await buildPending(f.context);
+      if (scenario === "ordered") {
+        expect(await f.check()).toEqual(f.pending);
+        expect(f.child.exitCode).toBeNull();
+      }
+      expect(f.aborts()).toBe(scenario === "ordered" ? 2 : 1);
+    },
+    resolveExternally: f => f.exit(),
+    async readFinalState(f) {
+      await buildPending(f.context);
+      const receipt = await f.check();
+      expect(receipt).toEqual({ ...f.pending, state: "approved", member: { ...f.pending.member, status: "approved", selected: true } });
+      await f.reportExit();
+      await buildPending(f.context);
+      expect(await f.check()).toEqual(receipt);
+      expect(f.checks()).toBe(1);
+      return { state: receipt.state, selected: receipt.member.selected };
+    },
+    isStuckWaiting: state => state.state !== "approved" || !state.selected,
+  });
+}, 30_000);
+
+async function rollbackFixture() {
+  const f = await fixture(false, false);
+  const olderManifest = manifest("alpha");
+  const olderHash = await storeTestModuleMaterial(f.context.platform, olderManifest, "older approved version");
+  await f.db.moduleVersion.create({ data: { moduleId: f.module.id, hash: olderHash, manifest: olderManifest, intent: {}, report: {}, source: "user", status: "approved" } });
+  const readActivation = () => f.db.module.findUniqueOrThrow({ where: { id: f.module.id },
+    select: { activeHash: true, activationId: true, executionFenceAt: true } });
+  async function switchAwayAndBack() {
+    await expect(rollback(f.context, f.module.id, olderHash)).resolves.toMatchObject({ status: "active", activeHash: olderHash });
+    await expect(rollback(f.context, f.module.id, f.baselineHash)).resolves.toMatchObject({ status: "active", activeHash: f.baselineHash });
+    const current = await readActivation();
+    expect(current.activationId).not.toBe(f.module.activationId);
+    expect(current.executionFenceAt).toBeNull();
+    return current;
+  }
+  return { ...f, olderHash, readActivation, switchAwayAndBack };
+}
+
+async function recoverWithNewFence() {
+  const f = await rollbackFixture();
+  const oldProvider = await localProvider(f);
+  await buildPending(f.context);
+  const pending = await f.check();
+  expect(pending).toMatchObject({ receiptId: f.receipt.receiptId, state: "submitted", member: { status: "pending_review", selected: false } });
+  expect(await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.module.id, hash: pending.member.hash } } }))
+    .toMatchObject({ report: { activationWait: { activeHash: f.baselineHash, activationId: f.module.activationId } } });
+  await oldProvider.exit();
+  const current = await f.switchAwayAndBack();
+
+  const newProvider = await localProvider(f);
+  await expect(rollback(f.context, f.module.id, f.olderHash)).rejects.toMatchObject({ code: "conflict" });
+  const fenced = await f.readActivation();
+  expect(fenced).toEqual({ ...current, executionFenceAt: expect.any(Date) });
+  expect(await f.db.run.findUniqueOrThrow({ where: { id: newProvider.run.id } })).toMatchObject({ stopStatus: "unknown" });
+  await newProvider.exit();
+  expect(await f.db.run.findUniqueOrThrow({ where: { id: newProvider.run.id } })).toMatchObject({ stopStatus: "confirmed" });
+
+  await buildPending(f.context);
+  return { pending, receipt: await f.check(), active: await f.readActivation(), fenced };
+}
+
+test("a new activation fence cannot resume a fixed candidate waiting on the old activation", async () => {
+  const { pending, receipt, active, fenced } = await recoverWithNewFence();
+  expect(active).toEqual(fenced);
+  expect(receipt).toMatchObject({ receiptId: pending.receiptId, member: { hash: pending.member.hash, selected: false } });
+});
+
+test("[KERNEL-180] a fixed candidate waiting for stop becomes terminal after a switch away and back", async () => {
+  const { pending, receipt } = await recoverWithNewFence();
+  expect(receipt).toEqual({ ...pending, state: "rejected", member: { ...pending.member, status: "rejected" } });
+});
+
+test("[KERNEL-180] Provider exit after the first idle check cannot let an old fixed candidate replace a newer activation", async () => {
+  const f = await rollbackFixture();
+  const provider = await localProvider(f);
+  let switchConflict: StewardError | undefined;
+  const db = new Proxy(f.db, { get(target, property, receiver) {
+    if (property !== "$transaction") return Reflect.get(target, property, receiver);
+    return async (...args: Parameters<typeof target.$transaction>) => {
+      try { return await target.$transaction(...args); }
+      catch (error) {
+        if (switchConflict || !(error instanceof StewardError) || error.code !== "conflict") throw error;
+        switchConflict = error;
+        // The failed switch has rolled back. Hold its rejection before review starts the second idle check.
+        expect(await f.db.run.findUniqueOrThrow({ where: { id: provider.run.id } })).toMatchObject({ stopStatus: "unknown" });
+        expect(provider.child.exitCode).toBeNull();
+        await provider.exit();
+        expect(await f.db.run.findUniqueOrThrow({ where: { id: provider.run.id } })).toMatchObject({ stopStatus: "confirmed" });
+        throw error;
+      }
+    };
+  } });
+  try { await buildPending({ ...f.context, db }); }
+  catch (error) { if (error !== switchConflict) throw error; }
+  expect(switchConflict).toBeDefined();
+  expect(provider.aborts()).toBe(1);
+  expect(await f.readActivation()).toMatchObject({ activeHash: f.baselineHash, activationId: f.module.activationId });
+
+  const current = await f.switchAwayAndBack();
+  await buildPending(f.context);
+  expect({ receipt: await f.check(), active: await f.readActivation() }).toMatchObject({
+    receipt: { receiptId: f.receipt.receiptId, state: "rejected", member: { hash: f.receipt.member.hash, status: "rejected", selected: false } },
+    active: current,
+  });
 });

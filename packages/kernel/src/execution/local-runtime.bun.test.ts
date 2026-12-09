@@ -2,8 +2,9 @@ import { installTestModuleVersion } from "../__testing__/module-release-test-fix
 import { expect, test } from "bun:test";
 import { mkdtemp, open, rm } from "node:fs/promises";
 import { constants } from "node:fs";
-import { dirname, join } from "node:path";
-import { moduleManifestSchema, type ProviderAdapter, type ProviderRunInput } from "@chrona/contracts/steward";
+import { basename, dirname, join } from "node:path";
+import { moduleManifestSchema, type AgentRunTool, type ProviderAdapter, type ProviderRunInput } from "@chrona/contracts/steward";
+import { testModuleProcess } from "../__testing__/module-test-process";
 import type { TestProviderPorts } from "../__testing__/test-provider";
 import { testDb } from "../__testing__/test-db";
 import { testProviderPorts } from "../__testing__/test-provider";
@@ -26,23 +27,25 @@ async function callFailure(promise: Promise<unknown>): Promise<unknown> {
   throw new Error("Expected the routed call to fail");
 }
 
-async function fixture(provider?: ProviderAdapter) {
+async function fixture(provider?: ProviderAdapter, sandbox?: TestProviderPorts["sandbox"], uses: string[] = []) {
   const db = testDb(), dataDir = await mkdtemp("/tmp/chrona-local-modules-");
   const files = await db.$queryRawUnsafe<{ name: string; file: string }[]>("PRAGMA database_list");
-  const ports: TestProviderPorts = { db, dataDir, now: () => new Date(), publicUrl: null, provider };
+  const ports: TestProviderPorts = { db, dataDir, now: () => new Date(), publicUrl: null, provider, sandbox };
   await testProviderPorts(ports);
   const workspace = await db.workspace.create({ data: { name: "local-modules" } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "entry-app", activeHash: "entry-v1", status: "active" } });
-  const hash = await installTestModuleVersion(ports, module, moduleManifestSchema.parse({ name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.run", "runtime-callback.event"] }));
+  const hash = await installTestModuleVersion(ports, module, moduleManifestSchema.parse({ name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.run", "runtime-callback.event", ...uses] }));
   const origin = { ...kernelOrigin(workspace.id), caller: { kind: "module" as const, module: module.name, moduleId: module.id, hash } };
-  const request = async (key: string, prompt = "private prompt") => (await callSync(ports, origin, "agent.run", { prompt }, { key })).output as { runId: string; contextId: string };
-  return { ports, workspaceId: workspace.id, origin, request,
-    async authorize(key: string): Promise<ProviderRunInput> {
-      const admitted = await request(key), claim = await createRuns(ports, workspace.id).claimNext("background");
-      expect(claim?.runId).toBe(admitted.runId);
-      const row = await db.run.findUniqueOrThrow({ where: { id: admitted.runId } });
-      return { runId: row.id, token: claim!.token, cwd: row.cwd, lane: "background", prompt: row.prompt, systemPrompt: "boundary", resources: "minimal", sessionDir: dataDir, sessionId: null, deadline: row.deadlineAt };
-    },
+  const request = async (key: string, prompt = "private prompt", options?: { contextId?: string; tools?: AgentRunTool[] }) =>
+    (await callSync(ports, origin, "agent.run", { prompt, ...options }, { key })).output as { runId: string; contextId: string };
+  async function claim(runId: string): Promise<ProviderRunInput> {
+    const claim = await createRuns(ports, workspace.id).claimNext("background");
+    expect(claim?.runId).toBe(runId);
+    const row = await db.run.findUniqueOrThrow({ where: { id: runId } });
+    return { runId, token: claim!.token, cwd: row.cwd, lane: "background", prompt: row.prompt, systemPrompt: "boundary", resources: "minimal", sessionDir: dataDir, sessionId: null, deadline: row.deadlineAt };
+  }
+  return { ports, workspaceId: workspace.id, origin, request, claim,
+    async authorize(key: string) { return claim((await request(key)).runId); },
     async endpoint<T>(runId: string, name: Parameters<typeof callProviderEndpoint>[3], args = { operationId: runId }) {
       return callProviderEndpoint<T>(ports, workspace.id, await runProviderBinding(ports, workspace.id, runId), name, args);
     },
@@ -76,6 +79,58 @@ test("registered Provider uses JSON operations; waiting does not block injection
     await expect(callSync(f.ports, { ...kernelOrigin(f.workspaceId), caller: { kind: "owner", via: null } }, "test-provider.start", {})).rejects.toMatchObject({ code: "forbidden" });
     await expect(callSync(f.ports, f.origin, "test-provider.start", {})).rejects.toMatchObject({ code: "forbidden" });
     await expect(runtimeCall(f.ports, f.workspaceId, "agent.start", {})).rejects.toMatchObject({ code: "not_found" });
+  } finally { completed.resolve(finished); await f.close(); }
+});
+
+test("[KERNEL-185] an upgraded delegated tool requires a new Run in the same conversation", async () => {
+  const deliveries: string[] = [];
+  const peer = testModuleProcess(async (_event, _call, input) => {
+    const hash = basename(input.codeDir);
+    deliveries.push(hash);
+    return { result: hash };
+  });
+  let reference: string | undefined;
+  let completed = Promise.withResolvers<Outcome>();
+  const f = await fixture({ name: "fixture", health, start(input) {
+    reference = input.tools?.find(tool => tool.name === "m_versioned_tool_read")?.reference;
+    return { done: completed.promise, async inject() {}, async abort() {} };
+  } }, { available: true, isolated: true, startModule: peer.startModule }, ["versioned-tool.read"]);
+  try {
+    const { ports, workspaceId } = f;
+    const module = await ports.db.module.create({ data: { workspaceId, name: "versioned-tool" } });
+    const install = (description: string) => installTestModuleVersion(ports, module, moduleManifestSchema.parse({
+      name: module.name, entry: "index.ts", effects: [], tools: [{ name: "read", description, visibility: ["modules"],
+        parameters: { type: "object", properties: {} }, output: { type: "string" } }],
+    }));
+    const originalHash = await install("Original tool");
+    const tools = [{ moduleId: module.id, tool: "read" }];
+    const first = await f.request("first", "Use the versioned tool", { tools });
+    const handle = await startLocalProvider(ports, workspaceId, await f.claim(first.runId));
+    const binding = await runProviderBinding(ports, workspaceId, first.runId);
+    const origin = { ...kernelOrigin(workspaceId), caller: { kind: "module" as const, module: "test-provider", moduleId: binding.moduleId, hash: binding.hash } };
+    const invoke = (key: string) => callSync(ports, origin, "tool-delegation.invoke", { reference, args: {}, key });
+    expect((await invoke("before-upgrade")).output).toBe(originalHash);
+
+    await moduleSupervisor(ports).settleModule(module.id);
+    const currentHash = await install("Updated tool");
+    expect(currentHash).not.toBe(originalHash);
+    const stale = { code: "conflict", message: "Admitted Run tool version changed. Start a new Run to use the current tool version. " +
+      "For example, send a new message in the same conversation after this Run ends. Retrying this Run keeps its original tool binding." };
+    await expect(invoke("after-upgrade")).rejects.toMatchObject(stale);
+    await expect(invoke("retry")).rejects.toMatchObject(stale);
+    expect(deliveries).toEqual([originalHash]);
+
+    const runs = createRuns(ports, workspaceId);
+    completed.resolve(finished);
+    await runs.finish(first.runId, await handle.done, { stopEvidence: "provider_exited" });
+    completed = Promise.withResolvers<Outcome>();
+    const next = await f.request("next", "Use the current version", { contextId: first.contextId, tools });
+    expect(next.contextId).toBe(first.contextId);
+    const nextHandle = await startLocalProvider(ports, workspaceId, await f.claim(next.runId));
+    expect((await invoke("after-upgrade")).output).toBe(currentHash);
+    expect(deliveries).toEqual([originalHash, currentHash]);
+    completed.resolve(finished);
+    await runs.finish(next.runId, await nextHandle.done, { stopEvidence: "provider_exited" });
   } finally { completed.resolve(finished); await f.close(); }
 });
 

@@ -1,15 +1,18 @@
 import { assertExactReleaseUpdateIn, ExactReleaseUpdateError } from "./module-exact-release";
 import { onApproved } from "./module-activation";
-import { assertExecutionModuleIdle } from "../execution/execution-module-guard";
+import { ExecutionModuleBusyError } from "../execution/execution-module-guard";
+import { isKernelOnlyTool } from "./module-call-admission";
 import { requiresCapabilityApproval } from "./module-owner";
 import { activationNotice } from "./module-activation-notice";
 import { fenceAgentVersionChange } from "../agent/module-drain";
 import { StewardError } from "../errors";
-import { readVersionSource, versionSource } from "./module-source";
+import { ensureVersionMaterial, readVersionSource, versionSource } from "./module-source";
 import { assertExternalModule, ModuleIdentityError } from "./module-identity";
 import { createHash } from "node:crypto";
+import { z } from "zod";
+import type { Prisma } from "@chrona/db";
 import { join } from "node:path";
-import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { listenPaths, moduleManifestSchema, secretNames } from "@chrona/contracts/steward";
 import { createApprovals } from "../approvals";
 import { intentSchema, json, requireModule, expireModuleApprovals, type ModuleContext, type ModuleVersion, type BuildReport,
   type Proposal } from "./module-context";
@@ -24,24 +27,32 @@ import { codeDifference, compactDiff, continuityPreview, insertCodeDiff } from "
 
 type Review = { version: ModuleVersion; module: Awaited<ReturnType<typeof requireModule>>; report: BuildReport;
   files: import("./module-files").ModuleFile[]; needsMigration: boolean };
-/** Only an automatic activation that actually waited for drain may bypass submission order. */
-type DrainReport = BuildReport & { activationWait?: Pick<Review["module"], "activeHash" | "activationId"> };
+type ActivationBaseline = NonNullable<BuildReport["checkedActivation"]>;
+const STALE_ACTIVATION = "Module activation changed during candidate drain; submit again";
+class StaleActivationError extends StewardError {
+  constructor() { super("conflict", STALE_ACTIVATION); }
+}
+function sameActivation(left: ActivationBaseline, right: ActivationBaseline) {
+  return left.activeHash === right.activeHash && left.activationId === right.activationId;
+}
 function exposedTools(manifest: ReturnType<typeof moduleManifestSchema.parse>) {
-  return manifest.tools.filter(tool => tool.visibility.some(value => value === "modules" || value === "kernel")).map(tool => tool.name);
+  return manifest.tools.filter(tool => !isKernelOnlyTool(tool)).map(tool => tool.name);
 }
 function reviewPrefix(manifest: ReturnType<typeof moduleManifestSchema.parse>, report: BuildReport, diff: string) {
-  const libraries = [report.dependencies?.npm && "npm（bun.lock）", report.dependencies?.python && "Python（uv.lock）"].filter(Boolean).join("、") || "无";
+  const showList = (items: readonly string[]) => items.join("、") || "无";
+  const libraries = [report.dependencies?.npm && "npm（bun.lock）", report.dependencies?.python && "Python（uv.lock）"].filter(Boolean).join("、");
   const exposed = exposedTools(manifest);
-  return `联网：${manifest.effects.includes("network") ? "是" : "否"}\n调用其他模块：${manifest.uses.map(target => target === "*" ? "所有对你开放的工具（*）" : target).join("、") || "无"}；供其他模块调用：${exposed.join("、") || "无"}\n系统程序：${manifest.packages.join("、") || "无"}；语言库：${libraries}\n${diff}\n`;
+  const oauth = manifest.secrets.flatMap(secret => typeof secret === "object" && secret.oauth ? [secret.name] : []);
+  const uses = manifest.uses.includes("*") ? "所有对该应用开放的工具（*）" : `${manifest.uses.length} 项`;
+  return `内核权限：${manifest.admin ? "管理员" : "无"}\n凭据：${showList(secretNames(manifest))}；OAuth：${showList(oauth)}\n调用声明：${uses}；对外工具：${exposed.length} 项\n监听路径：${showList(listenPaths(manifest))}\n系统程序：${showList(manifest.packages)}；语言库：${libraries || "无"}\n${diff}\n`;
 }
-/** Output schemas and examples describe results, not authority: the review shows their digest, so declaring contracts still fits the preview. */
 export function reviewManifest(value: unknown) {
   const digest = (part: unknown) => { const text = JSON.stringify(part);
     return `sha256:${createHash("sha256").update(text).digest("hex").slice(0, 12)}（${text.length} 字符，完整内容见版本）`; };
   const manifest = value as { tools?: unknown } | null;
   if (!manifest || typeof manifest !== "object" || !Array.isArray(manifest.tools)) return JSON.stringify(value ?? "", null, 2);
   const tools = manifest.tools.map(tool => tool && typeof tool === "object"
-    ? Object.fromEntries(Object.entries(tool).map(([key, part]) => [key, (key === "output" || key === "examples") &&
+    ? Object.fromEntries(Object.entries(tool).map(([key, part]) => [key, ["description", "parameters", "output", "examples"].includes(key) &&
       part != null ? digest(part) : part])) : tool);
   return JSON.stringify({ ...manifest, tools }, null, 2);
 }
@@ -49,13 +60,12 @@ async function reviewPreview(context: ModuleContext, review: Review, active: Awa
   const { version, module, report, files, needsMigration } = review, { hash } = version;
   const manifest = moduleManifestSchema.parse(version.manifest), intent = intentSchema.parse(version.intent);
   const diff = ["--- active", "+++ proposed", ...compactDiff(active?.manifest ? reviewManifest(active.manifest) : "", reviewManifest(manifest))].join("\n");
-  const prefix = reviewPrefix(manifest, report, diff);
-  const suffix = `${continuityPreview(report.continuity!, needsMigration)}意图：${JSON.stringify(intent)}\nhash: ${hash}`;
-  // Fail closed rather than silently hiding manifest or intent being approved.
-  let preview: string | null = null;
-  if ((prefix + suffix).length <= 20_000) preview = insertCodeDiff(prefix, suffix,
-    codeDifference(module.activeHash ? await readVersionSource(context, module.id, module.activeHash) : [], files), hash);
-  return { active, manifest, hash, preview };
+  const excerpt = (label: string, value: string, limit: number) => value.length <= limit ? value
+    : `${value.slice(0, limit)}\n…${label}已截断；完整版本可用 m_modules_checkout 检出 hash ${hash}`;
+  const prefix = reviewPrefix(manifest, report, excerpt("清单差异", diff, 3_000));
+  const suffix = `${continuityPreview(report.continuity!, needsMigration)}意图：${excerpt("意图", JSON.stringify(intent), 1_500)}\nhash: ${hash}`;
+  const changes = codeDifference(module.activeHash ? await readVersionSource(context, module.id, module.activeHash) : [], files);
+  return insertCodeDiff(prefix, suffix, changes, hash);
 }
 const SUPERSEDED = "Superseded by newer candidate ";
 export const superseded = (report: unknown) => (report as BuildReport | null)?.errors?.[0]?.startsWith(SUPERSEDED) === true;
@@ -68,27 +78,36 @@ async function supersedeCandidates(context: ModuleContext, moduleId: string, has
       ...report, errors: [`${SUPERSEDED}${hash}`] }) } });
   }
 }
-/** New credential declarations require the owner's confirmation. */
-function addsCredentials(version: ModuleVersion, active: ModuleVersion | null) {
-  const manifest = moduleManifestSchema.parse(version.manifest), previous = active ? moduleManifestSchema.parse(active.manifest) : null;
-  return requiresCapabilityApproval(manifest, previous);
+// Compare historical capability fields without reopening the old tool contract.
+const previousCapabilities = z.object({ admin: moduleManifestSchema.shape.admin, secrets: moduleManifestSchema.shape.secrets });
+
+async function assertCheckedActivation(tx: Prisma.TransactionClient, version: ModuleVersion, current: ActivationBaseline) {
+  const stored = await tx.moduleVersion.findUnique({ where: { id: version.id } });
+  if (stored?.status !== "pending_review") throw new StewardError("conflict", "Module candidate is no longer pending review");
+  const report = stored.report as BuildReport;
+  const checked = report.checkedActivation ?? report.activationWait;
+  if (checked && !sameActivation(checked, current)) throw new StaleActivationError();
 }
+
 /** Checks passed and nothing needs the owner: activate now and tell them afterwards. */
-async function activateChecked(context: ModuleContext, { version, module }: Review, update: boolean) {
+async function activateChecked(context: ModuleContext, { version, module, report }: Review, update: boolean) {
   const { hash } = version, manifest = moduleManifestSchema.parse(version.manifest);
+  await ensureVersionMaterial(context, version);
   await fenceAgentVersionChange(context.ports, context.workspaceId, module.id, hash,
     async (tx, current) => {
       await assertCandidateVersionIn(context, tx, version);
-      await assertExactReleaseUpdateIn(context, tx, module.id, version.report as BuildReport, current);
+      await assertExactReleaseUpdateIn(context, tx, module.id, report, current);
+      if (!current || !sameActivation(current, module)) throw new StaleActivationError();
+      if (current.status === "migrating") throw new StewardError("conflict", "Module is migrating");
+      await assertCheckedActivation(tx, version, current);
     });
   await context.db.$transaction(async tx => {
     const receipt = await assertCandidateVersionIn(context, tx, version);
-    const candidate = await tx.moduleVersion.findUnique({ where: { id: version.id } });
-    if (candidate?.status !== "pending_review") throw new StewardError("conflict", "Module candidate is no longer pending review");
     const current = await assertExternalModule(tx, context.workspaceId, module.id, "activate");
-    await assertExactReleaseUpdateIn(context, tx, module.id, candidate.report as BuildReport, current);
-    if (current.status === "migrating" || current.activeHash !== module.activeHash ||
-      current.activationId !== module.activationId) throw new Error("Module changed during build; submit again");
+    await assertExactReleaseUpdateIn(context, tx, module.id, report, current);
+    await assertCheckedActivation(tx, version, current);
+    if (!sameActivation(current, module)) throw new StaleActivationError();
+    if (current.status === "migrating") throw new StewardError("conflict", "Module is migrating");
     await expireModuleApprovals(context, module.id, tx);
     await tx.moduleVersion.update({ where: { id: version.id }, data: { status: "approved" } });
     await tx.module.update({ where: { id: module.id }, data: { dataSchema: manifest.data.schema } });
@@ -103,48 +122,61 @@ async function activateChecked(context: ModuleContext, { version, module }: Revi
 export async function requestReview(context: ModuleContext, review: Review): Promise<Proposal> {
   const { db } = context, { version, module, report } = review, { hash } = version;
   await assertExactReleaseUpdateIn(context, db, module.id, report);
-  await assertCandidateVersionIn(context, db, version);
+  const receipt = await assertCandidateVersionIn(context, db, version);
   const active = module.activeHash ? await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: module.activeHash } } }) : null;
   await assertExternalModule(db, context.workspaceId, module.id, "activate");
-  if (!review.needsMigration && !addsCredentials(version, active)) {
+  const reasons = activationApprovalReasons(review, active, !!receipt);
+  if (!reasons.length) {
     try { await activateChecked(context, review, !!active); }
     catch (error) {
-      // Only unresolved execution is a retryable wait; keep this exact checked version.
-      if (!(error instanceof StewardError) || error.code !== "conflict") throw error;
-      await db.$transaction(async tx => {
-        try { await assertExecutionModuleIdle(tx, module.id); }
-        catch (busy) {
-          if (!(busy instanceof StewardError) || busy.code !== "conflict") throw busy;
-          const current = await assertExternalModule(tx, context.workspaceId, module.id, "activate");
-          if (current.activeHash !== module.activeHash || current.activationId !== module.activationId) throw error;
-          const waiting: DrainReport = { ...report, activationWait: { activeHash: module.activeHash, activationId: module.activationId } };
-          await tx.moduleVersion.updateMany({ where: { id: version.id, status: "pending_review" }, data: { report: json(waiting) } });
-          return;
-        }
-        throw error;
-      });
-      return { moduleId: module.id, hash, status: "pending_review", report };
+      if (error instanceof StaleActivationError) return rejectStaleActivation(context, version, report);
+      if (error instanceof ExecutionModuleBusyError) return rememberDrain(context, review);
+      throw error;
     }
     return { moduleId: module.id, hash, status: "approved", report };
   }
-  const { preview } = await reviewPreview(context, review, active);
-  if (preview === null) {
-    report.errors = ["Review preview exceeds 20000 characters (manifest diff, intent and results); shrink the manifest change or split the update"];
-    await db.moduleVersion.update({ where: { moduleId_hash: { moduleId: module.id, hash } }, data: { status: "rejected", report: json(report) } });
-    return { moduleId: module.id, hash, status: "rejected", report };
+  try { return await createActivationReview(context, review, active, reasons); }
+  catch (error) {
+    if (error instanceof StaleActivationError) return rejectStaleActivation(context, version, report);
+    throw error;
   }
+}
+
+async function rememberDrain(context: ModuleContext, { version, module, report }: Review): Promise<Proposal> {
+  const activationWait = { activeHash: module.activeHash, activationId: module.activationId };
+  // The failed switch itself proves the wait. A new idle check would race with Provider exit.
+  await context.db.moduleVersion.updateMany({ where: { id: version.id, status: "pending_review", report: { equals: json(report) } },
+    data: { report: json({ ...report, activationWait }) } });
+  return { moduleId: module.id, hash: version.hash, status: "pending_review", report };
+}
+
+function activationApprovalReasons({ version, module, needsMigration }: Review, active: ModuleVersion | null, fixed: boolean) {
+  const manifest = moduleManifestSchema.parse(version.manifest);
+  const previous = active ? previousCapabilities.parse(active.manifest) : null;
+  // The current application can write data after the build's empty-directory check.
+  const schemaChanges = fixed && module.dataSchema !== null && manifest.data.schema > module.dataSchema;
+  return [
+    ...(fixed && !module.activeHash ? ["此应用尚未启用"] : []),
+    ...(needsMigration ? ["此版本需要迁移已有数据"] : schemaChanges ? ["此版本将升级数据格式，启用时可能需要迁移数据"] : []),
+    ...(requiresCapabilityApproval(manifest, previous) ? ["此版本需要新的凭据或内核权限"] : []),
+  ];
+}
+
+async function createActivationReview(context: ModuleContext, review: Review, active: ModuleVersion | null, reasons: string[]): Promise<Proposal> {
+  const { version, module, report } = review, { hash } = version;
+  const preview = await reviewPreview(context, review, active);
   const card = { moduleId: module.id, action: "activate_module" as const, title: `启用模块 ${module.name}`,
-    detail: review.needsMigration ? "此版本需要迁移已有数据" : addsCredentials(version, active) ? "此版本需要新的凭据或 owner 权限" : "启用此固定版本", payload: {
+    detail: reasons.join("。"), payload: {
       kind: "activate_module" as const, moduleId: module.id, hash }, preview };
   await supersedeCandidates(context, module.id, hash);
-  const approval = await db.$transaction(async tx => {
+  const approval = await context.db.$transaction(async tx => {
     const receipt = await assertCandidateVersionIn(context, tx, version);
     await assertExactReleaseUpdateIn(context, tx, module.id, report);
     const candidate = await tx.moduleVersion.findUnique({ where: { id: version.id } });
     if (candidate?.status !== "pending_review") throw new StewardError("conflict", "Module candidate is no longer pending review");
     const current = await assertExternalModule(tx, context.workspaceId, module.id, "activate");
-    if (current.activeHash !== module.activeHash || current.activationId !== module.activationId) throw new StewardError("conflict",
-      "Module changed during review");
+    if (!sameActivation(current, module)) throw new StaleActivationError();
+    await assertCheckedActivation(tx, version, current);
     await expireModuleApprovals(context, module.id, tx);
     const row = await tx.approval.create({ data: { ...card, workspaceId: context.workspaceId, createdAt: context.now() } });
     await recordApprovalFact(tx, row);
@@ -158,13 +190,30 @@ function approvalCoversVersion(payload: unknown, version: ModuleVersion) {
   const single = payload as { hash?: unknown } | null;
   return single?.hash === version.hash;
 }
+async function rejectStaleActivation(context: ModuleContext, version: ModuleVersion, report: BuildReport): Promise<Proposal> {
+  const rejected = { ...report, errors: [STALE_ACTIVATION] };
+  const changed = await context.db.moduleVersion.updateMany({ where: { id: version.id, status: "pending_review", report: { equals: json(report) } },
+    data: { status: "rejected", report: json(rejected) } });
+  if (!changed.count) return { moduleId: version.moduleId, hash: version.hash, status: "pending_review", report };
+  await refreshCandidateReceipt(context, version);
+  return { moduleId: version.moduleId, hash: version.hash, status: "rejected", report: rejected };
+}
+function staleReview(report: BuildReport, module: Review["module"]) {
+  const checked = report.checkedActivation ?? report.activationWait;
+  return Boolean(checked && !sameActivation(checked, module)) || Boolean(report.activationWait && !module.executionFenceAt);
+}
 async function recoverReview(context: ModuleContext, version: ModuleVersion) {
   const { db, workspaceId } = context;
   const fixed = await refreshCandidateReceipt(context, version);
   if (fixed?.state === "approved" || fixed?.state === "rejected") return;
   const module = await assertExternalModule(db, workspaceId, version.moduleId, "activate");
   if (module.status === "migrating") return;
-  await assertExactReleaseUpdateIn(context, db, module.id, version.report as BuildReport, module);
+  const report = version.report as BuildReport;
+  await assertExactReleaseUpdateIn(context, db, module.id, report, module);
+  if (staleReview(report, module)) {
+    await rejectStaleActivation(context, version, report);
+    return;
+  }
   if (version.status !== "pending_review") return;
   const approvals = await db.approval.findMany({ where: { workspaceId, action: "activate_module" } });
   const covering = approvals.filter(row => row.moduleId === version.moduleId && approvalCoversVersion(row.payload, version) && (!fixed ||
@@ -219,9 +268,7 @@ export async function recoverReviews(context: ModuleContext) {
 }
 
 async function canRecoverReview(context: ModuleContext, version: ModuleVersion, module: Review["module"], fixed: boolean) {
-  const waiting = (version.report as DrainReport | null)?.activationWait;
-  // A later activation (even of the same hash) invalidates the original automatic intent.
-  if (waiting && (!module.executionFenceAt || waiting.activeHash !== module.activeHash || waiting.activationId !== module.activationId)) return false;
+  const waiting = (version.report as BuildReport | null)?.activationWait;
   const latest = await context.db.moduleVersion.findFirst({ where: { moduleId: version.moduleId }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] });
   if (!fixed && !waiting && latest?.id !== version.id) return false;
   if (module.activeHash === version.hash) return false;

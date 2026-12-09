@@ -143,6 +143,32 @@ describe.skipIf(!posix)("native POSIX guardian with real local subprocesses", ()
     } finally { owner.kill("SIGKILL"); clean(root); }
   });
 
+  test("cancellation before readiness and repeated stop requests settle with native evidence", async () => {
+    const root = mkdtempSync(join(tmpdir(), "chrona-process-early-stop-"));
+    const controller = new AbortController();
+    const task = start(root, { signal: controller.signal });
+    try {
+      controller.abort();
+      task.stop();
+      task.stop();
+      const { pid } = await task.ready;
+      const exit = await task.exited;
+      expect(exit).toMatchObject({ code: null, signal: "SIGKILL", stop: { state: "stopped", scope, treeClean } });
+      expect(alive(pid)).toBe(false);
+      expect(pids(root).every(pid => !alive(pid))).toBe(true);
+      task.stop();
+      expect(await task.exited).toEqual(exit);
+    } finally { task.stop(); await task.exited; clean(root); }
+  });
+
+  test.each([0, -1, 0.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1])("invalid timeout %s cannot start a native task", timeoutMs => {
+    const root = mkdtempSync(join(tmpdir(), "chrona-process-invalid-timeout-"));
+    try {
+      expect(() => start(root, { timeoutMs })).toThrow("Invalid process timeout");
+      expect(pids(root)).toEqual([]);
+    } finally { clean(root); }
+  });
+
   test("exec failure and pre-aborted launches are explicit", async () => {
     const task = spawnSupervised("/no/such/executable", [], { helperPath });
     task.process.stdout.resume(); task.process.stderr.resume(); task.process.stdin.end();

@@ -30,6 +30,7 @@ export type SupervisedExit = {
 };
 export type SupervisedProcessOptions = {
   stopReceipt?: { path: string; generation: string };
+  accountingProcs?: string;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   helperPath?: string;
@@ -39,6 +40,15 @@ export type SupervisedProcessOptions = {
 
 function helperLocation(helperPath?: string, platform = process.platform) {
   return helperPath ?? process.env.CHRONA_PROCESS_HELPER ?? fileURLToPath(new URL(`../bin/${platform}-${process.arch}/chrona-process-guardian${platform === "win32" ? ".exe" : ""}`, import.meta.url));
+}
+
+/** Resolve Bun for a child without changing the host process environment. */
+export function bunCommand() {
+  if ("isStandaloneExecutable" in Bun && Bun.isStandaloneExecutable === true) {
+    return { program: process.execPath, env: { BUN_BE_BUN: "1" } };
+  }
+  const program = Bun.which("bun", { PATH: process.env.PATH }) ?? process.execPath;
+  return program ? { program } : null;
 }
 
 /** Capability is checked on demand, so an unsupported backend never blocks startup. */
@@ -67,6 +77,13 @@ export function requireDescendantStop(exit: SupervisedExit): SupervisedExit {
   return exit;
 }
 
+/** Accept a confirmed stop within the native supervision scope. Group evidence never proves descendant cleanup. */
+export function requireSupervisedStop(exit: SupervisedExit, scope: ProcessCapability["scope"] = process.platform === "darwin" ? "process-group" : "descendants"): SupervisedExit {
+  if (scope === "descendants") return requireDescendantStop(exit);
+  if (exit.stop.state !== "stopped" || exit.stop.scope !== "process-group" || exit.stop.treeClean) throw new ProcessStopUnknownError(exit.stop);
+  return exit;
+}
+
 /**
  * Run an argv directly under an independent native guardian. The returned Node
  * process is the guardian: its PID is NOT the task PID (available through ready).
@@ -81,9 +98,12 @@ export function spawnSupervised(command: string, args: readonly string[] = [], o
   const receipt = options.stopReceipt;
   if (receipt && (process.platform !== "linux" || !isAbsolute(receipt.path) || !/^[a-f0-9]{64}$/.test(receipt.generation))) throw new Error("Durable stop receipts require Linux, an absolute path and a unique generation");
   const receiptArgs = receipt ? ["--receipt", receipt.path, receipt.generation, "--"] : [];
+  const accounting = options.accountingProcs;
+  if (accounting && (process.platform !== "linux" || !isAbsolute(accounting))) throw new Error("Cgroup accounting requires Linux and an absolute path");
+  const accountingArgs = accounting ? ["--accounting", accounting, "--"] : [];
   const spawnOptions = { cwd: options.cwd, env: options.env, detached: true };
   const windows = process.platform === "win32" ? spawnWindowsGuardian(helperLocation(options.helperPath), command, args, spawnOptions) : undefined;
-  const child = windows?.child ?? spawn(helperLocation(options.helperPath), [...receiptArgs, command, ...args], {
+  const child = windows?.child ?? spawn(helperLocation(options.helperPath), [...receiptArgs, ...accountingArgs, command, ...args], {
     ...spawnOptions, stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
   }) as ChildProcessWithoutNullStreams;
   const control = windows?.control ?? child.stdio[3] as Writable | null;
@@ -95,9 +115,10 @@ export function spawnSupervised(command: string, args: readonly string[] = [], o
     // Owner EOF also requests stop; the private channel is never inherited by tasks.
     control?.end("K");
   };
-  let resolveReady!: (ready: { pid: number; groupId: number }) => void;
+  type Ready = { pid: number; groupId: number; accounting?: boolean };
+  let resolveReady!: (ready: Ready) => void;
   let rejectReady!: (error: Error) => void;
-  const ready = new Promise<{ pid: number; groupId: number }>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+  const ready = new Promise<Ready>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
   // Callers that only wait for exited should not receive an unhandled rejection.
   void ready.catch(() => {});
   let record: { code: number; signal: number; reason: string; groupStopped: boolean; descendantsStopped: boolean } | undefined;
@@ -114,7 +135,7 @@ export function spawnSupervised(command: string, args: readonly string[] = [], o
         const value = JSON.parse(line);
         if (value.event === "ready" && !readySeen && value.version === 1 && Number.isSafeInteger(value.pid) && value.pid > 0 && value.pid === value.groupId) {
           readySeen = true;
-          resolveReady({ pid: value.pid, groupId: value.groupId });
+          resolveReady({ pid: value.pid, groupId: value.groupId, ...(accounting ? { accounting: value.accounting === true } : {}) });
         } else if (value.event === "exit" && readySeen && !record && Number.isSafeInteger(value.code) && Number.isSafeInteger(value.signal) && typeof value.reason === "string" && typeof value.groupStopped === "boolean" && typeof value.descendantsStopped === "boolean") record = value;
         else { invalid = true; stop(); }
       } catch { invalid = true; stop(); }
@@ -125,10 +146,6 @@ export function spawnSupervised(command: string, args: readonly string[] = [], o
     console.error(JSON.stringify({ component: "process-guardian", event: "control.failed", pid: child.pid, error: String(error) }));
   });
   status?.on("error", () => { invalid = true; stop(); });
-  const statusFinished = status ? new Promise<void>(resolve => {
-    status.once("end", resolve);
-    status.once("close", resolve);
-  }) : undefined;
   const abort = () => stop();
   options.signal?.addEventListener("abort", abort, { once: true });
   const timer = options.timeoutMs === undefined ? undefined : setTimeout(stop, options.timeoutMs);
@@ -139,14 +156,16 @@ export function spawnSupervised(command: string, args: readonly string[] = [], o
       // A failed guardian or an escaped descendant can retain stdout/stderr.
       // Bound waiting for inherited pipes; missing evidence stays unknown.
       drainTimer = setTimeout(() => {
-        invalid = true;
+        // A complete record on the private status pipe is independent of inherited output pipes.
+        if (!status?.readableEnded) invalid = true;
         child.stdout.destroy(); child.stderr.destroy(); child.stdin.destroy();
         status?.destroy(); control?.destroy();
       }, 250);
     });
     child.once("close", async (code, signal) => {
-      // Keep the drain deadline until the last status record and EOF are delivered.
-      await (windows?.statusFinished ?? statusFinished);
+      // Windows status arrives on a separate pipe, outside ChildProcess stdio.
+      // Retain the drain deadline until its last record/EOF has been delivered.
+      if (windows) await windows.statusFinished;
       windows?.dispose();
       clearTimeout(timer);
       clearTimeout(drainTimer);

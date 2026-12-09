@@ -5,4 +5,7 @@ function project<T>(schema: { shape: Record<string, unknown>; parse(value: unkno
   const source = row as Record<string, unknown>;
   return schema.parse(Object.fromEntries(Object.keys(schema.shape).map(key => [key, source[key] instanceof Date ? source[key].toISOString() : source[key]])));
 }
-export const toApproval = (row: db.Approval) => project(c.approvalSchema, row);
+export const toApproval = (row: db.Approval) => {
+  const payload = row.payload as { kind?: string; expiresAt?: string } | null;
+  return project(c.approvalSchema, { ...row, expiresAt: payload?.kind === 'module_request' ? payload.expiresAt : undefined });
+};

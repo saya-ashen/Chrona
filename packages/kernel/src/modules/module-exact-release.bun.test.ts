@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import "./module-effects";
-import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { lifecycleOperationSchema, moduleManifestSchema, type RoutedTarget } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { testDb } from "../__testing__/test-db";
 import { createApprovals } from "../approvals";
@@ -15,7 +15,8 @@ import { propose } from "./module-proposal";
 import { buildPending } from "./module-build";
 import { createRuns } from "../execution/runs";
 import { onApproved } from "./module-activation";
-import { prepareExactReleaseUpdate, readExactReleaseBaselineIn } from "./module-exact-release";
+import { assertExactReleaseCandidate, prepareExactReleaseUpdate, readExactReleaseBaselineIn } from "./module-exact-release";
+import { callStatus, callSync, kernelOrigin } from "./module-calls";
 import { moduleSupervisor } from "./module-supervisor";
 import { createScriptSandbox } from "../../../host/src/runtime/script-sandbox";
 import { testModuleSandbox } from "../__testing__/module-test-process";
@@ -247,3 +248,95 @@ test("build completion before or after receipt refresh converges; repeated and c
   await buildPending(f.context);
   expect(await f.select("same")).toMatchObject({ status: "installed" });
 }, 30_000);
+
+test.each([false, true])("failed exact-release startup rolls back once and permits removal (read before failure=%s)", async readBeforeFailure => {
+  const f = await fixture(), moduleId = f.local.moduleId!;
+  const api = createStewardService(f.ports).forWorkspace(f.context.workspaceId);
+  const live = join(f.context.platform, "data", moduleId);
+  const state = join(live, "state");
+  await mkdir(live, { recursive: true });
+  await writeFile(state, "kept through rollback and removal");
+  await writeFile(join(f.code, "index.ts"), `
+    import { existsSync } from "node:fs";
+    import { join } from "node:path";
+    if (existsSync(join(process.env.CHRONA_DATA!, "state"))) throw new Error("Fixture startup fails with live data");
+    const { on } = await import("chrona");
+    on("tool", async () => ({ result: { available: false } }));
+  `);
+  const release = await resolveExternalRelease(f.ports, "pi");
+  const starts: { hash: string | undefined; live: boolean }[] = [];
+  const sandbox = createScriptSandbox({ dataDir: f.ports.dataDir, moduleSdk: f.ports.moduleSdk! });
+  f.ports.sandbox = { ...sandbox.health, runModule: sandbox.runModule, startModule: input => {
+    starts.push({ hash: input.identity?.hash, live: input.dataDir === live });
+    return sandbox.startModule(input);
+  } };
+  const origin = { ...kernelOrigin(f.context.workspaceId), caller: owner };
+  const call = (target: RoutedTarget, args: Record<string, unknown>, key?: string) => callSync(f.ports, origin, target, args, { key });
+  const describe = async () => (await call("modules.describe", { moduleId })).output;
+  const select = () => installExternal(f.ports, f.context.workspaceId, { ...f.request("startup-failure"), expectedReleaseHash: release.hash });
+  expect(await select()).toMatchObject({ status: "building", hash: release.hash });
+  const supervisor = moduleSupervisor(f.ports);
+  let earlyReceipt: Awaited<ReturnType<typeof select>> | undefined;
+  if (readBeforeFailure) {
+    await buildPending(f.context);
+    expect(await describe()).toMatchObject({ activeHash: release.hash, status: "active" });
+    earlyReceipt = await select();
+    expect(earlyReceipt).toMatchObject({ status: "installed", moduleId, hash: release.hash });
+    expect(starts).toEqual([{ hash: release.hash, live: false }]);
+    await supervisor.reconcile();
+  } else {
+    await api.modules.buildPending();
+  }
+  await supervisor.reconcile();
+  expect(await describe()).toMatchObject({ activeHash: f.local.hash, status: "active" });
+  const settled = await select();
+  if (earlyReceipt) expect(settled).toEqual(earlyReceipt);
+  else expect(settled).toMatchObject({ status: "failed", moduleId, hash: release.hash, error: { code: "conflict", reason: "candidate_inactive" } });
+  expect(await readFile(state, "utf8")).toBe("kept through rollback and removal");
+  const now = f.ports.now().toISOString();
+  const health = await supervisor.deliver(moduleId, f.local.hash, { trigger: { kind: "tool", id: "health", caller: owner, args: {}, firedAt: now }, params: {}, now });
+  expect(health).toMatchObject({ result: { result: { available: true } } });
+  expect(starts).toEqual([{ hash: release.hash, live: false }, { hash: release.hash, live: true }, { hash: f.local.hash, live: true }]);
+
+  const target = "modules.remove", key = "remove-restored", args = { moduleId, reason: "remove restored release" };
+  const submission = await call(target, args, key);
+  const pending = lifecycleOperationSchema.parse(submission.output);
+  if (pending.status !== "pending_approval") throw new Error(`Expected pending removal approval, received ${pending.status}`);
+  expect(pending).toMatchObject({ operationId: submission.callId, moduleId });
+  const readOperation = async () => (await call("modules.operation", { operationId: pending.operationId })).output;
+  expect(await readOperation()).toEqual(pending);
+  const approve = async () => (await call("approvals.resolve", { approval: pending.approvalId, decision: "approve" })).output;
+  const approved = await approve();
+  expect(approved).toMatchObject({ id: pending.approvalId, status: "approved" });
+  expect(await approve()).toEqual(approved);
+  const done = { operationId: pending.operationId, moduleId, approvalId: pending.approvalId, status: "done", result: { moduleId, status: "removed" } };
+  expect(await readOperation()).toEqual(done);
+  expect((await call("modules.operation", { moduleId, action: "remove", key })).output).toEqual(done);
+  expect(await call(target, args, key)).toEqual(submission);
+  expect(await callStatus(f.ports, origin, { target, key })).toMatchObject({ status: "succeeded", output: pending });
+  await expect(describe()).rejects.toMatchObject({ code: "not_found" });
+  await expect(readFile(state, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  const removed = join(f.context.platform, "removed");
+  const backups = await readdir(removed);
+  expect(backups).toHaveLength(1);
+  expect(await readFile(join(removed, backups[0]!, "data", "state"), "utf8")).toBe("kept through rollback and removal");
+  expect(await select()).toEqual(settled);
+  expect(starts).toHaveLength(3);
+}, 30_000);
+
+const exactBaseline = { activeHash: "a".repeat(64), versionId: "approved-v1", activationId: "activation-v1" };
+const exactCandidate = { hash: "b".repeat(64), status: "approved", report: { exactReleaseUpdate: exactBaseline } };
+test.each([
+  { name: "matches all baseline fields", existing: exactCandidate, baseline: exactBaseline, accepted: true },
+  { name: "has no existing candidate", existing: null, baseline: exactBaseline, accepted: true },
+  { name: "has no exact update request", existing: exactCandidate, baseline: undefined, accepted: true },
+  { name: "retries a rejected candidate", existing: { ...exactCandidate, status: "rejected" }, baseline: { ...exactBaseline, activationId: null }, accepted: true },
+  { name: "selects the already active hash", existing: { ...exactCandidate, hash: exactBaseline.activeHash, report: {} }, baseline: exactBaseline, accepted: true },
+  { name: "returns to the same hash with another activation", existing: exactCandidate, baseline: { ...exactBaseline, activationId: "activation-v2" }, accepted: false },
+  { name: "has a different approval identity", existing: exactCandidate, baseline: { ...exactBaseline, versionId: "other-version" }, accepted: false },
+  { name: "has no bound approval", existing: { ...exactCandidate, report: {} }, baseline: exactBaseline, accepted: false },
+])("assertExactReleaseCandidate $name", ({ existing, baseline, accepted }) => {
+  const assert = () => assertExactReleaseCandidate(existing, baseline);
+  if (accepted) expect(assert).not.toThrow();
+  else expect(assert).toThrow("Selected release already has a candidate bound to another request");
+});

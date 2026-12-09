@@ -9,11 +9,13 @@ import { runtimeHealth } from "../runtime/runtime-health";
 import { createProviderControl } from "../agent/provider-channel";
 import { activityRecords } from "../activity";
 import { acknowledgeKernelFacts, factConsumer, readKernelFacts, selectFactConsumer, withdrawnKernelKeys } from "../notification-facts";
-import { json, requireOwner } from "./shared";
+import { isAdminCaller } from "../modules/module-owner";
+import { json, requireAdmin } from "./shared";
 
 async function consumer(ports: StewardPorts, workspaceId: string, caller: Caller, args: z.infer<typeof consumerInput>) {
-  await requireOwner(ports.db, workspaceId, caller);
-  return args.moduleId === undefined ? factConsumer(ports.db, workspaceId) : selectFactConsumer(ports.db, workspaceId, args.moduleId, ports.now());
+  if (args.moduleId === undefined) return factConsumer(ports.db, workspaceId);
+  await requireAdmin(ports.db, workspaceId, caller);
+  return selectFactConsumer(ports.db, workspaceId, args.moduleId, ports.now());
 }
 async function usage(ports: StewardPorts, workspaceId: string, args: Record<string, unknown>) {
       const workspace = await ports.db.workspace.findUniqueOrThrow({ where: { id: workspaceId } }), at = ports.now();
@@ -32,8 +34,18 @@ async function usage(ports: StewardPorts, workspaceId: string, args: Record<stri
 async function runs(ports: StewardPorts, workspaceId: string, args: Record<string, unknown>) {
   const input = { cursor: args.cursor, limit: args.limit }, scope = `runs:${workspaceId}:${args.sessionId ?? ""}`;
   const position = pagePosition(input, scope);
-  const ids = await ports.db.run.findMany({ where: { workspaceId, ...(args.sessionId ? { sessionId: String(args.sessionId) } : {}), ...(position.after ? { id: { gt: position.after } } : {}) }, orderBy: { id: "asc" }, take: position.limit + 1, select: { id: true } });
-  return json(apiPage(await createProviderControl(ports, workspaceId).list(args.sessionId as string | undefined, ids.map(row => row.id)), input, scope, row => row.id));
+  const selected = await ports.db.run.findMany({
+    where: { workspaceId, ...(args.sessionId ? { sessionId: String(args.sessionId) } : {}), ...(position.after ? { id: { gt: position.after } } : {}) },
+    orderBy: { id: "asc" }, take: position.limit + 1,
+    select: { id: true, agentAdmission: { select: { moduleId: true } }, agentProvider: { select: { providerId: true } } },
+  });
+  const bindings = new Map(selected.map(row => [row.id, row]));
+  const views = await createProviderControl(ports, workspaceId).list(args.sessionId as string | undefined, selected.map(row => row.id));
+  const items = views.map(view => {
+    const binding = bindings.get(view.id);
+    return { ...view, moduleId: binding?.agentAdmission?.moduleId ?? null, providerId: binding?.agentProvider?.providerId ?? null };
+  });
+  return json(apiPage(items, input, scope, row => row.id));
 }
 async function records(ports: StewardPorts, workspaceId: string, args: Record<string, unknown>) {
   const scope = `records:${workspaceId}`, position = pagePosition(args, scope);
@@ -41,14 +53,26 @@ async function records(ports: StewardPorts, workspaceId: string, args: Record<st
   if (after && (Number.isNaN(after.at.getTime()) || !after.id)) throw new CallError("invalid", "Invalid record cursor");
   return json(apiPage((await activityRecords(ports, workspaceId, { after, ascending: true, limit: position.limit + 1 })).rows, args, scope, row => `${row.at}:${row.id}`));
 }
+async function resourcesView(ports: StewardPorts, workspaceId: string, caller: Caller, args: Record<string, unknown>) {
+  const { cursor, limit, moduleId = "", state = "" } = args;
+  const input = { cursor, limit };
+  const scope = `resources:${workspaceId}:${moduleId}:${state}`;
+  const resources = ports.resources;
+  const items = resources?.list(workspaceId).filter(item => (!moduleId || item.moduleId === moduleId) && (!state || item.state === state)) ?? [];
+  const page = apiPage(items, input, scope, item => `${String(9_999_999_999_999 - Date.parse(item.startedAt)).padStart(13, "0")}:${item.generation}`);
+  if (!resources) return json({ sampledAt: ports.now().toISOString(), service: null, ...page });
+  const serviceReader = await isAdminCaller(ports.db, workspaceId, caller);
+  return json({ ...resources.sample(page.items, serviceReader), nextCursor: page.nextCursor });
+}
 /** Governed audit and finite facts only. Applications own wording, aggregation and delivery. */
 export const activity: SystemModule = {
   name: "activity",
   description: "活动事实：受控审计记录和单个选定应用消费的内核事实；不组织页面或投递通知。",
-  unrecorded: ["facts", "ack", "withdrawals"],
+  unrecorded: ["facts", "ack", "withdrawals", "resources"],
   tools: publicSystemTools.activity,
   async handle({ ports, workspaceId, caller }, name, args) {
     if (name === "runtime") return json(await runtimeHealth(ports, workspaceId));
+    if (name === "resources") return resourcesView(ports, workspaceId, caller, args);
     if (name === "runs") return runs(ports, workspaceId, args);
     if (name === "records") return records(ports, workspaceId, args);
     if (name === "usage") return usage(ports, workspaceId, args);

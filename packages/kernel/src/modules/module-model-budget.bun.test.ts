@@ -1,15 +1,25 @@
-import { afterEach, expect, test } from "bun:test";
-import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { afterEach, expect, mock, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import fc from "fast-check";
+import { moduleManifestSchema, type ProviderAdapter } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import type { CallScope } from "./module-supervisor";
-import { finishCompletionIn, reserveCompletionIn } from "./module-model-budget";
+import { finishCompletionIn, refused, reserveCompletionIn } from "./module-model-budget";
 import { createSettings, modelUsage } from "../settings";
 import { testDb } from "../__testing__/test-db";
+import { testProviderPorts } from "../__testing__/test-provider";
+import { registerSystemModules } from "../system/system-modules";
+import { callSync, kernelOrigin } from "./module-calls";
+import { createTick } from "../runtime/tick";
+import { moduleSupervisor } from "./module-supervisor";
 
-function reserveCompletion(ports: StewardPorts, scope: CallScope, params: Parameters<typeof reserveCompletionIn>[2], now: Date) {
+function reserveCompletion(ports: StewardPorts, scope: CallScope, params: Parameters<typeof reserveCompletionIn>[2], now: Date,
+  extra?: Parameters<typeof reserveCompletionIn>[4]) {
   return ports.db.$transaction(async tx => {
     await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${scope.workspaceId}`;
-    return reserveCompletionIn(tx, scope, params, now);
+    return reserveCompletionIn(tx, scope, params, now, extra);
   });
 }
 function finishCompletion(ports: StewardPorts, workspaceId: string, completion: Parameters<typeof finishCompletionIn>[2], owner?: Parameters<typeof finishCompletionIn>[3]) {
@@ -20,11 +30,21 @@ const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 const limits = { maxCallsPerEvent: 2, maxOutputTokens: 20, dailyCalls: 10, eventTimeoutMs: 5000 };
 const params = { prompt: "PRIVATE_PROMPT", maxOutputTokens: 20 };
-async function fixture(overrides = {}) {
-  const db = testDb({ injectedAgent: false });
-  cleanups.push(() => db.$disconnect());
+async function temporaryDb(injectedAgent = false) {
+  const db = testDb({ injectedAgent });
+  const files = await db.$queryRawUnsafe<{ name: string; file: string }[]>("PRAGMA database_list");
+  cleanups.push(async () => {
+    await db.$disconnect();
+    await rm(dirname(files.find(row => row.name === "main")!.file), { recursive: true, force: true });
+  });
+  return db;
+}
+async function fixture(overrides = {}, timezone: string | null = "UTC") {
+  const db = await temporaryDb();
   const now = new Date("2026-10-21T00:00:00Z");
-  const workspace = await db.workspace.create({ data: { name: "budget", settings: { timezone: "UTC", moduleModel: { ...limits, ...overrides } } } });
+  const workspace = await db.workspace.create({ data: { name: "budget", settings: {
+    ...(timezone === null ? {} : { timezone }), notifications: { timezone: "Pacific/Honolulu" }, moduleModel: { ...limits, ...overrides },
+  } } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "budget-test", activeHash: "v1" } });
   const manifest = moduleManifestSchema.parse({ name: module.name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["agent.run"], model: { tier: "arbitrary-tier", maxCalls: 2, maxOutputTokens: 20 } });
   const run = await db.moduleRun.create({ data: { moduleId: module.id, hash: "v1", triggerId: "tool", firedAt: now, createdAt: now, exitCode: 0 } });
@@ -164,3 +184,213 @@ test("reported token usage survives audit retention", async () => {
   const workspace = await f.db.workspace.findUniqueOrThrow({ where: { id: f.workspace.id } });
   expect(await modelUsage(f.db, f.workspace.id, workspace.settings, f.ports.now())).toMatchObject([{ moduleId: f.module.id, calls: 1, inputTokens: 3, outputTokens: 4 }]);
 });
+
+test.each([
+  ["undeclared", "forbidden"], ["unconfigured", "unavailable"], ["budget_exceeded", "failed"],
+  ["provider_error", "failed"], ["timeout", "failed"],
+] as const)("budget refusal %s preserves its SDK error prefix", (error, code) => {
+  expect(refused(error)).toMatchObject({ code, message: `${error}: module model call` });
+});
+
+async function publicUsage(ports: StewardPorts, workspaceId: string, at = ports.now()) {
+  registerSystemModules();
+  const origin = { ...kernelOrigin(workspaceId), caller: { kind: "owner" as const, via: null } };
+  return (await callSync({ ...ports, now: () => at }, origin, "activity.usage", {})).output;
+}
+
+test.each([
+  { day: "2026-10-21", nextDay: "2026-10-22", timezone: null, start: "2026-10-20T16:00:00.000Z", end: "2026-10-21T16:00:00.000Z" },
+  { day: "2026-03-08", nextDay: "2026-03-09", timezone: "America/Los_Angeles", start: "2026-03-08T08:00:00.000Z", end: "2026-03-09T07:00:00.000Z" },
+  { day: "2026-11-01", nextDay: "2026-11-02", timezone: "America/Los_Angeles", start: "2026-11-01T07:00:00.000Z", end: "2026-11-02T08:00:00.000Z" },
+])("local day $day reserves across its full length and retains usage after midnight settlement", async ({ day, nextDay, timezone, start, end }) => {
+  const f = await fixture({ dailyCalls: 1 }, timezone);
+  const scope = { ...f.scope, moduleRunId: undefined, eventKey: "execution:cross-day" };
+  const midnight = new Date(end), lastMillisecond = new Date(midnight.getTime() - 1);
+  const prior = await reserveCompletion(f.ports, scope, params, new Date(start));
+  expect(prior.error).toBeNull();
+  expect((await reserveCompletion(f.ports, scope, params, lastMillisecond)).error).toBe("budget_exceeded");
+  expect(await publicUsage(f.ports, f.workspace.id, midnight)).toEqual({ items: [], nextCursor: null });
+
+  const current = await reserveCompletion(f.ports, scope, params, midnight);
+  expect(current.error).toBeNull();
+  await finishCompletion(f.ports, f.workspace.id, { id: prior.id, result: { inputTokens: 7, outputTokens: 12 }, error: null });
+  const module = { module: f.module.name, moduleId: f.module.id, timezone: timezone ?? "Asia/Shanghai", calls: 1, wakes: 0 };
+  expect(await publicUsage(f.ports, f.workspace.id, lastMillisecond)).toEqual({
+    items: [{ ...module, date: day, inputTokens: 7, outputTokens: 12, unreportedCalls: 0 }], nextCursor: null,
+  });
+  expect(await publicUsage(f.ports, f.workspace.id, midnight)).toEqual({
+    items: [{ ...module, date: nextDay, inputTokens: 0, outputTokens: 0, unreportedCalls: 1 }], nextCursor: null,
+  });
+  expect(await f.db.audit.count({ where: { workspaceId: f.workspace.id, kind: "module_model_call" } })).toBe(2);
+});
+
+test("execution event capacity follows the exact module and version and uses tighter supplied limits", async () => {
+  const f = await fixture({ eventTimeoutMs: 10_000 });
+  const manifest = { ...f.manifest, model: { maxCalls: 2, maxOutputTokens: 20 } };
+  const scope = { ...f.scope, manifest, moduleRunId: undefined, eventKey: "execution:one" };
+  const extra = { maxCalls: 1, maxOutputTokens: 8, timeoutMs: 7000 };
+  const reserve = (atScope: CallScope, maxOutputTokens = 8) => reserveCompletion(f.ports, atScope, { ...params, maxOutputTokens }, f.now, extra);
+
+  expect((await reserve(scope, 9)).error).toBe("budget_exceeded");
+  expect(await reserve(scope)).toEqual({ id: expect.any(String), declaredTier: null, error: null,
+    effectiveHardLimits: { maxCallsPerEvent: 1, maxOutputTokens: 8, eventTimeoutMs: 7000 } });
+  expect((await reserve(scope)).error).toBe("budget_exceeded");
+  expect((await reserve({ ...scope, hash: "v2" })).error).toBeNull();
+  expect((await reserve({ ...scope, eventKey: "execution:two" })).error).toBeNull();
+  const other = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "other", activeHash: "v1" } });
+  expect((await reserve({ ...scope, moduleId: other.id, manifest: { ...manifest, name: other.name } })).error).toBeNull();
+});
+
+test("removed module usage keeps its original identity and still consumes the workspace budget", async () => {
+  const f = await fixture({ dailyCalls: 2, moduleDailyCalls: { "budget-test": 1 } });
+  const old = await f.reserve();
+  expect(old.error).toBeNull();
+  await finishCompletion(f.ports, f.workspace.id, { id: old.id, result: { inputTokens: 4, outputTokens: null }, error: null });
+  await f.db.module.delete({ where: { id: f.module.id } });
+  const replacement = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: f.module.name, activeHash: "v1" } });
+  const scope = { ...f.scope, moduleId: replacement.id, moduleRunId: undefined, eventKey: "execution:replacement" };
+  expect((await reserveCompletion(f.ports, scope, params, f.now)).error).toBeNull();
+  const another = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "another", activeHash: "v1" } });
+  expect((await reserveCompletion(f.ports, { ...scope, moduleId: another.id, manifest: { ...f.manifest, name: another.name } }, params, f.now)).error)
+    .toBe("budget_exceeded");
+  const rows = await modelUsage(f.db, f.workspace.id, f.workspace.settings, f.now);
+  expect(rows).toHaveLength(2);
+  expect(rows).toEqual(expect.arrayContaining([
+    { module: f.module.name, moduleId: f.module.id, calls: 1, inputTokens: 4, outputTokens: 0, unreportedCalls: 1 },
+    { module: f.module.name, moduleId: replacement.id, calls: 1, inputTokens: 0, outputTokens: 0, unreportedCalls: 1 },
+  ]));
+});
+
+async function completionFixture(dailyCalls: number) {
+  const requests: number[] = [];
+  const start = mock(() => { throw new Error("Completion must not start a conversation"); });
+  const provider: ProviderAdapter = {
+    name: "fixture", async health() { return { available: true, sandboxed: false, error: null }; },
+    start,
+    async complete({ maxOutputTokens }) {
+      requests.push(maxOutputTokens);
+      return { text: "synthetic completion", inputTokens: 3, outputTokens: maxOutputTokens + requests.length - 1 };
+    },
+  };
+  const db = await temporaryDb(true), dataDir = await mkdtemp(join(tmpdir(), "chrona-budget-provider-"));
+  const ports = { db, dataDir, now: () => new Date("2026-10-21T12:00:00Z"), publicUrl: null, provider };
+  cleanups.push(async () => { await moduleSupervisor(ports).stop(); await rm(dataDir, { recursive: true, force: true }); });
+  await testProviderPorts(ports);
+  const workspace = await db.workspace.create({ data: { name: "completion budget", settings: {
+    timezone: "UTC", moduleModel: { ...limits, dailyCalls, maxOutputTokens: 1024 },
+  } } });
+  const module = await db.module.create({ data: { workspaceId: workspace.id, name: "entry-app", activeHash: "v1", status: "active" } });
+  const manifest = moduleManifestSchema.parse({ name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [],
+    tools: [{ name: "noop", description: "Caller identity fixture", parameters: { type: "object", properties: {} }, output: {} }],
+    uses: ["agent.run", "agent.read"], model: { maxCalls: 2, maxOutputTokens: 1024 } });
+  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", status: "approved", source: "user", intent: {}, report: {}, manifest } });
+  const origin = { ...kernelOrigin(workspace.id), caller: { kind: "module" as const, module: module.name, moduleId: module.id, hash: "v1" } };
+  const call = (key: string, maxOutputTokens?: number) => callSync(ports, { ...origin, run: { eventKey: `execution:${key}` } },
+    "agent.run", { kind: "completion", prompt: params.prompt, providerOptions: {
+      model: "fixture/model", ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+    } }, { key });
+  const tick = createTick(ports);
+  const drain = async () => {
+    const { failures } = await tick();
+    await tick.settled({ includeRuns: true });
+    expect(failures).toEqual([]);
+  };
+  const execute = async (key: string) => {
+    const { runId } = (await call(key)).output as { runId: string };
+    await drain();
+    return (await callSync(ports, origin, "agent.read", { runId })).output;
+  };
+  const usage = () => publicUsage(ports, workspace.id);
+  return { db, module, requests, start, call, drain, execute, usage };
+}
+
+test("a failed agent.run command receipt rolls back the completion reservation and allows the same request to retry", async () => {
+  const f = await completionFixture(1);
+  // Require a pending reservation when the receipt write fails so the rollback exercises both writes.
+  await f.db.$executeRawUnsafe(`CREATE TRIGGER fail_completion_receipt BEFORE INSERT ON "AgentCommand"
+    WHEN NEW."operation" = 'run' AND EXISTS (SELECT 1 FROM "ModuleCall"
+      WHERE "moduleId" = NEW."moduleId" AND "method" = 'model' AND "status" = 'pending')
+    BEGIN SELECT RAISE(ABORT, 'injected completion command receipt failure'); END`);
+  await expect(f.call("retry-completion")).rejects.toMatchObject({ code: "unknown" });
+  await f.drain();
+  expect(await f.usage()).toEqual({ items: [], nextCursor: null });
+  expect(f.requests).toEqual([]);
+  expect(f.start).not.toHaveBeenCalled();
+
+  await f.db.$executeRawUnsafe("DROP TRIGGER fail_completion_receipt");
+  expect(await f.execute("retry-completion")).toMatchObject({ run: { status: "finished", active: false }, ended: true });
+  expect(await f.usage()).toMatchObject({ items: [{ calls: 1, inputTokens: 3, outputTokens: 1024, unreportedCalls: 0 }] });
+  expect(f.requests).toEqual([1024]);
+  expect(f.start).not.toHaveBeenCalled();
+});
+
+test("completion admission defaults to 1024 tokens and usage keeps the overrun reservation without reporting excess tokens", async () => {
+  const f = await completionFixture(2);
+  await expect(f.call("request-over-limit", 1025)).rejects.toMatchObject({ code: "failed", message: expect.stringContaining("budget_exceeded") });
+  expect(f.requests).toEqual([]);
+  expect(await f.usage()).toEqual({ items: [], nextCursor: null });
+  expect(await f.execute("at-limit")).toMatchObject({ run: { status: "finished", active: false }, ended: true });
+  expect(await f.usage()).toMatchObject({ items: [{ calls: 1, inputTokens: 3, outputTokens: 1024, unreportedCalls: 0 }] });
+  expect(await f.execute("reported-over-limit")).toMatchObject({ run: {
+    status: "failed", active: false, error: "Provider exceeded completion output budget",
+  }, ended: true });
+  await expect(f.call("daily-exhausted")).rejects.toMatchObject({ code: "failed", message: expect.stringContaining("budget_exceeded") });
+  expect(f.requests).toEqual([1024, 1024]);
+  expect(await f.usage()).toEqual({ items: [{
+    module: f.module.name, moduleId: f.module.id, calls: 2, inputTokens: 3, outputTokens: 1024, unreportedCalls: 1,
+    wakes: 0, date: "2026-10-21", timezone: "UTC",
+  }], nextCursor: null });
+});
+
+test("concurrent reservations preserve workspace, application and event capacity and settled usage", async () => {
+  const budgets = fc.record({
+    dailyCalls: fc.integer({ min: 1, max: 7 }),
+    firstModuleCalls: fc.integer({ min: 0, max: 6 }),
+    secondModuleCalls: fc.integer({ min: 0, max: 4 }),
+    maxCallsPerEvent: fc.integer({ min: 1, max: 3 }),
+    inputTokens: fc.integer({ min: 0, max: 64 }),
+    outputTokens: fc.option(fc.integer({ min: 0, max: 20 }), { nil: null }),
+  });
+  await fc.assert(fc.asyncProperty(budgets, async ({ dailyCalls, firstModuleCalls, secondModuleCalls, maxCallsPerEvent, inputTokens, outputTokens }) => {
+    const f = await fixture({ dailyCalls, maxCallsPerEvent, moduleDailyCalls: { "budget-test": firstModuleCalls, other: secondModuleCalls } });
+    const other = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "other", activeHash: "v1" } });
+    const model = { maxCalls: 3, maxOutputTokens: 20 };
+    const first = { ...f.scope, moduleRunId: undefined, manifest: { ...f.manifest, model }, eventKey: "execution:first" };
+    const groups = [first, { ...first, eventKey: "execution:second" }, { ...first, moduleId: other.id, manifest: { ...first.manifest, name: other.name } }];
+    const attempts = await Promise.all(groups.flatMap((scope, event) => Array.from({ length: maxCallsPerEvent + 1 }, async () => ({
+      event, moduleId: scope.moduleId, reservation: await reserveCompletion(f.ports, scope, params, f.now),
+    }))));
+    const accepted = attempts.filter(({ reservation }) => reservation.error === null);
+    const refused = attempts.filter(({ reservation }) => reservation.error !== null);
+    const expectedCapacity = Math.min(dailyCalls, Math.min(firstModuleCalls, 2 * maxCallsPerEvent) + Math.min(secondModuleCalls, maxCallsPerEvent));
+    expect(accepted).toHaveLength(expectedCapacity);
+    expect(refused.every(({ reservation }) => reservation.error === "budget_exceeded")).toBe(true);
+    for (const event of groups.keys()) expect(accepted.filter(row => row.event === event).length).toBeLessThanOrEqual(maxCallsPerEvent);
+    const modules = [{ ...f.module, cap: firstModuleCalls }, { ...other, cap: secondModuleCalls }];
+    const expectedUsage = modules.flatMap(module => {
+      const calls = accepted.filter(row => row.moduleId === module.id).length;
+      expect(calls).toBeLessThanOrEqual(module.cap);
+      return calls === 0 ? [] : [{ module: module.name, moduleId: module.id, calls, inputTokens: calls * inputTokens,
+        outputTokens: calls * (outputTokens ?? 0), unreportedCalls: outputTokens === null ? calls : 0 }];
+    });
+    expect(await modelUsage(f.db, f.workspace.id, f.workspace.settings, f.now)).toEqual(expectedUsage.map(row => ({
+      ...row, inputTokens: 0, outputTokens: 0, unreportedCalls: row.calls,
+    })));
+
+    await Promise.all(accepted.map(({ reservation }) => finishCompletion(f.ports, f.workspace.id, {
+      id: reservation.id, result: { inputTokens, outputTokens }, error: null,
+    })));
+    await Promise.all(accepted.map(({ reservation }) => finishCompletion(f.ports, f.workspace.id, { id: reservation.id, error: "timeout" })));
+    const retries = await Promise.all(groups.map(scope => reserveCompletion(f.ports, scope, params, f.now)));
+    expect(retries.map(row => row.error)).toEqual(groups.map(() => "budget_exceeded"));
+    expect(await modelUsage(f.db, f.workspace.id, f.workspace.settings, f.now)).toEqual(expectedUsage);
+    const audits = await f.db.audit.findMany({ where: { workspaceId: f.workspace.id, kind: "module_model_call" } });
+    expect(audits).toHaveLength(attempts.length + retries.length);
+    expect(audits.map(entry => entry.details)).toEqual(expect.arrayContaining([
+      ...accepted.map(({ reservation }) => ({ callId: reservation.id, inputTokens, outputTokens, error: null })),
+      ...[...refused.map(({ reservation }) => reservation), ...retries].map(({ id }) => ({
+        callId: id, inputTokens: null, outputTokens: null, error: "budget_exceeded",
+      })),
+    ]));
+  }), { numRuns: 18 });
+}, 20_000);

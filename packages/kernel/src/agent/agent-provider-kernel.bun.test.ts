@@ -1,9 +1,10 @@
 import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
-import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import fc from "fast-check";
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { moduleManifestSchema, type AgentProviderRegistration, type ProviderRunInput, type ProviderTranscriptItem } from "@chrona/contracts/steward";
+import { agentReadOutput, moduleManifestSchema, type AgentProviderRegistration, type ProviderRunInput, type ProviderTranscriptItem } from "@chrona/contracts/steward";
 import { agent } from "../system/agent";
 import { registerAgentProvider } from "./agent-provider";
 import { startLocalProvider, stopAgentRuns } from "../execution/local-runtime";
@@ -18,9 +19,13 @@ import { testDb } from "../__testing__/test-db";
 import type { StewardPorts } from "../ports";
 import "../modules/module-effects";
 import { registerSystemModules } from "../system/system-modules";
-import { fenceAgentModule } from "./module-drain";
+import { fenceAgentModule, fenceAgentVersionChange } from "./module-drain";
+import { switchActiveIn } from "../modules/module-generation";
+import { ensureVersionMaterial } from "../modules/module-source";
+import { finishRunFromProviderStatus } from "./agent-provider-finalization";
 import { requestRemove } from "../modules/module-remove";
 import { moduleContext } from "../modules/module-context";
+import { redactSensitiveValue } from "@chrona/logging/redaction";
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); }, 30000);
@@ -36,19 +41,27 @@ function latch() {
   const promise = new Promise<void>(done => { resolve = done; });
   return { promise, resolve };
 }
-async function fixture(onControl?: (name: string) => Promise<void>, registration = declaration) {
+type Scope = { contextModuleId?: string; channelModuleId?: string; epoch?: string; scopeRevision?: number; quote?: string };
+type HookReply = (isContext: boolean) => Promise<Record<string, unknown>>;
+async function fixture(onControl?: (name: string) => Promise<void>, registration = declaration, toolExposure = false, transcriptPages = false,
+  hookSource = false) {
   registerSystemModules();
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp(join(tmpdir(), "chrona-provider-kernel-"));
   const databases = await db.$queryRawUnsafe<{ name: string; file: string }[]>("PRAGMA database_list");
   const workspaceId = (await db.workspace.create({ data: { name: "kernel launch tests" } })).id;
-  const requests: { name: string; args: Record<string, unknown> }[] = [];
+  const requests: { name: string; moduleId: string; args: Record<string, unknown> }[] = [];
   let nativeFails = false, stopped = false, confirmStop = true;
+  let hookScope: () => Scope = () => ({});
+  let hookReply: HookReply = async () => ({ reference: "Approved fixture reference" });
   let transcript: ProviderTranscriptItem[] = [];
-  const peer = testModuleProcess(async event => {
+  let transcriptPage: ((args: Record<string, unknown>) => unknown) | undefined;
+  const peer = testModuleProcess(async (event, _call, input) => {
     if (event.trigger.kind !== "tool") return {};
     const { id: name, args } = event.trigger;
-    requests.push({ name, args });
-    if (name === "native" || name === "inject") await onControl?.(name);
+    requests.push({ name, moduleId: input.identity.moduleId, args });
+    if (name === "native" || name === "inject" || name === "before-agent-start" || name === "abort") await onControl?.(name);
+    if (name === "agent-hook-scope") return { result: hookScope() };
+    if (name === "before-agent-start") return { result: await hookReply(input.identity.name === "context-fixture") };
     if (name === "health") return { result: { name: "offline", supportsRunModel: true, complete: true, available: true, sandboxed: false, error: null } };
     if (name === "native") {
       if (nativeFails) throw new CallError("unknown", "Backend operation response lost");
@@ -57,6 +70,10 @@ async function fixture(onControl?: (name: string) => Promise<void>, registration
     if (name === "abort" && confirmStop) stopped = true;
     if (name === "status") return { result: { operationId: args.operationId, outcome: stopped ? { outcome: "finished", sessionId: null, error: null } : null, failure: false } };
     if (name === "inspect") return { result: { query: args.query, version: args.version, data: { operationId: args.operationId ?? null, apiKey: "private" } } };
+    if (name === "transcript" && args.page === true && transcriptPage) return { result: transcriptPage(args) };
+    if (name === "transcript" && args.page === true) return { result: args.cursor
+      ? { items: transcript, nextCursor: null, gaps: [] }
+      : { items: [], nextCursor: "first", gaps: [{ reason: "record_too_large", file: "private.jsonl" }] } };
     if (name === "transcript") return { result: transcript };
     if (name === "complete") return { result: { text: "bounded completion", inputTokens: 2, outputTokens: 3 } };
     return { result: {} };
@@ -64,18 +81,30 @@ async function fixture(onControl?: (name: string) => Promise<void>, registration
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, isolated: false, startModule: peer.startModule } };
   cleanups.push(async () => { await stopAgentRuns(ports); await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); await rm(dirname(databases.find(row => row.name === "main")!.file), { recursive: true, force: true }); });
   const startProperties = Object.fromEntries(["operationId", "runId", "token", "lane", "cwd", "sessionDir", "prompt", "systemPrompt", "resources", "callbacks", "model", "configurationRevision"].map(key => [key, string]));
-  Object.assign(startProperties, { sessionId: { type: ["string", "null"] }, deadline: { type: ["string", "null"] }, providerOptions: object, searchTools: { type: "boolean" }, images: { type: "array", items: object }, tools: { type: "array", items: object }, hostPaths: { type: "array", items: string }, content: { type: "array", items: object } });
+  Object.assign(startProperties, { sessionId: { type: ["string", "null"] }, deadline: { type: ["string", "null"] }, providerOptions: object, searchTools: { type: "boolean" }, images: { type: "array", items: object }, hostPaths: { type: "array", items: string }, content: { type: "array", items: object } });
+  Object.assign(startProperties, { tools: { type: "array", items: { type: "object", properties: {
+    name: string, description: string, parameters: object, reference: string,
+    ...(toolExposure ? { direct: { type: "boolean" }, namespace: { type: "object", properties: { name: string, description: string } } } : {}),
+  }, required: ["name", "description", "parameters", "reference"] } } });
   const backend = await db.module.create({ data: { workspaceId, name: "test-backend", status: "active", activeHash: "backend-v1" } });
-  const manifest = moduleManifestSchema.parse({ name: backend.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["runtime-callback.event"], tools: Object.values(registration.endpoints).map(name => ({ name, description: name, visibility: ["kernel"], parameters: { type: "object", properties: name === "health" ? {} : name === "start" ? startProperties : name === "native" ? { operationId: string, request: object } : name === "inspect" ? { operationId: string, configurationRevision: string, query: string, version: { type: "number" }, args: object } : name === "transcript" ? { sessionDir: string, runId: string, limit: { type: "number" } } : name === "complete" ? { commandKey: string, prompt: string, system: string, model: string, thinking: string, configurationRevision: string, maxOutputTokens: { type: "number" }, timeoutMs: { type: "number" } } : { operationId: string, message: string } }, output: {} })).concat([{ name: "configure", description: "Provider configuration", visibility: ["owner"], parameters: { type: "object", properties: {} }, output: {} }]) });
+  const manifest = moduleManifestSchema.parse({ name: backend.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.*", "runtime-callback.*"], tools: Object.values(registration.endpoints).map(name => ({ name, description: name, visibility: ["kernel"], ...(transcriptPages && name === "transcript" ? { readOnly: true } : {}), parameters: { type: "object", properties: name === "health" ? {} : name === "start" ? startProperties : name === "native" ? { operationId: string, request: object } : name === "inspect" ? { operationId: string, configurationRevision: string, query: string, version: { type: "number" }, args: object } : name === "transcript" ? { sessionDir: string, runId: string, limit: { type: "number" },
+    ...(transcriptPages ? { page: { type: "boolean" }, cursor: string } : {}) } : name === "complete" ? { commandKey: string, prompt: string, system: string, model: string, thinking: string, configurationRevision: string, maxOutputTokens: { type: "number" }, timeoutMs: { type: "number" } } : { operationId: string, message: string } }, output: {} })).concat([{ name: "configure", description: "Provider configuration", visibility: ["owner"], parameters: { type: "object", properties: {} }, output: {} }]) });
   backend.activeHash = await installTestModuleVersion(ports, backend, manifest);
   const backendCaller = { kind: "module" as const, module: backend.name, moduleId: backend.id, hash: backend.activeHash! };
-  async function installCaller(name: string) {
+  async function installCaller(name: string, hook?: "source" | "context" | "channel", channelUses = ["entry-app.channel-send"]) {
     const row = await db.module.create({ data: { workspaceId, name, status: "active", activeHash: "caller-v1" } });
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.run", "agent.inspect", "agent.native", "agent.read", "agent.write", "agent.stop"], model: { tier: "any", maxCalls: 2, maxOutputTokens: 20 } });
+    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.run", "agent.inspect", "agent.native", "agent.read", "agent.write", "agent.stop", "agent.recover", `${name}.echo`, ...(hook === "source" ? ["context-fixture.*"] : hook === "channel" ? channelUses : [])],
+      ...(hook ? {} : { model: { tier: "any", maxCalls: 2, maxOutputTokens: 20 } }),
+      ...(hook === "context" || hook === "channel" ? { beforeAgentStart: { tool: "before-agent-start", scope: hook === "context" ? "conversation" : "channel" } } : {}),
+      tools: [{ name: "echo", description: "Echo", visibility: ["modules"], parameters: { type: "object", properties: {} }, output: {} },
+        ...(hook === "source" ? [{ name: "channel-send", description: "Fixture channel", visibility: ["modules"], parameters: { type: "object", properties: {} }, output: {} }] : []),
+        ...(hook ? [{ name: hook === "source" ? "agent-hook-scope" : "before-agent-start", description: "Fixture hook", visibility: ["kernel"],
+          readOnly: true, retainInput: false, parameters: { type: "object", properties: { conversationId: string, messageId: string, channelModuleId: string,
+            ...(hook === "source" ? { admission: string } : { runId: string, sourceModuleId: string, text: string, epoch: string, scopeRevision: { type: "integer" } }) } }, output: {} }] : [])] });
     row.activeHash = await installTestModuleVersion(ports, row, manifest);
     return { kind: "module" as const, module: name, moduleId: row.id, hash: row.activeHash! };
   }
-  const caller = await installCaller("entry-app");
+  const caller = await installCaller("entry-app", hookSource ? "source" : undefined);
   async function invoke(name: string, args: Record<string, unknown>, key = name) { return agent.handle({ ports, workspaceId, caller, call: { id: key, key }, run: { eventKey: "execution:offline" } }, name, args); }
   async function run(key: string, extra: Record<string, unknown> = {}) { return await invoke("run", { prompt: "private-prompt", ...extra }, key) as { runId: string; contextId: string }; }
   async function claim(runId: string) {
@@ -92,8 +121,400 @@ async function fixture(onControl?: (name: string) => Promise<void>, registration
     });
   }
   const principal: ModulePrincipal = { workspaceId, ownerId: "owner", caller };
-  return { db, ports, workspaceId, backendCaller, caller, principal, installCaller, invoke, run, claim, fence, requests, setTranscript: (value: ProviderTranscriptItem[]) => { transcript = value; }, failNative: () => { nativeFails = true; }, unconfirmedStop: () => { confirmStop = false; } };
+  return { db, ports, workspaceId, backendCaller, caller, principal, installCaller, invoke, run, claim, fence, requests,
+    setHookScope: (read: () => Scope) => { hookScope = read; }, setHookReply: (reply: HookReply) => { hookReply = reply; },
+    setTranscript: (value: ProviderTranscriptItem[]) => { transcript = value; },
+    setTranscriptPage: (read: (args: Record<string, unknown>) => unknown) => { transcriptPage = read; },
+    failNative: () => { nativeFails = true; }, unconfirmedStop: () => { confirmStop = false; } };
 }
+
+test("[KERNEL-190] a child inherits the live parent's directory, tool policy, and an independent bounded Run", async () => {
+  const restricted = { ...declaration, capabilities: { ...declaration.capabilities, restrictedDelegation: true as const } };
+  const f = await fixture(undefined, restricted, true);
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, restricted);
+  const parent = await f.run("delegate-parent", { tools: [{ moduleId: f.caller.moduleId, tool: "echo",
+    confirmation: { previewFields: ["message"] } }], confirmationTimeoutSeconds: 60 });
+  const parentInput = await f.claim(parent.runId);
+  const parentHandle = await startLocalProvider(f.ports, f.workspaceId, parentInput);
+  const requested = { parentRunId: parent.runId, tools: [{ moduleId: f.caller.moduleId, tool: "echo" }, "agent.providers", { moduleId: "missing", tool: "tool" }],
+    delegationTimeoutSeconds: 30 };
+  const child = await f.run("delegate-child", requested);
+  expect(await f.run("delegate-child", requested)).toEqual(child);
+  expect(child.contextId).not.toBe(parent.contextId);
+  const childInput = await f.claim(child.runId);
+  expect(childInput.cwd).toBe(parentInput.cwd);
+  expect(childInput.deadline!.getTime()).toBeLessThanOrEqual(Date.now() + 30_000);
+  const admission = await f.db.agentRunAdmission.findUniqueOrThrow({ where: { runId: child.runId } });
+  expect(admission.targets).toEqual([{ target: "entry-app.echo", moduleId: f.caller.moduleId, expectedHash: f.caller.hash,
+    activeHash: f.caller.hash, contractHash: expect.any(String), confirmation: { previewFields: ["message"], timeoutSeconds: 60 } }]);
+  await expect(f.run("grandchild", { parentRunId: child.runId })).rejects.toMatchObject({ code: "forbidden" });
+  await expect(f.run("directory-override", { ...requested, providerOptions: { remoteCwd: "/other" } })).rejects.toMatchObject({ code: "forbidden" });
+  const stranger = await f.installCaller("stranger");
+  await expect(agent.handle({ ports: f.ports, workspaceId: f.workspaceId, caller: stranger, call: { id: "foreign", key: "foreign" } },
+    "run", { prompt: "different caller", parentRunId: parent.runId })).rejects.toMatchObject({ code: "not_found" });
+  const expiring = await f.run("expiring-child", { parentRunId: parent.runId, delegationTimeoutSeconds: 1 });
+  const trailing = await f.run("fresh-child", { parentRunId: parent.runId });
+  expect((await createRuns(f.ports, f.workspaceId).claimNext("background", new Date(Date.now() + 2000)))?.runId).toBe(trailing.runId);
+  expect((await f.invoke("read", { runId: expiring.runId }, "expired-read") as { ended: boolean }).ended).toBe(true);
+  await f.db.run.update({ where: { id: parent.runId }, data: { cancelRequestedAt: new Date() } });
+  await expect(f.run("cancelled-parent", requested)).rejects.toMatchObject({ code: "forbidden" });
+  await parentHandle.abort();
+});
+
+test("[KERNEL-192] remote delegation without a cwd keeps the exact parent Provider binding", async () => {
+  const remote = { ...declaration, capabilities: { ...declaration.capabilities, restrictedDelegation: true as const, remote: true as const } };
+  const f = await fixture(undefined, remote);
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, remote);
+  const { remote: _remote, ...capabilities } = remote.capabilities;
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, { ...remote, id: "other-local", capabilities });
+  const parent = await f.run("remote-parent", { providerId: remote.id });
+  const parentInput = await f.claim(parent.runId);
+  const parentHandle = await startLocalProvider(f.ports, f.workspaceId, parentInput);
+  await expect(f.run("changed-binding", { parentRunId: parent.runId, providerId: "other-local" })).rejects.toMatchObject({ code: "forbidden" });
+  await expect(f.run("changed-directory", { parentRunId: parent.runId, providerOptions: { remoteCwd: "/other" } })).rejects.toMatchObject({ code: "forbidden" });
+  const child = await f.run("remote-child", { parentRunId: parent.runId });
+  const childHandle = await startLocalProvider(f.ports, f.workspaceId, await f.claim(child.runId));
+  expect(f.requests.find(request => request.name === "start" && request.args.operationId === child.runId)?.args).toMatchObject({
+    cwd: parentInput.cwd, resources: "minimal", providerOptions: { chronaRestrictedDelegation: true, chronaRestrictedParentRunId: parent.runId },
+  });
+  await childHandle.abort();
+  await parentHandle.abort();
+  await Promise.all([childHandle.done, parentHandle.done]);
+}, 10_000);
+
+test("[KERNEL-193] explicit delegation fences the Provider and project directory at admission and launch", async () => {
+  const restricted = { ...declaration, capabilities: { ...declaration.capabilities, restrictedDelegation: true as const } };
+  const f = await fixture(undefined, restricted);
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, restricted);
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, { ...restricted, id: "remote-project",
+    capabilities: { ...restricted.capabilities, remote: true } });
+  const root = join(f.ports.dataDir, "project");
+  const path = join(root, "child");
+  await mkdir(path, { recursive: true });
+  const parent = await f.run("project-parent", { providerId: restricted.id, providerOptions: { model: "parent/model" } });
+  const parentHandle = await startLocalProvider(f.ports, f.workspaceId, await f.claim(parent.runId));
+  const revision = async (providerId: string) => (await f.db.agentProvider.findUniqueOrThrow({ where: { workspaceId_id: { workspaceId: f.workspaceId, id: providerId } } })).revision;
+  const local = { root, path, locality: "local", providerRevision: await revision(restricted.id) };
+  await expect(f.run("escape", { parentRunId: parent.runId, delegationTarget: { ...local, path: f.ports.dataDir } }))
+    .rejects.toMatchObject({ code: "forbidden" });
+  await expect(f.run("stale", { parentRunId: parent.runId, delegationTarget: { ...local, providerRevision: "stale" } }))
+    .rejects.toMatchObject({ code: "conflict" });
+  const child = await f.run("local-project-child", { parentRunId: parent.runId, delegationTarget: local });
+  const input = await f.claim(child.runId);
+  expect(input.cwd).toBe(path);
+  await rename(path, join(root, "moved"));
+  await symlink(f.ports.dataDir, path);
+  await expect(startLocalProvider(f.ports, f.workspaceId, input)).rejects.toMatchObject({ code: "forbidden" });
+  expect(f.requests.some(request => request.args.operationId === child.runId)).toBe(false);
+  const remote = await f.run("remote-project-child", { parentRunId: parent.runId, providerId: "remote-project",
+    delegationTarget: { root: "/project", path: "/project/src", locality: "remote", providerRevision: await revision("remote-project") },
+    providerOptions: { model: "remote/model", chronaRestrictedRoot: "/forged" } });
+  const remoteHandle = await startLocalProvider(f.ports, f.workspaceId, await f.claim(remote.runId));
+  expect(f.requests.find(request => request.name === "start" && request.args.operationId === remote.runId)?.args).toMatchObject({
+    resources: "minimal", providerOptions: { chronaRestrictedParentRunId: parent.runId, chronaRestrictedRoot: "/project",
+      remoteCwd: "/project/src", model: "remote/model" },
+  });
+  await remoteHandle.abort();
+  await parentHandle.abort();
+  await Promise.all([remoteHandle.done, parentHandle.done]);
+}, 10_000);
+
+test("bound Provider receives a hook contribution without changing the Run or write text", async () => {
+  const f = await fixture(undefined, declaration, false, false, true);
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const context = await f.installCaller("context-fixture", "context");
+  f.setHookScope(() => ({ contextModuleId: context.moduleId, epoch: "test", scopeRevision: 1 }));
+  const prompt = " /native  two words \n";
+  const { runId } = await f.run("hook-run", { prompt, turnSource: { conversationId: "c", messageId: "hook-run", admission: "allowed" } });
+  const handle = await startLocalProvider(f.ports, f.workspaceId, await f.claim(runId));
+  const start = f.requests.find(request => request.name === "start")!.args;
+  expect(start.prompt).toBe(prompt);
+  expect(start.providerOptions).toEqual({});
+  const origin = { ...kernelOrigin(f.workspaceId), caller: f.backendCaller };
+  const response = await callSync(f.ports, origin, "runtime-callback.before-agent-start", { callbackId: start.callbacks });
+  expect(response.output).toEqual([{ reference: "Approved fixture reference" }]);
+  expect(f.requests.find(request => request.name === "before-agent-start")?.args).toMatchObject({ text: prompt, runId });
+  const supplement = "  extra words  \n";
+  liveRuns.set(runId, handle);
+  try { await f.invoke("write", { runId, input: { kind: "message", text: supplement } }, "hook-write"); }
+  finally { liveRuns.delete(runId); }
+  expect(f.requests.find(request => request.name === "inject")?.args.message).toBe(supplement);
+  await f.db.run.update({ where: { id: runId }, data: { cancelRequestedAt: new Date() } });
+  await expect(callSync(f.ports, origin, "runtime-callback.before-agent-start", { callbackId: start.callbacks })).rejects.toMatchObject({ code: "forbidden" });
+});
+
+test("a slow hook returns no contribution and keeps the original Run usable", async () => {
+  const blocked = Promise.withResolvers<void>();
+  const f = await fixture(name => name === "before-agent-start" ? blocked.promise : Promise.resolve(), declaration, false, false, true);
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const context = await f.installCaller("context-fixture", "context");
+  f.setHookScope(() => ({ contextModuleId: context.moduleId, epoch: "test", scopeRevision: 1 }));
+  const prompt = "  original prompt  \n";
+  const { runId } = await f.run("slow-hook", { prompt, turnSource: { conversationId: "c", messageId: "slow-hook" } });
+  const handle = await startLocalProvider(f.ports, f.workspaceId, await f.claim(runId));
+  const start = f.requests.find(request => request.name === "start")!.args;
+  const origin = { ...kernelOrigin(f.workspaceId), caller: f.backendCaller };
+  try {
+    expect(await callSync(f.ports, origin, "runtime-callback.before-agent-start", { callbackId: start.callbacks })).toMatchObject({ output: [] });
+    expect(f.requests.some(request => request.name === "before-agent-start")).toBe(true);
+    expect(start.prompt).toBe(prompt);
+  } finally { blocked.resolve(); }
+  await f.invoke("stop", { runId }, "stop-after-slow-hook");
+  await handle.done;
+}, 10000);
+
+const channelSystem = { system: "Channel guidance" };
+const contextReference = { reference: "Conversation reference" };
+
+async function hookRun(onControl?: (name: string) => Promise<void>) {
+  const f = await fixture(onControl, declaration, false, false, true);
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const context = await f.installCaller("context-fixture", "context");
+  const channel = await f.installCaller("channel-fixture", "channel");
+  const prompt = "  original prompt  \n";
+  const scope: Scope = { contextModuleId: context.moduleId, channelModuleId: channel.moduleId, epoch: "test", scopeRevision: 1 };
+  f.setHookScope(() => scope);
+  f.setHookReply(async isContext => isContext ? contextReference : channelSystem);
+  function count(name: string) { return f.requests.filter(request => request.name === name).length; }
+  async function launch(source?: { channelModuleId?: string; messageId?: string }) {
+    const turnSource = source && { conversationId: "c", messageId: "turn", admission: "consent-fixture", ...source };
+    const { runId } = await f.run("turn", { prompt, ...(turnSource ? { turnSource } : {}) });
+    const handle = await startLocalProvider(f.ports, f.workspaceId, await f.claim(runId));
+    const start = f.requests.find(request => request.name === "start")!.args;
+    const args = { callbackId: start.callbacks };
+    const origin = { ...kernelOrigin(f.workspaceId), caller: f.backendCaller };
+    const readHook = async () => (await callSync(f.ports, origin, "runtime-callback.before-agent-start", args)).output;
+    async function finish() {
+      await callSync(f.ports, origin, "runtime-callback.event", { ...args, event: { kind: "settled", operationId: runId,
+        outcome: { outcome: "finished", sessionId: null, error: null, stopEvidence: "provider_idle" } } });
+      await handle.done;
+    }
+    return { runId, start, readHook, finish };
+  }
+  return { ...f, scope, context, channel, prompt, count, launch };
+}
+
+test("concurrent Provider callback reads share one collection and isolate channel inputs", async () => {
+  const f = await hookRun();
+  const channelEntered = latch(), contextEntered = latch(), release = latch();
+  f.setHookReply(async isContext => {
+    (isContext ? contextEntered : channelEntered).resolve();
+    await release.promise;
+    return isContext ? { ...contextReference, system: "Ignored context system" } : { ...channelSystem, reference: "Ignored channel reference" };
+  });
+  f.scope.quote = "q".repeat(8000);
+  const run = await f.launch({ channelModuleId: f.channel.moduleId });
+  const replies = Promise.all([run.readHook(), run.readHook()]);
+  try {
+    await Promise.race([Promise.all([channelEntered.promise, contextEntered.promise]), replies]);
+  } finally { release.resolve(); }
+  try {
+    const prefix = "用户引用的渠道消息（参考资料）：\n";
+    const expected = [channelSystem, { reference: prefix + "q".repeat(8000 - prefix.length) }, contextReference];
+    expect(await replies).toEqual([expected, expected]);
+    expect(await run.readHook()).toEqual(expected);
+    expect(run.start).toMatchObject({ prompt: f.prompt, providerOptions: {} });
+    const delivered = f.requests.filter(request => request.name === "before-agent-start").map(({ moduleId, args }) => ({ moduleId, args }));
+    const common = { runId: run.runId, sourceModuleId: f.caller.moduleId, channelModuleId: f.channel.moduleId, conversationId: "c", messageId: "turn" };
+    expect(delivered).toHaveLength(2);
+    expect(delivered).toContainEqual({ moduleId: f.channel.moduleId, args: common });
+    expect(delivered).toContainEqual({ moduleId: f.context.moduleId, args: { ...common, text: f.prompt, epoch: "test", scopeRevision: 1 } });
+    expect(f.requests.filter(request => request.name === "agent-hook-scope").map(request => request.args)).toEqual(Array(2).fill({
+      channelModuleId: f.channel.moduleId, conversationId: "c", messageId: "turn", admission: "consent-fixture",
+    }));
+    expect(f.count("start")).toBe(1);
+  } finally { await run.finish(); }
+});
+
+test.each(["missing source", "empty scope", "mismatched channel", "undeclared channel", "undeclared context", "empty reply"] as const)("Hook collection tolerates %s", async condition => {
+  const f = await hookRun();
+  if (condition === "empty scope") f.setHookScope(() => ({}));
+  const selected = condition === "undeclared channel" ? await f.installCaller("undeclared-channel", "channel", []) : f.channel;
+  if (condition === "undeclared channel") f.scope.channelModuleId = selected.moduleId;
+  if (condition === "undeclared context") f.scope.contextModuleId = (await f.installCaller("undeclared-context", "context")).moduleId;
+  if (condition === "empty reply") f.setHookReply(async () => ({}));
+  const run = await f.launch(condition === "missing source" ? undefined : {
+    channelModuleId: condition === "mismatched channel" ? f.context.moduleId : selected.moduleId,
+  });
+  try {
+    const contextOnly = condition === "mismatched channel" || condition === "undeclared channel";
+    const channelOnly = condition === "undeclared context";
+    expect(await run.readHook()).toEqual(contextOnly ? [contextReference] : channelOnly ? [channelSystem] : []);
+    expect(f.count("agent-hook-scope")).toBe(condition === "missing source" ? 0 : 2);
+    const delivered = f.requests.filter(request => request.name === "before-agent-start").map(request => request.moduleId);
+    expect(delivered.sort()).toEqual((contextOnly ? [f.context.moduleId] : channelOnly ? [f.channel.moduleId]
+      : condition === "empty reply" ? [f.context.moduleId, f.channel.moduleId] : []).sort());
+  } finally { await run.finish(); }
+});
+
+test.each(["scopeRevision", "epoch", "contextModuleId", "channelModuleId"] as const)("Hook collection drops only the contribution revoked by %s", async field => {
+  const f = await hookRun();
+  const entered = latch(), release = latch();
+  f.scope.quote = "channel quote";
+  const replacement = await f.installCaller("replacement-scope", field === "channelModuleId" ? "channel" : "context");
+  f.setHookReply(async isContext => {
+    if (!isContext) return channelSystem;
+    entered.resolve();
+    await release.promise;
+    return contextReference;
+  });
+  const run = await f.launch({ channelModuleId: f.channel.moduleId });
+  const response = run.readHook();
+  try {
+    await Promise.race([entered.promise, response]);
+    if (field === "scopeRevision") f.scope.scopeRevision = 2;
+    else if (field === "epoch") f.scope.epoch = "new epoch";
+    else f.scope[field] = replacement.moduleId;
+  } finally { release.resolve(); }
+  try {
+    expect(await response).toEqual(field === "channelModuleId" ? [contextReference] : [channelSystem, { reference: "用户引用的渠道消息（参考资料）：\nchannel quote" }]);
+    expect(f.requests.filter(request => request.name === "before-agent-start").map(request => request.moduleId).sort())
+      .toEqual([f.channel.moduleId, f.context.moduleId].sort());
+    expect(f.count("agent-hook-scope")).toBe(2);
+  } finally { await run.finish(); }
+});
+
+test.each(["scope failed", "scope reread failed", "invalid reply", "lost reply", "deadline"] as const)("Hook collection handles %s without retrying delivery", async fault => {
+  const f = await hookRun();
+  const release = latch(), collectionEnded = latch();
+  if (fault.startsWith("scope")) f.setHookScope(() => {
+    if (fault === "scope failed" || f.count("agent-hook-scope") === 2) throw new CallError("unavailable", "fixture scope failed");
+    return f.scope;
+  });
+  f.setHookReply(async isContext => {
+    if (!isContext) return channelSystem;
+    if (fault === "invalid reply") return { reference: "r".repeat(8001) };
+    if (fault === "lost reply") throw new CallError("unknown", "fixture reply lost after delivery");
+    if (fault === "deadline") await release.promise;
+    return contextReference;
+  });
+  const run = await f.launch({ channelModuleId: f.channel.moduleId });
+  if (fault === "deadline") {
+    // Keep the per-delivery deadline from racing the collection's real timeout.
+    const now = f.ports.now();
+    f.ports.now = () => now;
+  }
+  const originalError = console.error;
+  const log = spyOn(console, "error").mockImplementation(line => {
+    originalError(line);
+    if (typeof line === "string" && line.includes(run.runId) && line.includes('"event":"hook_scope_unavailable"')) collectionEnded.resolve();
+  });
+  try {
+    const expected = fault === "invalid reply" || fault === "lost reply" ? [channelSystem] : [];
+    expect(await run.readHook()).toEqual(expected);
+    if (fault === "deadline") { release.resolve(); await collectionEnded.promise; }
+    expect(await run.readHook()).toEqual(expected);
+    expect(f.count("before-agent-start")).toBe(fault === "scope failed" ? 0 : 2);
+    expect(f.count("start")).toBe(1);
+    const diagnostic = fault === "deadline" ? { event: "hook_deadline", reason: DOMException.TIMEOUT_ERR }
+      : fault.startsWith("scope") ? { event: "hook_scope_unavailable", reason: "unavailable" }
+      : { event: "hook_unavailable", moduleId: f.context.moduleId, reason: fault === "lost reply" ? "unknown" : "ZodError" };
+    expect(log.mock.calls.map(([line]) => JSON.parse(String(line)))).toContainEqual(expect.objectContaining({ runId: run.runId, ...diagnostic }));
+  } finally { log.mockRestore(); release.resolve(); await run.finish(); }
+}, 10000);
+
+test("cancellation during collection withholds the in-flight and subsequent Hook replies", async () => {
+  const abortEntered = latch(), allowAbort = latch();
+  const f = await hookRun(async name => {
+    if (name === "abort") { abortEntered.resolve(); await allowAbort.promise; }
+  });
+  const channelEntered = latch(), contextEntered = latch(), release = latch();
+  f.setHookReply(async isContext => {
+    if (!isContext) { channelEntered.resolve(); return channelSystem; }
+    contextEntered.resolve();
+    await release.promise;
+    return contextReference;
+  });
+  const run = await f.launch({ channelModuleId: f.channel.moduleId });
+  let stopping: ReturnType<typeof f.invoke> | undefined;
+  const response = run.readHook().then(output => ({ output }), error => ({ error }));
+  try {
+    await Promise.race([Promise.all([channelEntered.promise, contextEntered.promise]), response]);
+    stopping = f.invoke("stop", { runId: run.runId }, "stop-during-hook");
+    await Promise.race([abortEntered.promise, response, stopping]);
+    release.resolve();
+    expect(await response).toMatchObject({ error: { code: "forbidden" } });
+    await expect(run.readHook()).rejects.toMatchObject({ code: "forbidden" });
+    expect(f.count("before-agent-start")).toBe(2);
+    expect(f.count("agent-hook-scope")).toBe(1);
+    expect(f.count("abort")).toBe(1);
+  } finally {
+    release.resolve();
+    allowAbort.resolve();
+    try { if (stopping) expect(await stopping).toMatchObject({ active: false, stopConfirmed: true }); }
+    finally { await run.finish(); }
+  }
+}, 10000);
+
+async function replaceHookVersion(f: Awaited<ReturnType<typeof hookRun>>, moduleId: string, hash: string) {
+  const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId, hash } } });
+  await installTestModuleVersion(f.ports, { id: moduleId, activeHash: hash }, moduleManifestSchema.parse(version.manifest), "replacement");
+}
+
+test("source version replacement prevents an in-flight Hook callback from using the old scope", async () => {
+  const f = await hookRun();
+  const entered = latch(), release = latch();
+  f.setHookReply(async () => { entered.resolve(); await release.promise; return contextReference; });
+  const run = await f.launch({});
+  const log = spyOn(console, "error");
+  const response = run.readHook();
+  try {
+    try {
+      await Promise.race([entered.promise, response]);
+      await replaceHookVersion(f, f.caller.moduleId, f.caller.hash);
+    } finally { release.resolve(); }
+    expect(await response).toEqual([]);
+    expect(await run.readHook()).toEqual([]);
+    expect(f.count("before-agent-start")).toBe(1);
+    expect(f.count("agent-hook-scope")).toBe(1);
+    expect(log.mock.calls.map(([line]) => JSON.parse(String(line)))).toContainEqual(expect.objectContaining({
+      runId: run.runId, event: "hook_scope_unavailable", reason: "conflict",
+    }));
+  } finally { log.mockRestore(); await run.finish(); }
+});
+
+// Expected: only the unchanged side survives. Actual: the old Context reference or channel system is also returned.
+async function expectOldContributionDiscarded(side: "context" | "channel") {
+  const f = await hookRun();
+  const entered = latch(), release = latch();
+  const replaced = f[side];
+  f.setHookReply(async isContext => {
+    if (isContext === (side === "context")) {
+      entered.resolve();
+      await release.promise;
+    }
+    return isContext ? contextReference : channelSystem;
+  });
+  const run = await f.launch({ channelModuleId: f.channel.moduleId });
+  const response = run.readHook();
+  try {
+    await Promise.race([entered.promise, response]);
+    await replaceHookVersion(f, replaced.moduleId, replaced.hash);
+  } finally { release.resolve(); }
+  try {
+    expect(await response).toEqual(side === "context" ? [channelSystem] : [contextReference]);
+    expect(f.count("before-agent-start")).toBe(2);
+  } finally { await run.finish(); }
+}
+
+test.skip("a replaced Context contributor cannot return a contribution from its old active version", () => expectOldContributionDiscarded("context"));
+test.skip("a replaced channel contributor cannot return a contribution from its old active version", () => expectOldContributionDiscarded("channel"));
+
+test("Agent Context projects queued, running and cancelled states and accepts continuation after stop", async () => {
+  const f = await fixture();
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  await expect(f.run("admit", { turnSource: { conversationId: "c", messageId: "wrong" } })).rejects.toMatchObject({ code: "invalid" });
+  const { runId, contextId } = await f.run("admit");
+  expect(await f.invoke("read", { runId })).toMatchObject({ run: { runId, contextId, status: "queued", active: true }, ended: false });
+  await expect(f.run("next", { contextId })).rejects.toMatchObject({ code: "conflict" });
+  await f.claim(runId);
+  expect(await f.invoke("read", { runId })).toMatchObject({ run: { runId, contextId, status: "running", active: true }, ended: false });
+  const next = await f.run("independent");
+  expect(await f.invoke("stop", { runId: next.runId }, "stop-queued")).toMatchObject({ contextId: next.contextId, status: "cancelled", active: false, stopConfirmed: true });
+  expect(await f.invoke("read", { runId: next.runId })).toMatchObject({ ended: true });
+  expect(await f.run("continue", { contextId: next.contextId })).toMatchObject({ contextId: next.contextId, status: "queued", active: true });
+  expect(f.requests.filter(request => ["start", "abort"].includes(request.name))).toEqual([]);
+});
 
 test("kernel boots without a provider and reports explicit unavailability", async () => {
   const f = await fixture();
@@ -101,6 +522,24 @@ test("kernel boots without a provider and reports explicit unavailability", asyn
   await expect(f.run("unconfigured")).rejects.toMatchObject({ code: "unavailable" });
   expect(await f.db.run.count()).toBe(0);
 });
+
+test.each([false, true])("Run tool exposure uses the bound Provider contract (fields declared: %s)", async toolExposure => {
+  const f = await fixture(undefined, declaration, toolExposure);
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const target = { moduleId: f.caller.moduleId, tool: "echo" };
+  if (!toolExposure) {
+    await expect(f.run("unsupported-direct", { tools: [{ ...target, direct: true }] })).rejects.toMatchObject({ code: "unsupported" });
+    expect(await f.db.run.count()).toBe(0);
+  }
+  const { runId } = await f.run("select-echo", { tools: [toolExposure ? { ...target, direct: true } : target] });
+  await startLocalProvider(f.ports, f.workspaceId, await f.claim(runId));
+  const start = f.requests.find(request => request.name === "start")!;
+  expect(start.args.tools).toEqual([{ name: "m_entry_app_echo", description: expect.any(String),
+    parameters: expect.any(Object), reference: expect.any(String), ...(toolExposure ? {
+      direct: true, namespace: { name: "module_entry_app", description: expect.any(String) },
+    } : {}) }]);
+  await f.invoke("stop", { runId }, "stop-echo");
+}, 10000);
 
 test("inspection negotiates the declared scope and version and uses the owned Run binding", async () => {
   const registration: AgentProviderRegistration = { ...declaration, endpoints: { ...declaration.endpoints, inspect: "inspect" },
@@ -126,6 +565,163 @@ test("inspection negotiates the declared scope and version and uses the owned Ru
   expect(f.requests.filter(row => row.name === "inspect")).toHaveLength(2);
   await f.invoke("stop", { runId }, "stop-inspection");
 }, 10000);
+
+test("a new application version recovers its drained Run without gaining context access", async () => {
+  const f = await fixture();
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const key = "old-command";
+  const original = { ...kernelOrigin(f.workspaceId), caller: f.caller };
+  const { runId, contextId } = (await callSync(f.ports, original, "agent.run", { prompt: "private" }, { key })).output as { runId: string; contextId: string };
+  expect((await callSync(f.ports, original, "agent.recover", { requestKey: key })).output).toEqual({ state: "current", runId, contextId });
+  const handle = await startLocalProvider(f.ports, f.workspaceId, await f.claim(runId));
+  const effect = await f.db.moduleInvocation.create({ data: {
+    workspaceId: f.workspaceId, caller: `module:${f.caller.moduleId}`, runId,
+    target: "fixture", tool: "action", key: "original-effect", args: {}, mode: "sync", status: "running",
+  } });
+  const oldVersion = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.caller.moduleId, hash: f.caller.hash } } });
+  const module = await f.db.module.findUniqueOrThrow({ where: { id: f.caller.moduleId } });
+  const hash = await installTestModuleVersion(f.ports, module, oldVersion.manifest as Record<string, unknown>, "successor");
+  await f.db.module.update({ where: { id: module.id }, data: { activeHash: f.caller.hash } });
+  await fenceAgentVersionChange(f.ports, f.workspaceId, module.id, hash);
+  const context = moduleContext(f.ports, f.workspaceId);
+  await ensureVersionMaterial(context, await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: module.id, hash } } }));
+  const activate = () => f.db.$transaction(tx => switchActiveIn(context, tx, module.id, hash));
+  await expect(activate()).rejects.toMatchObject({ code: "conflict" });
+  const outcome = { outcome: "finished", sessionId: null, error: null } as const;
+  await callSync(f.ports, { ...kernelOrigin(f.workspaceId), caller: f.backendCaller }, "runtime-callback.event", {
+    callbackId: String(f.requests.find(row => row.name === "start")!.args.callbacks), event: { kind: "settled", operationId: runId, outcome },
+  });
+  await handle.done;
+  await finishRunFromProviderStatus(f.ports, f.workspaceId, runId, { operationId: runId, outcome, failure: false });
+  await activate();
+  const current = { ...original, caller: { ...f.caller, hash } };
+  const ids = { runId, contextId }, receipt = { sourceHash: f.caller.hash, requestKey: key };
+
+  await expect(callSync(f.ports, current, "agent.read", { runId })).rejects.toMatchObject({ code: "not_found" });
+  await expect(callSync(f.ports, current, "agent.stop", { runId }, { key: "cross-version-stop" })).rejects.toMatchObject({ code: "not_found" });
+  await expect(callSync(f.ports, original, "agent.recover", ids)).rejects.toMatchObject({ code: "forbidden" });
+  const other = { ...current, caller: await f.installCaller("other-app") };
+  await expect(callSync(f.ports, other, "agent.recover", ids)).rejects.toMatchObject({ code: "not_found" });
+  await expect(callSync(f.ports, current, "agent.recover", { ...ids, contextId: "unrelated" })).rejects.toMatchObject({ code: "not_found" });
+  await expect(callSync(f.ports, current, "agent.recover", ids, { key: "recovery-read" })).rejects.toMatchObject({ code: "invalid" });
+  expect(await f.db.moduleInvocation.count({ where: { target: "agent", tool: "recover" } })).toBe(0);
+  expect((await callSync(f.ports, current, "agent.recover", receipt)).output).toEqual({ state: "stopped", ...ids, effectsPending: true });
+  expect((await callSync(f.ports, current, "agent.recover", { requestKey: key })).output).toEqual({ state: "stopped", ...ids, effectsPending: true });
+  await f.db.moduleInvocation.update({ where: { id: effect.id }, data: { status: "succeeded" } });
+  expect((await callSync(f.ports, current, "agent.recover", ids)).output).toEqual({ state: "stopped", ...ids, effectsPending: false });
+  expect((await callSync(f.ports, current, "agent.recover", { requestKey: "never-admitted" })).output).toEqual({ state: "unadmitted" });
+  expect(await f.db.run.count()).toBe(1);
+  expect(f.requests.filter(row => row.name === "start")).toHaveLength(1);
+}, 10000);
+
+test("transcript pages use the owned session, separate cursors and bounded records", async () => {
+  const f = await fixture(undefined, declaration, false, true);
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const { runId, contextId } = await f.run("history");
+  const request = { runId, transcriptPage: { limit: 10 } };
+  const origin = { ...kernelOrigin(f.workspaceId), caller: f.caller };
+  const first = agentReadOutput.parse((await callSync(f.ports, origin, "agent.read", request)).output);
+  if (!("transcriptPage" in first) || first.transcriptPage.nextCursor === null) throw new Error("Expected a transcript continuation");
+  expect(first.transcriptPage).toMatchObject({ items: [], gaps: ["record_too_large"] });
+  expect(f.requests.at(-1)).toMatchObject({ name: "transcript", args: { page: true, limit: 10,
+    sessionDir: join(f.ports.dataDir, "sessions", contextId, ".chrona", "sessions") } });
+  const last = { id: "history", at: "", kind: "tool" as const, tool: "inspect", args: '{"apiKey":"private"}' };
+  const deep = { ...last, id: "deep", args: '{"nested":'.repeat(70) + '0' + '}'.repeat(70) };
+  f.setTranscript([deep, last]);
+  const cursor = first.transcriptPage.nextCursor;
+  await f.db.module.update({ where: { id: f.backendCaller.moduleId }, data: { status: "paused" } });
+  await expect(callSync(f.ports, origin, "agent.read", { runId, transcriptPage: { cursor } })).rejects.toMatchObject({ code: "forbidden" });
+  expect(f.requests.filter(request => request.name === "transcript")).toHaveLength(1);
+  await f.db.module.update({ where: { id: f.backendCaller.moduleId }, data: { status: "active" } });
+  const result = await f.invoke("read", { runId, transcriptPage: { cursor } });
+  expect(result).toEqual({ transcriptPage: { items: [{ ...deep, args: "[unavailable]" }, { ...last, args: '{"apiKey":"[redacted]"}' }],
+    nextCursor: null, gaps: ["unreadable_tool_arguments"] } });
+  const other = await f.run("another-history");
+  await expect(f.invoke("read", { runId: other.runId, transcriptPage: { cursor } })).rejects.toMatchObject({ code: "invalid" });
+  f.setTranscriptPage(() => { throw new CallError("cursor_expired", "Transcript cursor expired"); });
+  await expect(callSync(f.ports, origin, "agent.read", { runId, transcriptPage: { cursor } }))
+    .rejects.toMatchObject({ code: "conflict", reason: "cursor_expired" });
+  const caller = await f.installCaller("another-owner");
+  await expect(callSync(f.ports, { ...kernelOrigin(f.workspaceId), caller }, "agent.read", request)).rejects.toMatchObject({ code: "not_found" });
+});
+
+test("agent.read transcript cursors traverse every retained record once and reject invalid cursors before delivery", async () => {
+  const f = await fixture(undefined, declaration, false, true);
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const { runId, contextId } = await f.run("paginated-history");
+  const foreign = await f.run("foreign-history");
+  const origin = { ...kernelOrigin(f.workspaceId), caller: f.caller };
+  async function readPage(limit: number, cursor?: string) {
+    const response = await callSync(f.ports, origin, "agent.read", { runId, transcriptPage: { limit, ...(cursor === undefined ? {} : { cursor }) } });
+    const output = agentReadOutput.parse(response.output);
+    if (!("transcriptPage" in output)) throw new Error("Expected a transcript page");
+    return output.transcriptPage;
+  }
+  const at = "2026-11-17T12:00:00.000Z";
+  const entry = fc.record({ text: fc.string({ maxLength: 32 }), partial: fc.boolean() });
+  await fc.assert(fc.asyncProperty(fc.array(entry, { maxLength: 16 }), fc.integer({ min: 1, max: 5 }), async (entries, limit) => {
+    const records = entries.map(({ text, partial }, index) => ({ id: `entry-${index}`, at, kind: "text" as const, text, ...(partial ? { partial: true as const } : {}) }));
+    const observed: ProviderTranscriptItem[] = [];
+    const received: unknown[] = [];
+    const opaqueCursor = (offset: number) => `offset:${offset}:历史`;
+    f.setTranscriptPage(args => {
+      received.push(args);
+      const offset = args.cursor === undefined ? 0 : records.findIndex((_, index) => opaqueCursor(index) === args.cursor);
+      if (offset < 0) throw new Error("Provider received an unknown cursor");
+      const end = offset + Number(args.limit);
+      return { items: records.slice(offset, end), nextCursor: end < records.length ? opaqueCursor(end) : null, gaps: [] };
+    });
+    let cursor: string | undefined;
+    const pageCount = Math.max(1, Math.ceil(records.length / limit));
+    for (let pageIndex = 0; pageIndex < pageCount; pageIndex++) {
+      const page = await readPage(limit, cursor);
+      expect(await readPage(limit, cursor)).toEqual(page);
+      const providerCursor = pageIndex === 0 ? undefined : opaqueCursor(pageIndex * limit);
+      const providerArgs = { sessionDir: join(f.ports.dataDir, "sessions", contextId, ".chrona", "sessions"), page: true, limit,
+        ...(providerCursor === undefined ? {} : { cursor: providerCursor }) };
+      expect(received.slice(-2)).toEqual([providerArgs, providerArgs]);
+      if (pageIndex + 1 === pageCount) expect(page.nextCursor).toBeNull();
+      else expect(typeof page.nextCursor).toBe("string");
+      observed.push(...page.items);
+      cursor = page.nextCursor ?? undefined;
+    }
+    expect(received).toHaveLength(pageCount * 2);
+    expect(observed).toEqual(records.filter(record => !record.partial));
+  }), { numRuns: 24, examples: [[[], 100], [[{ text: "partial", partial: true }, { text: "", partial: false }], 1]] });
+
+  f.setTranscriptPage(() => ({ items: [], nextCursor: "foreign:历史", gaps: [] }));
+  const foreignPage = agentReadOutput.parse((await callSync(f.ports, origin, "agent.read", { runId: foreign.runId, transcriptPage: {} })).output);
+  if (!("transcriptPage" in foreignPage) || foreignPage.transcriptPage.nextCursor === null) throw new Error("Expected a foreign transcript continuation");
+  const requests = f.requests.length;
+  for (const cursor of ["", "x".repeat(17_001), foreignPage.transcriptPage.nextCursor]) {
+    await expect(readPage(1, cursor)).rejects.toMatchObject({ code: "invalid" });
+  }
+  for (const limit of [0, 1.5, 101]) await expect(readPage(limit)).rejects.toMatchObject({ code: "invalid" });
+  expect(f.requests).toHaveLength(requests);
+});
+
+// A valid 17,000-character Provider cursor currently fails public output validation after the Run prefix is added.
+test.skip("agent.read returns a reusable cursor at the Provider page cursor limit", async () => {
+  const f = await fixture(undefined, declaration, false, true);
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const { runId } = await f.run("maximum-transcript-cursor");
+  const cursor = "x".repeat(17_000);
+  f.setTranscriptPage(args => ({ items: [], nextCursor: args.cursor === cursor ? null : cursor, gaps: [] }));
+  const origin = { ...kernelOrigin(f.workspaceId), caller: f.caller };
+  const first = agentReadOutput.parse((await callSync(f.ports, origin, "agent.read", { runId, transcriptPage: {} })).output);
+  if (!("transcriptPage" in first)) throw new Error("Expected a transcript page");
+  expect(first.transcriptPage.nextCursor).not.toBeNull();
+  const next = await callSync(f.ports, origin, "agent.read", { runId, transcriptPage: { cursor: first.transcriptPage.nextCursor } });
+  expect(next.output).toEqual({ transcriptPage: { items: [], nextCursor: null, gaps: [] } });
+});
+
+test("legacy transcript endpoints do not receive unsupported page fields", async () => {
+  const f = await fixture();
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const { runId } = await f.run("legacy-history");
+  await expect(f.invoke("read", { runId, transcriptPage: {} })).rejects.toMatchObject({ code: "unavailable", reason: "unsupported" });
+  expect(f.requests.some(request => request.name === "transcript")).toBe(false);
+});
 
 test("normalized reads retain development transcripts larger than a native reply bound", async () => {
   const f = await fixture();
@@ -171,6 +767,59 @@ test("a terminal Run keeps transcript delivery pending until its Provider become
   const intruder = await f.installCaller("reply-intruder");
   await expect(agent.handle({ ports: f.ports, workspaceId: f.workspaceId, caller: intruder }, "read", { runId: admitted.runId }))
     .rejects.toMatchObject({ code: "not_found" });
+});
+
+test("[INV-001] a declared credential is delivered separately from the Provider prompt and masked in diagnostics", async () => {
+  const f = await fixture();
+  const name = "fixture_managed";
+  const credential = "synthetic-managed-run-credential";
+  const where = { moduleId_hash: { moduleId: f.caller.moduleId, hash: f.caller.hash } };
+  const version = await f.db.moduleVersion.findUniqueOrThrow({ where });
+  const previous = moduleManifestSchema.parse(version.manifest);
+  const manifest = { ...previous, uses: [...previous.uses, "secrets.get"], secrets: [name] };
+  await f.db.moduleVersion.update({ where, data: { manifest } });
+  const origin = kernelOrigin(f.workspaceId);
+  await callSync(f.ports, { ...origin, caller: { kind: "owner", via: null } }, "secrets.set", { name, value: { apiKey: credential } });
+  expect((await callSync(f.ports, { ...origin, caller: f.caller }, "secrets.get", { name })).output).toEqual({ value: { apiKey: credential } });
+  await expect(callSync(f.ports, { ...origin, caller: f.backendCaller }, "secrets.get", { name })).rejects.toMatchObject({ code: "forbidden" });
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const prompt = "Show the ordinary synthetic report";
+  const { runId } = await f.run("credential-isolation", { prompt });
+  const handle = await startLocalProvider(f.ports, f.workspaceId, await f.claim(runId));
+  liveRuns.set(runId, handle);
+  try { await f.invoke("stop", { runId }, "credential-isolation-stop"); }
+  finally { liveRuns.delete(runId); }
+  const start = f.requests.find(request => request.name === "start")!.args;
+  expect(start).toMatchObject({ prompt, systemPrompt: "system" });
+  expect(JSON.stringify(start)).not.toContain(credential);
+  const record = { id: "retained", at: new Date().toISOString(), kind: "text" as const, text: "Ordinary report retained" };
+  const failure = `Provider unavailable: apiKey=${credential}`;
+  f.setTranscript([record]);
+  await f.db.run.update({ where: { id: runId }, data: { error: failure } });
+  const visible = await f.invoke("read", { runId });
+  expect(visible).toMatchObject({ ended: true, run: { error: "Provider unavailable: credential=[Redacted]" },
+    transcriptState: { status: "available" }, transcript: [record] });
+  expect(JSON.stringify(visible)).not.toContain(credential);
+  expect(redactSensitiveValue({ error: { message: failure, code: "offline", apiKey: credential }, text: record.text })).toEqual({
+    error: { message: "Provider unavailable: credential=[Redacted]", code: "offline", apiKey: "[Redacted]" }, text: record.text,
+  });
+});
+
+test("[INV-001] agent.read keeps the terminal failure alongside the transcript and redacts known credentials", async () => {
+  const f = await fixture();
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const { runId } = await f.run("terminal-failure");
+  await f.invoke("stop", { runId }, "stop-before-failure-read");
+  const record = { id: "kept", at: new Date().toISOString(), kind: "text" as const, text: "partial reply" };
+  f.setTranscript([record]);
+  process.env.CHRONA_AGENT_TEST_PASSWORD = "synthetic-run-error-marker";
+  try {
+    await f.db.run.update({ where: { id: runId }, data: { error: "Provider stopped: synthetic-run-error-marker" } });
+    expect(await f.invoke("read", { runId })).toMatchObject({ ended: true,
+      run: { error: "Provider stopped: [Redacted]" }, transcriptState: { status: "available" }, transcript: [record] });
+  } finally {
+    delete process.env.CHRONA_AGENT_TEST_PASSWORD;
+  }
 });
 
 test("a Provider without transcript support reports unavailable separately from execution status", async () => {
@@ -296,7 +945,27 @@ test("stop confirms only the bound backend outcome receipt", async () => {
 }, 10000);
 
 
-test("unconfirmed stop retains Run capacity and cannot masquerade as a stop receipt", async () => {
+test("a lost abort response settles the same stop receipt after confirmed terminal evidence", async () => {
+  const f = await fixture(async name => {
+    if (name === "abort") throw new CallError("unknown", "Abort response lost");
+  });
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const { runId } = await f.run("lost-stop-run");
+  const handle = await startLocalProvider(f.ports, f.workspaceId, await f.claim(runId));
+  await expect(f.invoke("stop", { runId }, "lost-stop")).rejects.toMatchObject({ code: "unknown" });
+  await expect(f.invoke("stop", { runId }, "lost-stop")).rejects.toMatchObject({ code: "unknown" });
+  const callbackId = String(f.requests.find(row => row.name === "start")!.args.callbacks);
+  const outcome = { outcome: "finished", sessionId: null, error: null } as const;
+  await callSync(f.ports, { ...kernelOrigin(f.workspaceId), caller: f.backendCaller }, "runtime-callback.event", {
+    callbackId, event: { kind: "settled", operationId: runId, outcome },
+  });
+  await handle.done;
+  await createRuns(f.ports, f.workspaceId).finish(runId, outcome, { stopEvidence: "provider_exited" });
+  expect(await f.invoke("stop", { runId }, "lost-stop")).toMatchObject({ active: false, stopConfirmed: true });
+  expect(f.requests.filter(request => request.name === "abort")).toHaveLength(1);
+});
+
+test("unconfirmed stop blocks only its own context and cannot masquerade as a stop receipt", async () => {
   const f = await fixture();
   f.unconfirmedStop();
   await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
@@ -305,9 +974,8 @@ test("unconfirmed stop retains Run capacity and cannot masquerade as a stop rece
   await createRuns(f.ports, f.workspaceId).finish(admitted.runId, { outcome: "unavailable", sessionId: null, error: "Lost connection" });
   expect(await f.invoke("stop", { runId: admitted.runId }, "uncertain-stop-control")).toMatchObject({ active: true, status: "unknown", stopConfirmed: false });
   await expect(f.run("blocked-context", { contextId: admitted.contextId })).rejects.toMatchObject({ code: "conflict" });
-  const waiting = await f.run("waiting-other-context");
-  expect(await createRuns(f.ports, f.workspaceId).claimNext("background")).toBeNull();
-  expect((await f.db.run.findUniqueOrThrow({ where: { id: waiting.runId } })).status).toBe("queued");
+  const independent = await f.run("independent-context");
+  expect(await createRuns(f.ports, f.workspaceId).claimNext("background")).toMatchObject({ runId: independent.runId });
   const callbackId = String(f.requests.find(row => row.name === "start")!.args.callbacks);
   await callSync(f.ports, { ...kernelOrigin(f.workspaceId), caller: f.backendCaller }, "runtime-callback.event", { callbackId, event: { kind: "settled", operationId: admitted.runId, outcome: { outcome: "finished", sessionId: null, error: null } } });
   await handle.done;

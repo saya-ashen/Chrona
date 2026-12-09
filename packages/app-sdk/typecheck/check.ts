@@ -7,12 +7,12 @@ import { writeCallsDeclaration } from "./calls";
 
 const [moduleDir, sdkDir] = process.argv.slice(2).map(path => resolve(path));
 if (!moduleDir || !sdkDir) { console.error("Usage: bun check.ts <moduleDir> <sdkDir>"); process.exit(2); }
-const manifest = JSON.parse(readFileSync(join(moduleDir, "module.json"), "utf8")) as { entry: unknown };
+const manifest = JSON.parse(readFileSync(join(moduleDir, "module.json"), "utf8")) as { entry: unknown; uses?: string[]; admin?: boolean };
 if (typeof manifest.entry !== "string") {
   console.log(JSON.stringify({ status: "skipped", reason: "explicit entry has no declared check" }));
   process.exit(0);
 }
-await writeCallsDeclaration(sdkDir);
+await writeCallsDeclaration(sdkDir, manifest);
 const entry = join(moduleDir, manifest.entry);
 const options: ts.CompilerOptions = {
   strict: true, noEmit: true, skipLibCheck: true, isolatedModules: true, esModuleInterop: true, resolveJsonModule: true, allowImportingTsExtensions: true,
@@ -20,7 +20,7 @@ const options: ts.CompilerOptions = {
   lib: ["lib.esnext.d.ts", "lib.dom.d.ts", "lib.dom.iterable.d.ts"],
   // Bun's own types ship beside this script; the module's dependencies resolve from its node_modules.
   types: ["bun"], typeRoots: [dirname(dirname(Bun.resolveSync("@types/bun/package.json", import.meta.dir)))],
-  paths: { chrona: [join(sdkDir, "sdk.ts")], "chrona/testing": [join(sdkDir, "testing.ts")], "chrona/preview": [join(sdkDir, "preview.ts")] },
+  paths: { chrona: [join(sdkDir, "sdk.ts")], "chrona/testing": [join(sdkDir, "testing.ts")], "chrona/preview": [join(sdkDir, "preview.ts")], "chrona/process": [join(sdkDir, "process.ts")], "chrona/transport": [join(sdkDir, "transport.ts")] },
 };
 const program = ts.createProgram([entry], options), checker = program.getTypeChecker();
 const own = (file: ts.SourceFile) => file.fileName.startsWith(moduleDir + sep) && !file.fileName.includes(`${sep}node_modules${sep}`);

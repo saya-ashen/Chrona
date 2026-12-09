@@ -4,6 +4,7 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { testDb } from "../__testing__/test-db";
+import { assertExplicitRetryIssuesFreshAttempt } from "../__testing__/state-machine-invariants";
 import { createExternalModuleInstaller, externalPackageCatalog, installExternal, installationId, recordInstallationResult, refreshInstallationReceipts, rejectionSummary } from "./module-install";
 import { readKernelFacts, selectFactConsumer } from "../notification-facts";
 import { requestRemove, removeApproved } from "./module-remove";
@@ -44,6 +45,20 @@ test("catalog lists only explicitly configured application sources", async () =>
   expect(new Set(catalog.map(item => item.name))).toEqual(new Set(["files", "custom-entry"]));
   expect(catalog.every(item => item.available)).toBe(true);
   expect(await f.db.module.count()).toBe(0);
+});
+
+test("catalog sorts valid directory names and marks incomplete releases unavailable", async () => {
+  const f = await fixture();
+  await f.resource("aaa-entry");
+  await mkdir(join(f.ports.moduleExternalResources!, "zzz-incomplete"));
+  await mkdir(join(f.ports.moduleExternalResources!, "Invalid Name"));
+  await writeFile(join(f.ports.moduleExternalResources!, "ordinary-file"), "fixture");
+  const catalog = await externalPackageCatalog(f.ports, f.workspaceId);
+  expect(catalog.map(item => item.name)).toEqual(["aaa-entry", "files", "zzz-incomplete"]);
+  expect(catalog[2]).toMatchObject({ available: false, releaseHash: null, moduleId: null, error: expect.any(String) });
+  expect(catalog.slice(0, 2).every(item => item.available)).toBe(true);
+  expect(await externalPackageCatalog({ ...f.ports, moduleExternalResources: undefined }, f.workspaceId)).toEqual([]);
+  expect(f.executions()).toBe(0);
 });
 
 test.each(["custom-entry", "custom-backend"])("offline %s installation keeps an unspecified upstream unset", async name => {
@@ -130,6 +145,42 @@ test("a rejected first install can retry fixed material with the same identity a
   expect(await installExternal(f.ports, f.workspaceId, retry)).toMatchObject({ status: "installed", hash: next.hash, moduleId: candidate.moduleId });
   await recordInstallationResult(f.ports, f.workspaceId, { ...failed, status: "installed", error: null }, "building");
   expect(await installExternal(f.ports, f.workspaceId, first)).toEqual(failed);
+});
+
+test("after Bun becomes available an explicit initial retry can reuse the verified material", async () => {
+  const f = await fixture(), context = moduleContext(f.ports, f.workspaceId);
+  await f.resource("files", { packages: ["bun"] });
+  const installed = { npm: false, python: false, packages: {} };
+  let attempts = 0;
+  let bunAvailable = false;
+  f.ports.packages = { install: async () => {
+    attempts++;
+    return { errors: bunAvailable ? [] : ["bun is not available on this host"], installed };
+  } };
+  const first = { package: "files", mode: "install" as const, requestKey: "without-bun" };
+  await assertExplicitRetryIssuesFreshAttempt({
+    async runFailingAttempt() {
+      const candidate = await installExternal(f.ports, f.workspaceId, first);
+      await buildPending(context);
+      await refreshInstallationReceipts(f.ports, f.workspaceId);
+      const failed = await installExternal(f.ports, f.workspaceId, first);
+      expect(failed).toMatchObject({ status: "failed", hash: candidate.hash });
+      return failed;
+    },
+    async retry(failed) {
+      bunAvailable = true;
+      const retry = { ...first, requestKey: "with-bun" };
+      expect(await installExternal(f.ports, f.workspaceId, retry)).toMatchObject({
+        status: "building", hash: failed.hash, moduleId: failed.moduleId,
+      });
+      await expect(installExternal(f.ports, f.workspaceId, { ...first, requestKey: "overlap" })).rejects.toMatchObject({ code: "conflict" });
+      await buildPending(context);
+      await refreshInstallationReceipts(f.ports, f.workspaceId);
+      expect(await installExternal(f.ports, f.workspaceId, retry)).toMatchObject({ status: "installed", hash: failed.hash });
+      expect(await installExternal(f.ports, f.workspaceId, first)).toEqual(failed);
+    },
+    observedDownstreamAttempts: () => attempts,
+  });
 });
 
 test("real adapter copies read-only official resources and only queues once", async () => {
@@ -344,7 +395,7 @@ test("corrupt persisted submission phase fails closed instead of inferring a suc
 
 test.each(["web", "chat", "qq"] as const)("an initializer-shaped request key alone cannot approve an owner %s install", async name => {
   const f = await fixture();
-  await f.resource(name, { authority: "owner" });
+  await f.resource(name, { admin: true });
   const request = { package: name, mode: "install" as const, requestKey: `initialize:v1:${name}:1` };
   const candidate = await installExternal(f.ports, f.workspaceId, request);
   await buildPending(moduleContext(f.ports, f.workspaceId));
@@ -355,7 +406,7 @@ test.each(["web", "chat", "qq"] as const)("an initializer-shaped request key alo
 
 test.each(["user", "provider", "build"] as const)("a same-name %s candidate cannot acquire bootstrap authority from the bundled commit or intent", async source => {
   const f = await fixture();
-  await f.resource("web", { authority: "owner" });
+  await f.resource("web", { admin: true });
   const release = await resolveExternalRelease(f.ports, "web");
   const context = moduleContext(f.ports, f.workspaceId);
   const candidate = await propose(context, { root: f.ports.moduleExternalResources!, dir: "web", expectedHash: release.hash, intent: { changes: [`Official installation ${installationId(f.workspaceId, "initialize:v1:web:1")}`] } }, source);

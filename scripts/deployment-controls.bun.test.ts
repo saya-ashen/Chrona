@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -10,6 +10,7 @@ import { acquireSqliteRuntimeLock } from "../packages/db/src/sqlite-runtime-lock
 import { ensureSqliteDatabase } from "../packages/db/src/sqlite-migrations";
 import { restoreSqliteDatabase } from "../packages/db/src/sqlite-backup";
 import { acceptRelease, runPreflight, summarizeDataState } from "./deployment-controls";
+import { moduleRequestDigest } from "../packages/kernel/src/modules/module-request-digest";
 
 const script = join(import.meta.dir, "deployment-controls.ts");
 const migrationsDir = join(import.meta.dir, "../packages/db/prisma/migrations");
@@ -29,8 +30,8 @@ async function fixture() {
 
 async function releaseFixture(root: string) {
   const release = join(root, "chrona-linux-x64");
-  await mkdir(join(release, "resources/prisma/migrations/0001_initial"), { recursive: true });
-  await writeFile(join(release, "resources/prisma/migrations/0001_initial/migration.sql"), await Bun.file(join(migrationsDir, "0001_initial/migration.sql")).text());
+  await mkdir(join(release, "resources/prisma"), { recursive: true });
+  await cp(migrationsDir, join(release, "resources/prisma/migrations"), { recursive: true });
   await writeReleaseIdentity(release, process.cwd());
   return release;
 }
@@ -62,6 +63,58 @@ test("terminal runs still block unknown stop", async () => {
   try {
     f.db.exec(runSql + "UPDATE Run SET stopStatus = 'unknown'");
     expect(summarizeDataState(f.db).unknownStops).toBe(1);
+  } finally { await f.close(); }
+});
+
+test("a release receipt is historical only when its original request matches a confirmed stopped Run", async () => {
+  const f = await fixture();
+  try {
+    f.db.exec(runSql + `UPDATE Run SET endedAt = CURRENT_TIMESTAMP;
+      INSERT INTO AgentRunProvider (runId, providerId, moduleId, hash, revision, declaration, providerOptions)
+      VALUES ('run', 'provider', 'provider-module', 'pinned', 'revision', '{"endpoints":{"release":"release"}}', '{}');`);
+    const digest = moduleRequestDigest({ args: { operationId: "run" }, mode: "sync" });
+    f.db.run(`INSERT INTO ModuleInvocation (id, workspaceId, caller, target, targetBound, targetModuleId, targetHash, tool, args, key,
+      requestDigest, mode, status, finishedAt) VALUES ('release', 'workspace', 'kernel', 'provider', 1, 'provider-module', 'pinned',
+      'release', '{}', 'original', ?, 'sync', 'unknown', CURRENT_TIMESTAMP)`, [digest]);
+    expect(summarizeDataState(f.db)).toMatchObject({ unsettledInvocations: 0, historicalReleaseReceipts: 1 });
+    f.db.exec("UPDATE Run SET stopStatus = 'unknown'");
+    expect(summarizeDataState(f.db)).toMatchObject({ unknownStops: 1, unsettledInvocations: 1, historicalReleaseReceipts: 0 });
+    f.db.exec("UPDATE Run SET stopStatus = 'confirmed'; UPDATE ModuleInvocation SET requestDigest = 'other'");
+    expect(summarizeDataState(f.db)).toMatchObject({ unsettledInvocations: 1, historicalReleaseReceipts: 0 });
+    f.db.run("UPDATE ModuleInvocation SET requestDigest = ?, targetHash = 'changed'", [digest]);
+    expect(summarizeDataState(f.db)).toMatchObject({ unsettledInvocations: 1, historicalReleaseReceipts: 0 });
+  } finally { await f.close(); }
+});
+
+test("[REL-008] unknown results require stop evidence and no pending delivery work", async () => {
+  const f = await fixture();
+  try {
+    f.db.exec(runSql + `UPDATE Run SET endedAt = CURRENT_TIMESTAMP;
+      INSERT INTO ModuleInvocation (id, workspaceId, caller, runId, target, targetBound, tool, args, key, mode, status, finishedAt)
+      VALUES ('bound', 'workspace', 'owner', 'run', 'mail', 1, 'fetch-attachment', '{}', 'bound', 'sync', 'unknown', '2026-12-01T06:12:19.821+00:00'),
+             ('standalone', 'workspace', 'owner', NULL, 'remote', 1, 'remove-host', '{}', 'standalone', 'sync', 'unknown', '2026-12-01T06:12:19.821+00:00');`);
+    const bootAfter = Date.parse("2026-12-01T06:12:20Z") / 1000;
+    expect(summarizeDataState(f.db, bootAfter - 1)).toMatchObject({ unsettledInvocations: 1,
+      historicalUnknownInvocations: [{ id: "bound", evidence: "run_stopped" }] });
+    for (const [phase, evidence] of [["online", "needs_stopped_check"], ["stopped", "service_stopped"]] as const) {
+      expect(summarizeDataState(f.db, bootAfter - 1, phase)).toMatchObject({ unsettledInvocations: 0,
+        historicalUnknownInvocations: [{ id: "bound", evidence: "run_stopped" }, { id: "standalone", evidence }] });
+    }
+    expect(summarizeDataState(f.db, bootAfter)).toMatchObject({ unsettledInvocations: 0,
+      historicalUnknownInvocations: [{ id: "bound", evidence: "run_stopped" }, { id: "standalone", evidence: "host_rebooted" }] });
+    for (const [change, restore] of [
+      ["leaseUntil = CURRENT_TIMESTAMP", "leaseUntil = NULL"],
+      ["nextAttemptAt = CURRENT_TIMESTAMP", "nextAttemptAt = NULL"],
+      ["reply = 1", "reply = 0"],
+      ["finishedAt = NULL", "finishedAt = CURRENT_TIMESTAMP"],
+    ]) {
+      f.db.exec(`UPDATE ModuleInvocation SET ${change} WHERE id = 'bound'`);
+      expect(summarizeDataState(f.db, bootAfter)).toMatchObject({ unsettledInvocations: 1,
+        historicalUnknownInvocations: [{ id: "standalone" }] });
+      f.db.exec(`UPDATE ModuleInvocation SET ${restore} WHERE id = 'bound'`);
+    }
+    f.db.exec("UPDATE Run SET endedAt = NULL");
+    expect(summarizeDataState(f.db, bootAfter).unsettledInvocations).toBe(1);
   } finally { await f.close(); }
 });
 
@@ -103,11 +156,41 @@ test("preflight CLI binds PID, external database and resource root, and failed c
   const { child, args } = await observedOwner(f, release);
   try {
     const success = cli("preflight", args);
-    expect(success.status).toBe(0);
+    if (success.status !== 0) throw new Error(success.stdout || success.stderr);
     expect(JSON.parse(success.stdout)).toMatchObject({ passed: true, activeModules: [], databasePath: f.databasePath, process: { pid: child.pid, resourceRoot: join(release, "resources") } });
     const wrongPid = [...args]; wrongPid[wrongPid.indexOf("--pid") + 1] = String(process.pid);
     await expect(runPreflight(wrongPid)).rejects.toThrow("not owned by requested process");
-    f.db.exec(runSql + "UPDATE Run SET stopStatus = 'unknown'");
+    f.db.exec(`INSERT INTO AgentProvider (workspaceId, id, moduleId, hash, revision, declaration, updatedAt)
+      VALUES ('workspace', 'provider', 'provider-module', 'new-hash', 'revision', '{"endpoints":{"abort":"stop"}}', CURRENT_TIMESTAMP);
+      INSERT INTO ModuleInvocation (id, workspaceId, caller, target, targetBound, targetModuleId, targetHash, tool, args, key, mode, status, finishedAt)
+      VALUES ('old-stop', 'workspace', 'kernel', 'provider', 1, 'provider-module', 'old-hash', 'stop', '{}', 'old-stop', 'sync', 'unknown', CURRENT_TIMESTAMP);`);
+    const historical = cli("preflight", args);
+    expect(JSON.parse(historical.stdout)).toMatchObject({ passed: true, checks: expect.arrayContaining([
+      expect.objectContaining({ key: "historicalAbortReceipts", status: "warning" }),
+    ]) });
+    expect(historical.status).toBe(0);
+    expect(f.db.query("SELECT status FROM ModuleInvocation WHERE id = 'old-stop'").get()).toEqual({ status: "unknown" });
+    for (const [change, restore] of [
+      ["tool = 'publish'", "tool = 'stop'"],
+      ["finishedAt = NULL", "finishedAt = CURRENT_TIMESTAMP"],
+      ["leaseToken = 'held'", "leaseToken = NULL"],
+      ["reply = 1", "reply = 0"],
+    ]) {
+      f.db.exec(`UPDATE ModuleInvocation SET ${change}`);
+      expect(summarizeDataState(f.db)).toMatchObject({ unsettledInvocations: 1, historicalAbortReceipts: 0 });
+      f.db.exec(`UPDATE ModuleInvocation SET ${restore}`);
+    }
+    f.db.exec(runSql + `UPDATE Run SET endedAt = CURRENT_TIMESTAMP;
+      INSERT INTO ModuleInvocation (id, workspaceId, caller, runId, target, tool, args, key, mode, status, finishedAt)
+      VALUES ('old-tool', 'workspace', 'owner', 'run', 'mail', 'fetch-attachment', '{}', 'old-tool', 'sync', 'unknown', CURRENT_TIMESTAMP);`);
+    const stopped = cli("preflight", args);
+    expect(stopped.status).toBe(0);
+    expect(JSON.parse(stopped.stdout)).toMatchObject({ passed: true, checks: expect.arrayContaining([
+      expect.objectContaining({ key: "historicalUnknownInvocations", status: "warning",
+        details: [{ id: "old-tool", target: "mail", tool: "fetch-attachment", evidence: "run_stopped" }] }),
+    ]) });
+    expect(f.db.query("SELECT status FROM ModuleInvocation WHERE id = 'old-tool'").get()).toEqual({ status: "unknown" });
+    f.db.exec("UPDATE Run SET stopStatus = 'unknown'");
     const failed = cli("preflight", args);
     expect(failed.status).toBe(1);
     expect(JSON.parse(failed.stdout)).toMatchObject({ passed: false, checks: expect.arrayContaining([expect.objectContaining({ key: "unknownStops", status: "error" })]) });

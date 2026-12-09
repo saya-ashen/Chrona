@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { Prisma } from "@chrona/db";
-import { agentProviderRegisterInput as agentRegisterSchema, moduleManifestSchema, runtimeHealthSchema } from "@chrona/contracts/steward";
+import { agentProviderRegisterInput as agentRegisterSchema, matchesUse, moduleManifestSchema, runtimeHealthSchema, type ModuleToolParameter } from "@chrona/contracts/steward";
 import type { Caller } from "../modules/module-call-types";
 import type { StewardPorts } from "../ports";
 import { CallError } from "../modules/module-call-error";
@@ -40,6 +40,12 @@ function providerContracts(manifest: ReturnType<typeof moduleManifestSchema.pars
   }
   return contracts;
 }
+function providerStartToolFields(manifest: ReturnType<typeof moduleManifestSchema.parse>, start: string | undefined) {
+  const tools = manifest.tools.find(tool => tool.name === start)?.parameters.properties.tools;
+  const item = tools?.type === "array" ? tools.items : undefined;
+  const fields: Partial<Record<"direct" | "namespace" | "minimumWaitSeconds", ModuleToolParameter>> = item?.type === "object" ? item.properties : {};
+  return { direct: fields.direct?.type === "boolean", namespace: fields.namespace?.type === "object", minimumWaitSeconds: fields.minimumWaitSeconds?.type === "number" };
+}
 async function declaredProvider(tx: Prisma.TransactionClient, workspaceId: string, { moduleId, hash }: Pick<ProviderBinding, "moduleId" |
   "hash">, declaration: ProviderDeclaration, allowFenced = false) {
   const module = await tx.module.findFirst({ where: { id: moduleId, workspaceId, activeHash: hash, status: "active", ...(allowFenced ? {
@@ -47,25 +53,29 @@ async function declaredProvider(tx: Prisma.TransactionClient, workspaceId: strin
   const version = await tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } } });
   if (!module || version?.status !== "approved") throw new CallError("forbidden", "Provider registration requires its approved active module");
 
-  const contracts = providerContracts(moduleManifestSchema.parse(version.manifest), declaration);
-  return { ...declaration, contracts } satisfies ProviderSnapshot;
+  const manifest = moduleManifestSchema.parse(version.manifest);
+  if (!matchesUse(manifest.uses, "agent", "register")) throw new CallError("forbidden", "Provider manifest must declare agent.register");
+  const contracts = providerContracts(manifest, declaration);
+  return { snapshot: { ...declaration, contracts } satisfies ProviderSnapshot,
+    startToolFields: providerStartToolFields(manifest, declaration.endpoints.start), manifest };
 }
 export async function assertProviderBinding(tx: Prisma.TransactionClient, workspaceId: string, binding: ProviderBinding) {
-  return checkProviderBinding(tx, workspaceId, binding);
+  const { snapshot, startToolFields } = await checkProviderBinding(tx, workspaceId, binding);
+  return { ...snapshot, startToolFields };
 }
 async function checkProviderBinding(tx: Prisma.TransactionClient, workspaceId: string, binding: ProviderBinding, allowFenced = false) {
   const snapshot = providerSnapshot(binding.declaration);
   const current = await declaredProvider(tx, workspaceId, binding, snapshot, allowFenced);
-  if (providerDigest(current) !== providerDigest(snapshot) || providerDigest([binding.moduleId, binding.hash,
+  if (providerDigest(current.snapshot) !== providerDigest(snapshot) || providerDigest([binding.moduleId, binding.hash,
     snapshot]) !== binding.revision) throw new CallError("conflict", "Admitted provider identity or endpoint contract changed");
-  return snapshot;
+  return current;
 }
 export async function registerAgentProvider(ports: StewardPorts, workspaceId: string, caller: Caller, raw: unknown) {
   if (caller.kind !== "module") throw new CallError("forbidden", "Only an approved active module can register a provider");
   const declaration = agentRegisterSchema.parse(raw);
   const row = await ports.db.$transaction(async tx => {
     await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${workspaceId}`;
-    const snapshot = await declaredProvider(tx, workspaceId, caller, declaration);
+    const { snapshot } = await declaredProvider(tx, workspaceId, caller, declaration);
     const prior = await tx.agentProvider.findUnique({ where: { workspaceId_id: { workspaceId, id: declaration.id } } });
     if (prior && prior.moduleId !== caller.moduleId) throw new CallError("conflict", "Provider id is registered by another module");
     const data = { moduleId: caller.moduleId, hash: caller.hash, revision: providerDigest([caller.moduleId, caller.hash, snapshot]),
@@ -113,7 +123,7 @@ export async function providerView(ports: StewardPorts, workspaceId: string, bin
     // An installed registration remains discoverable while its module is unavailable.
     if (observeHealth) error = String(failure instanceof Error ? failure.message : failure).slice(0, 300);
   }
-  logAvailabilityChange(`${workspaceId}:${binding.moduleId}`, snapshot.id, error);
+  logAvailabilityChange(`${workspaceId}:${binding.moduleId}:${binding.providerId}`, snapshot.id, error);
   const { contracts: _contracts, ...declaration } = snapshot;
   return { ...declaration, moduleId: binding.moduleId, hash: binding.hash, revision: binding.revision, available };
 }
@@ -144,12 +154,26 @@ async function boundProviderControl(tx: Prisma.TransactionClient, workspaceId: s
     moduleId: binding.moduleId, hash: binding.hash, revision: binding.revision, run: { workspaceId, providerLaunch: { isNot: null } } } });
   return admitted !== null && providerDigest(admitted.declaration) === providerDigest(binding.declaration);
 }
+const providerIdEndpoints = new Set<keyof ProviderDeclaration["endpoints"]>(["health", "start", "inspect", "transcript"]);
+function assertTranscriptPagination(declaration: ReturnType<typeof moduleManifestSchema.parse>["tools"][number] | undefined) {
+  const fields: Partial<Record<string, ModuleToolParameter>> = declaration?.parameters.properties ?? {};
+  if (!declaration?.readOnly || fields.page?.type !== "boolean" || fields.cursor?.type !== "string") {
+    // Only an approved read-only endpoint can serve history without persisting Provider replies.
+    throw new CallError("unavailable", "Provider transcript pagination is unsupported", "unsupported");
+  }
+}
 export async function callProviderEndpoint<T>(ports: StewardPorts, workspaceId: string, binding: ProviderBinding & { requestKey?: string },
   endpoint: keyof ProviderDeclaration["endpoints"], args: Record<string, unknown>): Promise<T> {
   const allowFenced = await boundProviderControl(ports.db, workspaceId, binding, endpoint, args);
-  const snapshot = await checkProviderBinding(ports.db, workspaceId, binding, allowFenced), tool = snapshot.endpoints[endpoint];
-  if (!tool) throw new CallError("unavailable", `Provider ${endpoint} is unsupported`);
-  return (await callSync(ports, kernelOrigin(workspaceId), { moduleId: binding.moduleId, tool }, args, { key: binding.requestKey, private: true,
+  const { snapshot, manifest } = await checkProviderBinding(ports.db, workspaceId, binding, allowFenced);
+  const tool = snapshot.endpoints[endpoint];
+  if (!tool) throw new CallError("unavailable", `Provider ${endpoint} is unsupported`, "unsupported");
+  const declaration = manifest.tools.find(candidate => candidate.name === tool);
+  if (endpoint === "transcript" && args.page === true) assertTranscriptPagination(declaration);
+  const fields: Partial<Record<string, ModuleToolParameter>> | undefined = declaration?.parameters.properties;
+  const input = providerIdEndpoints.has(endpoint) && fields?.providerId?.type === "string"
+    ? { ...args, providerId: binding.providerId } : args;
+  return (await callSync(ports, kernelOrigin(workspaceId), { moduleId: binding.moduleId, tool }, input, { key: binding.requestKey, private: true,
     expectedHash: binding.hash, expectedTarget: { moduleId: binding.moduleId } })).output as T;
 }
 export async function runProviderBinding(ports: StewardPorts, workspaceId: string, runId: string) {

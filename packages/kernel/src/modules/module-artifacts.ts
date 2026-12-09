@@ -46,6 +46,9 @@ export async function snapshotModuleMaterial(root: string, path: string, options
     try { recordFile = await directory.read(MODULE_MATERIAL_FILE, MODULE_SOURCE_MAX_BYTES); }
     catch (error) { throw Object.assign(new StewardError("invalid", "chrona-material.json is required and must be readable"), { cause: error }); }
     const record = moduleMaterialRecord([recordFile])!;
+    if (process.platform === "win32" && record.artifacts.some(artifact => artifact.executable)) {
+      throw new StewardError("invalid", "Windows module materials cannot require POSIX executable bits");
+    }
     const files = [recordFile];
     let sourceTotal = recordFile.bytes.byteLength, artifactTotal = 0;
     for (const path of record.source) {

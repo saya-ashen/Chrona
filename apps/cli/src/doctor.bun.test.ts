@@ -5,6 +5,8 @@ import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
 
 import { ensureSqliteDatabase } from "@chrona/db/sqlite-migrations";
+import { sqliteRuntimeLockPath } from "@chrona/db/sqlite-runtime-lock";
+import { cliMigrationsDir, cliTestEnv, spawnCli } from "./cli-process.fixture";
 import { inspectExternalApps, inspectLocalChrona, repairStaleRuntimeLock } from "./doctor";
 
 const originalEnv = { ...process.env };
@@ -126,6 +128,29 @@ describe("chrona doctor", () => {
       expect(quarantined).toContain(".stale-");
     } finally { rmSync(directory, { recursive: true, force: true }); }
   });
+
+  it("reports a malformed runtime lock and refuses repair without changing lock or database bytes", async () => {
+    const root = mkdtempSync(join(tmpdir(), "chrona-doctor-malformed-lock-"));
+    const env = { ...cliTestEnv(root), CHRONA_MIGRATIONS_DIR: cliMigrationsDir };
+    const databasePath = join(root, "data", "chrona.db");
+    const databaseUrl = `file:${databasePath}`;
+    const lockPath = sqliteRuntimeLockPath(databaseUrl);
+    const lockContents = '{"pid":';
+    try {
+      ensureSqliteDatabase({ databaseUrl, migrationsDir: cliMigrationsDir });
+      writeFileSync(lockPath, lockContents, { mode: 0o600 });
+      const before = readFileSync(databasePath);
+      const doctor = await spawnCli(root, env, "bun-entry.ts", "doctor").result;
+      expect(doctor.code).toBe(1);
+      expect(doctor.stdout).toContain("[ok] databaseIntegrity: SQLite integrity check passed");
+      expect(doctor.stdout).toContain("[error] runtimeLock: Malformed database lock");
+      const repair = await spawnCli(root, env, "bun-entry.ts", "doctor", "--repair-stale-lock").result;
+      expect(repair.code).toBe(1);
+      expect(repair.stderr).toContain("will not repair a malformed database maintenance lock");
+      expect(readFileSync(lockPath, "utf8")).toBe(lockContents);
+      expect(readFileSync(databasePath)).toEqual(before);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 30_000);
 
   it("flags an unprotected public bind", () => {
     process.env.DATABASE_URL = `file:${join(tmpdir(), "chrona-doctor-missing.db")}`;

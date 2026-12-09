@@ -1,5 +1,7 @@
-import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { testDb } from "../__testing__/test-db";
 import { handleModuleCall } from "../modules/module-effects";
@@ -22,7 +24,7 @@ async function fixture(definition = google, publicUrl: string | null = "https://
   cleanups.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspaceId = (await db.workspace.create({ data: { name: "oauth" } })).id;
   const ports: StewardPorts = { db, dataDir, now: () => new Date(), publicUrl };
-  const manifest = (oauth: OAuthDefinition) => moduleManifestSchema.parse({ name: "mail", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: ["network"], secrets: [{ name, oauth }] });
+  const manifest = (oauth: OAuthDefinition) => moduleManifestSchema.parse({ name: "mail", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: ["network"], uses: ["secrets.*"], secrets: [{ name, oauth }] });
   const initial = manifest(definition);
   const module = await db.module.create({ data: { workspaceId, name: "mail", activeHash: "v1" } });
   await db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", manifest: initial, source: "provider", intent: {}, report: {}, status: "approved" } });
@@ -52,7 +54,7 @@ async function fixture(definition = google, publicUrl: string | null = "https://
   }
   async function owner() {
     const manifest = moduleManifestSchema.parse({ name: "web", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["*"],
-        authority: "owner"
+        admin: true
     });
     const page = await db.module.create({ data: { workspaceId, name: "web", activeHash: "page" } });
     await db.moduleVersion.create({ data: { moduleId: page.id, hash: "page", manifest, source: "provider", intent: {}, report: {}, status: "approved" } });
@@ -70,6 +72,26 @@ function provider(replies: (body: URLSearchParams) => { status?: number; json: R
   }) as typeof fetch;
   return requests;
 }
+
+test.skipIf(process.platform !== "darwin")("[REL-015] credential storage accepts the macOS temporary root alias", async () => {
+  const data = await mkdtemp("/tmp/chrona-secret-storage-");
+  cleanups.push(() => rm(data, { recursive: true, force: true }));
+  expect(await realpath(data)).toBe(`/private${data}`);
+  const store = createSecrets(data);
+  await store.write("demo", { apiKey: "fixture" });
+  expect(await store.read("demo")).toEqual({ apiKey: "fixture" });
+  expect((await store.list()).map(secret => secret.name)).toEqual(["demo"]);
+  await store.remove("demo");
+  expect(await store.read("demo")).toBeNull();
+});
+
+test.skipIf(process.platform === "win32")("credential storage rejects caller-created data directory symlinks", async () => {
+  const data = await mkdtemp("/tmp/chrona-secret-storage-");
+  cleanups.push(() => rm(data, { recursive: true, force: true }));
+  const alias = join(data, "alias");
+  await symlink(await realpath(data), alias, "dir");
+  await expect(createSecrets(alias).list()).rejects.toThrow("Unsafe data directory");
+});
 
 test("manifest OAuth definitions require query-free HTTPS endpoints and cannot replace PKCE/state fields", () => {
   const parse = (oauth: unknown) => moduleManifestSchema.safeParse({ name: "mail", entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, secrets: [{ name: "mail_google", oauth }] }).success;
@@ -100,7 +122,9 @@ test("PKCE/state, Google offline extras, bound callback, rotation and cache rema
   expect((await completeOAuth(f.ports, { state: "forged", code: "c" })).ok).toBe(false);
   expect((await completeOAuth(f.ports, { state, code: "c" })).ok).toBe(true);
   expect((await completeOAuth(f.ports, { state, code: "c" })).ok).toBe(false);
-  expect(requests[0]!.body.get("code_verifier")).toBeTruthy();
+  const exchange = requests[0]!.body;
+  expect(Object.fromEntries(exchange)).toMatchObject({ grant_type: "authorization_code", code: "c", redirect_uri: started.redirectUri, client_id: "cid" });
+  expect(url.searchParams.get("code_challenge")).toBe(createHash("sha256").update(exchange.get("code_verifier")!).digest("base64url"));
   expect(await f.store.read("mail_google")).toMatchObject({ refreshToken_work: "r-1", oauthBinding_work: oauthDefinitionIdentity("mail_google", google), oauthManaged: "1" });
   const visible = await f.call("secrets.get", { name: "mail_google" });
   expect(visible.value).not.toHaveProperty("oauthBinding_work");
@@ -169,7 +193,7 @@ test("undeclared OAuth authorization requires checked owner authority rather tha
   const manifest = moduleManifestSchema.parse(version.manifest);
   const args = { ...f.args, scopes: google.scopes };
   for (const part of [{ uses: ["secrets.authorize"] }, { uses: ["chat.send"] }, { uses: [], listen: "/" }]) {
-    await f.db.moduleVersion.update({ where, data: { manifest: { ...manifest, authority: undefined, ...part } } });
+    await f.db.moduleVersion.update({ where, data: { manifest: { ...manifest, admin: false, ...part } } });
     await expect(owner("secrets.authorize", args)).rejects.toMatchObject({ code: "forbidden" });
   }
   await f.db.moduleVersion.update({ where, data: { manifest, status: "candidate" } });
@@ -314,4 +338,220 @@ test("denial, missing URL, undeclared scopes/provider and invalid_grant fail exp
   await f.bound();
   provider(() => ({ status: 400, json: { error: "invalid_grant" } }));
   await expect(f.call("secrets.token", f.args)).rejects.toMatchObject({ code: "unavailable", reason: "reauthorize" });
+});
+
+function oauthClock() {
+  const clock = spyOn(Date, "now");
+  cleanups.push(async () => { clock.mockRestore(); });
+  clock.mockReturnValue(Date.UTC(2026, 0, 1));
+  return clock;
+}
+
+test("account and scope bounds are checked before OAuth exchange", async () => {
+  const f = await fixture(google, "https://chrona.example/");
+  const requests = provider(() => ({ json: { refresh_token: "synthetic-refresh" } }));
+  for (const account of ["A", "1work", "a-b", "a".repeat(31)]) {
+    await expect(f.authorize(account)).rejects.toMatchObject({ code: "invalid" });
+  }
+  const account = `a${"_".repeat(29)}`;
+  const { started, url, state } = await f.authorize(account);
+  expect(started.redirectUri).toBe("https://chrona.example/oauth/callback");
+  expect(url.searchParams.get("scope")).toBe(google.scopes[0]!);
+  expect(requests).toHaveLength(0);
+  expect(await completeOAuth(f.ports, { state, code: "synthetic-code" })).toMatchObject({ ok: true });
+  expect(requests).toHaveLength(1);
+  expect(await f.store.read(f.args.name)).toMatchObject({ [`refreshToken_${account}`]: "synthetic-refresh" });
+  await f.update({ ...google, accounts: false });
+  await expect(f.authorize("work")).rejects.toMatchObject({ code: "invalid" });
+  await expect(f.call("secrets.token", { ...f.args, account })).rejects.toMatchObject({ code: "invalid" });
+  const malformed = await fixture({ ...google, scopes: ["two words"] });
+  await expect(malformed.authorize()).rejects.toMatchObject({ code: "invalid" });
+  expect(requests).toHaveLength(1);
+});
+
+test("OAuth state expires at equality and the next start reclaims expired capacity", async () => {
+  const f = await fixture(), clock = oauthClock();
+  const requests = provider(() => ({ json: { refresh_token: "synthetic-refresh" } }));
+  const starts = [];
+  for (let i = 0; i < 20; i++) starts.push(await f.authorize());
+  expect(new Set(starts.map(start => start.state)).size).toBe(20);
+  await expect(f.authorize()).rejects.toMatchObject({ code: "conflict" });
+  const expiry = Date.parse(starts[0]!.started.expiresAt);
+  clock.mockReturnValue(expiry - 1);
+  expect(await completeOAuth(f.ports, { state: starts[0]!.state, code: "synthetic" })).toMatchObject({ ok: true });
+  await f.authorize();
+  await expect(f.authorize()).rejects.toMatchObject({ code: "conflict" });
+  clock.mockReturnValue(expiry);
+  expect(await completeOAuth(f.ports, { state: starts[1]!.state, code: "synthetic" })).toMatchObject({ ok: false });
+  const fresh = await f.authorize();
+  expect(Date.parse(fresh.started.expiresAt)).toBe(expiry + 600_000);
+  await f.authorize(); // Two starts need an expired slot beyond the one the callback consumed.
+  expect(await completeOAuth(f.ports, { state: starts[2]!.state, code: "synthetic" })).toMatchObject({ ok: false });
+  expect(requests).toHaveLength(1);
+});
+
+test("OAuth callback consumes state before exchange, even when the reply is lost", async () => {
+  const f = await fixture(), { state } = await f.authorize();
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const errors: string[] = [];
+  const logger = spyOn(console, "error").mockImplementation(value => { errors.push(String(value)); });
+  cleanups.push(async () => { logger.mockRestore(); });
+  let exchanges = 0;
+  const fetcher = (async () => {
+    exchanges++;
+    if (exchanges === 1) {
+      entered.resolve();
+      await release.promise;
+    }
+    throw new Error("synthetic-provider-private-error");
+  }) as unknown as typeof fetch;
+  const first = completeOAuth(f.ports, { state, code: "synthetic-code" }, fetcher);
+  try {
+    await entered.promise;
+    const consumed = { ok: false, message: "授权链接无效或已过期，请重新发起授权。" };
+    expect(await completeOAuth(f.ports, { state, code: "duplicate-code" }, fetcher)).toEqual(consumed);
+    expect(await completeOAuth(f.ports, { state, error: "access_denied" }, fetcher)).toEqual(consumed);
+  } finally {
+    release.resolve();
+    await first;
+  }
+  const failed = await first;
+  expect(failed).toMatchObject({ ok: false, message: "换取令牌失败，请确认回调地址已在应用中登记后重试。" });
+  expect(await completeOAuth(f.ports, { state, code: "retry-code" }, fetcher)).toMatchObject({ ok: false });
+  expect(exchanges).toBe(1);
+  expect(await f.store.read(f.args.name)).toEqual({ clientId: "cid", clientSecret: "cs" });
+  expect(await f.db.audit.count({ where: { kind: "secret_set" } })).toBe(0);
+  expect(errors.map(error => JSON.parse(error))).toContainEqual({ component: "oauth", event: "operation.failed", error: "CallError: OAuth provider unreachable" });
+  expect(JSON.stringify([failed, errors])).not.toContain("synthetic-provider-private-error");
+});
+
+test("cancelled, incomplete and invalid exchanges cannot be replayed or persist a token", async () => {
+  const f = await fixture();
+  const cases = [{ error: "access_denied", code: "ignored" }, { error: "provider-private-error" }, {}];
+  const requests = provider(body => body.get("code") === "too-long"
+    ? { json: { refresh_token: "x".repeat(8193) } }
+    : { status: 400, json: { refresh_token: "synthetic-unusable" } });
+  for (const query of [...cases, { code: "too-long" }, { code: "failed-exchange" }]) {
+    const { state } = await f.authorize();
+    const result = await completeOAuth(f.ports, { state, ...query });
+    expect(result.ok).toBe(false);
+    expect(result.message).not.toContain("provider-private-error");
+    expect(await completeOAuth(f.ports, { state, code: "retry-code" })).toMatchObject({ ok: false });
+  }
+  expect(requests.map(request => request.body.get("code"))).toEqual(["too-long", "failed-exchange"]);
+  expect(await f.store.read(f.args.name)).toEqual({ clientId: "cid", clientSecret: "cs" });
+  expect(await f.db.audit.count({ where: { kind: "secret_set" } })).toBe(0);
+});
+
+test("removing a credential after code exchange starts discards a late successful reply", async () => {
+  const f = await fixture(), owner = await f.owner(), { state } = await f.authorize();
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  let exchanges = 0;
+  const fetcher = (async () => {
+    exchanges++;
+    entered.resolve();
+    await release.promise;
+    return Response.json({ refresh_token: "synthetic-late-refresh" });
+  }) as unknown as typeof fetch;
+  const callback = completeOAuth(f.ports, { state, code: "synthetic" }, fetcher);
+  try {
+    await entered.promise;
+    expect(await owner("secrets.remove", { name: f.args.name })).toEqual({ name: f.args.name, configured: false });
+  } finally {
+    release.resolve();
+    await callback;
+  }
+  expect(await callback).toEqual({ ok: false, message: "凭据在授权期间被更换或删除，请重新发起授权。" });
+  expect(exchanges).toBe(1);
+  await expect(f.call("secrets.get", { name: f.args.name })).rejects.toMatchObject({ code: "unavailable" });
+  expect(await f.db.audit.count({ where: { kind: "secret_set" } })).toBe(0);
+  expect(await f.db.audit.count({ where: { kind: "secret_removed" } })).toBe(1);
+});
+
+test("removing one OAuth account rejects its late refresh and preserves another account", async () => {
+  const f = await fixture(), owner = await f.owner();
+  for (const account of ["work", "personal"]) {
+    const { state } = await f.authorize(account);
+    const reply = (async () => Response.json({ refresh_token: `synthetic-${account}` })) as unknown as typeof fetch;
+    expect(await completeOAuth(f.ports, { state, code: "synthetic" }, reply)).toMatchObject({ ok: true });
+  }
+  const refreshed: (string | null)[] = [];
+  globalThis.fetch = (async (_url: string, init: RequestInit) => {
+    const refresh = new URLSearchParams(String(init.body)).get("refresh_token");
+    refreshed.push(refresh);
+    if (refresh === "synthetic-work") {
+      expect(await owner("secrets.remove", { name: f.args.name, field: "refreshToken_work" })).toEqual({ name: f.args.name, configured: true });
+      return Response.json({ access_token: "synthetic-late-access", expires_in: 3600, refresh_token: "synthetic-late-rotation" });
+    }
+    return Response.json({ access_token: "synthetic-personal-access", expires_in: 3600 });
+  }) as typeof fetch;
+  const token = (account: string) => f.call("secrets.token", { ...f.args, account });
+  await expect(token("work")).rejects.toMatchObject({ code: "unavailable", reason: "reauthorize" });
+  await expect(token("work")).rejects.toMatchObject({ code: "unavailable", reason: "reauthorize" });
+  expect(await token("personal")).toMatchObject({ accessToken: "synthetic-personal-access" });
+  expect(await token("personal")).toMatchObject({ accessToken: "synthetic-personal-access" });
+  expect(refreshed).toEqual(["synthetic-work", "synthetic-personal"]);
+  const saved = await f.store.read(f.args.name);
+  expect(saved).not.toHaveProperty("refreshToken_work");
+  expect(saved).toMatchObject({ refreshToken_personal: "synthetic-personal" });
+  expect(await f.call("secrets.get", { name: f.args.name })).toEqual({ value: { clientId: "cid", oauthManaged: "1" } });
+});
+
+test("OAuth refresh respects the exact cache window and rejects invalid provider tokens", async () => {
+  const f = await fixture(), clock = oauthClock();
+  await f.bound();
+  let tokenData: { access_token: string; expires_in: number; refresh_token?: string } = { access_token: "first", expires_in: 100_000 };
+  let status = 200;
+  const requests = provider(() => ({ status, json: tokenData }));
+  const token = () => f.call("secrets.token", f.args);
+  const expiry = Date.now() + 86_400_000;
+  expect(await token()).toEqual({ accessToken: "first", expiresAt: new Date(expiry).toISOString() });
+  clock.mockReturnValue(expiry - 60_001);
+  expect(await token()).toMatchObject({ accessToken: "first" });
+  expect(requests).toHaveLength(1);
+  clock.mockReturnValue(expiry - 60_000);
+  for (const invalid of [{ access_token: "no", expires_in: 60 }, { access_token: "", expires_in: 61 },
+    { access_token: "x".repeat(16_385), expires_in: 61 }]) {
+    tokenData = { ...invalid, refresh_token: "synthetic-rejected-rotation" };
+    await expect(token()).rejects.toMatchObject({ code: "unavailable", message: "OAuth provider returned an invalid token" });
+  }
+  status = 503;
+  await expect(token()).rejects.toMatchObject({ code: "unavailable", message: "OAuth provider refused the refresh" });
+  status = 200;
+  tokenData = { access_token: "x".repeat(16_384), expires_in: 61, refresh_token: "x".repeat(8193) };
+  expect(await token()).toEqual({ accessToken: tokenData.access_token, expiresAt: new Date(expiry + 1000).toISOString() });
+  expect(requests.map(request => request.body.get("refresh_token"))).toEqual(Array(6).fill("r-1"));
+  expect(await f.store.read(f.args.name)).toMatchObject({ refreshToken: "r-1" });
+});
+
+test("[KERNEL-150] revoking an account invalidates an unconsumed authorization for that account", async () => {
+  const f = await fixture(), owner = await f.owner();
+  const account = "work", requests = provider(() => ({ json: { refresh_token: "synthetic-work" } }));
+  const initial = await f.authorize(account);
+  expect(await completeOAuth(f.ports, { state: initial.state, code: "initial" })).toMatchObject({ ok: true });
+  const pending = await f.authorize(account), unconsumed = await f.authorize(account), other = await f.authorize("personal");
+  expect(await owner("secrets.remove", { name: f.args.name, field: "refreshToken_work" })).toEqual({ name: f.args.name, configured: true });
+  const result = await completeOAuth(f.ports, { state: pending.state, code: "late" });
+  const saved = await f.store.read(f.args.name);
+  expect({ ok: result.ok, exchanges: requests.length, refreshToken: saved?.refreshToken_work,
+    writes: await f.db.audit.count({ where: { kind: "secret_set" } }) }).toEqual({ ok: false, exchanges: 1, refreshToken: undefined, writes: 2 });
+  expect(await completeOAuth(f.ports, { state: other.state, code: "other" })).toMatchObject({ ok: true });
+  const renewed = await f.authorize(account);
+  expect(await completeOAuth(f.ports, { state: renewed.state, code: "renewed" })).toMatchObject({ ok: true });
+  expect(await completeOAuth(f.ports, { state: unconsumed.state, code: "again" })).toMatchObject({ ok: false });
+  expect(requests).toHaveLength(3);
+});
+
+test("[KERNEL-155] malformed OAuth replies do not expose provider credentials in logs", async () => {
+  const f = await fixture(), { state } = await f.authorize();
+  const marker = "SYNTHETIC_PROVIDER_TOKEN";
+  const errors: string[] = [];
+  const logger = spyOn(console, "error").mockImplementation(value => { errors.push(String(value)); });
+  cleanups.push(async () => { logger.mockRestore(); });
+  const fetcher = (async () => new Response(`{"refresh_token":${marker}}`)) as unknown as typeof fetch;
+  const result = await completeOAuth(f.ports, { state, code: "synthetic" }, fetcher);
+  expect(result.ok).toBe(false);
+  expect(result.message).not.toContain(marker);
+  expect(errors).not.toHaveLength(0);
+  expect(JSON.stringify(errors)).not.toContain(marker);
 });

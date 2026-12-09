@@ -156,7 +156,7 @@ test.each([299, 300, 301, 800])("%i-character incident reasons satisfy routed he
   const listed = await createModules(f.ports, f.workspace.id).list();
   expect(listed[0]!.health).toEqual(health.items[0]!);
   // Exercise another legitimate routed request after both diagnostic outputs were validated.
-  const next = await callSync(f.ports, origin, "modules.describe", { query: "modules.health" });
+  const next = await callSync(f.ports, origin, "modules.tools", { query: "modules.health" });
   expect(next.output).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ target: "modules.health" })]) });
   // Keyless reads leave no ledger rows.
   expect(await f.db.moduleInvocation.count({ where: { id: { in: [healthCall.callId, diagnosticsCall.callId, next.callId] } } })).toBe(0);
@@ -225,18 +225,20 @@ test("health pages by name, filters open before pagination and isolates workspac
   expect((await createModules(f.ports, other.id).health()).items.map(item => item.module)).toEqual(["foreign"]);
 });
 
-test("detailed diagnostics admit Provider, owner and available modules without a uses entry", async () => {
+test("detailed diagnostics require a declared use from modules and admit owner and system callers", async () => {
   const f = await fixture(); registerSystemModules();
   await f.fail();
   for (const name of ["web", "mcp", "other"]) {
     const module = await f.db.module.create({ data: { workspaceId: f.workspace.id, name, activeHash: name } });
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], uses: [] });
+    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [],
+      uses: name === "other" ? [] : ["modules.health"] });
     await f.db.moduleVersion.create({ data: { moduleId: module.id, hash: name, manifest, source: "user", status: "approved", report: {}, intent: {} } });
     const origin = { workspaceId: f.workspace.id, caller: { kind: "module" as const, moduleId: module.id, module: name, hash: name }, chain: [], path: [] };
     const request = callSync(f.ports, origin, "modules.health", { moduleId: f.module.id, detail: true });
-    expect((await request).output).toMatchObject({ items: [{ module: "example", incidents: [{ failures: 1 }] }] });
+    if (name === "other") await expect(request).rejects.toMatchObject({ code: "forbidden" });
+    else expect((await request).output).toMatchObject({ items: [{ module: "example", incidents: [{ failures: 1 }] }] });
   }
-  for (const caller of [{ kind: "owner" as const, via: null }, { kind: "provider" as const, runId: "test-run" }]) {
+  for (const caller of [{ kind: "owner" as const, via: null }, { kind: "system" as const, module: "agent" }]) {
     expect((await callSync(f.ports, { workspaceId: f.workspace.id, caller, chain: [], path: [] }, "modules.health", {} )).output).toMatchObject({ items: expect.any(Array) });
   }
 });

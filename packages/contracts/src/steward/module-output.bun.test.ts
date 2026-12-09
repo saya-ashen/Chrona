@@ -27,6 +27,17 @@ test.each([
   expect(moduleOutputSchema.safeParse(schema).success).toBe(false);
 });
 
+test("output contract size is inclusive and empty schemas round trip without narrowing JSON", () => {
+  const schema = { description: "é".repeat(7982) };
+  expect(JSON.stringify(schema)).toHaveLength(8000);
+  expect(moduleOutputSchema.parse(JSON.parse(JSON.stringify(schema)))).toEqual(schema);
+  expect(moduleOutputSchema.safeParse({ description: `${schema.description}é` }).success).toBe(false);
+  const unrestricted = compileModuleOutput(moduleOutputSchema.parse({}));
+  for (const value of [[], {}, null, false, ""]) expect(unrestricted.parse(value)).toEqual(value);
+  expect(moduleOutputSchema.safeParse({ allOf: [] }).success).toBe(false);
+  expect(moduleOutputSchema.safeParse({ type: [] }).success).toBe(false);
+});
+
 test("tool output is mandatory in strict manifests", () => {
   const manifest = { name: "fixture", entry: "index.ts", effects: [], tests: ["test.ts"], tools: [
     { name: "get", description: "Read", parameters: { type: "object" },

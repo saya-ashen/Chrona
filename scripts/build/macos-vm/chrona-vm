@@ -1,0 +1,82 @@
+#!/bin/bash
+set -euo pipefail
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+# Keep the packaged instance and its settings separate from the user's ordinary Lima instances.
+export LIMA_HOME="$HOME/.lima-chrona"
+root=$(cd -- "$(dirname -- "$0")" && pwd -P)
+instance=chrona-vm
+command=${1:-help}
+case "$command" in
+  help|-h|--help)
+    printf '%s\n' 'Usage: ./chrona-vm setup [--retry|--login-link] | start | stop | status' \
+      'Web: http://127.0.0.1:43120. Keep this terminal open while Chrona runs.'
+    exit 0 ;;
+  setup|start|stop|status) shift ;;
+  *) fail "Unknown command: $command. Run ./chrona-vm --help." ;;
+esac
+case "$command:$#:${1:-}" in
+  *:0:|setup:1:--retry|setup:1:--login-link) ;;
+  *) fail 'Invalid arguments. Run ./chrona-vm --help.' ;;
+esac
+[[ $(uname -s) == Darwin ]] || fail 'This launcher requires macOS.'
+read -r architecture < "$root/architecture"
+if [[ $(sysctl -in hw.optional.arm64) == 1 ]]; then host_arch=arm64; else host_arch=$(uname -m); fi
+[[ "$architecture" == "$host_arch" ]] || fail "This package requires $architecture. Download the package for $host_arch."
+command -v limactl >/dev/null || fail 'Install Lima 2.x (brew install lima), then rerun this command.'
+
+case "$command" in
+  status) exec limactl list "$instance" ;;
+  stop)
+    if [[ $(limactl list "$instance" --format '{{.Status}}') == Running ]]; then
+      limactl shell --workdir /tmp "$instance" bash -c '
+        if systemctl --quiet is-active chrona-vm.service; then sudo -n systemctl stop chrona-vm.service; fi
+      '
+    fi
+    exec limactl stop "$instance" ;;
+esac
+
+(cd -- "$root" && shasum -a 256 -c payload.sha256) || fail 'The bundled Linux payload failed SHA-256 verification.'
+read -r digest _ < "$root/payload.sha256"
+[[ "$digest" =~ ^[0-9a-f]{64}$ ]] || fail 'Invalid payload digest.'
+[[ -t 0 && -t 1 ]] || fail 'Run setup or start in an interactive macOS terminal.'
+if ! limactl list "$instance" --format '{{.Name}}' | grep -qx "$instance"; then
+  # Lima defaults to its own executable architecture, which can differ under Rosetta.
+  guest_arch=$architecture
+  if [[ "$architecture" == arm64 ]]; then guest_arch=aarch64; fi
+  limactl create --tty=false --name="$instance" --arch="$guest_arch" "$root/lima.yaml"
+fi
+limactl start --tty=false "$instance"
+
+# Stream into a private guest temporary file. A disconnected copy cannot become an installed release.
+limactl shell --tty=false --workdir /tmp "$instance" bash -c '
+  set -euo pipefail
+  umask 077
+  digest=$1
+  releases=$HOME/.local/share/chrona-vm/releases
+  mkdir -p "$releases"
+  if [[ -x "$releases/$digest/chrona" ]]; then
+    cat >/dev/null
+    exit 0
+  fi
+  stage=$(mktemp -d "$releases/.install.XXXXXX")
+  trap '\''rm -rf -- "$stage"'\'' EXIT
+  cat > "$stage/payload.tar.gz"
+  printf "%s  %s\n" "$digest" "$stage/payload.tar.gz" | sha256sum --check --status
+  mkdir "$stage/release"
+  tar -xpzf "$stage/payload.tar.gz" --no-same-owner --strip-components=1 -C "$stage/release"
+  test -x "$stage/release/chrona"
+  mv --no-clobber --no-target-directory "$stage/release" "$releases/$digest"
+  test -x "$releases/$digest/chrona"
+' chrona-install "$digest" < "$root/payload.tar.gz" > /dev/null
+
+printf '%s\n' 'Web opens at http://127.0.0.1:43120. Open the first-login link from Setup in your Mac browser.'
+exec limactl shell --workdir /tmp "$instance" bash -c '
+  set -euo pipefail
+  digest=$1; shift
+  exec sudo -n systemd-run --pty --wait --collect --quiet --unit=chrona-vm --uid="$(id -u)" --working-directory="$HOME" \
+    --setenv=HOME="$HOME" --setenv=CHRONA_RESOURCE_ACCOUNTING=1 --setenv=CHRONA_NO_OPEN=1 \
+    --property=Delegate=cpu,memory --property=DelegateSubgroup=chrona-host \
+    --property=KillMode=mixed --property=TimeoutStopSec=90s -- \
+    "$HOME/.local/share/chrona-vm/releases/$digest/chrona" "$@" --no-open --host 127.0.0.1 --port 43120
+' chrona-run "$digest" "$command" "$@"

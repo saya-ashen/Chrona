@@ -30,7 +30,7 @@ export async function verifyKernelConsumer(harness: ConsumerHarness) {
   assert.equal((await call("ordinary", "settings.update", { timezone: "UTC" })).error?.code, "forbidden");
   assert.equal(object(await call("owner", "settings.update", { timezone: "UTC" })).timezone, "UTC");
   assert.equal((await call("owner", "settings.update", { settings: "{}" })).error?.code, "invalid");
-  assert.equal((await call("owner", "modules.tools")).error?.code, "not_found");
+  assert.ok(Array.isArray(object(await call("owner", "modules.tools")).items));
   const secret = { name: "consumer_fixture", value: { token: "synthetic-consumer-value" } };
   assert.equal((await call("ordinary", "secrets.set", secret)).error?.code, "forbidden");
   ok(await call("owner", "secrets.set", secret));

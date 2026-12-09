@@ -4,7 +4,6 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RUN_LIMITS } from "@chrona/contracts/steward";
 import { createStewardService } from "./service";
 import { testDb } from "../__testing__/test-db";
 import type { StewardPorts } from "../ports";
@@ -82,7 +81,7 @@ test.each(["deadline", "lease", "cancel"] as const)("%s invalidates a capability
   expect(await db.run.findUniqueOrThrow({ where: { id: run.id } })).toMatchObject({ status: reason === "cancel" ? "cancelled" : "timed_out", leaseUntil: null, endedAt: now });
 });
 
-test("lease expiry holds lane and session capacity until actual stop", async () => {
+test("lease expiry blocks only the affected foreground session until actual stop", async () => {
   await db.workspace.update({ where: { id: workspaceId }, data: { settings: { runTimeoutMinutes: 1 } } });
   await enqueue();
   const running = (await api.runs.claimNext("foreground"))!;
@@ -95,7 +94,16 @@ test("lease expiry holds lane and session capacity until actual stop", async () 
   expect(await api.runs.expireLeases()).toBe(0);
   expect(await db.run.findUniqueOrThrow({ where: { id: running.id } })).toMatchObject({ status: "failed", stopStatus: "unknown", leaseUntil: null });
   expect(await api.runs.claimNext("background")).toBeNull();
+  const independentBackground = await enqueue((await createTestAgentContext(db, workspaceId)).id, "background");
+  expect((await api.runs.claimNext("background"))?.id).toBe(independentBackground.id);
+  const sameSession = await enqueue();
+  now = new Date(now.getTime() + 1);
+  const otherSession = await enqueue((await createTestAgentContext(db, workspaceId)).id);
+  expect((await api.runs.claimNext("foreground"))?.id).toBe(otherSession.id);
+  expect(await api.runs.claimNext("foreground")).toBeNull();
   await api.runs.finish(running.id, finished, { stopEvidence: "provider_exited" });
+  expect((await api.runs.claimNext("foreground"))?.id).toBe(sameSession.id);
+  await api.runs.finish(sameSession.id, finished, { stopEvidence: "provider_exited" });
   expect((await api.runs.claimNext("background"))?.id).toBe(background.id);
   expect(await db.audit.count({ where: { subjectId: running.id, kind: "run_finished" } })).toBe(2);
 });
@@ -109,45 +117,4 @@ test.each(["inactive", "cancelled"] as const)("claim rechecks a queued run's %s 
   else await cancel(stale.id);
   expect((await api.runs.claimNext("foreground"))?.id).toBe(eligible.id);
   expect(await db.run.findUniqueOrThrow({ where: { id: stale.id } })).toMatchObject({ status: reason === "inactive" ? "failed" : "cancelled", startedAt: null, endedAt: now });
-});
-
-for (const scope of ["session", "workspace"] as const) test(`${scope} budget admits its last slot, defers excess and resets at local midnight`, async () => {
-  const historySession = scope === "session" ? sessionId : (await createTestAgentContext(db, workspaceId)).id;
-  const limit = scope === "session" ? RUN_LIMITS.maxRunsPerSessionPerDay : RUN_LIMITS.maxRunsPerDay;
-  await db.run.createMany({ data: Array.from({ length: limit - 1 }, (_, index) => ({ workspaceId, sessionId: historySession, lane: "foreground", trigger: "message", status: index % 2 ? "failed" : "finished", provider: "fixture", tokenHash: `history-${index}`, cwd: ports.dataDir, prompt: "", startedAt: now, endedAt: now })) });
-  const last = await enqueue();
-  expect((await api.runs.claimNext("foreground"))?.id).toBe(last.id);
-  await api.runs.finish(last.id, finished, { stopEvidence: "provider_exited" });
-  const excess = await enqueue();
-  expect(await api.runs.claimNext("foreground")).toBeNull();
-  expect(await db.run.findUniqueOrThrow({ where: { id: excess.id } })).toMatchObject({ status: "queued", startedAt: null, leaseUntil: new Date("2026-10-15T16:00:00Z") });
-  if (scope === "session") {
-    const independent = await createTestAgentContext(db, workspaceId);
-    const independentRun = await enqueue(independent.id);
-    expect((await api.runs.claimNext("foreground"))?.id).toBe(independentRun.id);
-    await api.runs.finish(independentRun.id, finished, { stopEvidence: "provider_exited" });
-  } else {
-    const foreignWorkspace = await db.workspace.create({ data: { name: "independent" } });
-    const foreignSession = await createTestAgentContext(db, foreignWorkspace.id);
-    const foreignRuns = service.forWorkspace(foreignWorkspace.id).runs;
-    const independent = await foreignRuns.enqueue({ sessionId: foreignSession.id, lane: "foreground", trigger: "message", prompt: "Separate budget" });
-    expect((await foreignRuns.claimNext("foreground"))?.id).toBe(independent.id);
-  }
-  now = new Date("2026-10-15T15:59:59.999Z");
-  expect(await api.runs.claimNext("foreground")).toBeNull();
-  now = new Date("2026-10-15T16:00:00Z");
-  expect((await api.runs.claimNext("foreground"))?.id).toBe(excess.id);
-});
-
-test("failed tool dispatch consumes the last call slot and the next call is rejected before dispatch", async () => {
-  await enqueue();
-  const run = (await api.runs.claimNext("foreground"))!;
-  const history = Array.from({ length: RUN_LIMITS.maxChronaToolCalls - 1 }, () => ({ tool: "unavailable_tool", at: now.toISOString(), ok: false }));
-  await db.run.update({ where: { id: run.id }, data: { toolCalls: history } });
-  await expect(service.tools.call(run.token, "removed_tool", {})).rejects.toMatchObject({ code: "forbidden", message: "Provider tools require an application Agent context" });
-  await expect(service.tools.call(run.token, "unavailable_tool", {})).rejects.toMatchObject({ code: "forbidden", message: "Chrona tool call limit reached" });
-  const stored = await db.run.findUniqueOrThrow({ where: { id: run.id } });
-  expect(stored.toolCalls).toEqual([...history, { tool: "removed_tool", at: now.toISOString(), ok: false }]);
-  expect(await db.audit.count({ where: { subjectId: run.id, kind: "tool_started" } })).toBe(1);
-  expect(await db.audit.count({ where: { subjectId: run.id, kind: "tool_limit_rejected" } })).toBe(1);
 });

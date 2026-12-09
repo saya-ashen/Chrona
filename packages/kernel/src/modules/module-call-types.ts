@@ -12,5 +12,5 @@ export type Json = z.output<ReturnType<typeof z.json>>;
 export type CallOrigin = { workspaceId: string; caller: Caller; delegate?: Extract<Caller, { kind: "module" }>; chain: string[]; path: string[]; run?: { moduleRunId?: string;
   eventKey?: string; executionRunId?: string }; deadline?: number; waitingModuleRunId?: string; beforeDelivery?: () => Promise<void> };
 export type Tool = ModuleManifest["tools"][number];
-export type RoutedTool = Pick<Tool, "name" | "description" | "parameters" | "visibility" | "idempotent"> & { readOnly?: true;
-  output?: unknown; examples?: unknown; sideEffects?: unknown; errors?: unknown };
+export type RoutedTool = Pick<Tool, "name" | "description" | "parameters" | "visibility" | "idempotent" | "retainInput" | "policy" | "agentCallable"> & { readOnly?: true;
+  adminOnly?: boolean; output?: unknown; examples?: unknown; sideEffects?: unknown; errors?: unknown };

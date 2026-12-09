@@ -4,6 +4,7 @@
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
+import { discoverSpecFiles, evaluateSpecs, parsePrefixRegistry } from "./behavior-specs";
 import { contractSchemasDirectory, generateContractSchemas, serializeContractSchema } from "./generate-contract-schemas";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -11,7 +12,7 @@ const decoder = new TextDecoder();
 const MAX_STAGED_BLOB_BYTES = 1024 * 1024;
 const BOUNDARY_WARNING_BUDGET = 52;
 
-export type GuardrailCheckName = "hygiene" | "contracts" | "docker-closure" | "migrations" | "boundaries";
+export type GuardrailCheckName = "hygiene" | "contracts" | "docker-closure" | "migrations" | "boundaries" | "specs";
 
 export interface GuardrailFinding {
 	check: GuardrailCheckName;
@@ -198,7 +199,8 @@ function parsePrismaModels(schemaText: string): Array<{ table: string; columns: 
 
 export function checkMigrations(root = ROOT): GuardrailFinding[] {
 	const schemaPath = resolve(root, "packages/db/prisma/schema.prisma");
-	const sqlPath = resolve(root, "packages/db/prisma/migrations/0001_initial/migration.sql");
+	const migrations = resolve(root, "packages/db/prisma/migrations");
+	const sqlPath = resolve(migrations, "0001_initial/migration.sql");
 	if (!existsSync(schemaPath) || !existsSync(sqlPath)) {
 		return [{
 			check: "migrations",
@@ -208,15 +210,17 @@ export function checkMigrations(root = ROOT): GuardrailFinding[] {
 	}
 	const db = new Database(":memory:");
 	try {
-		db.exec(readFileSync(sqlPath, "utf8"));
+		const directories = readdirSync(migrations, { withFileTypes: true })
+			.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
+		for (const directory of directories) db.exec(readFileSync(resolve(migrations, directory, "migration.sql"), "utf8"));
 		const findings: GuardrailFinding[] = [];
 		for (const model of parsePrismaModels(readFileSync(schemaPath, "utf8"))) {
 			const rows = db.query(`PRAGMA table_info(${JSON.stringify(model.table)})`).all() as Array<{ name: string }>;
 			if (rows.length === 0) {
 				findings.push({
 					check: "migrations",
-					message: `Table '${model.table}' in packages/db/prisma/schema.prisma is missing from 0001_initial/migration.sql.`,
-					fix: `Regenerate migration: bunx prisma migrate diff --from-empty --to-schema packages/db/prisma/schema.prisma --script`,
+					message: `Table '${model.table}' in packages/db/prisma/schema.prisma is missing after applying the SQLite migrations.`,
+					fix: `Add the missing table in a new migration.`,
 				});
 				continue;
 			}
@@ -224,8 +228,8 @@ export function checkMigrations(root = ROOT): GuardrailFinding[] {
 			for (const col of model.columns.filter((c) => !existingCols.has(c))) {
 				findings.push({
 					check: "migrations",
-					message: `Column '${model.table}.${col}' in packages/db/prisma/schema.prisma is missing from 0001_initial/migration.sql.`,
-					fix: `Sync packages/db/prisma/migrations/0001_initial/migration.sql with packages/db/prisma/schema.prisma.`,
+					message: `Column '${model.table}.${col}' in packages/db/prisma/schema.prisma is missing after applying the SQLite migrations.`,
+					fix: `Add the missing column in a new migration.`,
 				});
 			}
 		}
@@ -233,7 +237,7 @@ export function checkMigrations(root = ROOT): GuardrailFinding[] {
 	} catch (error) {
 		return [{
 			check: "migrations",
-			message: `Failed to execute 0001_initial/migration.sql in SQLite: ${error instanceof Error ? error.message : String(error)}`,
+			message: `Failed to execute the migrations in SQLite: ${error instanceof Error ? error.message : String(error)}`,
 			fix: `Fix SQL syntax in packages/db/prisma/migrations/0001_initial/migration.sql.`,
 		}];
 	} finally {
@@ -294,6 +298,26 @@ export function checkBoundaries(root = ROOT): GuardrailFinding[] {
 	return findings;
 }
 
+export function checkSpecs(root = ROOT): GuardrailFinding[] {
+	const registryPath = resolve(root, "docs/specs/README.md");
+	if (!existsSync(registryPath)) {
+		return [{
+			check: "specs",
+			message: "Missing behavioral specification registry: docs/specs/README.md",
+			fix: "Restore docs/specs/README.md and run 'bun run check:specs --repo-only'.",
+		}];
+	}
+	const prefixes = parsePrefixRegistry(readFileSync(registryPath, "utf8"));
+	const report = evaluateSpecs(discoverSpecFiles(true, root), prefixes, { repoOnly: true });
+	return report.findings
+		.filter((item) => item.severity === "error")
+		.map((err) => ({
+			check: "specs" as const,
+			message: `${err.file}:${err.line} (${err.id}) [${err.code}] ${err.message}`,
+			fix: "Fix the spec entry or referenced test file and verify with 'bun run check:specs --repo-only'.",
+		}));
+}
+
 const STAGED_CHECK_RULES: Array<{ check: GuardrailCheckName; match: (p: string) => boolean }> = [
 	{
 		check: "contracts",
@@ -314,6 +338,13 @@ const STAGED_CHECK_RULES: Array<{ check: GuardrailCheckName; match: (p: string) 
 	{
 		check: "migrations",
 		match: (p) => p.startsWith("packages/db/prisma/"),
+	},
+	{
+		check: "specs",
+		match: (p) =>
+			p.startsWith("docs/specs/") ||
+			p.includes("behavior-spec") ||
+			/.(?:bun.test|integration.test|browser-test|test|spec).[cm]?[jt]sx?$/iu.test(p),
 	},
 ];
 
@@ -337,7 +368,7 @@ export interface RunGuardrailsOptions {
 export function runGuardrails(options: RunGuardrailsOptions = {}): GuardrailFinding[] {
 	const root = options.root ?? ROOT;
 	const defaultChecks: GuardrailCheckName[] = [
-		"hygiene", "contracts", "docker-closure", "migrations",
+		"hygiene", "contracts", "docker-closure", "migrations", "specs",
 		...(options.includeBoundaries ? ["boundaries" as const] : []),
 	];
 	const active = options.only
@@ -350,6 +381,7 @@ export function runGuardrails(options: RunGuardrailsOptions = {}): GuardrailFind
 	if (active.has("contracts")) findings.push(...checkContracts(resolve(root, "packages/contracts/schemas")));
 	if (active.has("docker-closure")) findings.push(...checkDockerClosure(root));
 	if (active.has("migrations")) findings.push(...checkMigrations(root));
+	if (active.has("specs")) findings.push(...checkSpecs(root));
 	if (active.has("boundaries")) findings.push(...checkBoundaries(root));
 	return findings;
 }

@@ -81,7 +81,7 @@ chrona admin git-push notify --commit <完整源码提交SHA> --expected-remote 
 
 ## 离线更新与旧版本
 
-离线安装使用停服 owner CLI `chrona admin install <package> --request-key <key>`；已有应用显式 `--update` 将固定发行候选交给正常 Git 合并与检查流程，不用发行快照覆盖本地定制。Pi 的 `--exact-release` 选择仅适用于真实发行固定 commit、批准身份及源码全等条件，仍经过正常检查与激活。详见[运维](operations.md)。
+离线安装使用停服 owner CLI `chrona admin install <package> --request-key <key>`；已有应用显式 `--update` 将固定发行候选交给正常 Git 合并与检查流程，不用发行快照覆盖本地定制。更新仍经过正常检查与激活。详见[运维](operations.md)。
 
 新安装、提交、导入及上游操作需要可执行的系统 Git。Git 缺失时明确失败；已有 store 中的受检版本与仍有匹配可信资源的 legacy 内置运行不要求先完成源码 Git 导入。普通应用的启动登记不会为了跟进新发行而 fetch 或覆盖当前版本。预装 Pi 同样保留用户选择，不在启动时自动补装或覆盖。
 

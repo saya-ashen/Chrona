@@ -25,8 +25,9 @@ type RuntimeOptions = {
 };
 export function createStewardRuntime(db: PrismaClient, options: RuntimeOptions = {}) {
   let stopping = false, pending = false;
+  const { maintainResources, ...hostPorts } = createModuleRuntimePorts(db, { ...options, accountResources: true });
   const ports: StewardPorts = {
-    ...createModuleRuntimePorts(db, options),
+    ...hostPorts,
     kernelUrl: options.port ? `http://127.0.0.1:${options.port}` : undefined,
     onQueued: () => tickOnce(), onRunFinished: async () => { wake(); },
   };
@@ -46,6 +47,7 @@ export function createStewardRuntime(db: PrismaClient, options: RuntimeOptions =
     running = (async () => {
       while (canTick()) {
         pending = false;
+        maintainResources?.();
         try { for (const failure of (await service.tick()).failures) reportError(failure.error); }
         catch (error) { reportError(error); }
       }

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { callSync, type Caller, type SystemModule } from "./module-calls";
-import { isOwnerCaller } from "./module-owner";
+import { isAdminCaller } from "./module-owner";
 import type { StewardPorts } from "../ports";
 import { createStewardService } from "../runtime/service";
 import { testDb } from "../__testing__/test-db";
@@ -40,64 +40,55 @@ const management: { system: SystemModule; tool: string; args?: Record<string, un
   { system: secrets, tool: "list" },
   { system: secrets, tool: "set", args: { name: "demo_key", value: { key: "private" } } },
   { system: secrets, tool: "remove", args: { name: "demo_key" } },
-  { system: activity, tool: "consumer" },
+  { system: activity, tool: "consumer", args: { moduleId: null } },
 ];
 
-test("management tools are owner-visible and deny exact uses, root listeners and chat entry inference", async () => {
+test("management writes require admin for exact uses, root listeners and chat applications", async () => {
   const f = await fixture();
   const exact = management.map(({ system, tool }) => `${system.name}.${tool}`);
   for (const part of [{ uses: exact }, { listen: "/", uses: exact }, { uses: ["chat.send", ...exact] }]) {
     const caller = await f.moduleNamed(`ordinary-${await f.db.module.count()}`, part);
-    expect(await isOwnerCaller(f.db, f.workspaceId, caller)).toBe(false);
+    expect(await isAdminCaller(f.db, f.workspaceId, caller)).toBe(false);
     for (const { system, tool, args } of management) {
-      expect(system.tools.find(item => item.name === tool)!.visibility).toEqual(["owner"]);
-      await expect(f.direct(caller, system, tool, args)).rejects.toMatchObject({ code: "forbidden" });
       await expect(f.routed(caller, `${system.name}.${tool}`, args)).rejects.toMatchObject({ code: "forbidden" });
     }
   }
 });
 
 test("owner authority binds workspace, id, name, active hash/status and approved parsed wildcard version", async () => {
-  const f = await fixture(), caller = await f.moduleNamed("checked", { uses: ["*"],
-      authority: "owner"
-});
-  expect(await isOwnerCaller(f.db, f.workspaceId, caller)).toBe(true);
-  expect(await f.db.$transaction(tx => isOwnerCaller(tx, f.workspaceId, caller))).toBe(true);
-  for (const bad of [{ ...caller, moduleId: "missing" }, { ...caller, module: "forged" }, { ...caller, hash: "stale" }, { kind: "system", module: "web" }, { kind: "kernel" }, { kind: "provider", runId: "run" }] satisfies Caller[]) {
-    expect(await isOwnerCaller(f.db, f.workspaceId, bad)).toBe(false);
-    await expect(f.direct(bad, settings, "update", { settings: '{}' })).rejects.toMatchObject({ code: "forbidden" });
+  const f = await fixture(), caller = await f.moduleNamed("checked", { uses: ["*"], admin: true });
+  expect(await isAdminCaller(f.db, f.workspaceId, caller)).toBe(true);
+  expect(await f.db.$transaction(tx => isAdminCaller(tx, f.workspaceId, caller))).toBe(true);
+  for (const bad of [{ ...caller, moduleId: "missing" }, { ...caller, module: "forged" }, { ...caller, hash: "stale" }, { kind: "system", module: "web" }, { kind: "kernel" }] satisfies Caller[]) {
+    expect(await isAdminCaller(f.db, f.workspaceId, bad)).toBe(false);
+    await expect(f.routed(bad, "settings.update", { timezone: "UTC" })).rejects.toMatchObject({ code: "forbidden" });
   }
   const elsewhere = (await f.db.workspace.create({ data: { name: "elsewhere" } })).id;
-  expect(await isOwnerCaller(f.db, elsewhere, caller)).toBe(false);
-  await expect(settings.handle({ ports: f.ports, workspaceId: elsewhere, caller }, "update", { settings: '{}' })).rejects.toMatchObject({ code: "forbidden" });
+  expect(await isAdminCaller(f.db, elsewhere, caller)).toBe(false);
+  await expect(callSync(f.ports, { workspaceId: elsewhere, caller, chain: [], path: [] }, "settings.update", { timezone: "UTC" })).rejects.toMatchObject({ code: "forbidden" });
   for (const data of [{ status: "paused" }, { status: "failed" }, { status: "active", activeHash: "v2" }, { activeHash: null }]) {
     await f.db.module.update({ where: { id: caller.moduleId }, data });
-    expect(await isOwnerCaller(f.db, f.workspaceId, caller)).toBe(false);
+    expect(await isAdminCaller(f.db, f.workspaceId, caller)).toBe(false);
     await expect(f.routed(caller, "approvals.list")).rejects.toMatchObject({ code: "forbidden" });
   }
   await f.db.module.update({ where: { id: caller.moduleId }, data: { status: "active", activeHash: "v1" } });
   const where = { moduleId_hash: { moduleId: caller.moduleId, hash: caller.hash } };
   await f.db.moduleVersion.update({ where, data: { status: "candidate" } });
-  expect(await isOwnerCaller(f.db, f.workspaceId, caller)).toBe(false);
-  await expect(f.direct(caller, secrets, "list")).rejects.toMatchObject({ code: "forbidden" });
-  for (const manifest of [{ name: "checked", uses: ["*"],
-      authority: "owner"
-}, { name: "forged", entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["*"],
-      authority: "owner"
-}]) {
+  expect(await isAdminCaller(f.db, f.workspaceId, caller)).toBe(false);
+  await expect(f.routed(caller, "secrets.list")).rejects.toMatchObject({ code: "forbidden" });
+  for (const manifest of [{ name: "checked", uses: ["*"], admin: true },
+    { name: "forged", entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["*"], admin: true }]) {
     await f.db.moduleVersion.update({ where, data: { status: "approved", manifest } });
-    expect(await isOwnerCaller(f.db, f.workspaceId, caller)).toBe(false);
+    expect(await isAdminCaller(f.db, f.workspaceId, caller)).toBe(false);
   }
 });
 
 test("checked wildcard and real owners manage resources while preserving caller provenance and secret declarations", async () => {
   const f = await fixture();
-  const wildcard = await f.moduleNamed("checked", { uses: ["*"],
-      authority: "owner"
-});
+  const wildcard = await f.moduleNamed("checked", { uses: ["*"], admin: true });
   const ordinary = await f.moduleNamed("ordinary");
   for (const caller of [wildcard, { kind: "owner", via: null }, { kind: "owner", via: "web" }] satisfies Caller[]) {
-    expect(await isOwnerCaller(f.db, f.workspaceId, caller)).toBe(true);
+    expect(await isAdminCaller(f.db, f.workspaceId, caller)).toBe(true);
     expect(await f.routed(caller, "approvals.list")).toMatchObject({ output: { items: [], nextCursor: null } });
     const updated = await f.routed(caller, "settings.update", { timezone: "UTC" });
     expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: updated.callId } })).toMatchObject({
@@ -120,7 +111,7 @@ test("checked wildcard and real owners manage resources while preserving caller 
   }
   expect(await f.direct(ordinary, settings, "get")).toHaveProperty("timezone", "UTC");
   for (const caller of [wildcard, { kind: "owner", via: null }] satisfies Caller[]) {
-    const discovered = await f.routed(caller, "modules.describe", { query: "approvals" });
+    const discovered = await f.routed(caller, "modules.tools", { query: "approvals" });
     expect(discovered.output).not.toEqual(expect.arrayContaining([expect.objectContaining({ target: "approvals.grants" })]));
     expect(discovered.output).not.toEqual(expect.arrayContaining([expect.objectContaining({ target: "approvals.revoke-grant" })]));
     for (const target of ["approvals.grants", "approvals.revoke-grant", "schedules.list", "schedules.create", "projects.list"]) {

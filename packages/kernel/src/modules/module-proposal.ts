@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { bunCommand } from "@chrona/process";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import type { Prisma } from "@chrona/db";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { parseInput, StewardError } from "../errors";
-import { intentSchema, json, type ModuleContext, type BuildReport, type Proposal, type ModuleSource } from "./module-context";
+import { intentSchema, json, publicBuildReport, type ModuleContext, type BuildReport, type Proposal, type ModuleSource } from "./module-context";
 import { storeVersionMaterial, moduleMaterialDigest, snapshotModuleMaterial, withMaterialPublication } from "./module-artifacts";
 import { moduleMaterialEntryPath } from "../../../contracts/src/steward/module-material";
 import type { ModuleFile } from "./module-files";
@@ -29,6 +30,15 @@ export async function assertInitialInstallRetry(tx: Prisma.TransactionClient,
     throw new InitialInstallRetryConflict("Initial installation cannot be retried while a version is selected or awaiting a decision");
   }
 }
+function assertInitialRetryMaterial(previous: { status: string; report: unknown } | null) {
+  if (!previous) return;
+  const report = previous.report as BuildReport | null;
+  if (previous.status === "rejected" && report?.dependencies && report.continuity === undefined &&
+    report.errors?.length === 1 && report.errors[0] === "bun is not available on this host" && bunCommand()) {
+    return;
+  }
+  throw new InitialInstallRetryConflict("Retry initial installation with material that has not already been submitted");
+}
 async function queueVersion(context: ModuleContext, submission: Submission, retryInitialInstall?: boolean) {
   const { db, ports } = context, { moduleId, hash, versionId, manifest, intent, source, report } = submission;
   return db.$transaction(async tx => {
@@ -36,8 +46,8 @@ async function queueVersion(context: ModuleContext, submission: Submission, retr
     await assertExactReleaseUpdateIn(context, tx, moduleId, report, module);
     if (retryInitialInstall) {
       await assertInitialInstallRetry(tx, module);
-      const previous = await tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } }, select: { id: true } });
-      if (previous) throw new InitialInstallRetryConflict("Retry initial installation with material that has not already been submitted");
+      const previous = await tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } }, select: { status: true, report: true } });
+      assertInitialRetryMaterial(previous);
     }
     // Preserve submission order for failure streaks even within one millisecond.
     const latest = await tx.moduleVersion.findFirst({ where: { moduleId }, orderBy: { createdAt: "desc" } });
@@ -118,18 +128,16 @@ async function submitStaging(context: ModuleContext, submission: Omit<Submission
   await storeVersionMaterial(context.platform, files);
   const existing = await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash } } });
   assertExactReleaseCandidate(existing, input.exactReleaseUpdate);
-  if (input.retryInitialInstall && existing) {
-    throw new InitialInstallRetryConflict("Retry initial installation with material that has not already been submitted");
-  }
+  if (input.retryInitialInstall) assertInitialRetryMaterial(existing);
   const hasEntry = files.some(file => file.path === moduleMaterialEntryPath(manifest.entry));
   const hasMigrate = hasMigration(manifest, files);
-  if (existing?.status === "approved") return { moduleId: module.id, hash, status: "approved", report: existing.report as BuildReport };
+  if (existing?.status === "approved") return { moduleId: module.id, hash, status: "approved", report: publicBuildReport(existing.report as BuildReport) };
   if (!hasEntry || !hasMigrate) return { moduleId: module.id, hash, status: "rejected", report: { ...report,
     errors: submissionErrors(manifest, hasEntry, hasMigrate) } };
   if (existing && ["building", "testing", "pending_review"].includes(existing.status)) return { moduleId: module.id, hash,
-    status: existing.status as Proposal["status"], report: existing.report as BuildReport };
+    status: existing.status as Proposal["status"], report: publicBuildReport(existing.report as BuildReport) };
   const queued = await queueVersion(context, { ...submission, hash, moduleId: module.id, manifest }, input.retryInitialInstall);
-  if (queued.id !== versionId) return { moduleId: module.id, hash, status: queued.status as Proposal["status"], report: queued.report as BuildReport };
+  if (queued.id !== versionId) return { moduleId: module.id, hash, status: queued.status as Proposal["status"], report: publicBuildReport(queued.report as BuildReport) };
   return { moduleId: module.id, hash, status: "building", report, retained: true };
 }
 /** Proposals are read only from an explicitly supplied build or session directory. */

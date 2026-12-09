@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { z } from "zod";
 import { publicSystemTools } from "../packages/kernel/src/system/tool-contract-declarations";
 import { committedToolContract, moduleCallbackContractHash, moduleToolContract } from "../packages/kernel/src/modules/module-tool-contract";
-import { contractSchemasDirectory, generateContractSchemas, serializeContractSchema } from "./generate-contract-schemas";
+import { appSdkCallsDeclarationPath, appSdkDirectory, contractSchemasDirectory, generateAppSdkCallsDeclaration, generateAppSdkDeclarations, generateContractSchemas, serializeContractSchema } from "./generate-contract-schemas";
 
 const schemas = generateContractSchemas();
 for (const [name, schema] of Object.entries(schemas)) {
@@ -12,6 +12,22 @@ for (const [name, schema] of Object.entries(schemas)) {
     expect(await readFile(resolve(contractSchemasDirectory, name), "utf8")).toBe(serializeContractSchema(schema));
   });
 }
+
+test("committed packages/app-sdk/calls.d.ts and SDK declarations match public contracts", async () => {
+  const callsExpected = generateAppSdkCallsDeclaration(schemas);
+  expect(await readFile(appSdkCallsDeclarationPath, "utf8")).toBe(callsExpected);
+  for (const [name, expected] of Object.entries(generateAppSdkDeclarations(callsExpected))) {
+    expect(await readFile(resolve(appSdkDirectory, name), "utf8")).toBe(expected);
+  }
+});
+
+test("regenerating contracts and SDK calls from the same declarations is byte-stable", () => {
+  const regenerated = generateContractSchemas();
+  for (const name of Object.keys(schemas) as (keyof typeof schemas)[]) {
+    expect(serializeContractSchema(regenerated[name])).toBe(serializeContractSchema(schemas[name]));
+  }
+  expect(generateAppSdkCallsDeclaration(regenerated)).toBe(generateAppSdkCallsDeclaration(schemas));
+});
 
 test("system artifact contains only tools from the seven public namespaces", () => {
   const targets = Object.entries(publicSystemTools).flatMap(([namespace, tools]) => tools.map(tool => `${namespace}.${tool.name}`));

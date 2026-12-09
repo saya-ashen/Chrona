@@ -1,5 +1,5 @@
 import { realpath, stat } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { isAbsolute, relative, sep } from "node:path";
 import type { Prisma } from "@chrona/db";
 import { providerAnswerSchema } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
@@ -8,7 +8,7 @@ import { createProviderControl } from "./provider-channel";
 import { assertApprovedAgentPrincipal } from "./agent-context-admission";
 import { selectContextTools } from "./agent-context-tools";
 import { selectAgentProvider, providerView, type ProviderBinding } from "./agent-provider";
-import { contextDigest, contextRequestDigest, modulePrincipal, ownedContext, type AgentPrincipal, type ModulePrincipal } from "./agent-context-state";
+import { agentCommandId, contextRequestDigest, modulePrincipal, ownedContext, ownedRun, type AgentPrincipal, type ModulePrincipal } from "./agent-context-state";
 import { executeContextCommand, type ContextCommand } from "./agent-context-admission";
 
 export { ownedRun, view, type ModulePrincipal } from "./agent-context-state";
@@ -43,8 +43,7 @@ async function selectContextProvider(ports: StewardPorts, principal: ModulePrinc
 }
 
 async function registeredRunReceipt(ports: StewardPorts, principal: ModulePrincipal, args: Record<string, unknown>) {
-  const prior = await ports.db.agentCommand.findUnique({ where: { id: `agent-command:${contextDigest([principal.workspaceId,
-    principal.caller.moduleId, "run", args.requestKey])}` } });
+  const prior = await ports.db.agentCommand.findUnique({ where: { id: agentCommandId(principal, "run", args.requestKey) } });
   if (!prior) return;
   await assertApprovedAgentPrincipal(ports.db, principal);
   if (prior.hash !== principal.caller.hash || prior.requestDigest !== contextRequestDigest(args)) throw new CallError("conflict",
@@ -53,7 +52,7 @@ async function registeredRunReceipt(ports: StewardPorts, principal: ModulePrinci
 }
 
 async function selectRunTools(ports: StewardPorts, principal: ModulePrincipal, args: Record<string, unknown>) {
-  const selection = await selectContextTools(ports, principal, args.tools as import("@chrona/contracts/steward").RoutedTarget[]);
+  const selection = await selectContextTools(ports, principal, args.tools as import("@chrona/contracts/steward").AgentRunTool[]);
   if ((args.content as string[]).some(ref => !ref.startsWith(`${selection.caller.module}/`))) throw new CallError("forbidden",
     "Agent input content must belong to the originating module");
   return selection;
@@ -85,6 +84,27 @@ async function applyEffects(ports: StewardPorts, command: ContextCommand, output
   return output;
 }
 
+async function prepareRunDirectory(args: Record<string, unknown>) {
+  const target = args.delegationTarget as ContextCommand["delegationTarget"];
+  if (target?.locality === "local") {
+    const [root, cwd] = await Promise.all([preparedCwd(target.root), preparedCwd(target.path)]);
+    const delta = relative(root, cwd);
+    if (root !== target.root || cwd !== target.path || delta === ".." || delta.startsWith(`..${sep}`) || isAbsolute(delta)) {
+      throw new CallError("forbidden", "Delegated directory is outside the authorized project root");
+    }
+    return cwd;
+  }
+  return args.cwd === undefined ? undefined : preparedCwd(args.cwd);
+}
+
+async function selectAdmissionProvider(ports: StewardPorts, principal: ContextCommand["principal"], args: Record<string, unknown>) {
+  if (typeof args.parentRunId !== "string") return selectContextProvider(ports, principal, args);
+  const parent = await ownedRun(ports.db, principal, args.parentRunId);
+  const previous = await ports.db.agentRunProvider.findUnique({ where: { runId: parent.id } });
+  if (!previous) throw new CallError("unavailable", "Parent Agent provider is unavailable");
+  return !args.providerId || args.providerId === previous.providerId ? previous : selectContextProvider(ports, principal, args);
+}
+
 /** Kernel retains only scoped context identity, admission receipts and durable Run evidence. */
 export async function admitContextPrimitive(ports: StewardPorts, rawPrincipal: AgentPrincipal, name: string, args: Record<string, unknown>,
   ...[settle = false, settledOutput]: [settle?: boolean, settledOutput?: Prisma.InputJsonValue]) {
@@ -93,12 +113,12 @@ export async function admitContextPrimitive(ports: StewardPorts, rawPrincipal: A
   if (name === "run" && args.providerRegistration === true) {
     const prior = await registeredRunReceipt(ports, principal, args);
     if (prior) return prior.output;
-    binding = await selectContextProvider(ports, principal, args);
+    binding = await selectAdmissionProvider(ports, principal, args);
   }
-  const selection = name === "run" ? await selectRunTools(ports, principal, args) : undefined;
+  const selection = name === "run" && !args.parentRunId ? await selectRunTools(ports, principal, args) : undefined;
   const answer = name === "respond" ? parseAnswer(args.answer) : undefined;
-  const cwd = name === "run" && args.cwd !== undefined ? await preparedCwd(args.cwd) : undefined;
-  const command: ContextCommand = { principal, name, args, settle, settledOutput, binding, selection, answer, cwd };
+  const cwd = name === "run" ? await prepareRunDirectory(args) : undefined;
+  const command: ContextCommand = { principal, name, args, settle, settledOutput, binding, selection, answer, cwd, delegationTarget: args.delegationTarget as ContextCommand["delegationTarget"] };
   const result = await ports.db.$transaction(tx => executeContextCommand(ports, tx, command));
   if (result.duplicate) return duplicateOutput(name, result.output);
   return applyEffects(ports, command, result.output);

@@ -8,11 +8,11 @@ import { checkBuildStartup } from "./module-build-process";
 import type { ModuleContext } from "../module-context";
 
 /** Loading and SDK connection only; business handlers require module-owned tests and fixtures. */
-export async function smokeRun(context: ModuleContext, staging: string, manifest: ModuleManifest) {
+export async function smokeRun(context: ModuleContext, staging: string, manifest: ModuleManifest, identity?: { moduleId: string; hash: string }) {
   assertBuildOwnership(context, staging);
   const data = await mkdtemp(join(tmpdir(), "chrona-module-smoke-"));
   try {
-    await checkBuildStartup(context, staging, data, manifest);
+    await checkBuildStartup(context, staging, data, manifest, identity);
     return [];
   } catch (error) {
     if (holdBuildOwnership(context, staging, error)) throw error;

@@ -18,7 +18,7 @@ type ModuleResult = Awaited<ReturnType<NonNullable<NonNullable<StewardPorts["san
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 const notify = { type: "notify_user", key: "price", level: "now", title: "Price changed", body: "Check the price" };
-async function fixture({ effects = [], uses = ["notify.send"] }: { effects?: string[]; uses?: string[] } = {}, sandbox?: StewardPorts["sandbox"], source = "console.log('{}')") {
+async function fixture({ effects = [], uses = ["notify.send"], readTool = false }: { effects?: string[]; uses?: string[]; readTool?: boolean } = {}, sandbox?: StewardPorts["sandbox"], source = "console.log('{}')") {
   const db = testDb(), dataDir = await mkdtemp(join(tmpdir(), "chrona-module-executor-"));
   cleanups.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   let now = new Date("2026-10-20T04:00:00Z");
@@ -38,7 +38,9 @@ async function fixture({ effects = [], uses = ["notify.send"] }: { effects?: str
   const root = join(dataDir, "sessions", "test");
   const dir = join(root, "price-watch");
   await mkdir(dir, { recursive: true });
-  await writeFile(join(dir, "module.json"), JSON.stringify({ name: "price-watch", entry: "index.ts", tools: [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "provider", "modules"], output: {}, parameters: { type: "object", properties: {} } }], effects, uses, params: { threshold: { type: "number", value: 42 } }, tests: ["test.ts"] }));
+  const tools = [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "modules"], output: {}, parameters: { type: "object", properties: {} } }];
+  if (readTool) tools.push({ ...tools[0]!, name: "read", description: "Read the in-memory counter" });
+  await writeFile(join(dir, "module.json"), JSON.stringify({ name: "price-watch", entry: "index.ts", tools, effects, uses, params: { threshold: { type: "number", value: 42 } }, tests: ["test.ts"] }));
   await writeFile(join(dir, "index.ts"), source);
   await writeFile(join(dir, "test.ts"), "process.exit(0)");
   await seedTestModuleRelease(root, "price-watch");
@@ -140,7 +142,7 @@ test.each(["version", "manifest", "tool"])("invalid module metadata %s fails bef
 });
 
 test("a module caller with a replaced hash loses its declared secret access after rollback", async () => {
-  const f = await fixture();
+  const f = await fixture({ uses: ["secrets.get"] });
   const current = await f.db.moduleVersion.findFirstOrThrow({ where: { moduleId: f.moduleId } });
   const manifest = { ...current.manifest as object, secrets: ["demo_key"] };
   await f.db.moduleVersion.update({ where: { id: current.id }, data: { manifest } });
@@ -156,24 +158,33 @@ test("a module caller with a replaced hash loses its declared secret access afte
 });
 
 const realSandbox = createScriptSandbox({  });
-(realSandbox.health.available ? test : test.skip)("real SDK module persists its data counter across two routed tool calls", async () => {
-  const f = await fixture({}, undefined, `
+(realSandbox.health.available ? test : test.skip)("[KERNEL-014] real SDK module serves two tools on one process, persists data and settles async notices", async () => {
+  const f = await fixture({ readTool: true }, undefined, `
 import { on, chrona } from 'chrona';
-on('tool', async () => {
+let incremented = 0;
+on('tool', async event => {
+  if (event.id === 'read') return { result: { incremented } };
+  incremented++;
   const file = Bun.file(chrona.paths.data + '/counter');
   const count = await file.exists() ? Number(await file.text()) + 1 : 1;
   await Bun.write(file, String(count));
   const key = 'counter-' + count;
   await chrona.call({moduleId:chrona.dependencies.notify,tool:'send'}, { key, level: 'now', title: 'Counter', body: String(count) }, { mode: 'async', key });
+  return { result: { count } };
 });
 `);
   const runtime = createScriptSandbox({ dataDir: f.dataDir });
   f.ports.sandbox = { ...runtime.health, runModule: runtime.runModule, startModule: runtime.startModule };
-  await f.fire(); await f.fire();
+  expect(await f.fire()).toEqual({ result: { count: 1 } });
+  expect(await f.service.modules.callTool("m_price_watch_read", {})).toEqual({ result: { incremented: 1 } });
+  expect(await f.fire()).toEqual({ result: { count: 2 } });
   await callsSettled(f.ports);
   expect(await readFile(join(f.dataDir, "platform/data", f.moduleId, "counter"), "utf8")).toBe("2");
-  expect(await f.db.moduleRun.count({ where: { moduleId: f.moduleId, error: null } })).toBe(2);
-  expect(await f.db.moduleInvocation.count({ where: { target: "notify", tool: "send", status: "succeeded" } })).toBe(2);
+  expect(await f.db.moduleRun.count({ where: { moduleId: f.moduleId, error: null, exitCode: 0 } })).toBe(3);
+  const invocations = await f.db.moduleInvocation.findMany({ where: { target: "notify", tool: "send", status: "succeeded" } });
+  expect(invocations).toHaveLength(2);
+  for (const invocation of invocations) expect(invocation.output).toMatchObject({ id: expect.any(String), status: "queued", duplicate: false });
+  expect(await f.db.moduleCall.count({ where: { method: "call", status: { not: "rejected" } } })).toBe(0);
   expect((await notices(f.db)).map(row => row.body).sort()).toEqual(["1", "2"]);
   expect(await f.db.run.count()).toBe(0);
 });

@@ -50,7 +50,7 @@
     },
     "tools": {
       "default": [],
-      "maxItems": 30,
+      "maxItems": 64,
       "type": "array",
       "items": {
         "type": "object",
@@ -142,18 +142,22 @@
             }
           },
           "parameters": {},
+          "agentTool": {
+            "type": "boolean"
+          },
+          "agentCallable": {
+            "type": "boolean"
+          },
           "visibility": {
             "default": [
-              "provider",
               "owner"
             ],
             "minItems": 1,
-            "maxItems": 4,
+            "maxItems": 3,
             "type": "array",
             "items": {
               "type": "string",
               "enum": [
-                "provider",
                 "owner",
                 "modules",
                 "kernel"
@@ -167,6 +171,18 @@
           "readOnly": {
             "type": "boolean",
             "const": true
+          },
+          "retainInput": {
+            "type": "boolean",
+            "const": false
+          },
+          "policy": {
+            "default": "allow",
+            "type": "string",
+            "enum": [
+              "allow",
+              "ask"
+            ]
           }
         },
         "required": [
@@ -177,6 +193,27 @@
         ],
         "additionalProperties": false
       }
+    },
+    "beforeAgentStart": {
+      "type": "object",
+      "properties": {
+        "tool": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{1,40}$"
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "channel",
+            "conversation"
+          ]
+        }
+      },
+      "required": [
+        "tool",
+        "scope"
+      ],
+      "additionalProperties": false
     },
     "keepAlive": {
       "default": false,
@@ -234,14 +271,18 @@
           },
           {
             "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{1,40}\\.\\*$"
+          },
+          {
+            "type": "string",
             "const": "*"
           }
         ]
       }
     },
-    "authority": {
-      "type": "string",
-      "const": "owner"
+    "admin": {
+      "default": false,
+      "type": "boolean"
     },
     "packages": {
       "default": [],
@@ -421,6 +462,7 @@
       "additionalProperties": false
     },
     "effects": {
+      "default": [],
       "maxItems": 1,
       "type": "array",
       "items": {
@@ -503,8 +545,7 @@
   },
   "required": [
     "name",
-    "entry",
-    "effects"
+    "entry"
   ],
   "additionalProperties": false,
   "$defs": {

@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { agentInspectOutput, kernelAgentInputs, providerNativeOutput, runtimeTranscriptSchema } from "@chrona/contracts/steward";
+import { agentInspectOutput, agentTranscriptPageSchema, clipSubagentProjection, kernelAgentInputs, providerNativeOutput, runtimeTranscriptSchema } from "@chrona/contracts/steward";
 import type { Prisma } from "@chrona/db";
 import { publicSystemTools } from "./tool-contract-declarations";
 import type { SystemModule } from "../modules/module-system-types";
@@ -9,11 +9,16 @@ import { assertApprovedAgentPrincipal } from "../agent/agent-context-admission";
 import { admitContextPrimitive, ownedRun, view, type ModulePrincipal } from "../agent/agent-context";
 import { assertAgentInterruptPrincipal } from "../agent/agent-context-admission";
 import { contextInteractions } from "../agent/agent-context-read";
+import { recoverAgentRun } from "../agent/agent-run-recovery";
 import { callProviderEndpoint, listAgentProviders, registerAgentProvider, runProviderBinding, providerSnapshot } from "../agent/agent-provider";
 import { maskProviderPayload } from "../agent/agent-provider-redaction";
+import { diagnosticText } from "../modules/module-diagnostics";
 import { liveRuns } from "../execution/runs";
 import { finishRunFromProviderStatus } from "../agent/agent-provider-finalization";
 import type { StewardPorts } from "../ports";
+import { z } from "zod";
+
+const providerTranscriptPage = agentTranscriptPageSchema.extend({ gaps: z.array(z.object({ reason: z.string().max(100) })).max(100) });
 
 function cursorSequence(cursor: string | undefined, runId: string, kind: string) {
   if (!cursor) return 0;
@@ -23,7 +28,53 @@ function cursorSequence(cursor: string | undefined, runId: string, kind: string)
     return value.sequence;
   } catch { throw new CallError("invalid", "Read cursor belongs to another Run or view"); }
 }
-async function read(ports: StewardPorts, principal: ModulePrincipal, args: ReturnType<typeof kernelAgentInputs.read.parse>) {
+type AgentReadInput = ReturnType<typeof kernelAgentInputs.read.parse>;
+type Transcript = ReturnType<typeof runtimeTranscriptSchema.parse>;
+
+function maskTranscript(items: Transcript, maxBytes: number) {
+  // Redaction markers can make a field longer than its original display limit.
+  // Clip the already validated projections after masking, before re-validating the response.
+  const masked = maskProviderPayload(items, [], maxBytes) as Transcript;
+  for (const item of masked) {
+    if (item.kind !== "text" && item.subagent) item.subagent = clipSubagentProjection(item.subagent);
+    if (item.kind === "tool" && item.output) item.output = item.output.slice(0, 24_000);
+  }
+  return runtimeTranscriptSchema.parse(masked);
+}
+
+async function readTranscriptPage(ports: StewardPorts, principal: ModulePrincipal, args: Extract<AgentReadInput, { transcriptPage: unknown }>) {
+  await assertApprovedAgentPrincipal(ports.db, principal);
+  const run = await ownedRun(ports.db, principal, args.runId);
+  const { cursor, limit } = args.transcriptPage;
+  const prefix = `${run.id}:`;
+  if (cursor && (!cursor.startsWith(prefix) || cursor.length === prefix.length)) {
+    throw new CallError("invalid", "Transcript cursor belongs to another Run or view");
+  }
+  const binding = await runProviderBinding(ports, principal.workspaceId, run.id);
+  const raw = await callProviderEndpoint(ports, principal.workspaceId, binding, "transcript", {
+    sessionDir: join(ports.dataDir, "sessions", run.sessionId!, ".chrona", "sessions"),
+    page: true, limit, ...(cursor ? { cursor: cursor.slice(prefix.length) } : {}),
+  });
+  const page = providerTranscriptPage.parse(raw);
+  const gaps = page.gaps.map(gap => gap.reason);
+  const items = page.items.filter(item => item.kind !== "text" || !item.partial).map(item => {
+    if (item.kind !== "tool") return item;
+    const { output: _liveOutput, ...call } = item;
+    try { return { ...call, args: JSON.stringify(maskProviderPayload(JSON.parse(item.args), [], 512 * 1024)) }; }
+    catch (error) {
+      if (!(error instanceof SyntaxError) && !(error instanceof CallError && error.code === "invalid")) throw error;
+      console.error(JSON.stringify({ component: "agent", event: "transcript.args_invalid", runId: run.id, error: error.name }));
+      if (gaps.length < 100) gaps.push("unreadable_tool_arguments");
+      return { ...call, args: "[unavailable]" };
+    }
+  });
+  return { transcriptPage: agentTranscriptPageSchema.parse({
+    items: maskTranscript(items, 512 * 1024), nextCursor: page.nextCursor && `${prefix}${page.nextCursor}`,
+    gaps,
+  }) };
+}
+
+async function read(ports: StewardPorts, principal: ModulePrincipal, args: Exclude<AgentReadInput, { transcriptPage: unknown }>) {
   await assertApprovedAgentPrincipal(ports.db, principal);
   const after = cursorSequence(args.cursor, args.runId, args.view), until = Date.now() + args.waitMs;
   let run = await ownedRun(ports.db, principal, args.runId);
@@ -47,7 +98,11 @@ async function read(ports: StewardPorts, principal: ModulePrincipal, args: Retur
         // A normalized conversation is a collection of messages, not a native RPC reply.
         // Keep its complete bounded transcript below the 32 MiB module transport envelope.
         const records = runtimeTranscriptSchema.parse(raw).filter(item => item.kind !== "text" || !item.partial || (live && item.id === run.id));
-        transcript = runtimeTranscriptSchema.parse(maskProviderPayload(records, [], 16 * 1024 * 1024));
+        transcript = maskTranscript(records.map(item => {
+          if (live || item.kind !== "tool" || item.output === undefined) return item;
+          const { output: _liveOutput, ...call } = item;
+          return call;
+        }), 16 * 1024 * 1024);
         transcriptState = { status: "available" };
       }
     } catch (error) {
@@ -59,7 +114,7 @@ async function read(ports: StewardPorts, principal: ModulePrincipal, args: Retur
   }
   const items = rows.map(row => ({ sequence: row.sequence, at: row.createdAt.toISOString(), kind: row.kind, payload: row.payload }));
   const sequence = items.at(-1)?.sequence ?? after;
-  return { run: view(run), items, nextCursor: view(run).active || items.length === args.limit ? Buffer.from(JSON.stringify({ runId: run.id, kind: args.view, sequence })).toString("base64url") : null, ended: !view(run).active, interactions: await contextInteractions(ports, run), ...(args.view === "normalized" ? { transcriptState } : {}), ...(transcript ? { transcript } : {}) };
+  return { run: { ...view(run), ...(run.error ? { error: diagnosticText(run.error, 2000) } : {}) }, items, nextCursor: view(run).active || items.length === args.limit ? Buffer.from(JSON.stringify({ runId: run.id, kind: args.view, sequence })).toString("base64url") : null, ended: !view(run).active, interactions: await contextInteractions(ports, run), ...(args.view === "normalized" ? { transcriptState } : {}), ...(transcript ? { transcript } : {}) };
 }
 
 function matchesInspection(result: { query: string; version: number }, request: { query: string; version: number }) {
@@ -98,16 +153,41 @@ async function inspect(ports: StewardPorts, principal: ModulePrincipal, args: Re
   return { query, version, data: maskProviderPayload(result.data.data) };
 }
 
+async function stop(ports: StewardPorts, principal: ModulePrincipal, { runId }: ReturnType<typeof kernelAgentInputs.stop.parse>, key: string) {
+  const { workspaceId } = principal, command = { runId, requestKey: key };
+  await assertAgentInterruptPrincipal(ports.db, principal, runId);
+  const admission = await admitContextPrimitive(ports, principal, "interrupt", command) as { perform: boolean };
+  if (admission.perform) {
+    const binding = await runProviderBinding(ports, workspaceId, runId), handle = liveRuns.get(runId);
+    if (handle) await handle.abort();
+    else if (await ports.db.providerLaunch.findUnique({ where: { runId } })) {
+      await callProviderEndpoint(ports, workspaceId, { ...binding, requestKey: `provider-stop:${runId}:${key}` }, "abort", { operationId: runId });
+    }
+    await admitContextPrimitive(ports, principal, "interrupt", command, true);
+    const status = await callProviderEndpoint(ports, workspaceId, binding, "status", { operationId: runId }).catch(error => {
+      console.error(JSON.stringify({ component: "agent", event: "stop_status.failed", runId, error: String(error) }));
+      return null;
+    });
+    await finishRunFromProviderStatus(ports, workspaceId, runId, status);
+  }
+  const current = await ownedRun(ports.db, principal, runId);
+  return { ...view(current), stopConfirmed: current.stopStatus === "confirmed" };
+}
+
 export const agent: SystemModule = {
   name: "agent", description: "Registered providers and caller-owned durable Agent Runs.", tools: publicSystemTools.agent,
-  unrecorded: ["register", "providers", "inspect", "run", "read", "write", "stop", "native"],
+  unrecorded: ["register", "providers", "inspect", "run", "read", "write", "stop", "native", "recover"],
   async handle({ ports, workspaceId, caller, call, run: scope }, name, raw) {
     if (name === "register") return json(await registerAgentProvider(ports, workspaceId, caller, kernelAgentInputs.register.parse(raw)));
     if (name === "providers") return json(await listAgentProviders(ports, workspaceId, kernelAgentInputs.providers.parse(raw)));
     if (caller.kind !== "module") throw new CallError("forbidden", "Agent Runs require their actual module caller");
     const principal = { workspaceId, ownerId: "owner", caller } satisfies ModulePrincipal;
     if (name === "inspect") return json(await inspect(ports, principal, kernelAgentInputs.inspect.parse(raw)));
-    if (name === "read") return json(await read(ports, principal, kernelAgentInputs.read.parse(raw)));
+    if (name === "read") {
+      const args = kernelAgentInputs.read.parse(raw);
+      return json(await ("transcriptPage" in args ? readTranscriptPage(ports, principal, args) : read(ports, principal, args)));
+    }
+    if (name === "recover") return json(await recoverAgentRun(ports, principal, kernelAgentInputs.recover.parse(raw)));
     if (!call?.key) throw new CallError("invalid", "Agent commands require a call key");
     if (name === "run") {
       const args = kernelAgentInputs.run.parse(raw);
@@ -115,9 +195,11 @@ export const agent: SystemModule = {
     }
     if (name === "write") {
       const args = kernelAgentInputs.write.parse(raw);
+      if (scope?.executionRunId && ("contextId" in args || args.input.kind === "answer")) {
+        throw new CallError("forbidden", "Delegated tool calls cannot answer user interactions or revoke conversation allowances");
+      }
+      if ("contextId" in args) return json(await admitContextPrimitive(ports, principal, "clear-tool-allowances", { contextId: args.contextId, requestKey: call.key }));
       if (args.input.kind === "answer") {
-        const binding = await runProviderBinding(ports, workspaceId, args.runId);
-        if (!providerSnapshot(binding.declaration).capabilities.interactions) throw new CallError("unavailable", "Provider does not support interactions");
         return json(await admitContextPrimitive(ports, principal, "respond", { runId: args.runId, requestKey: call.key, questionId: args.input.questionId, answer: args.input.answer }));
       }
       const command = { runId: args.runId, requestKey: call.key, message: args.input.text };
@@ -130,24 +212,7 @@ export const agent: SystemModule = {
       }
       return { accepted: true };
     }
-    if (name === "stop") {
-      const args = kernelAgentInputs.stop.parse(raw), command = { ...args, requestKey: call.key };
-      await assertAgentInterruptPrincipal(ports.db, principal, args.runId);
-      const admission = await admitContextPrimitive(ports, principal, "interrupt", command) as { perform: boolean };
-      if (admission.perform) {
-        const binding = await runProviderBinding(ports, workspaceId, args.runId), handle = liveRuns.get(args.runId);
-        if (handle) await handle.abort();
-        else if (await ports.db.providerLaunch.findUnique({ where: { runId: args.runId } })) await callProviderEndpoint(ports, workspaceId, { ...binding, requestKey: `provider-stop:${args.runId}:${call.key}` }, "abort", { operationId: args.runId });
-        await admitContextPrimitive(ports, principal, "interrupt", command, true);
-        const status = await callProviderEndpoint(ports, workspaceId, binding, "status", { operationId: args.runId }).catch(error => {
-          console.error(JSON.stringify({ component: "agent", event: "stop_status.failed", runId: args.runId, error: String(error) }));
-          return null;
-        });
-        await finishRunFromProviderStatus(ports, workspaceId, args.runId, status);
-      }
-      const current = await ownedRun(ports.db, principal, args.runId);
-      return json({ ...view(current), stopConfirmed: current.stopStatus === "confirmed" });
-    }
+    if (name === "stop") return json(await stop(ports, principal, kernelAgentInputs.stop.parse(raw), call.key));
     if (name === "native") {
       const args = kernelAgentInputs.native.parse(raw);
       await ownedRun(ports.db, principal, args.runId);

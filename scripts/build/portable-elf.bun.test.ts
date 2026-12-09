@@ -102,6 +102,32 @@ describe("portable ELF interpreter", () => {
     expect(() => readElfInterpreter(Buffer.from("not an elf"))).toThrow("not an ELF executable");
   });
 
+  it.each([
+    [63, "not an ELF executable"],
+    [119, "program header table extends beyond"],
+    [223, "interpreter segment is invalid"],
+  ])("rejects an ELF truncated to %i bytes without mutation", (length, diagnostic) => {
+    const binary = createElfFixture("/lib64/ld-linux-x86-64.so.2").subarray(0, length);
+    const before = Buffer.from(binary);
+    expect(() => normalizeElfInterpreter(binary, "/lib/ld-linux-aarch64.so.1")).toThrow(diagnostic);
+    expect(binary).toEqual(before);
+  });
+
+  it("rejects invalid ELF identification and interpreter fields", () => {
+    const wrongClass = createElfFixture("/ld.so");
+    wrongClass[4] = 1;
+    expect(() => readElfInterpreter(wrongClass)).toThrow("64-bit little-endian");
+    const wrongEndian = createElfFixture("/ld.so");
+    wrongEndian[5] = 2;
+    expect(() => readElfInterpreter(wrongEndian)).toThrow("64-bit little-endian");
+    const noInterpreter = createElfFixture("/ld.so");
+    noInterpreter.writeUInt32LE(1, 64);
+    expect(() => readElfInterpreter(noInterpreter)).toThrow("no PT_INTERP segment");
+    const noTerminator = createElfFixture("/ld.so");
+    noTerminator.fill(65, 128);
+    expect(() => readElfInterpreter(noTerminator)).toThrow("path is not null-terminated");
+  });
+
   it("rejects an interpreter that cannot fit the existing segment", () => {
     const binary = createElfFixture("/ld.so", 8);
     expect(() => normalizeElfInterpreter(binary, "/lib64/ld-linux-x86-64.so.2")).toThrow(

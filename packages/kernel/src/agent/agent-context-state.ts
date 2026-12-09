@@ -17,7 +17,10 @@ export async function assertApprovedAgentPrincipal(tx: Prisma.TransactionClient,
   if (!module) throw new CallError("forbidden", "Agent caller is no longer its approved active module");
 }
 
-export const contextDigest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+export function agentCommandId(principal: ModulePrincipal, operation: string, requestKey: unknown) {
+  const identity = [principal.workspaceId, principal.caller.moduleId, operation, requestKey];
+  return `agent-command:${createHash("sha256").update(JSON.stringify(identity)).digest("hex")}`;
+}
 /** Delivery-local accounting scope is charged only on first admission, not part of the caller's durable request. */
 export function contextRequestDigest(args: Record<string, unknown>) {
   const { callScope: _callScope, ...request } = args;

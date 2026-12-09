@@ -266,7 +266,7 @@ async function installRequest(ports: StewardPorts, workspaceId: string, request:
   active.add(id);
   let result: ModuleInstallResult;
   try {
-    const release = await resolveExternalRelease(ports, request.package);
+    const release = await resolveExternalRelease(ports, request.package, request.expectedReleaseHash);
     result = ports.moduleExternalInstaller ? moduleInstallResultSchema.parse(await ports.moduleExternalInstaller({
       workspaceId, request, release, exactReleaseUpdate: claim.exactReleaseUpdate,
     })) : {

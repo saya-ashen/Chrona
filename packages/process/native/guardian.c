@@ -21,6 +21,17 @@
 #include <sys/prctl.h>
 #endif
 
+#ifdef __linux__
+static int join_accounting_group(const char *procs) {
+  int fd = open(procs, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return 0;
+  /* The kernel interprets 0 as the writing process. Forked tasks inherit it. */
+  int joined = write(fd, "0\n", 2) == 2;
+  close(fd);
+  return joined;
+}
+#endif
+
 static void pause_ms(void) {
   struct timespec delay = {0, 10000000};
   nanosleep(&delay, NULL);
@@ -51,6 +62,13 @@ int main(int argc, char **argv) {
     argv += 4; argc -= 4;
 #endif
   }
+  int accounting = 0;
+#ifdef __linux__
+  if (argc >= 5 && strcmp(argv[1], "--accounting") == 0 && strcmp(argv[3], "--") == 0) {
+    accounting = join_accounting_group(argv[2]);
+    argv += 3; argc -= 3;
+  }
+#endif
   signal(SIGPIPE, SIG_IGN);
   /* An ignored SIGCHLD can survive exec and would invalidate WNOWAIT/PID pinning. */
   signal(SIGCHLD, SIG_DFL);
@@ -92,7 +110,8 @@ int main(int argc, char **argv) {
     waitpid(task, NULL, 0);
     return 125;
   }
-  dprintf(4, "{\"event\":\"ready\",\"version\":1,\"pid\":%ld,\"groupId\":%ld}\n", (long)task, (long)task);
+  dprintf(4, "{\"event\":\"ready\",\"version\":1,\"pid\":%ld,\"groupId\":%ld,\"accounting\":%s}\n",
+    (long)task, (long)task, accounting ? "true" : "false");
   const char *reason = "exit";
   int observed = 0;
   for (;;) {
@@ -114,9 +133,18 @@ int main(int argc, char **argv) {
       break;
     }
   }
-  int signalled = kill(-task, SIGKILL) == 0 || errno == ESRCH;
+  int signal_error = kill(-task, SIGKILL) == 0 ? 0 : errno;
+  int can_confirm_group_stop = signal_error == 0 || signal_error == ESRCH;
+#ifdef __APPLE__
+  /* XNU can return EPERM for a group containing only a zombie leader.
+   * EPERM itself proves nothing: still require ESRCH after reaping below. */
+  if (signal_error == EPERM) can_confirm_group_stop = 1;
+#endif
   int code = -1, sig = 0;
   int empty = 0, descendants_stopped = 0;
+#ifndef __linux__
+  int reaped = 0;
+#endif
   /* Bound evidence collection. On Linux, repeatedly kill adopted children and
    * reap them until ECHILD. A child PID cannot be reused before we reap it.
    * Killing an escaped parent adopts its descendants here in the next pass. */
@@ -141,11 +169,12 @@ int main(int argc, char **argv) {
     fclose(children);
 #else
     int status;
-    if (waitpid(task, &status, WNOHANG) == task) {
+    if (!reaped && waitpid(task, &status, WNOHANG) == task) {
       code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
       sig = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+      reaped = 1;
     }
-    if (kill(-task, 0) < 0 && errno == ESRCH) { empty = 1; break; }
+    if (reaped && kill(-task, 0) < 0 && errno == ESRCH) { empty = 1; break; }
 #endif
     pause_ms();
   }
@@ -155,6 +184,6 @@ int main(int argc, char **argv) {
   if (receipt >= 0) close(receipt);
   if (receipt_dir >= 0) close(receipt_dir);
   dprintf(4, "{\"event\":\"exit\",\"code\":%d,\"signal\":%d,\"reason\":\"%s\",\"groupStopped\":%s,\"descendantsStopped\":%s,\"observedExit\":%s}\n",
-    code, sig, reason, signalled && empty ? "true" : "false", descendants_stopped ? "true" : "false", observed ? "true" : "false");
+    code, sig, reason, can_confirm_group_stop && empty ? "true" : "false", descendants_stopped ? "true" : "false", observed ? "true" : "false");
   return code >= 0 ? code : 128 + sig;
 }

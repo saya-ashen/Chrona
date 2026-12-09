@@ -3,14 +3,20 @@ import { moduleModelSettings } from "../settings";
 import { CallError } from "./module-call-error";
 import type { ModuleCall, moduleCallReplySchema, ModuleEvent, ModuleManifest, moduleEventReplySchema } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
-import type { createModuleChannel } from "./module-channel";
+import { ModuleEventTimeout, type createModuleChannel } from "./module-channel";
 import type { moduleHttpReady } from "./module-http-ready";
 import { diagnosticText, recordModuleRecovery, type ModuleFailureEvidence } from "./module-diagnostics";
+
+// Services wrap ports to add callbacks; process ownership belongs to the runtime's DB/data pair.
+export const moduleSupervisors = new WeakMap<StewardPorts["db"], Map<string, { hasProcessUsing(hash: string): boolean }>>();
+export function processUsesModule(ports: StewardPorts, hash: string) {
+  return moduleSupervisors.get(ports.db)?.get(ports.dataDir)?.hasProcessUsing(hash) ?? false;
+}
 
 export type Reply = ReturnType<typeof moduleEventReplySchema.parse>;
 /** `chain`/`path`: the routed call path of the event being handled (see module-calls). */
 export type CallScope = { workspaceId: string; moduleId: string; hash: string; receiverActivationId?: string; manifest: ModuleManifest;
-  moduleRunId?: string; eventKey?: string; chain?: string[]; path?: string[] };
+  moduleRunId?: string; eventKey?: string; chain?: string[]; path?: string[]; deadline?: number; beforeDelivery?: () => Promise<void> };
 /** Where a failed delivery stopped: never reached the module, the module answered with an error, or lost after sending. */
 export type DeliveryStage = "unavailable" | "handler" | "lost";
 export function staged(error: unknown, stage: DeliveryStage) {
@@ -29,17 +35,25 @@ export type DeliveryOptions = { private?: boolean; /** Observations keep only in
   /** false: record the run, not its result. */ retainOutput?: boolean; chain?: string[]; path?: string[]; timeoutMs?: number; deadline?: number;
   activationId?: string | null; beforeDelivery?: () => Promise<void>; dispatch?: (send: () => void) => Promise<void>;
   validateResult?: (result: unknown) => string | null; callerRunId?: string };
+function withRunDeadline(event: ModuleEvent, deadline: number): ModuleEvent {
+  const { trigger } = event;
+  if (trigger.kind !== "tool" || !trigger.call?.executionRunId) return event;
+  return { ...event, trigger: { ...trigger, call: { ...trigger.call, deadlineAt: new Date(deadline).toISOString() } } };
+}
 export async function sendModuleEvent(ports: StewardPorts, instance: Instance, event: ModuleEvent, timeoutMs: number,
   { deadline, beforeDelivery, dispatch, scope }: Pick<DeliveryOptions, "deadline" | "beforeDelivery" | "dispatch"> & { scope?: CallScope }) {
   const remaining = deadline === undefined ? timeoutMs : Math.min(timeoutMs, deadline - ports.now().getTime());
-  if (remaining <= 0) throw staged(new Error("Tool delivery deadline ended"), "unavailable");
+  if (remaining <= 0) throw staged(new ModuleEventTimeout(), "unavailable");
   const fenced = deadline === undefined ? dispatch : async (send: () => void) => {
-    await beforeDelivery?.();
-    if (deadline <= ports.now().getTime()) throw new Error("Tool delivery deadline ended");
+    try { await beforeDelivery?.(); }
+    catch (error) { throw Object.assign(staged(error, "unavailable"), { deliveryRejected: true }); }
+    if (deadline <= ports.now().getTime()) throw new ModuleEventTimeout();
     if (dispatch) await dispatch(send);
     else send();
   };
   let reply: Reply;
+  if (scope) scope = { ...scope, beforeDelivery, deadline: deadline === undefined ? undefined : ports.now().getTime() + remaining };
+  if (deadline !== undefined) event = withRunDeadline(event, scope?.deadline ?? deadline);
   try { reply = await instance.channel!.send(event, remaining, fenced, scope); }
   catch (error) { throw staged(error, (error as { written?: boolean }).written === false ? "unavailable" : "lost"); }
   if ("error" in reply) throw staged(Object.assign(new Error(reply.error), { code: reply.errorCode, reason: reply.errorReason }), "handler");

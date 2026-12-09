@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -105,6 +105,35 @@ describe("whole-backup restore generation", () => {
       expect(readFileSync(join(app, "nested/checkpoint.json"), "utf8")).toBe("current checkpoint");
       expect(readValue(db)).toBe("current");
       expect(readdirSync(data).some(name => name.startsWith(".restore-files-"))).toBe(false);
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  });
+
+  it("recovers the current WAL and app generation together when installing the staged DB runs out of space", () => {
+    const directory = mkdtempSync(join(tmpdir(), "chrona-restore-generation-enospc-"));
+    try {
+      const { data, db, backup, app, empty } = fixture(directory);
+      writeFileSync(join(app, "nested/checkpoint.json"), "current checkpoint");
+      const writer = new Database(db);
+      try {
+        writer.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE Example SET value='current-wal'");
+        expect(statSync(`${db}-wal`).size).toBeGreaterThan(0);
+        let attempts = 0;
+        expect(() => restoreSqliteDatabase(`file:${db}`, backup, {
+          force: true, dataDir: data,
+          rename(from, to) {
+            if (to !== db) return renameSync(from, to);
+            attempts++;
+            throw Object.assign(new Error("injected ENOSPC"), { code: "ENOSPC" });
+          },
+        })).toThrow("ENOSPC");
+        expect(attempts).toBe(1);
+      } finally { writer.close(); }
+      expect(readValue(db)).toBe("current-wal");
+      expect(readFileSync(join(app, markerName), "utf8")).toBe(oldMarker);
+      expect(readFileSync(join(app, "nested/checkpoint.json"), "utf8")).toBe("current checkpoint");
+      expect(existsSync(join(empty, markerName))).toBe(false);
+      expect(existsSync(`${db}.restore.json`)).toBe(false);
+      expect(readdirSync(data).sort()).toEqual(["platform"]);
     } finally { rmSync(directory, { recursive: true, force: true }); }
   });
 

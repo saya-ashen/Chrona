@@ -136,7 +136,12 @@ test("a local start reinstalls a read-only SDK copy left by the previous start",
   const root = await mkdtemp(join(tmpdir(), "chrona-sdk-reinstall-"));
   try {
     const sdk = join(root, "sdk");
-    await mkdir(sdk); await writeFile(join(sdk, "sdk.ts"), "export {}"); await chmod(join(sdk, "sdk.ts"), 0o444); await chmod(sdk, 0o555);
+    await mkdir(sdk);
+    await writeFile(join(sdk, "sdk.ts"), "export {}");
+    await writeFile(join(sdk, "chrona-sdk-loader.ts"), "export {}");
+    await chmod(join(sdk, "sdk.ts"), 0o444);
+    await chmod(join(sdk, "chrona-sdk-loader.ts"), 0o444);
+    await chmod(sdk, 0o555);
     createScriptSandbox({ executionMode: "trusted-local", dataDir: root, moduleSdk: sdk });
     createScriptSandbox({ executionMode: "trusted-local", dataDir: root, moduleSdk: sdk });
     expect(await readFile(join(root, "platform/node_modules/chrona/sdk.ts"), "utf8")).toBe("export {}");
@@ -161,6 +166,7 @@ socket.on("data", chunk => {
     if (message.type === "ready") continue;
     socket.write(JSON.stringify({ id: message.id, result: { result: {
       cwd: process.cwd(), module: process.env.CHRONA_MODULE, data: process.env.CHRONA_DATA,
+      self: { moduleId: process.env.CHRONA_MODULE_ID, name: process.env.CHRONA_MODULE_NAME, hash: process.env.CHRONA_MODULE_HASH },
       args: process.argv.slice(2), script: process.argv[1], child: child.pid,
       secret: process.env.API_KEY ?? null, socket: process.env.CHRONA_SOCKET ?? null,
       sdk: process.env.CHRONA_SDK ?? null, unsafe: process.env.NODE_OPTIONS ?? null,
@@ -184,13 +190,14 @@ for (const mode of ["native", "interpreter"] as const) localTest(`explicit ${mod
       : { path: "dist/channel.js", runtime: "bun", args: ["--no-install"] };
     if (mode === "native") { await copyFile(process.execPath, join(codeDir, "dist/runner")); await chmod(join(codeDir, "dist/runner"), 0o555); }
     process.env.API_KEY = "fixture-private-host-value";
-    handle = sandbox.startModule({ codeDir, dataDir, entry, ipcEndpoint: channel.endpoint, ipcToken: channel.token,
-      env: { CHRONA_SOCKET: "/untrusted", CHRONA_IPC_ENDPOINT: "tcp://127.0.0.1:1", CHRONA_IPC_TOKEN: "bad", NODE_OPTIONS: "--inspect" } });
+    const identity = { moduleId: "fixture-id", name: "fixture", hash: "fixture-version" };
+    handle = sandbox.startModule({ codeDir, dataDir, entry, identity, ipcEndpoint: channel.endpoint, ipcToken: channel.token,
+      env: { CHRONA_MODULE_ID: "forged", CHRONA_MODULE_NAME: "forged", CHRONA_MODULE_HASH: "forged", CHRONA_SOCKET: "/untrusted", CHRONA_IPC_ENDPOINT: "tcp://127.0.0.1:1", CHRONA_IPC_TOKEN: "bad", NODE_OPTIONS: "--inspect" } });
     if (previous === undefined) delete process.env.API_KEY; else process.env.API_KEY = previous;
     await Promise.race([channel.ready, handle.exited.then(exit => { throw new Error(JSON.stringify(exit) + ": " + handle!.stderr()); })]);
     const now = "2026-11-09T00:00:00.000Z";
     const reply = await channel.send({ trigger: { kind: "tool", id: "probe", args: {}, firedAt: now }, now, params: {} }, 3000);
-    expect(reply).toMatchObject({ result: { result: { cwd: codeDir, module: codeDir, data: dataDir, args: mode === "native" ? [literal, "a b", ""] : [], secret: null, socket: null, sdk: null, unsafe: null } } });
+    expect(reply).toMatchObject({ result: { result: { cwd: codeDir, module: codeDir, data: dataDir, self: identity, args: mode === "native" ? [literal, "a b", ""] : [], secret: null, socket: null, sdk: null, unsafe: null } } });
     if ("error" in reply) throw new Error(reply.error);
     const output = reply.result.result as { child: number; script: string };
     expect(output.script).toBe(join(codeDir, "dist/channel.js"));

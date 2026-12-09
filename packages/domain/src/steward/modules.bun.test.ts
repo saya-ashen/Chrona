@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { grantedUses, moduleManifestSchema, moduleCallSchema, moduleEventReplySchema } from "@chrona/contracts/steward";
+import { matchesUse, moduleManifestSchema, moduleCallSchema, moduleEventReplySchema } from "@chrona/contracts/steward";
 
 const manifest = {
   name: "price-watch", entry: "index.ts",
@@ -80,9 +80,10 @@ describe("module channel contract", () => {
   ])("rejects invalid call %j", call => {
     expect(moduleCallSchema.safeParse({ id: "1", ...call }).success).toBe(false);
   });
-  test("secrets stand for the secrets interfaces without inferring other uses", () => {
-    expect(grantedUses({ uses: ["files.read"], secrets: ["qq_bot"] }).sort()).toEqual(["files.read", "secrets.authorize", "secrets.get", "secrets.token"]);
-    expect(moduleManifestSchema.parse(manifest).uses).toEqual(manifest.uses);
+  test("credential declarations leave routed uses unchanged", () => {
+    const declared = moduleManifestSchema.parse({ ...manifest, uses: ["files.read"], secrets: ["qq_bot"] });
+    expect(declared.uses).toEqual(["files.read"]);
+    expect(matchesUse(declared.uses, "secrets", "get")).toBe(false);
   });
   test.each([
     { channel: "chrona_qqbot" }, { dynamicSchedules: true },

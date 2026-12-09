@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { moduleManifestSchema, type AgentProviderRegistration } from "@chrona/contracts/steward";
-import { registerAgentProvider, selectAgentProvider, assertProviderBinding, callProviderEndpoint } from "./agent-provider";
+import { registerAgentProvider, selectAgentProvider, assertProviderBinding, callProviderEndpoint, listAgentProviders } from "./agent-provider";
 import { admitContextPrimitive } from "./agent-context";
 import { moduleSupervisor } from "../modules/module-supervisor";
 import { testModuleProcess } from "../__testing__/module-test-process";
@@ -26,23 +26,31 @@ async function fixture() {
   const databases = await db.$queryRawUnsafe<{ name: string; file: string }[]>("PRAGMA database_list");
   const workspaceId = (await db.workspace.create({ data: { name: "registered provider routing" } })).id;
   const requests: { name: string; caller: unknown }[] = [];
+  const routedRequests: { name: string; providerId: unknown }[] = [];
   let privateReply: Record<string, unknown> | null = null;
   let privateError: string | null = null;
   const peer = testModuleProcess(async event => {
     if (event.trigger.kind !== "tool") return {};
     requests.push({ name: event.trigger.id, caller: event.trigger.caller });
     if (privateError) throw Object.assign(new Error(privateError), { code: "conflict" });
-    return { result: privateReply ?? { name: "offline", supportsRunModel: true, complete: false, available: true, sandboxed: false, error: null } };
+    const { providerId } = event.trigger.args as { providerId?: string };
+    routedRequests.push({ name: event.trigger.id, providerId });
+    const available = providerId !== "remote-offline";
+    return { result: privateReply ?? { name: "offline", supportsRunModel: true, complete: false, available, sandboxed: false, error: available ? null : "offline" } };
   });
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, isolated: false, startModule: peer.startModule } };
   cleanups.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); await rm(dirname(databases.find(row => row.name === "main")!.file), { recursive: true, force: true }); });
-  async function install(name: string, visibility: "kernel" | "modules" = "kernel") {
+  async function install(name: string, visibility: "kernel" | "modules" = "kernel", routed = false) {
     const module = await db.module.create({ data: { workspaceId, name, status: "active", activeHash: `${name}-v1` } });
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.run"], tools: Object.values(declaration().endpoints).map(endpoint => ({ name: endpoint, description: endpoint, visibility: [visibility], parameters: { type: "object", properties: endpoint === "start" ? { token: { type: "string" }, prompt: { type: "string" } } : {} }, output: {} })) });
+    const endpoints = [...Object.values(declaration().endpoints), ...(routed ? ["inspect", "transcript"] : [])];
+    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.register"], tools: endpoints.map(endpoint => ({ name: endpoint, description: endpoint, visibility: [visibility], parameters: { type: "object", properties: {
+      ...(endpoint === "start" ? { token: { type: "string" }, prompt: { type: "string" } } : {}),
+      ...(routed && ["health", "start", "inspect", "transcript"].includes(endpoint) ? { providerId: { type: "string" } } : {}),
+    } }, output: {} })) });
     module.activeHash = await installTestModuleVersion(ports, module, manifest);
     return { module, manifest, caller: { kind: "module" as const, module: module.name, moduleId: module.id, hash: module.activeHash! } };
   }
-  return { db, ports, workspaceId, install, requests, reply(value: Record<string, unknown>) { privateReply = value; }, reject(value: string) { privateError = value; } };
+  return { db, ports, workspaceId, install, requests, routedRequests, reply(value: Record<string, unknown>) { privateReply = value; }, reject(value: string) { privateError = value; } };
 }
 
 test("registered backend resolves through its actual module and a colliding application cannot take its id", async () => {
@@ -53,6 +61,7 @@ test("registered backend resolves through its actual module and a colliding appl
   expect(f.requests).toHaveLength(0);
   await selectAgentProvider(f.ports, f.workspaceId);
   expect(f.requests).toContainEqual({ name: "health", caller: { kind: "kernel" } });
+  expect(f.routedRequests).toEqual([{ name: "health", providerId: undefined }]);
   expect(await f.db.moduleInvocation.findFirstOrThrow({ where: { targetModuleId: first.module.id, tool: "health" } })).toMatchObject({ caller: "kernel", targetHash: first.module.activeHash, status: "succeeded" });
   await expect(registerAgentProvider(f.ports, f.workspaceId, second.caller, declaration())).rejects.toMatchObject({ code: "conflict" });
   const selected = await selectAgentProvider(f.ports, f.workspaceId);
@@ -60,6 +69,26 @@ test("registered backend resolves through its actual module and a colliding appl
   const malformed = { ...declaration(), moduleId: second.module.id };
   await expect(registerAgentProvider(f.ports, f.workspaceId, first.caller, malformed)).rejects.toThrow();
   expect(await f.db.agentProvider.count()).toBe(1);
+});
+
+test("routes health and opted-in calls to the bound provider in a shared module", async () => {
+  const f = await fixture(), backend = await f.install("backend-remote", "kernel", true);
+  for (const id of ["remote-online", "remote-offline"]) {
+    const provider = declaration(id);
+    await registerAgentProvider(f.ports, f.workspaceId, backend.caller, {
+      ...provider, endpoints: { ...provider.endpoints, inspect: "inspect", transcript: "transcript" },
+      inspections: [{ query: "models", scope: "provider", version: 1 }],
+    });
+  }
+  const { items } = await listAgentProviders(f.ports, f.workspaceId, {});
+  expect(items.map(({ id, available }) => ({ id, available }))).toEqual([
+    { id: "remote-offline", available: false }, { id: "remote-online", available: true },
+  ]);
+  const binding = await selectAgentProvider(f.ports, f.workspaceId, "remote-online");
+  for (const endpoint of ["start", "inspect", "transcript", "status"] as const) {
+    await callProviderEndpoint(f.ports, f.workspaceId, binding, endpoint, {});
+    expect(f.routedRequests.at(-1)).toEqual({ name: endpoint, providerId: endpoint === "status" ? undefined : "remote-online" });
+  }
 });
 
 test("only approved active own kernel endpoints can register; pinned contracts cannot change underneath a binding", async () => {

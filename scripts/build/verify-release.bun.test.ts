@@ -3,7 +3,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-async function fixture(fail: string | undefined, check: (directory: string, exit: number) => Promise<void>) {
+async function fixture(fail: string | undefined, check: (directory: string, exit: number, stderr: string) => Promise<void>) {
   const directory = await mkdtemp(join(tmpdir(), "chrona-verify-release-"));
   try {
     await mkdir(join(directory, "scripts/build"), { recursive: true });
@@ -18,7 +18,13 @@ async function fixture(fail: string | undefined, check: (directory: string, exit
     `);
     await writeFile(join(directory, "scripts/chrona.ts"), 'await import("./step.ts");');
     for (const suite of ["bun", "api"]) {
-      await writeFile(join(directory, `scripts/run-${suite}-tests.ts`), `console.log(JSON.stringify(["${suite}.bun.test.ts"]));`);
+      await writeFile(join(directory, `scripts/run-${suite}-tests.ts`), `
+        if (process.env.FAIL_STEP === "${suite}-list") {
+          console.error("fixture list failed: ${suite}");
+          process.exit(5);
+        }
+        console.log(JSON.stringify(process.env.FAIL_STEP === "${suite}-empty" ? [] : ["${suite}.bun.test.ts"]));
+      `);
     }
     await writeFile(join(directory, "package.json"), JSON.stringify({ scripts: {
       "lint:warn": "bun scripts/step.ts lint",
@@ -37,17 +43,17 @@ async function fixture(fail: string | undefined, check: (directory: string, exit
     const child = Bun.spawn([process.execPath, "scripts/build/verify-release.ts"], {
       cwd: directory, env: { ...process.env, FAIL_STEP: fail }, stdout: "pipe", stderr: "pipe",
     });
-    const [stdout, stderr, exit] = await Promise.all([
+    const [, stderr, exit] = await Promise.all([
       new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
     ]);
-    expect(stderr, stdout).toBe("");
-    await check(directory, exit);
+    await check(directory, exit, stderr);
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
 
 test("release verification reports lint debt separately and preserves both log streams", async () => {
-  await fixture(undefined, async (directory, exit) => {
-    expect(exit).toBe(0);
+  await fixture(undefined, async (directory, exit, stderr) => {
+    expect(exit, stderr).toBe(0);
+    expect(stderr).toBe("");
     const report = JSON.parse(await readFile(join(directory, ".tmp/release-verification/report.json"), "utf8"));
     expect(report.automatedGatesPassed).toBe(true);
     expect(report.manualAcceptance).toBe("not-run");
@@ -60,12 +66,29 @@ test("release verification reports lint debt separately and preserves both log s
   });
 });
 
-test("failed build exits unsuccessfully and does not run smoke against stale artifacts", async () => {
-  await fixture("build", async (directory, exit) => {
-    expect(exit).toBe(1);
-    const report = JSON.parse(await readFile(join(directory, ".tmp/release-verification/report.json"), "utf8"));
-    expect(report.automatedGatesPassed).toBe(false);
-    expect(report.steps.at(-1)).toMatchObject({ name: "build", exitCode: 1 });
-    expect(await readFile(join(directory, "events.log"), "utf8")).not.toContain("smoke\n");
+for (const [failure, step, skipped] of [["api", "api-tests", "build"], ["build", "build", "smoke"]] as const) {
+  test(`a failed ${step} gate stops release verification before ${skipped}`, async () => {
+    await fixture(failure, async (directory, exit, stderr) => {
+      expect(exit, stderr).toBe(1);
+      const report = JSON.parse(await readFile(join(directory, ".tmp/release-verification/report.json"), "utf8"));
+      expect(report.automatedGatesPassed).toBe(false);
+      expect(report.steps.at(-1)).toMatchObject({ name: step, exitCode: 1 });
+      expect(await readFile(join(directory, "events.log"), "utf8")).not.toContain(`${skipped}\n`);
+    });
   });
-});
+}
+
+for (const [failure, reason] of [
+  ["bun-empty", "Release verification requires both test suites"],
+  ["api-empty", "Release verification requires both test suites"],
+  ["api-list", "fixture list failed: api"],
+] as const) {
+  test(`release verification refuses ${failure} before running its gates`, async () => {
+    await fixture(failure, async (directory, exit, stderr) => {
+      expect(exit).toBe(1);
+      expect(stderr).toContain(reason);
+      expect(await Bun.file(join(directory, "events.log")).exists()).toBe(false);
+      expect(await Bun.file(join(directory, ".tmp/release-verification/report.json")).exists()).toBe(false);
+    });
+  });
+}

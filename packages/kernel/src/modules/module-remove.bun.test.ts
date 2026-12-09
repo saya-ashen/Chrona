@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import type { Prisma } from "@chrona/db";
+import { createApprovals } from "../approvals";
 import { moduleContext } from "./module-context";
 import { requestRemove, removeApproved } from "./module-remove";
 import { moduleSupervisor } from "./module-supervisor";
@@ -19,7 +20,7 @@ async function fixture(name = "pi", entry = false) {
   closes.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name, activeHash: null } });
   const manifest = moduleManifestSchema.parse({ name: module.name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], ...(entry ? { uses: ["*"],
-      authority: "owner"
+      admin: true
 } : {}) });
   const hash = await storeTestModuleMaterial(join(dataDir, "platform"), manifest);
   module.activeHash = hash;
@@ -40,7 +41,7 @@ test.each(["dependency", "unknown-call", "unhandled-reply", "unknown-effect"])("
   const f = await fixture();
   if (kind === "dependency") {
     const other = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "consumer", activeHash: "consumer" } });
-    await f.db.moduleVersion.create({ data: { moduleId: other.id, hash: "consumer", manifest: { ...f.manifest, name: "consumer", uses: [`${f.module.name}.read`] }, source: "user", status: "approved", intent: {}, report: {} } });
+    await f.db.moduleVersion.create({ data: { moduleId: other.id, hash: "consumer", manifest: { ...f.manifest, name: "consumer", uses: [`${f.module.name}.*`] }, source: "user", status: "approved", intent: {}, report: {} } });
   }
   if (kind === "unknown-call" || kind === "unhandled-reply") await f.db.moduleInvocation.create({ data: { workspaceId: f.workspace.id, caller: `module:${f.module.id}`, callerModuleId: f.module.id, target: "other", tool: "read", args: {}, key: "once", mode: "async", status: kind === "unknown-call" ? "unknown" : "succeeded", reply: kind === "unhandled-reply" } });
   if (kind === "unknown-effect") await f.db.moduleCall.create({ data: { moduleId: f.module.id, hash: f.module.activeHash!, method: "exec", key: "once", status: "failed", error: "unknown" } });
@@ -87,6 +88,15 @@ test.each(["unknown", "dependency"])("MCP removal rechecks %s after approval", a
   }
   await expect(removeApproved(f.context, action)).rejects.toMatchObject({ code: "conflict" });
   expect(await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).toMatchObject({ status: "active" });
+  expect(await readFile(join(f.data, "keep.txt"), "utf8")).toBe("valuable");
+});
+
+test("a pending removal cannot be approved after the application version changes", async () => {
+  const f = await fixture();
+  const { approvalId } = await requestRemove(f.context, f.module.id, "remove unused app");
+  await f.db.module.update({ where: { id: f.module.id }, data: { activeHash: "changed" } });
+  const approvals = createApprovals({ db: f.db, workspaceId: f.workspace.id, now: f.ports.now });
+  await expect(approvals.resolve(approvalId, { decision: "approve" })).rejects.toMatchObject({ code: "conflict" });
   expect(await readFile(join(f.data, "keep.txt"), "utf8")).toBe("valuable");
 });
 

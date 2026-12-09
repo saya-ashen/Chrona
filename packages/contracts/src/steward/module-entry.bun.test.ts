@@ -20,3 +20,8 @@ test("explicit entry validation bounds argv and rejects unsafe paths and runtime
   expect(moduleEntrySchema.safeParse({ path: "dist/app", args: Array(32).fill("x".repeat(2048)) }).success).toBe(true);
   for (const entry of ["nested/main.ts", "main.js", "main", "main.ts --flag"]) expect(moduleEntrySchema.safeParse(entry).success).toBe(false);
 });
+
+test("explicit entries preserve Unicode paths and accept exact path and runtime limits", () => {
+  const entry = { path: `应用/${"a".repeat(1021)}`, runtime: "r".repeat(128), args: [] };
+  expect(moduleEntrySchema.parse(JSON.parse(JSON.stringify(entry)))).toEqual(entry);
+});

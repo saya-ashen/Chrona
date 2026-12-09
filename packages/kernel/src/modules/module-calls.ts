@@ -2,8 +2,8 @@ import { currentCallerManifest } from "./module-owner";
 import { assertExpectedTarget, targetFence, bindInvocationTarget, checkInvocationTarget, routedTargetName, splitTarget, resolveTarget,
   assertRoutedIdentity, assertExpectedRequest, type Target } from "./module-call-target";
 export { routedTargetName } from "./module-call-target";
-import { systemError, systemFailureData, deliveryErrorCode, checkSystemOutput, checkModuleOutput, moduleOutputError, validArgs, stageOf,
-  message } from "./module-call-output";
+import { systemError, systemFailureData, deliveryErrorCode, checkSystemOutput, checkModuleOutput, moduleOutputError, validArgs,
+  stageOf, unrecorded, synchronousOnly, asyncArgs, message } from "./module-call-output";
 export { checkSystemOutput } from "./module-call-output";
 import { appendRunToolResultIn } from "../execution/run-events";
 import { randomUUID } from "node:crypto";
@@ -19,7 +19,7 @@ import { StewardError } from "../errors";
 import type { SystemTool } from "./module-system-types";
 export type { SystemTool, SystemModule } from "./module-system-types";
 import { isAgentContextEntry } from "../agent/agent-context-entry";
-import { admitted } from "./module-call-admission";
+import { acceptsCallKey, admitted, keylessSystemCall } from "./module-call-admission";
 export { admitted } from "./module-call-admission";
 export { moduleCallbackContractHash, validateToolArgs, moduleToolExampleError } from "./module-tool-contract";
 export { registerLocalModule, registerSystemModule, listSystemModules, listLocalModules } from "./module-registry";
@@ -46,7 +46,7 @@ const BATCH = 20;
 const callerIdentity = (caller: Caller) => caller.kind === "module" ? { callerModuleId: caller.moduleId, callerHash: caller.hash } : {
   callerModuleId: null, callerHash: null };
 export function callerKey(caller: Caller) {
-  return caller.kind === "module" ? `module:${caller.moduleId}` : caller.kind === "provider" ? `provider:${caller.runId}` : caller.kind === "system" ? `system:${caller.module}` : caller.kind;
+  return caller.kind === "module" ? `module:${caller.moduleId}` : caller.kind === "system" ? `system:${caller.module}` : caller.kind;
 }
 const callerName = (caller: Caller) => caller.kind === "module" || caller.kind === "system" ? caller.module : null;
 export const kernelOrigin = (workspaceId: string): CallOrigin => ({ workspaceId, caller: { kind: "kernel" }, chain: [], path: [] });
@@ -94,8 +94,8 @@ async function invokeSystemSync({ ports, origin, resolved, args, rowId, rowKey, 
   rowKey?: string; finish?: (data: Prisma.ModuleInvocationUpdateInput) => Promise<unknown>; quiet: boolean }) {
   try {
     await origin.beforeDelivery?.();
-    const output = await resolved.system!.handle({ ports, workspaceId: origin.workspaceId, caller: origin.caller, run: origin.run,
-      deadline: origin.deadline, call: { id: rowId, key: rowKey, mode: "sync" } }, resolved.tool.name, args);
+    const output = await resolved.system!.handle({ ports, workspaceId: origin.workspaceId, caller: origin.caller,
+      run: origin.run, deadline: origin.deadline, call: { id: rowId, key: rowKey, mode: "sync" } }, resolved.tool.name, args);
     const schema = (resolved.tool as SystemTool).output;
     if (resolved.module.id.startsWith("local:") && schema && !schema.safeParse(output).success) throw new CallError("failed",
       "Local capability output contract mismatch");
@@ -164,7 +164,9 @@ async function invokeModuleSync({ ports, origin, resolved, target, args, chain, 
   await finish({ status: "succeeded", output: transient ? Prisma.DbNull : output as Prisma.InputJsonValue });
   return { callId: rowId, output: output as Json };
 }
-async function validateSyncRoute(ports: StewardPorts, origin: CallOrigin, target: string, expectedTarget?: ExpectedModuleTarget) {
+async function validateSyncRoute(ports: StewardPorts, origin: CallOrigin, target: string, expectedTarget?: ExpectedModuleTarget, key?: string) {
+  const canonical = target.split(".", 2).join(".");
+  if (key && !acceptsCallKey(canonical)) throw new CallError("invalid", "This tool does not accept a call key");
   const resolved = await resolveTarget(ports.db, origin.workspaceId, target);
   if (expectedTarget?.hash !== undefined) assertExpectedTarget(resolved, expectedTarget);
   if (resolved instanceof CallError) throw resolved;
@@ -174,7 +176,7 @@ async function validateSyncRoute(ports: StewardPorts, origin: CallOrigin, target
   const route = isAgentContextEntry(ports, origin) ? { chain: [], path: [] } : nextPath(origin);
   if (route.chain.includes(resolved.module.name)) throw new CallError("cycle",
     `${target}: ${resolved.module.name} is waiting on this call path (${route.chain.join(" → ")})`);
-  if (route.path.length >= MAX_CALL_DEPTH) throw new CallError("cycle", `Call path too deep (${route.path.join(" → ")})`);
+  if (route.path.length > MAX_CALL_DEPTH) throw new CallError("invalid", `Call path too deep (${route.path.join(" → ")})`);
   return { resolved, route };
 }
 function privateInvocationFinish(ports: StewardPorts, id: string, resolved: Target, privateTransport = false) {
@@ -190,7 +192,6 @@ function privateInvocationFinish(ports: StewardPorts, id: string, resolved: Targ
     throw new CallError("unknown", `Tool receipt could not be committed; reconcile call ${id}`);
   });
 }
-function unrecorded(resolved: Target) { return resolved.system?.unrecorded?.includes(resolved.tool.name) || false; }
 function createSyncInvocation({ ports, origin, resolved, args, path, now, key }: SyncInvocation, { requestedTarget, digest, quiet }: {
   requestedTarget: RoutedTarget; digest: string; quiet: boolean }) {
   return ports.db.$transaction(async tx => {
@@ -199,8 +200,8 @@ function createSyncInvocation({ ports, origin, resolved, args, path, now, key }:
     return { created: await tx.moduleInvocation.create({ data: { workspaceId: origin.workspaceId, caller: callerKey(origin.caller),
       ...callerIdentity(origin.caller),
     ...(isAgentContextEntry(ports, origin) ? { runId: origin.run!.executionRunId } : {}),
-    target: resolved.module.name, targetIdentity: resolved.module.id, tool: resolved.tool.name, args: (quiet ? {
-      } : args) as Prisma.InputJsonValue, key: key ?? randomUUID(), requestDigest: digest, targetBound: true,
+    target: resolved.module.name, targetIdentity: resolved.module.id, tool: resolved.tool.name,
+      args: (quiet || synchronousOnly(resolved) ? {} : args) as Prisma.InputJsonValue, key: key ?? randomUUID(), requestDigest: digest, targetBound: true,
       targetModuleId: resolved.module.id, targetHash: resolved.module.activeHash, targetContractHash: null, chain: path, mode: "sync",
       idempotent: resolved.tool.idempotent, status: "running", attempts: 1, createdAt: now } }) };
   });
@@ -242,12 +243,12 @@ export async function callSync(ports: StewardPorts, origin: CallOrigin, requeste
   }
   const target = await routedTargetName(ports.db, origin.workspaceId, requestedTarget);
   assertExpectedRequest(requestedTarget, expectedTarget);
-  const { resolved, route: { chain, path } } = await validateSyncRoute(ports, origin, target, expectedTarget);
+  const { resolved, route: { chain, path } } = await validateSyncRoute(ports, origin, target, expectedTarget, key);
   assertRoutedIdentity(requestedTarget, resolved);
   assertProviderHash(resolved.module.activeHash, expectedHash);
   const args = validArgs(resolved.tool, raw), now = ports.now(), quiet = privateTransport || unrecorded(resolved);
   if (!key) {
-    if (unrecorded(resolved)) {
+    if (keylessSystemCall(resolved.system, resolved.tool.name, unrecorded(resolved))) {
       return invokeSystemSync({ ports, origin, resolved, target, args, chain, path, now, rowId: randomUUID(), quiet });
     }
     if (resolved.tool.readOnly) {
@@ -276,7 +277,7 @@ async function resolveEnqueueTarget(tx: Db, origin: CallOrigin, target: string) 
     if (origin.caller.kind !== "kernel" && origin.caller.kind !== "system") throw resolved;
   } else if (!await admitted(tx, origin.caller, resolved.tool, origin.workspaceId, resolved.module)) throw new CallError("forbidden",
     `${target} does not accept calls from this caller`);
-  else if (resolved.system?.unrecorded?.includes(resolved.tool.name)) throw new CallError("invalid",
+  else if (synchronousOnly(resolved)) throw new CallError("invalid",
     `${target} is called synchronously (its arguments are never stored)`);
   return resolved;
 }
@@ -318,7 +319,7 @@ async function enqueueIn({ tx, ports, origin, target: requestedTarget, raw }: En
   assertExpectedTarget(resolved, expectedTarget);
   assertRoutedIdentity(requestedTarget, resolved);
   const { path } = nextPath(origin);
-  if (path.length >= MAX_CALL_DEPTH) throw new CallError("cycle", `Call path too deep (${path.join(" → ")})`);
+  if (path.length > MAX_CALL_DEPTH) throw new CallError("invalid", `Call path too deep (${path.join(" → ")})`);
   const args = resolved instanceof CallError ? raw : validArgs(resolved.tool, raw), now = ports.now();
   const row = await tx.moduleInvocation.create({ data: { workspaceId: origin.workspaceId, caller, ...callerIdentity(origin.caller),
     target: name.module, targetIdentity: resolved instanceof CallError ? name.module : resolved.module.id,
@@ -344,7 +345,6 @@ function originOf(row: { workspaceId: string; caller: string; callerHash: string
   id: string; name: string } | null): Caller {
   if (row.caller.startsWith("module:") && callerModule) return { kind: "module", module: callerModule.name, moduleId: callerModule.id,
     hash: row.callerHash ?? "" };
-  if (row.caller.startsWith("provider:")) return { kind: "provider", runId: row.caller.slice("provider:".length) };
   if (row.caller.startsWith("system:")) return { kind: "system", module: row.caller.slice("system:".length) };
   return row.caller === "owner" ? { kind: "owner", via: null } : { kind: "kernel" };
 }
@@ -408,7 +408,7 @@ async function deliverRow(ports: StewardPorts, row: Row, token: string) {
     caller = originOf(row, callerModule);
     if (!await admitted(db, caller, resolved.tool, row.workspaceId, resolved.module)) return settle({ status: "failed",
       error: "forbidden: the target no longer accepts this caller", finishedAt: now });
-    try { args = validArgs(resolved.tool, row.args); }
+    try { args = asyncArgs(resolved, row.args); }
     catch (error) { return settle({ status: "failed", error: message(error), finishedAt: now }); }
   } catch (error) {
     console.error(JSON.stringify({ component: "module-calls", event: "call.pre_delivery_failed",
@@ -424,11 +424,11 @@ function replyTarget(row: Row): RoutedTarget {
 }
 async function replyRow(ports: StewardPorts, row: Row) {
   const { db } = ports;
-  const module = row.callerModuleId ? await db.module.findUnique({ where: { id: row.callerModuleId } }) : null;
-  if (module && (module.status !== "active" || !module.activeHash)) return;
+  const original = await db.module.findFirst({ where: { id: row.callerModuleId ?? "", activeHash: row.callerHash } });
+  if (original && original.status !== "active") return;
   const claimed = await db.moduleInvocation.updateMany({ where: { id: row.id, repliedAt: null, replyAttempts: row.replyAttempts }, data: {
-    replyAttempts: { increment: 1 } } });
-  if (!claimed.count || !module || !module.activeHash) return;
+    replyAttempts: original ? { increment: 1 } : 3 } });
+  if (!claimed.count || !original?.activeHash) return;
   const now = ports.now();
   const event: ModuleEvent = { trigger: { kind: "call_result", id: "call", firedAt: now.toISOString(), callId: row.id,
     target: replyTarget(row), key: row.key, status: row.status as "succeeded",
@@ -436,7 +436,7 @@ async function replyRow(ports: StewardPorts, row: Row) {
       now: now.toISOString(), params: {} };
   const path = Array.isArray(row.chain) ? row.chain.filter((name): name is string => typeof name === "string") : [];
   try {
-    await moduleSupervisor(ports).deliver(module.id, module.activeHash, event, { chain: [], path });
+    await moduleSupervisor(ports).deliver(original.id, original.activeHash, event, { chain: [], path });
     await db.moduleInvocation.update({ where: { id: row.id }, data: { repliedAt: ports.now() } });
   } catch (error) {
     // The caller can still read the result with callStatus; replies are retried a few times.

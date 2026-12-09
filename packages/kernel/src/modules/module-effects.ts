@@ -19,7 +19,7 @@ type ModuleExecution = { workspaceId: string; moduleId: string; hash: string; ac
 type Reply = ReturnType<typeof moduleCallReplySchema.parse>;
 
 function originOf(scope: CallScope): CallOrigin {
-  return { workspaceId: scope.workspaceId, caller: { kind: "module", module: scope.manifest.name, moduleId: scope.moduleId, hash: scope.hash }, chain: scope.chain ?? [], path: scope.path ?? [],
+  return { workspaceId: scope.workspaceId, caller: { kind: "module", module: scope.manifest.name, moduleId: scope.moduleId, hash: scope.hash }, chain: scope.chain ?? [], path: scope.path ?? [], deadline: scope.deadline, beforeDelivery: scope.beforeDelivery,
     run: { ...(scope.moduleRunId ? { moduleRunId: scope.moduleRunId } : {}), ...(scope.eventKey ? { eventKey: scope.eventKey } : {}) } };
 }
 const failed = (id: string, error: unknown): Reply => error instanceof CallError
@@ -39,6 +39,8 @@ async function recordRejectedCall(ports: StewardPorts, data: Prisma.ModuleCallUn
 async function routedCall(ports: StewardPorts, scope: CallScope, call: Extract<ModuleCall, { method: "call" }>): Promise<Reply> {
   const { args, mode, key, reply, timeoutMs, expectedTarget } = call.params, target = call.params.target;
   try {
+    await scope.beforeDelivery?.();
+    if (scope.deadline !== undefined && scope.deadline <= ports.now().getTime()) throw new CallError("unavailable", "Tool call deadline ended");
     if (mode === "sync") {
       const origin = originOf(scope), { delegations } = call.params;
       const result = delegations && Object.keys(delegations).length

@@ -5,6 +5,7 @@ import type { PrismaClient } from "@chrona/db";
 import { resolveRuntimeDatabaseUrl, sqlitePathFromFileUrl } from "@chrona/db/sqlite-url";
 import { createExternalModuleInstaller, type StewardPorts } from "@chrona/kernel";
 import { createScriptSandbox } from "./script-sandbox";
+import { createModuleResources } from "./module-resources";
 import { createModulePackages } from "../packages/module-packages";
 
 function publicOrigin(): string | null {
@@ -41,19 +42,20 @@ export function processHelperPath(): string {
 }
 /** Shared offline install/build resources; construction never starts a Provider, tick, or module. */
 export function createModuleRuntimePorts(db: PrismaClient, options: { dataDir?: string; now?: () => Date;
-  sandbox?: StewardPorts["sandbox"] } = {}): StewardPorts {
+  sandbox?: StewardPorts["sandbox"]; accountResources?: boolean } = {}) {
   const moduleSdk = resourcePath("module-sdk", "packages/app-sdk");
   const processHelper = processHelperPath();
-  const scriptSandbox = createScriptSandbox({ executionMode: executionMode(), dataDir: resolve(options.dataDir ?? stewardDataDir()),
-    moduleSdk, processHelper });
+  const dataDir = resolve(options.dataDir ?? stewardDataDir());
+  const resources = options.accountResources ? createModuleResources(dataDir, process.env.CHRONA_RESOURCE_ACCOUNTING === "1") : undefined;
+  const scriptSandbox = createScriptSandbox({ executionMode: executionMode(), dataDir, moduleSdk, processHelper, resources });
   const ports: StewardPorts = {
-    db, now: options.now ?? (() => new Date()), dataDir: options.dataDir ?? stewardDataDir(), publicUrl: publicOrigin(),
-    packages: createModulePackages({ processHelper }), moduleSdk,
-    processHelper,
+    db, now: options.now ?? (() => new Date()), dataDir, publicUrl: publicOrigin(),
+    packages: createModulePackages({ processHelper, dataDir }), moduleSdk,
+    processHelper, resources,
     moduleExternalResources: process.env.CHRONA_MODULE_RESOURCES ? resolve(process.env.CHRONA_MODULE_RESOURCES) : undefined,
     sandbox: options.sandbox ?? { ...scriptSandbox.health, executionMode: executionMode(),
       runModule: input => scriptSandbox.runModule(input), startModule: input => scriptSandbox.startModule(input) },
   };
   ports.moduleExternalInstaller = createExternalModuleInstaller(ports);
-  return ports;
+  return { ...ports, maintainResources: resources?.maintain };
 }

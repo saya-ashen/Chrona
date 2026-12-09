@@ -6,7 +6,7 @@ import { candidateAdmissionInputSchema, candidateReceiptSchema } from "../../../
 import type { Caller } from "./module-call-types";
 import { type ModuleContext, type ModuleVersion } from "./module-context";
 import { StewardError } from "../errors";
-import { isOwnerCaller } from "./module-owner";
+import { isAdminCaller } from "./module-owner";
 import { readStoredVersionMaterial, moduleMaterialDigest } from "./module-artifacts";
 import { assertExternalModule, assertExternalName } from "./module-identity";
 
@@ -24,9 +24,9 @@ export function candidateDigest(value: unknown) {
 export function candidateRequestId(kind: "admission" | "submission", workspaceId: string, caller: Caller, requestKey: string) {
   return `candidate-${kind}:${candidateDigest({ workspaceId, caller, requestKey })}`;
 }
-export async function assertCandidateOwner(db: CandidateDb, workspaceId: string, caller: Caller) {
-  if (!await db.workspace.findUnique({ where: { id: workspaceId }, select: { id: true } }) || !await isOwnerCaller(db, workspaceId,
-    caller)) throw new StewardError("forbidden", "A current owner identity is required");
+export async function assertCandidateIssuer(db: CandidateDb, workspaceId: string, caller: Caller) {
+  if (!await db.workspace.findUnique({ where: { id: workspaceId }, select: { id: true } }) || !await isAdminCaller(db, workspaceId,
+    caller)) throw new StewardError("forbidden", "Kernel admin authority required");
   if (caller.kind === "module") await assertExternalModule(db, workspaceId, caller.moduleId, "propose");
 }
 function matchesSubmitterCaller(caller: Caller | undefined, module: { id: string; name: string }, hash: string) {
@@ -53,7 +53,10 @@ export async function readCandidateAdmissionIn(context: ModuleContext, db: Candi
   return admission;
 }
 export async function assertCandidateAdmissionIn(context: ModuleContext, db: CandidateDb, admission: CandidateAdmissionRecord, caller?: Caller) {
-  await assertCandidateOwner(db, context.workspaceId, admission.issuer);
+  await assertCandidateIssuer(db, context.workspaceId, admission.issuer);
+  await assertCandidateTargetIn(context, db, admission, caller);
+}
+export async function assertCandidateTargetIn(context: ModuleContext, db: CandidateDb, admission: CandidateAdmissionRecord, caller?: Caller) {
   await assertCandidateSubmitter(db, context.workspaceId, admission.input.submitter, caller);
   {
     const target = admission.input.target;
@@ -111,7 +114,7 @@ export async function assertCandidateSetIn(context: ModuleContext, db: Candidate
   if (admission.receiptId !== set.receiptId ||
     candidateDigest(admission.input.submitter) !== candidateDigest(set.submitter)) throw new StewardError("conflict",
     "Candidate admission binding changed");
-  await assertCandidateOwner(db, context.workspaceId, admission.issuer);
+  await assertCandidateIssuer(db, context.workspaceId, admission.issuer);
   await assertCandidateSubmitter(db, context.workspaceId, set.submitter);
   await assertCandidateMemberIn(context, db, set, admission, set.member);
 }

@@ -1,16 +1,72 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createProgram, type StartCommandOptions } from "./program";
+import { cliTestEnv } from "./cli-process.fixture";
 
 test("Chrona retains its local commands and explicit start options", async () => {
   const starts: StartCommandOptions[] = [];
   const program = createProgram({ startServer: async options => { starts.push(options); } });
-  expect(program.commands.map(command => command.name())).toEqual(["start", "backup", "restore", "doctor", "admin"]);
+  expect(program.commands.map(command => command.name())).toEqual(["start", "setup", "backup", "restore", "doctor", "admin"]);
   await program.parseAsync(["start", "--host", "0.0.0.0", "--port", "4310", "--no-open"], { from: "user" });
   expect(starts).toEqual([{ host: "0.0.0.0", port: "4310", open: false }]);
+});
+
+test("start parser enables browser opening by default", async () => {
+  const starts: StartCommandOptions[] = [];
+  const program = createProgram({ startServer: async options => { starts.push(options); } });
+  await program.parseAsync(["start"], { from: "user" });
+  expect(starts).toEqual([expect.objectContaining({ open: true })]);
+});
+
+test.each([
+  ["--port", "commander.optionMissingArgument"],
+  ["--unknown", "commander.unknownOption"],
+])("start parser rejects %s before invoking startup", async (option, code) => {
+  const starts: StartCommandOptions[] = [];
+  const program = createProgram({ startServer: async options => { starts.push(options); } });
+  const start = program.commands.find(command => command.name() === "start")!;
+  start.exitOverride().configureOutput({ writeErr: () => undefined });
+  await expect(program.parseAsync(["start", option], { from: "user" })).rejects.toMatchObject({ code, exitCode: 1 });
+  expect(starts).toEqual([]);
+});
+
+test.each(["start", "setup"])("[CLI-003] unpackaged %s exits with packaged-binary guidance", async command => {
+  const root = mkdtempSync(join(tmpdir(), "chrona-cli-unpackaged-"));
+  const env = cliTestEnv(root);
+  try {
+    const result = spawnSync(process.execPath, ["--no-env-file", resolve(import.meta.dir, "index.ts"), command], {
+      cwd: root, env, encoding: "utf8", timeout: 10_000,
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(`chrona ${command} is only available in packaged Chrona binaries.`);
+    expect(existsSync(env.CHRONA_CONFIG_DIR!)).toBe(false);
+    expect(existsSync(env.CHRONA_DATA_DIR!)).toBe(false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("[CLI-009] Setup reports missing resources and loads the entry when the running Bun is absent from PATH", () => {
+  const root = mkdtempSync(join(tmpdir(), "chrona-cli-setup-resources-"));
+  const env: NodeJS.ProcessEnv = { ...cliTestEnv(root), PATH: root, CHRONA_RESOURCE_DIR: root };
+  const run = (...args: string[]) => spawnSync(process.execPath, ["--no-env-file", resolve(import.meta.dir, "bun-entry.ts"), "setup", ...args], {
+    cwd: root, env, encoding: "utf8", timeout: 10_000,
+  });
+  try {
+    mkdirSync(join(root, "prisma", "migrations"), { recursive: true });
+    const missing = run();
+    expect(missing.status).toBe(1);
+    expect(missing.stderr).toContain("当前发行包没有内附 Setup");
+    mkdirSync(join(root, "setup"));
+    writeFileSync(join(root, "setup", "setup.mjs"), `throw new Error("Setup reached the packaged entry");\n`);
+    for (const option of ["--retry", "--login-link"]) {
+      const result = run(option);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("Setup reached the packaged entry");
+      expect(existsSync(env.CHRONA_DATA_DIR!)).toBe(false);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 for (const entry of ["index.ts", "bun-entry.ts"]) {

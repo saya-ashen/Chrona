@@ -5,7 +5,7 @@ import { ModuleActivationAnnouncements } from "./module-supervisor-activation";
 import { moduleHttpReady } from "./module-http-ready";
 import { listenPaths, moduleManifestSchema, RUN_LIMITS, type ModuleEvent } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
-import { createModuleChannel } from "./module-channel";
+import { createModuleChannel, ModuleEventTimeout } from "./module-channel";
 import { diagnosticText, recordModuleFailure, recordModuleRecovery, type ModuleFailureEvidence } from "./module-diagnostics";
 import { currentModuleEvolution } from "./module-evolution";
 import { moduleFailurePolicy } from "./module-failure-policy";
@@ -15,16 +15,14 @@ import { assertModuleOperation } from "./module-identity";
 import { recordEventResult, validateTrigger, trackDelivery, eventLimits, sendModuleEvent, activationChanged, availableInstance, evidence,
   failureDetail, deliveryFailure, handlerFailureData, isClosing,
   instanceStatus, isHandlerRejection, keyOf, moduleEffects, restartDelay, staged, triggerKey, type CallScope, type Delivery,
-  type DeliveryOptions, type DeliveryStage, type Instance, type Options, type Process, type Reply, type Timers } from "./module-supervisor-state";
+  moduleSupervisors, type DeliveryOptions, type DeliveryStage, type Instance, type Options, type Process, type Reply, type Timers } from "./module-supervisor-state";
 export { registerModuleEffects, type CallScope, type DeliveryStage } from "./module-supervisor-state";
 
 const RETIRE_GRACE_MS = 1000;
-// Services wrap ports to add callbacks; process ownership belongs to the runtime's DB/data pair.
-const supervisors = new WeakMap<StewardPorts["db"], Map<string, ReturnType<typeof createModuleSupervisor>>>();
 export function moduleSupervisor(ports: StewardPorts) {
-  let runtimes = supervisors.get(ports.db);
-  if (!runtimes) { runtimes = new Map(); supervisors.set(ports.db, runtimes); }
-  let supervisor = runtimes.get(ports.dataDir);
+  let runtimes = moduleSupervisors.get(ports.db);
+  if (!runtimes) { runtimes = new Map(); moduleSupervisors.set(ports.db, runtimes); }
+  let supervisor = runtimes.get(ports.dataDir) as ReturnType<typeof createModuleSupervisor> | undefined;
   if (!supervisor) { supervisor = createModuleSupervisor(ports); runtimes.set(ports.dataDir, supervisor); }
   return supervisor;
 }
@@ -44,6 +42,9 @@ class ModuleSupervisor {
   }
   /** Code directories a running or retiring process still executes from. */
   liveHashes() { return new Set([...this.instances.values()].map(instance => instance.hash)); }
+  hasProcessUsing(hash: string) {
+    return [...this.instances.values()].some(instance => instance.hash === hash && (instance.process || instance.stopUnknown));
+  }
   private isStopped() { return this.stopped; }
   private close(instance: Instance): Promise<void> {
     if (instance.closePromise) return instance.closePromise;
@@ -223,7 +224,8 @@ class ModuleSupervisor {
     if (isClosing(instance)) throw new Error("Module instance closed before start");
     const process = sandbox.startModule!({ codeDir, dataDir, contentDir, env: { CHRONA_PUBLIC_URL: ports.publicUrl ?? "",
       CHRONA_KERNEL_URL: ports.kernelUrl ?? "", CHRONA_MODULE_BINDINGS: bindings }, entry: instance.manifest.entry,
-      ipcEndpoint: instance.channel.endpoint, ipcToken: instance.channel.token, network: instance.manifest.effects.includes("network") });
+      ipcEndpoint: instance.channel.endpoint, ipcToken: instance.channel.token, workspaceId: instance.scope.workspaceId,
+      identity: { moduleId: instance.moduleId, name: instance.manifest.name, hash: instance.hash }, network: instance.manifest.effects.includes("network") });
     instance.process = process;
     // Install exit observers before yielding after startModule returns.
     return this.connect(instance, process);
@@ -418,6 +420,8 @@ class ModuleSupervisor {
     instance: Instance; event: ModuleEvent; runId: string; error: unknown; retainHistory?: boolean; privateTransport?: boolean;
   }) {
       if ((error as { staleActivation?: boolean }).staleActivation) throw error;
+      // A bounded private observation may abandon a result while the application serves other work.
+      if (retainHistory === false && privateTransport && error instanceof ModuleEventTimeout) return;
       if (isHandlerRejection(error) || (error as { deliveryRejected?: boolean }).deliveryRejected) {
         // A validated application rejection (invalid input, conflict, permission, capacity)
         // completes this call; the SDK process remains healthy and can serve the next one.
@@ -519,7 +523,7 @@ class ModuleSupervisor {
 export function createModuleSupervisor(ports: StewardPorts, { timers = globalThis, idleMs = 10 * 60_000, backoffMs = 1000 }: Options = {}) {
   const runtime = new ModuleSupervisor(ports, timers, idleMs, backoffMs);
   // Preserve the closure API: consumers may extract methods without a receiver.
-  return { liveHashes: runtime.liveHashes.bind(runtime), deliver: runtime.deliver.bind(runtime),
+  return { liveHashes: runtime.liveHashes.bind(runtime), hasProcessUsing: runtime.hasProcessUsing.bind(runtime), deliver: runtime.deliver.bind(runtime),
     reconcile: runtime.reconcile.bind(runtime), listener: runtime.listener.bind(runtime),
     status: runtime.status.bind(runtime), start: runtime.start.bind(runtime), stop: runtime.stop.bind(runtime),
       settleModule: runtime.settleModule.bind(runtime) };

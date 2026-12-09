@@ -12,8 +12,13 @@ export type TestReport = { stdout: string; stderr: string; exitCode: number }[];
 export type ContinuityReport = { status: "passed" | "failed" | "skipped"; reason?: string; fromSchema: number | null; toSchema: number; migrated: boolean };
 export type BuildReport = { exactReleaseUpdate?: import("./module-install-types").ExactReleaseBaseline; tests: TestReport;
   continuity?: ContinuityReport; migration?: TestReport[number]; errors?: string[];
+  checkedActivation?: { activeHash: string | null; activationId: string | null };
+  activationWait?: { activeHash: string | null; activationId: string | null };
   /** v2-6: what Chrona installed (lockfile libraries; system programs → store or host paths). */
   dependencies?: { npm: boolean; python: boolean; packages: Record<string, string[]> } };
+export function publicBuildReport({ checkedActivation: _checked, activationWait: _wait, ...report }: BuildReport) {
+  return report;
+}
 export type Proposal = { moduleId: string | null; hash: string; status: "building" | "testing" | "rejected" | "pending_review" | "approved";
   approvalId?: string; report: BuildReport };
 export type ModuleSource = "provider" | "user" | "build";

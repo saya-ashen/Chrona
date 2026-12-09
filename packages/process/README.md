@@ -30,7 +30,7 @@ const exit = requireDescendantStop(await task.exited);
 // Only now publish completion / release capacity.
 ```
 
-`task.pid` and `task.process.pid` identify the **guardian**, not the command. Use `task.stop()` (idempotent, forced cleanup) rather than killing that PID or group. `task.process` supplies Node-compatible streams. Do not close its private descriptors. `exited` always includes separate stop evidence; command exit status alone is insufficient. `requireDescendantStop()` throws `ProcessStopUnknownError` for unknown or group-only evidence. A caller must retain capacity and uncertainty when it throws, rather than convert that error to a successful stop.
+`task.pid` and `task.process.pid` identify the **guardian**, not the command. Use `task.stop()` (idempotent, forced cleanup) rather than killing that PID or group. `task.process` supplies Node-compatible streams. Do not close its private descriptors. `exited` always includes separate stop evidence; command exit status alone is insufficient. `requireDescendantStop()` throws `ProcessStopUnknownError` for unknown or group-only evidence. `requireSupervisedStop()` accepts the native platform scope: confirmed group stop on macOS and confirmed descendant stop on Linux/Windows. A caller must retain capacity and uncertainty when its required stop proof fails.
 
 ## Ownership and native evidence
 
@@ -55,11 +55,11 @@ The helper sets `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, permits no breakaway, and 
 | Platform | Implemented evidence | Actual local execution | Result exposed to sandbox |
 | --- | --- | --- | --- |
 | Linux x64 | Detached groups + native subreaper + `/proc` adoption + ECHILD | Bun 1.4.2 and Node v22.22.3, real subprocesses | Available with built helper; whole descendant evidence required |
-| macOS | POSIX detached group and waitable leader; no subreaper equivalent | **Pending**, no macOS host used | Unavailable: group-only evidence cannot satisfy descendant cleanup |
+| macOS | POSIX detached group and waitable leader; no subreaper equivalent | **Pending**, no macOS host used | Available for trusted-local application execution with confirmed process-group evidence; detached descendants may survive |
 | Windows | Atomic Job assignment, kill-on-close, no breakaway, handle-based empty accounting | **Pending**, not compiled/run on Windows | Installed helper reports descendant capability with `validation: pending`; launch and positive evidence require native API success |
 | Other platforms | No backend | Unsupported | Unavailable |
 
-`processCapability()` is an installation/platform check, not a successful runtime self-test. Linux kernel/proc preconditions are checked natively before command launch; capability availability cannot replace `ready` and `exited` evidence. macOS package callers may explicitly use the group-only primitive, but must not claim all descendants stopped. The script sandbox deliberately requires full descendant capability before starting work.
+`processCapability()` is an installation/platform check, not a successful runtime self-test. Linux kernel/proc preconditions are checked natively before command launch; capability availability cannot replace `ready` and `exited` evidence. macOS trusted-local application execution allows group-only supervision. Processes that leave the original group may survive. Group proof never produces `treeClean: true` or a durable descendant receipt. Linux and Windows require descendant supervision.
 
 ## Reproducible checks
 

@@ -14,13 +14,13 @@ registerSystemModule(modules);
 const closes: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close(); });
 const owner: Caller = { kind: "owner", via: null }, hash = "a".repeat(64);
-const manifest = (name: string, authority?: "owner") => moduleManifestSchema.parse({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], authority });
+const manifest = (name: string, admin = false) => moduleManifestSchema.parse({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], admin, uses: admin ? ["modules.*"] : [] });
 async function fixture() {
   const db = testDb(), dataDir = await mkdtemp("/tmp/chrona-candidate-refusal-");
   closes.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "candidate refusal" } });
   const author = await db.module.create({ data: { workspaceId: workspace.id, name: "author", activeHash: hash } });
-  await db.moduleVersion.create({ data: { moduleId: author.id, hash, manifest: manifest("author", "owner"), intent: {}, report: {}, source: "user", status: "approved" } });
+  await db.moduleVersion.create({ data: { moduleId: author.id, hash, manifest: manifest("author", true), intent: {}, report: {}, source: "user", status: "approved" } });
   const caller: Caller = { kind: "module", module: "author", moduleId: author.id, hash };
   const ports = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-08T12:00:00Z") };
   const root = join(dataDir, "platform", "content", author.id, "alpha");
@@ -32,15 +32,45 @@ async function fixture() {
   const submission = { admissionId: admission.admissionId, requestKey: "submit", item: { name: "alpha", dir: "alpha", intent: { changes: ["Fixture"], preserves: [] } } };
   const direct = () => submitCandidates(ports, workspace.id, caller, submission);
   const routed = (key = submission.requestKey, item = submission.item) => callSync(ports, { workspaceId: workspace.id, caller, chain: [], path: [] }, "modules.submit", { admissionId: admission.admissionId, item }, { key });
-  const issuerAuthority = (authority?: "owner") => db.moduleVersion.update({ where: { moduleId_hash: { moduleId: author.id, hash } }, data: { manifest: manifest("author", authority) } });
-  const revokeIssuer = () => issuerAuthority();
-  return { db, ports, workspace, caller, root, submission, direct, routed, revokeIssuer, issuerAuthority };
+  const issuerAdmin = (admin = false) => db.moduleVersion.update({ where: { moduleId_hash: { moduleId: author.id, hash } }, data: { manifest: manifest("author", admin) } });
+  const revokeIssuer = () => issuerAdmin();
+  return { db, ports, workspace, caller, root, submission, direct, routed, revokeIssuer, issuerAdmin };
 }
 async function refusal(operation: Promise<unknown>) {
   const result = await operation.then(value => ({ value, error: null }), (error: unknown) => ({ value: null, error }));
   expect(result.error).toBeInstanceOf(Error);
   return result.error as Error & { code: string; reason?: string };
 }
+test.each(["new", "registered", "active"])("scoped fixed submission handles a %s target", async state => {
+  const f = await fixture();
+  const expectedActiveHash = state === "active" ? "b".repeat(64) : null;
+  const existing = state === "new" ? null : await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "alpha", activeHash: expectedActiveHash } });
+  const target = { name: "alpha", moduleId: existing?.id ?? null, expectedActiveHash };
+  const material = await import("./module-artifacts");
+  const materialDigest = material.moduleMaterialDigest(await material.snapshotModuleMaterial(join(f.root, ".."), "alpha"));
+  const item = { ...f.submission.item, materialDigest };
+  const submit = (requestedItem = item, key = `fixed-${state}`) => callSync(f.ports,
+    { workspaceId: f.workspace.id, caller: f.caller, chain: [], path: [] }, "modules.submit", { target, item: requestedItem }, { key });
+  await expect(submit({ ...item, materialDigest: "0".repeat(64) }, "changed")).rejects.toMatchObject({ code: "invalid" });
+  const result = await submit();
+  expect(result.output).toMatchObject({ state: "submitted", member: { name: "alpha", materialDigest, expectedActiveHash,
+    ...(existing && { moduleId: existing.id }) } });
+  expect(await submit()).toEqual(result);
+  await expect(submit({ ...item, dir: "other" })).rejects.toMatchObject({ code: "conflict" });
+  expect(result.output).toEqual(await checkCandidates(f.ports, f.workspace.id, f.caller, { requestKey: `fixed-${state}` }));
+  await f.revokeIssuer();
+  await expect(submit(item, "after-revocation")).rejects.toMatchObject({ code: "forbidden" });
+});
+
+test("a changed checked snapshot does not consume the material admission", async () => {
+  const f = await fixture();
+  const item = { ...f.submission.item, materialDigest: "0".repeat(64) };
+  const error = await refusal(f.routed(f.submission.requestKey, item));
+  expect(error).toMatchObject({ code: "invalid", reason: "submission_refused", message: "Candidate material changed before submission" });
+  await expect(checkCandidates(f.ports, f.workspace.id, f.caller, { admissionId: f.submission.admissionId,
+    requestKey: f.submission.requestKey })).rejects.toThrow("Candidate receipt not found");
+});
+
 function pauseFirstSnapshot() {
   let release!: () => void, entered!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
@@ -55,17 +85,15 @@ function pauseFirstSnapshot() {
   return { ready, release };
 }
 
-test.each(["material", "authority"])("fresh routed %s refusal carries durable invocation proof", async kind => {
+test("fresh routed material refusal carries durable invocation proof", async () => {
   const f = await fixture();
-  if (kind === "material") await writeFile(join(f.root, "module.json"), "invalid json");
-  else await f.revokeIssuer();
+  await writeFile(join(f.root, "module.json"), "invalid json");
   const directError = await refusal(f.direct());
-  expect(directError).toMatchObject({ code: kind === "material" ? "invalid" : "forbidden" });
+  expect(directError).toMatchObject({ code: "invalid" });
   expect(directError.reason).toBeUndefined();
-  expect(await refusal(f.routed())).toMatchObject({ code: kind === "material" ? "invalid" : "forbidden", reason: "submission_refused" });
+  expect(await refusal(f.routed())).toMatchObject({ code: "invalid", reason: "submission_refused" });
   // Repairing the refusal cannot cause this keyed invocation to execute again.
   await writeFile(join(f.root, "module.json"), JSON.stringify(manifest("alpha")));
-  await f.issuerAuthority("owner");
   expect(await refusal(f.routed())).toMatchObject({ reason: "submission_refused" });
   // Publication depends on persisted ownership, even through another client wrapper.
   const restartedPorts = { ...f.ports, db: new Proxy(f.db, {}) };

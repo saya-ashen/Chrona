@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { assertSafeBind, readEnv, resetEnvCacheForTests, resolveAllowedOrigins } from "./env";
+import { assertSafeBind, isTrustedRequestOrigin, isUnsafePublicBindOverride, readEnv, resetEnvCacheForTests, resolveAllowedOrigins, resolvePort } from "./env";
 
 const tempDirs: string[] = [];
 
@@ -91,6 +91,41 @@ describe("server environment safety", () => {
       .resolves.toBeUndefined();
     await expect(assertSafeBind({ ...insecureBind, HOST: "::", CHRONA_UNSAFE_PUBLIC_BIND: "1" }))
       .resolves.toBeUndefined();
+  });
+
+  it("reports invalid port syntax and accepts only the inclusive bind range", () => {
+    resetEnv();
+    process.env.PORT = "12.5";
+    expect(() => readEnv()).toThrow("PORT must be a valid integer string");
+    delete process.env.PORT;
+    const env = readEnv();
+    for (const port of [1, 65535]) expect(resolvePort({ ...env, PORT: String(port) })).toBe(port);
+    for (const PORT of ["0", "65536", "NaN"]) {
+      expect(() => resolvePort({ ...env, PORT })).toThrow("PORT must be a valid port number");
+    }
+  });
+
+  it("matches exact origins and normalizes a comma-delimited allowlist", () => {
+    resetEnv();
+    const requestUrl = "http://localhost:3101/api/relay";
+    const allowed = resolveAllowedOrigins({ ...readEnv(), ALLOWED_ORIGINS: " https://allow.example, ,https://other.example " });
+    expect(allowed).toEqual(["https://allow.example", "https://other.example"]);
+    for (const origin of [undefined, "http://localhost:3101", ...allowed]) {
+      expect(isTrustedRequestOrigin(requestUrl, origin, allowed)).toBe(true);
+    }
+    for (const origin of ["null", "http://localhost:3102", "https://allow.example:444"]) {
+      expect(isTrustedRequestOrigin(requestUrl, origin, allowed)).toBe(false);
+      expect(isTrustedRequestOrigin(requestUrl, origin, ["*"])).toBe(true);
+    }
+  });
+
+  it("reports an unsafe public bind only when the override actually allows it", async () => {
+    resetEnv();
+    const env = { ...readEnv(), HOST: "0.0.0.0", API_KEY: undefined, CHRONA_UNSAFE_PUBLIC_BIND: "1" };
+    expect(await isUnsafePublicBindOverride(env)).toBe(true);
+    expect(await isUnsafePublicBindOverride({ ...env, HOST: "127.0.0.1" })).toBe(false);
+    expect(await isUnsafePublicBindOverride({ ...env, API_KEY: "test-key" })).toBe(false);
+    expect(await isUnsafePublicBindOverride({ ...env, CHRONA_UNSAFE_PUBLIC_BIND: undefined })).toBe(false);
   });
 
   it("requires an explicit unsafe override for wildcard CORS", () => {

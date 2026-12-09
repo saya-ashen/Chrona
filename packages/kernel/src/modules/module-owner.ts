@@ -13,15 +13,14 @@ export async function currentCallerManifest(db: StewardPorts["db"] | Prisma.Tran
   const manifest = moduleManifestSchema.safeParse(module?.versions[0]?.manifest).data;
   return manifest?.name === caller.module ? manifest : null;
 }
-/** Owner audience is granted only to the current approved owner-authority module identity. */
-export async function isOwnerCaller(db: StewardPorts["db"] | Prisma.TransactionClient, workspaceId: string, caller: Caller): Promise<boolean> {
+export async function isAdminCaller(db: StewardPorts["db"] | Prisma.TransactionClient, workspaceId: string, caller: Caller): Promise<boolean> {
   if (caller.kind === "owner") return true;
-  return caller.kind === "module" && (await currentCallerManifest(db, workspaceId, caller))?.authority === "owner";
+  return caller.kind === "module" && (await currentCallerManifest(db, workspaceId, caller))?.admin === true;
 }
 
-/** Credential expansion and owner delegation require the same approval on every activation path. */
-export function requiresCapabilityApproval(manifest: ModuleManifest, previous: ModuleManifest | null) {
+/** Credential and admin expansion require the same approval on every activation path. */
+export function requiresCapabilityApproval(manifest: ModuleManifest, previous: Pick<ModuleManifest, "admin" | "secrets"> | null) {
   const had = previous ? secretNames(previous) : [];
   return secretNames(manifest).some(name => !had.includes(name)) || addsOAuthDefinitions(manifest, previous)
-    || (manifest.authority === "owner" && previous?.authority !== "owner");
+    || (manifest.admin && previous?.admin !== true);
 }

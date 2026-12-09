@@ -1,0 +1,44 @@
+vmType: vz
+cpus: 2
+memory: 3GiB
+disk: 20GiB
+images:
+  - location: https://cloud-images.ubuntu.com/releases/noble/release-20260926/ubuntu-24.04-server-cloudimg-amd64.img
+    arch: x86_64
+    digest: sha256:6a81c37564db9b1ee84e141922625e1d7c5b389b99bb3c572e0243607d5bb4d2
+  - location: https://cloud-images.ubuntu.com/releases/noble/release-20260926/ubuntu-24.04-server-cloudimg-arm64.img
+    arch: aarch64
+    digest: sha256:1d6bffe64b848468ac97f821d369a4846d983de1800ccf6b5ec8853e85cefc55
+mounts: []
+ssh:
+  forwardAgent: false
+  loadDotSSHPubKeys: false
+containerd:
+  system: false
+  user: false
+portForwards:
+  - guestIP: 127.0.0.1
+    guestPort: 43120
+    hostIP: 127.0.0.1
+    hostPort: 43120
+    proto: tcp
+  - guestIP: 0.0.0.0
+    guestIPMustBeZero: false
+    proto: any
+    ignore: true
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -euo pipefail
+      # Store fetches approved source over Git.
+      apt-get update
+      apt-get install -y --no-install-recommends git ca-certificates
+probes:
+  - mode: readiness
+    description: Git and the systemd service manager are ready
+    script: |
+      #!/bin/bash
+      set -euo pipefail
+      command -v git
+      systemctl show-environment >/dev/null

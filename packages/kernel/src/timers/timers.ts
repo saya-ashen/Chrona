@@ -1,15 +1,18 @@
+import { timerWakeSettings } from "../settings";
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { moduleManifestSchema, timerSetInput, wakeBudgetSchema, type ModuleEvent } from "@chrona/contracts/steward";
+import { moduleManifestSchema, timerSetInput, type ModuleEvent } from "@chrona/contracts/steward";
 import { Prisma } from "@chrona/db/generated/prisma/client";
 import type { StewardPorts } from "../ports";
 import type { Caller } from "../modules/module-call-types";
 import { CallError } from "../modules/module-call-error";
 import { moduleSupervisor } from "../modules/module-supervisor";
+import { diagnosticText } from "../modules/module-diagnostics";
 import { withTimerLock } from "./timer-lock";
 import { apiPage } from "../api-page";
 
-import { storedTimerRule as storedRule, nextTimerAt, wakeAllowance, dispatchTimer, recoverTimers } from "./timer-delivery";
+import { storedTimerRule as storedRule, nextTimerAt, wakeAllowance, dispatchTimer, recoverTimers, removeObsoleteTimers, settleTimerSchedule } from "./timer-delivery";
 const timerIdentity = (workspaceId: string, moduleId: string,
   id: string) => `timer:${createHash("sha256").update(JSON.stringify([workspaceId, moduleId, id])).digest("hex")}`;
 async function owner(db: Prisma.TransactionClient, workspaceId: string, caller: Caller) {
@@ -22,41 +25,59 @@ async function owner(db: Prisma.TransactionClient, workspaceId: string, caller: 
 }
 const view = (row: { timerId: string; rule: Prisma.JsonValue; status: string; nextAt: Date | null; lastResult: string | null }) => {
   const rule = storedRule.parse(row.rule);
-  return { id: row.timerId, revision: rule.revision, schedule: rule.schedule, status: row.status, nextAt: row.nextAt?.toISOString() ?? null,
+  const status = row.status === "cancelling" ? "cancelled" : row.status;
+  return { id: row.timerId, revision: rule.revision, schedule: rule.schedule, status, nextAt: row.nextAt?.toISOString() ?? null,
     lastResult: row.lastResult };
 };
 async function listTimers(tx: Prisma.TransactionClient, workspaceId: string, moduleId: string, hash: string, args: Record<string, unknown>) {
-  const rows = await tx.timer.findMany({ where: { workspaceId, moduleId } });
-  for (const row of rows) {
-    if (storedRule.parse(row.rule).hash === hash || row.status === "stale") continue;
-    await tx.timer.update({ where: { id: row.id }, data: { status: "stale", nextAt: null } });
-    row.status = "stale"; row.nextAt = null;
-  }
+  await removeObsoleteTimers(tx, workspaceId, moduleId, hash);
+  const rows = await tx.timer.findMany({ where: { workspaceId, moduleId, status: { not: "retiring" } } });
   return apiPage(rows.map(row => view(row)), args, `timers:${workspaceId}:${moduleId}`, row => row.id);
 }
-export async function timerTool(ports: StewardPorts, workspaceId: string, caller: Caller, name: string, args: Record<string, unknown>) {
+function retainTimer(row: Parameters<typeof view>[0] & { payload: Prisma.JsonValue }, hash: string, input: z.infer<typeof timerSetInput>, keyed: boolean) {
+  if (["retiring", "cancelling"].includes(row.status)) throw new CallError("conflict", "Previous timer delivery is still settling");
+  if (!keyed && row.status === "unknown") return true;
+  if (!["active", "running", "paused"].includes(row.status)) return false;
+  const previous = storedRule.safeParse(row.rule);
+  return previous.success && previous.data.hash === hash && isDeepStrictEqual(previous.data.schedule, input.schedule) &&
+    isDeepStrictEqual(row.payload, input.payload ?? null);
+}
+function firstWake(schedule: z.infer<typeof timerSetInput>["schedule"], now: Date, minIntervalMs: number) {
+  if (schedule.kind === "every" && schedule.milliseconds < minIntervalMs) throw new CallError("invalid", "Timer interval is below the kernel minimum");
+  const nextAt = schedule.kind === "at" ? new Date(schedule.at) : new Date(now.getTime() + schedule.milliseconds);
+  if (nextAt <= now) throw new CallError("invalid", "Timer time must be in the future");
+  return nextAt;
+}
+async function setTimer(tx: Prisma.TransactionClient, module: { id: string; workspaceId: string; activeHash: string | null },
+  input: z.infer<typeof timerSetInput>, now: Date, keyed: boolean) {
+  const { id: moduleId, workspaceId, activeHash } = module;
+  const id = timerIdentity(workspaceId, moduleId, input.id);
+  const existing = await tx.timer.findUnique({ where: { id } });
+  if (existing && retainTimer(existing, activeHash!, input, keyed)) return view(existing);
+  const workspace = await tx.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+  const wake = timerWakeSettings(workspace.settings);
+  const nextAt = firstWake(input.schedule, now, wake.minIntervalMs);
+  if (!existing && await tx.timer.count({ where: { workspaceId, moduleId } }) >= 100) throw new CallError("conflict",
+    "An application may hold at most 100 timers");
+  const data = { rule: { revision: randomUUID(), hash: activeHash!, schedule: input.schedule },
+    payload: input.payload ?? Prisma.JsonNull, status: "active", nextAt, lastResult: null };
+  const row = await tx.timer.upsert({ where: { id }, create: { id, workspaceId, moduleId, timerId: input.id, ...data }, update: data });
+  return view(row);
+}
+export async function timerTool(ports: StewardPorts, workspaceId: string, caller: Caller,
+  { name, args, keyed }: { name: string; args: Record<string, unknown>; keyed: boolean }) {
   return withTimerLock(ports, workspaceId, () => ports.db.$transaction(async tx => {
     await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${workspaceId}`;
     const module = await owner(tx, workspaceId, caller);
     if (name === "list") return listTimers(tx, workspaceId, module.id, module.activeHash!, args);
-    const id = timerIdentity(workspaceId, module.id, String(args.id)), now = ports.now();
     if (name === "cancel") {
-      await tx.timer.updateMany({ where: { id, workspaceId, moduleId: module.id }, data: { status: "cancelled", nextAt: null } });
+      const id = timerIdentity(workspaceId, module.id, String(args.id));
+      await tx.timer.updateMany({ where: { id, status: { notIn: ["running", "retiring", "cancelling", "unknown"] } },
+        data: { status: "cancelled", nextAt: null } });
+      await tx.timer.updateMany({ where: { id, status: "running" }, data: { status: "cancelling", nextAt: null } });
       return { id: String(args.id), status: "cancelled" };
     }
-    const input = timerSetInput.parse(args), workspace = await tx.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
-    const wake = wakeBudgetSchema.parse((workspace.settings as { wake?: unknown } | null)?.wake ?? {});
-    if (input.schedule.kind === "every" && input.schedule.milliseconds < wake.minIntervalMs) throw new CallError("invalid",
-      "Timer interval is below the kernel minimum");
-    const existing = await tx.timer.findUnique({ where: { id } });
-    if (!existing && await tx.timer.count({ where: { workspaceId, moduleId: module.id } }) >= 100) throw new CallError("conflict",
-      "An application may hold at most 100 timers");
-    const nextAt = input.schedule.kind === "at" ? new Date(input.schedule.at) : new Date(now.getTime() + input.schedule.milliseconds);
-    if (nextAt <= now) throw new CallError("invalid", "Timer time must be in the future");
-    const data = { rule: { revision: randomUUID(), hash: module.activeHash!, schedule: input.schedule },
-      payload: input.payload ?? Prisma.JsonNull, status: "active", nextAt, lastResult: null };
-    const row = await tx.timer.upsert({ where: { id }, create: { id, workspaceId, moduleId: module.id, timerId: input.id, ...data }, update: data });
-    return view(row);
+    return setTimer(tx, module, timerSetInput.parse(args), ports.now(), keyed);
   }));
 }
 
@@ -70,7 +91,7 @@ async function claimTimer(ports: StewardPorts, workspaceId: string, timerId: str
     if (!module?.activeHash) return null;
     const rule = storedRule.parse(row.rule);
     if (rule.hash !== module.activeHash) {
-      await tx.timer.update({ where: { id: row.id }, data: { status: "stale", nextAt: null } });
+      await tx.timer.delete({ where: { id: row.id } });
       return null;
     }
     if (!(await wakeAllowance(tx, workspaceId, now))(module.id)) return null;
@@ -117,15 +138,14 @@ export function drainTimers(ports: StewardPorts, workspaceId: string, now = port
         const stage = (cause as { stage?: string }).stage;
         status = stage === "handler" || stage === "unavailable" ? "failed" : "unknown";
         error = status === "unknown" ? "Timer delivery outcome unknown" : "Timer delivery failed";
+        if (!deferred) console.error(JSON.stringify({ component: "timers", event: "delivery.failed", eventId: claim.eventId,
+          moduleId: claim.module.id, error: diagnosticText(String(cause), 300) }));
       }
       await ports.db.$transaction(async tx => {
         await tx.moduleInvocation.update({ where: { id: claim.eventId }, data: { status: deferred ? "deferred" : status, error, finishedAt: ports.now() } });
-        const current = await tx.timer.findUnique({ where: { id: timer.id } });
-        if (current?.status !== "running" || storedRule.parse(current.rule).revision !== storedRule.parse(claim.row.rule).revision) return;
-        if (deferred) return deferTimer(tx, timer.id, claim.module, claim.row.nextAt, error);
-        await tx.timer.update({ where: { id: timer.id }, data: {
-          status: status === "succeeded" ? current.nextAt ? "active" : "done" : status,
-          nextAt: status === "succeeded" ? current.nextAt : null, lastResult: error ?? "delivered" } });
+        await settleTimerSchedule(tx, timer.id, storedRule.parse(claim.row.rule).revision, {
+          status: deferred ? "active" : status, deferredAt: deferred ? claim.row.nextAt : null, lastResult: error ?? "delivered",
+        });
       });
     }
   })().catch(error => { timerRecovered.get(ports.db)?.delete(workspaceId); throw error; }).finally(() => workspaceDrains.delete(workspaceId));
@@ -135,10 +155,3 @@ export function drainTimers(ports: StewardPorts, workspaceId: string, now = port
 const timerRecovered = new WeakMap<StewardPorts["db"], Set<string>>();
 
 export async function timersSettled(ports: StewardPorts) { await Promise.all(drains.get(ports.db)?.values() ?? []); }
-
-async function deferTimer(tx: Prisma.TransactionClient, timerId: string, claimed: { id: string; activeHash: string | null },
-  nextAt: Date | null, error: string | null) {
-  const module = await tx.module.findUnique({ where: { id: claimed.id } });
-  const stale = module?.activeHash !== claimed.activeHash;
-  await tx.timer.update({ where: { id: timerId }, data: { status: stale ? "stale" : "active", nextAt: stale ? null : nextAt, lastResult: error } });
-}

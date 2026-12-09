@@ -11,10 +11,11 @@ const tool = moduleManifestSchema.parse({
   }],
 }).tools[0]!;
 
-test("extracted callback hashing preserves the persisted canonical digest", () => {
-  // Frozen binding value: changing this digest would invalidate saved callback identities.
-  const digest = "196381e29455454c732c94a8804d318a474cfc21f027255bce593a13b7d0753c";
+test("callback hashing binds tool policy in the canonical digest", () => {
+  // Confirmation policy is part of the effective callback contract.
+  const digest = "e18e1d7d5e832224fc9cd94ed15baa5096c8764c3931090943721605a60328c9";
   expect(moduleCallbackContractHash(tool)).toBe(digest);
+  expect(moduleCallbackContractHash({ ...tool, policy: "ask" })).not.toBe(digest);
   expect(moduleCallbackContractHash({ ...tool, name: "renamed", description: "Updated documentation", visibility: ["modules", "owner"],
     parameters: { type: "object", properties: { zz: { type: "string" }, aa: { type: "number" } }, required: ["zz"] },
     output: { additionalProperties: false, required: ["A"], properties: { A: { type: "integer" }, b: { type: "boolean" } }, type: "object" },

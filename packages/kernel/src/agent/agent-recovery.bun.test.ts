@@ -16,7 +16,8 @@ import "../modules/module-effects";
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-test.each([false, true])("restart reconciles only a persisted stop receipt (confirmed=%s), never starts another Provider", async confirmed => {
+test.each(["unknown", "confirmed", "rotation"] as const)("restart reconciles persisted stops (%s) without starting a Provider", async mode => {
+  const confirmed = mode !== "unknown";
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp("/tmp/chrona-stop-recovery-");
   cleanups.push(() => rm(dataDir, { recursive: true, force: true }), () => db.$disconnect());
   const workspace = await db.workspace.create({ data: { name: "recovery" } });
@@ -45,10 +46,19 @@ test.each([false, true])("restart reconciles only a persisted stop receipt (conf
   expect(await db.agentRunProvider.findUniqueOrThrow({ where: { runId: run.id } })).toMatchObject({ providerId: binding.id, moduleId: backend.id, hash: backend.activeHash });
   await db.providerLaunch.create({ data: { runId: run.id, digest: "fixed" } });
   await runs.finish(run.id, { outcome: "failed", sessionId: null, error: "disconnected" });
+  if (mode === "rotation") {
+    for (let index = 0; index < 10; index++) {
+      await db.run.create({ data: { workspaceId: workspace.id, lane: "background", trigger: "source", status: "failed", stopStatus: "unknown",
+        provider: "unavailable", prompt: "", cwd: dataDir, tokenHash: `older-${index}`, createdAt: new Date(0), providerLaunch: { create: { digest: "older" } } } });
+    }
+    await reconcileAgentStops(ports, workspace.id);
+    expect(calls).toEqual([]);
+    expect(await db.run.count({ where: { stopStatus: "unknown" } })).toBe(11);
+  }
   await db.audit.deleteMany();
   await reconcileAgentStops(ports, workspace.id);
   expect(calls).toEqual(["status"]);
-  expect(await db.run.count()).toBe(1);
+  expect(await db.run.count()).toBe(mode === "rotation" ? 11 : 1);
   expect(await db.run.findUniqueOrThrow({ where: { id: run.id } })).toMatchObject({ stopStatus: confirmed ? "confirmed" : "unknown", status: confirmed ? "finished" : "failed" });
   if (confirmed) expect(await db.agentContext.findUniqueOrThrow({ where: { id: context.contextId } })).toMatchObject({ providerSessionId: "continued" });
 });

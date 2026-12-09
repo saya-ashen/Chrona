@@ -174,7 +174,7 @@ test.each(["pi", "web", "notify", "other-entry"])("list exposes ordinary entry %
   const f = await fixture(); createStewardService(f.ports);
   const row = await f.db.module.create({ data: { workspaceId: f.workspaceId, name, activeHash: "a".repeat(64) } });
   const manifest = moduleManifestSchema.parse({ ...fixtures.external.manifest, name, uses: ["*"],
-      authority: "owner"
+      admin: true
 });
   await f.db.moduleVersion.create({ data: { moduleId: row.id, hash: row.activeHash!, source: "user", status: "approved", manifest, intent: {}, report: {} } });
   const [list] = await createModules(f.ports, f.workspaceId).list();

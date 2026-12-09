@@ -1,12 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { accessSync, chmodSync, constants, cpSync, existsSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { basename, delimiter, dirname, extname, join, parse, resolve } from "node:path";
-import { processCapability, requireDescendantStop, spawnSupervised, type ProcessStopEvidence } from "@chrona/process";
+import { bunCommand, processCapability, requireSupervisedStop, spawnSupervised, type ProcessStopEvidence } from "@chrona/process";
 export { ProcessStopUnknownError } from "@chrona/process";
 import { fileURLToPath } from "node:url";
 import { StringDecoder } from "node:string_decoder";
 import { redactSensitiveText } from "@chrona/logging/redaction";
 import runtimeTable from "../runtimes.json";
+import type { createModuleResources } from "./module-resources";
 import { moduleEntrySchema, type ModuleEntry } from "@chrona/contracts/steward";
 import { explicitModuleCommand, moduleEntryFile } from "../../../app-sdk/module-entry";
 
@@ -15,11 +16,11 @@ type Runtime = { extensions: string[]; programs: { default: string[]; win32?: st
 export type ScriptSandboxResult = { status: "succeeded" | "failed" | "timed_out" | "unavailable"; output: string; error: string | null;
   exitCode?: number; stopEvidence?: ProcessStopEvidence };
 function confirmedExit(exit: Awaited<ReturnType<typeof spawnSupervised>["exited"]>) {
-  const { code, signal } = requireDescendantStop(exit);
+  const { code, signal } = requireSupervisedStop(exit);
   return { code, signal };
 }
 type ModuleTransport = { ipcEndpoint: string; ipcToken: string };
-type ModuleDirs = { codeDir: string; dataDir: string; contentDir?: string; env?: Record<string, string> } & Partial<ModuleTransport>;
+type ModuleDirs = { workspaceId?: string; identity?: import("@chrona/contracts/steward").ModuleIdentity; codeDir: string; dataDir: string; contentDir?: string; env?: Record<string, string> } & Partial<ModuleTransport>;
 function executable(path: string | null | undefined): string | null {
   try { if (!path) return null; accessSync(path, constants.X_OK); return resolve(path); } catch (error) {
     console.error(JSON.stringify({ component: "script-sandbox", event: "operation.failed", error: String(error) }));
@@ -54,19 +55,21 @@ function runtimeInterpreter(declared: Runtime, code: string) {
   const platform = process.platform === "win32";
   const venv = declared.venv && join(code, platform ? declared.venv.win32 ?? declared.venv.default : declared.venv.default);
   const programs = platform ? declared.programs.win32 ?? declared.programs.default : declared.programs.default;
-  const interpreter = venv && existsSync(venv) ? executable(venv) : programs.map(program => executable(Bun.which(program))).find(Boolean);
-  if (!interpreter) throw new Error(`模块运行环境不可用：需要 ${programs.join(" / ")}`);
-  return interpreter;
+  const interpreter = venv && existsSync(venv) ? { program: executable(venv) }
+    : programs.map(program => program === "bun" ? bunCommand() : { program: executable(Bun.which(program, { PATH: process.env.PATH })) })
+      .find(candidate => candidate?.program);
+  if (!interpreter?.program) throw new Error(`模块运行环境不可用：需要 ${programs.join(" / ")}`);
+  return { ...interpreter, program: interpreter.program };
 }
-function moduleCommand(code: string, entry: ModuleEntry, sdk: string): { program: string; argv: string[]; sdk?: boolean } {
+function moduleCommand(code: string, entry: ModuleEntry, sdk: string): { program: string; argv: string[]; sdk?: boolean; env?: Record<string, string> } {
   if (typeof entry !== "string") return explicitModuleCommand(code, entry);
   const declared = runtime(entry);
-  return { program: runtimeInterpreter(declared, code), sdk: declared.sdk,
+  return { ...runtimeInterpreter(declared, code), sdk: declared.sdk,
     argv: [...declared.argv, ...(declared.preload ? ["--preload", join(sdk, declared.preload)] : []), moduleEntryFile(code, entry)] };
 }
 function moduleEnvironment(dirs: ModuleDirs, sdkEnabled: boolean, interpreter: string, sdk: string, helper: string): Record<string, string> {
   const excluded = new Set(["CHRONA_SOCKET", "CHRONA_HTTP_SOCKET", "CHRONA_IPC_ENDPOINT", "CHRONA_IPC_TOKEN", "CHRONA_HOST_GENERATION",
-    "CHRONA_HOST_STOP_RECEIPT"]);
+    "CHRONA_HOST_STOP_RECEIPT", "CHRONA_MODULE_ID", "CHRONA_MODULE_NAME", "CHRONA_MODULE_HASH"]);
   const extra = Object.fromEntries(Object.entries(dirs.env ?? {}).filter(([key]) => /^CHRONA_[A-Z_]+$/.test(key) && !excluded.has(key)));
   // Desktop connection paths come only from the host session, never module extras.
   const hostKeys = ["HOME", ...(process.platform === "win32" ? ["SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "PATHEXT"]
@@ -74,6 +77,7 @@ function moduleEnvironment(dirs: ModuleDirs, sdkEnabled: boolean, interpreter: s
   const host = Object.fromEntries(hostKeys.flatMap(key => process.env[key] ? [[key, process.env[key]!]] : []));
   return { ...extra, ...host, PATH: [dirname(interpreter), process.env.PATH ?? ""].join(delimiter), LANG: "C.UTF-8",
     CHRONA_PROCESS_HELPER: helper, CHRONA_MODULE: dirs.codeDir, CHRONA_DATA: dirs.dataDir,
+    ...(dirs.identity ? { CHRONA_MODULE_ID: dirs.identity.moduleId, CHRONA_MODULE_NAME: dirs.identity.name, CHRONA_MODULE_HASH: dirs.identity.hash } : {}),
     ...(dirs.contentDir ? { CHRONA_CONTENT: dirs.contentDir } : {}),
     ...(dirs.ipcEndpoint ? { CHRONA_IPC_ENDPOINT: dirs.ipcEndpoint, CHRONA_IPC_TOKEN: dirs.ipcToken! } : {}),
     ...(sdkEnabled ? { CHRONA_SDK: sdk } : {}) };
@@ -90,10 +94,33 @@ function moduleHostReceipt(hostData: string, env: Record<string, string>) {
   return { path, generation };
 }
 /** Trusted local processes retain OS permissions; routed declarations govern only Chrona calls. */
+function spawnAccounted(program: string, argv: string[], options: NonNullable<Parameters<typeof spawnSupervised>[2]>,
+  dirs: ModuleDirs, resources: ReturnType<typeof createModuleResources> | undefined) {
+  const { stopReceipt } = options;
+  const { identity, workspaceId } = dirs;
+  const accounting = stopReceipt && identity && workspaceId
+    ? resources?.start({ ...identity, workspaceId, generation: stopReceipt.generation }) : undefined;
+  try {
+    const task = spawnSupervised(program, argv, { ...options, accountingProcs: accounting?.procs });
+    if (accounting) {
+      void task.ready.then(value => accounting.ready(value.accounting === true), error => {
+        console.error(JSON.stringify({ component: "script-sandbox", event: "accounting_readiness_failed", error: String(error) }));
+      });
+      void task.exited.then(accounting.closed, error => {
+        console.error(JSON.stringify({ component: "script-sandbox", event: "accounting_exit_failed", error: String(error) }));
+        accounting.closed();
+      });
+    }
+    return task;
+  } catch (error) {
+    accounting?.closed();
+    throw error;
+  }
+}
 export function createScriptSandbox({ executionMode = "trusted-local", dataDir, timeoutMs = 60_000, maxOutputBytes = 64 * 1024,
-  moduleSdk = fileURLToPath(new URL("../../../app-sdk", import.meta.url)), processHelper }: {
+  moduleSdk = fileURLToPath(new URL("../../../app-sdk", import.meta.url)), processHelper, resources }: {
   executionMode?: "trusted-local"; dataDir?: string; timeoutMs?: number; maxOutputBytes?: number;
-  moduleSdk?: string; processHelper?: string;
+  moduleSdk?: string; processHelper?: string; resources?: ReturnType<typeof createModuleResources>;
 } = {}) {
   assertExecutionMode(executionMode);
   limits(timeoutMs, maxOutputBytes);
@@ -102,27 +129,28 @@ export function createScriptSandbox({ executionMode = "trusted-local", dataDir, 
     const validated = moduleEntrySchema.parse(entry);
     const code = directory(dirs.codeDir), data = directory(dirs.dataDir);
     const content = dirs.contentDir ? directory(dirs.contentDir) : undefined;
-    const command = moduleCommand(code, validated, moduleSdk);
-    const interpreter = command.program;
     const sdk = dataDir ? join(resolve(dataDir), "platform/node_modules/chrona") : resolve(moduleSdk);
+    const command = moduleCommand(code, validated, sdk);
+    const interpreter = command.program;
     const helper = processHelper ?? process.env.CHRONA_PROCESS_HELPER ?? fileURLToPath(new URL(`../../../process/bin/${process.platform}-${process.arch}/chrona-process-guardian${process.platform === "win32" ? ".exe" : ""}`, import.meta.url));
     const env = moduleEnvironment({ ...dirs, codeDir: code, dataDir: data, contentDir: content }, command.sdk === true, interpreter, sdk, helper);
-    if (command.sdk) env.CHRONA_SDK_LOADER = join(moduleSdk, "chrona-sdk-loader.ts");
+    Object.assign(env, command.env);
+    if (command.sdk) env.CHRONA_SDK_LOADER = join(sdk, "chrona-sdk-loader.ts");
     const supervision = processCapability({ helperPath: processHelper });
-    if (!supervision.available ||
-      supervision.scope !== "descendants") throw new Error(supervision.reason ?? "Full descendant supervision is not verified for this platform");
+    if (!supervision.available) throw new Error(supervision.reason ?? "Native process supervision unavailable");
     const stopReceipt = dirs.ipcEndpoint ? moduleHostReceipt(dataDir ?? dirname(data), env) : undefined;
-    return spawnSupervised(interpreter, command.argv, { cwd: code, env, helperPath: processHelper, stopReceipt });
+    return spawnAccounted(interpreter, command.argv, { cwd: code, env, helperPath: processHelper, stopReceipt }, dirs, resources);
   }
   const supervision = processCapability({ helperPath: processHelper });
   return {
-    health: { available: supervision.available && supervision.scope === "descendants", isolated: false },
+    health: { available: supervision.available, isolated: false },
     supervision,
-    startModule({ codeDir, dataDir: moduleData, contentDir, env, entry, ipcEndpoint, ipcToken }: { codeDir: string; dataDir: string;
-      contentDir?: string; env?: Record<string, string>; entry: ModuleEntry; network?: boolean } & ModuleTransport) {
+    startModule({ codeDir, dataDir: moduleData, contentDir, env, entry, ipcEndpoint, ipcToken, identity, workspaceId }: {
+      codeDir: string; dataDir: string; workspaceId?: string;
+      contentDir?: string; env?: Record<string, string>; entry: ModuleEntry; identity?: ModuleDirs["identity"]; network?: boolean } & ModuleTransport) {
       const endpoint = /^tcp:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(ipcEndpoint);
       if (!endpoint || Number(endpoint[1]) > 65535 || !/^[0-9a-f]{64}$/.test(ipcToken)) throw new Error("Invalid module transport credentials");
-      const task = spawnModule({ codeDir, dataDir: moduleData, contentDir, ipcEndpoint, ipcToken, env }, entry), child = task.process;
+      const task = spawnModule({ codeDir, dataDir: moduleData, contentDir, ipcEndpoint, ipcToken, env, identity, workspaceId }, entry), child = task.process;
       child.stdin!.end();
       child.stdout!.resume();
       let errors = Buffer.alloc(0), line = "", dropping = false;

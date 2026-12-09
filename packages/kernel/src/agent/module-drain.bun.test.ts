@@ -40,20 +40,25 @@ async function fixture() {
 }
 
 for (const kind of ["conversation", "completion"] as const) for (const owner of ["caller", "provider"] as const) {
-  test.each(["running", "unknown"] as const)(`${kind} ${owner} drain retains capacity after %s until actual Provider exit`, async stage => {
+  test.each(["running", "unknown"] as const)(`[KERNEL-182] ${kind} ${owner} drain holds its context after %s until actual Provider exit`, async stage => {
     const f = await fixture(), run = await f.launch(kind);
     if (stage === "unknown") await f.db.$transaction(tx => f.runs.finishRunIn(tx, run.id, { outcome: "failed", sessionId: null, error: "Observer lost" }, f.ports.now()));
     await fenceAgentModule(f.ports, f.workspaceId, f[owner].id);
     expect(f.aborted()).toBe(1);
     await expect(f.runs.authenticate(run.token)).rejects.toMatchObject({ code: "forbidden" });
     await expect(f.idle(f[owner].id)).rejects.toMatchObject({ code: "conflict" });
+    const enqueue = (sessionId: string) => f.runs.enqueue({ sessionId, lane: "background", trigger: "source", prompt: "Next" });
+    let waitingId: string | undefined;
+    if (owner === "caller") await expect(enqueue(f.session.id)).rejects.toMatchObject({ code: "forbidden" });
+    else waitingId = (await enqueue(f.session.id)).id;
     const independent = await createTestAgentContext(f.db, f.workspaceId);
-    const tail = await f.runs.enqueue({ sessionId: independent.id, lane: "background", trigger: "source", prompt: "Next" });
+    const tail = await enqueue(independent.id);
+    expect((await f.runs.claimNext("background"))?.id).toBe(tail.id);
     expect(await f.runs.claimNext("background")).toBeNull();
     await f.runs.finish(run.id, { outcome: "finished", sessionId: null, error: null }, { stopEvidence: "provider_exited" });
     expect(await f.db.run.findUniqueOrThrow({ where: { id: run.id } })).toMatchObject({ status: "cancelled", stopStatus: "confirmed" });
     await f.idle(f[owner].id);
-    expect((await f.runs.claimNext("background"))?.id).toBe(tail.id);
+    expect((await f.runs.claimNext("background"))?.id).toBe(waitingId);
   });
 }
 

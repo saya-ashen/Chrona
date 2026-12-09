@@ -2,20 +2,21 @@ import { moduleMaterialEntryPath } from "../../../contracts/src/steward/module-m
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { matchesUse, moduleManifestSchema } from "@chrona/contracts/steward";
 import { Prisma } from "@chrona/db";
 import { candidateAdmissionInputSchema, candidateCheckInputSchema, candidateReceiptSchema, candidateSourceInputSchema,
-  candidateSubmitInputSchema, type CandidateReceipt, type CandidateSubmitInput, type CandidateAdmissionOutput,
+  candidateSubmitInputSchema, fixedCandidateSubmitInputSchema, type CandidateReceipt, type CandidateSubmitInput, type CandidateAdmissionOutput,
   type CandidateSourceOutput } from "../../../contracts/src/steward/module-candidates";
 import type { Caller } from "./module-call-types";
 import { CallError } from "./module-call-error";
+import { currentCallerManifest } from "./module-owner";
 import type { StewardPorts } from "../ports";
 import { parseInput, StewardError } from "../errors";
 import { json, moduleContext, type ModuleContext } from "./module-context";
 import { checkoutModule } from "./module-files";
 import { moduleMaterialDigest, snapshotModuleMaterial } from "./module-artifacts";
 import { storeVersionMaterial, readStoredVersionMaterial, withMaterialPublication } from "./module-artifacts";
-import { assertCandidateAdmissionIn, assertCandidateOwner, assertCandidateSubmitter, candidateDigest, candidateRequestId,
+import { assertCandidateAdmissionIn, assertCandidateIssuer, assertCandidateSubmitter, assertCandidateTargetIn, candidateDigest, candidateRequestId,
   readCandidateAdmissionIn, readCandidateSetIn, type CandidateAdmissionRecord, type CandidateDb,
   type CandidateSet } from "./module-candidate-records";
 
@@ -43,7 +44,7 @@ export async function admitCandidates(ports: StewardPorts, workspaceId: string, 
   const input = parseInput(candidateAdmissionInputSchema, raw), context = moduleContext(ports, workspaceId);
   const admissionId = candidateRequestId("admission", workspaceId, caller, input.requestKey);
   return ports.db.$transaction(async tx => {
-    await assertCandidateOwner(tx, workspaceId, caller);
+    await assertCandidateIssuer(tx, workspaceId, caller);
     const previous = await tx.candidateAdmission.findFirst({ where: { id: admissionId, workspaceId } });
     if (previous) {
       const stored = await readCandidateAdmissionIn(context, tx, admissionId);
@@ -53,17 +54,22 @@ export async function admitCandidates(ports: StewardPorts, workspaceId: string, 
       return { admissionId, ...input };
     }
     const admission: CandidateAdmissionRecord = { input, issuer: caller, receiptId: null };
-    await assertCandidateAdmissionIn(context, tx, admission);
-    await tx.candidateAdmission.create({ data: { id: admissionId, workspaceId, requestKey: input.requestKey,
-      submitterModuleId: input.submitter.moduleId, submitterHash: input.submitter.hash, targets: json([input.target]), issuer: json(caller),
-      createdAt: ports.now() } });
+    await assertCandidateTargetIn(context, tx, admission);
+    await createAdmission(context, tx, admissionId, admission);
     return { admissionId, ...input };
   });
 }
+function createAdmission(context: ModuleContext, db: CandidateDb, id: string, { input, issuer }: CandidateAdmissionRecord) {
+  return db.candidateAdmission.create({ data: { id, workspaceId: context.workspaceId, requestKey: input.requestKey,
+    submitterModuleId: input.submitter.moduleId, submitterHash: input.submitter.hash, targets: json([input.target]), issuer: json(issuer),
+    createdAt: context.ports.now() } });
+}
+
 async function authorizedAdmission(context: ModuleContext, db: CandidateDb, caller: Caller, admissionId: string) {
   const admission = await readCandidateAdmissionIn(context, db, admissionId);
+  await assertCandidateIssuer(db, context.workspaceId, caller);
   await assertCandidateSubmitter(db, context.workspaceId, admission.input.submitter, caller);
-  await assertCandidateOwner(db, context.workspaceId, admission.issuer);
+  if (candidateDigest(caller) !== candidateDigest(admission.issuer)) await assertCandidateIssuer(db, context.workspaceId, admission.issuer);
   return admission;
 }
 /** The terminal receipt can outlive its version. */
@@ -116,6 +122,8 @@ async function freezeItem(context: ModuleContext, admission: CandidateAdmissionR
   const root = await ownContent(context, admission.input.submitter.moduleId);
   const item = input.item;
   const files = await snapshotModuleMaterial(root, item.dir);
+  const materialDigest = moduleMaterialDigest(files);
+  if (item.materialDigest !== undefined && item.materialDigest !== materialDigest) throw new StewardError("invalid", "Candidate material changed before submission");
   const manifestFile = files.find(file => file.path === "module.json");
   let rawManifest: unknown;
   try { rawManifest = JSON.parse(Buffer.from(manifestFile?.bytes ?? []).toString("utf8")); }
@@ -126,7 +134,7 @@ async function freezeItem(context: ModuleContext, admission: CandidateAdmissionR
     !files.some(file => file.path === manifest.data.migrate))) throw new StewardError("invalid",
     "Candidate name, entry or migration material does not match its manifest");
   const target = admission.input.target;
-  return { item, target, manifest, files, moduleId: target.moduleId ?? randomUUID(), versionId: randomUUID(), materialDigest: moduleMaterialDigest(files) };
+  return { item, target, manifest, files, moduleId: target.moduleId ?? randomUUID(), versionId: randomUUID(), materialDigest };
 }
 async function submissionInvocation(db: CandidateDb, workspaceId: string, caller: Caller, input: CandidateSubmitInput) {
   if (caller.kind !== "module") return null;
@@ -136,12 +144,25 @@ async function submissionInvocation(db: CandidateDb, workspaceId: string, caller
     select: { id: true, status: true, errorReason: true },
   });
 }
+function submissionInput(workspaceId: string, caller: Caller, raw: unknown): { input: CandidateSubmitInput; inline?: CandidateAdmissionRecord } {
+  if (!raw || typeof raw !== "object" || !("target" in raw)) return { input: parseInput(candidateSubmitInputSchema, raw) };
+  const fixed = parseInput(fixedCandidateSubmitInputSchema, raw);
+  if (caller.kind !== "module") throw new StewardError("forbidden", "Fixed submission requires a current module submitter");
+  const inline: CandidateAdmissionRecord = {
+    input: { requestKey: fixed.requestKey, target: fixed.target, submitter: { moduleId: caller.moduleId, hash: caller.hash } },
+    issuer: caller, receiptId: null,
+  };
+  return { inline, input: { item: fixed.item, requestKey: fixed.requestKey,
+    admissionId: candidateRequestId("admission", workspaceId, caller, `submit:${candidateDigest(inline.input)}`) } };
+}
+
 /** Retain verified material before exposing a runnable version to the checker. */
 export async function submitCandidates(
   ports: StewardPorts, workspaceId: string, caller: Caller, raw: unknown,
   { invocationId }: { invocationId?: string } = {},
 ): Promise<CandidateReceipt> {
-  const input = parseInput(candidateSubmitInputSchema, raw), context = moduleContext(ports, workspaceId);
+  const context = moduleContext(ports, workspaceId);
+  const { input, inline } = submissionInput(workspaceId, caller, raw);
   const initial = await ports.db.$transaction(async tx => {
     const previous = await replay(context, tx, caller, input);
     if (previous) return { previous };
@@ -150,7 +171,7 @@ export async function submitCandidates(
       if (invocation?.id !== invocationId || invocation.status !== "running") throw new StewardError("conflict",
         "Candidate submission invocation is not current");
     }
-    const admission = await submissionRefusal(!!invocationId, () => authorizedAdmission(context, tx, caller, input.admissionId));
+    const admission = inline ?? await submissionRefusal(!!invocationId, () => authorizedAdmission(context, tx, caller, input.admissionId));
     if (admission.receiptId) throw new StewardError("conflict", "Candidate admission was already consumed");
     exactItem(admission, input);
     await submissionRefusal(!!invocationId, () => assertCandidateAdmissionIn(context, tx, admission, caller));
@@ -160,7 +181,7 @@ export async function submitCandidates(
   // Classify explicit material refusals before confinedMaterial translates raw I/O errors.
   const frozen = await confinedMaterial(() => submissionRefusal(!!invocationId, () => freezeItem(context, initial.admission!, input)));
   // Identity can change while application content is being read. No runnable rows exist yet.
-  const completed = await ports.db.$transaction(async tx => {
+  const completed = inline ? null : await ports.db.$transaction(async tx => {
     const previous = await replay(context, tx, caller, input);
     if (previous) return previous;
     const admission = await submissionRefusal(!!invocationId, () => authorizedAdmission(context, tx, caller, input.admissionId));
@@ -171,7 +192,7 @@ export async function submitCandidates(
   if (completed) return completed;
   return withMaterialPublication(context.platform, async () => {
     await storeVersionMaterial(context.platform, frozen.files);
-    return publishCandidate(context, caller, input, frozen, invocationId);
+    return publishCandidate(context, caller, input, frozen, { invocationId, inline });
   });
 }
 
@@ -185,7 +206,8 @@ async function assertNewCandidate(db: CandidateDb, workspaceId: string, moduleId
 }
 
 function publishCandidate(context: ModuleContext, caller: Caller, input: CandidateSubmitInput,
-  frozen: Awaited<ReturnType<typeof freezeItem>>, invocationId?: string) {
+  frozen: Awaited<ReturnType<typeof freezeItem>>,
+  { invocationId, inline }: { invocationId?: string; inline?: CandidateAdmissionRecord }) {
   const { ports, workspaceId } = context;
   return ports.db.$transaction(async tx => {
     const previous = await replay(context, tx, caller, input);
@@ -197,9 +219,10 @@ function publishCandidate(context: ModuleContext, caller: Caller, input: Candida
     if (invocation && invocation.id !== invocationId && (
       invocation.status !== "succeeded" && invocation.status !== "failed" || invocation.errorReason === "submission_refused"
     )) throw new StewardError("conflict", "Candidate submission belongs to a routed invocation");
-    const admission = await authorizedAdmission(context, tx, caller, input.admissionId);
+    const admission = inline ?? await authorizedAdmission(context, tx, caller, input.admissionId);
     if (admission.receiptId) throw new StewardError("conflict", "Candidate admission was already consumed");
     await assertCandidateAdmissionIn(context, tx, admission, caller);
+    if (inline) await createAdmission(context, tx, input.admissionId, inline);
     const receiptId = candidateRequestId("submission", workspaceId, caller, input.requestKey);
     const set: CandidateSet = {
       receiptId, admissionId: input.admissionId, requestKey: input.requestKey,
@@ -221,23 +244,25 @@ function publishCandidate(context: ModuleContext, caller: Caller, input: Candida
     return receiptView(context, tx, set);
   });
 }
-/** Export only an admitted target's expected approved baseline, into the real caller's own content. */
+/** Export only the admitted active baseline into the fixed submitter's content. */
 export async function candidateSource(ports: StewardPorts, workspaceId: string, caller: Caller, raw: unknown): Promise<CandidateSourceOutput> {
   const input = parseInput(candidateSourceInputSchema, raw), context = moduleContext(ports, workspaceId);
   const authorize = async (db: CandidateDb) => {
     const admission = await authorizedAdmission(context, db, caller, input.admissionId);
     if (admission.receiptId) throw new StewardError("conflict", "Candidate admission was already consumed");
     await assertCandidateAdmissionIn(context, db, admission, caller);
-    if (!(admission.input.target.moduleId === input.moduleId &&
-      admission.input.target.expectedActiveHash === input.hash)) throw new StewardError("forbidden",
-      "Source is outside this admission's exact target");
-    const version = await db.moduleVersion.findFirst({ where: { moduleId: input.moduleId, hash: input.hash, status: "approved", module: { workspaceId } } });
-    if (!version || !/^[a-f0-9]{64}$/.test(version.hash)) throw new StewardError("conflict", "An immutable material version is required");
-    return admission;
+    if (admission.input.target.moduleId !== input.moduleId || admission.input.target.expectedActiveHash !== input.hash) {
+      throw new StewardError("forbidden", "Source is outside this admission's exact target");
+    }
+    const submitterId = admission.input.submitter.moduleId;
+    const version = await db.moduleVersion.findFirst({ where: { moduleId: input.moduleId, hash: input.hash, status: "approved",
+      module: { workspaceId, activeHash: input.hash } } });
+    if (!version) throw new StewardError("conflict", "The source version is no longer active");
+    return submitterId;
   };
-  const admission = await ports.db.$transaction(authorize);
+  const submitterId = await ports.db.$transaction(authorize);
   const files = await confinedMaterial(() => readStoredVersionMaterial(context.platform, input.hash));
-  const root = await confinedMaterial(() => ownContent(context, admission.input.submitter.moduleId));
+  const root = await confinedMaterial(() => ownContent(context, submitterId));
   await ports.db.$transaction(async tx => {
     await authorize(tx);
     await confinedMaterial(() => checkoutModule(root, input.to, files));
@@ -245,20 +270,34 @@ export async function candidateSource(ports: StewardPorts, workspaceId: string, 
   });
   return { moduleId: input.moduleId, hash: input.hash, materialDigest: moduleMaterialDigest(files) };
 }
+async function assertCandidateReceiptReader(tx: CandidateDb, workspaceId: string, caller: Caller, set: CandidateSet) {
+  if (caller.kind === "owner") return;
+  if (caller.kind === "module") {
+    if (caller.moduleId === set.submitter.moduleId) {
+      await assertCandidateSubmitter(tx, workspaceId, set.submitter, caller);
+      return;
+    }
+    const manifest = await currentCallerManifest(tx, workspaceId, caller);
+    if (manifest && matchesUse(manifest.uses, "modules", "receipt")) return;
+  }
+  throw new StewardError("forbidden", "Candidate receipt lookup requires an explicit modules.receipt declaration");
+}
 /** Query a fixed receipt. This never selects latest, retries a build or authorizes execution. */
 export async function checkCandidates(ports: StewardPorts, workspaceId: string, caller: Caller, raw: unknown): Promise<CandidateReceipt> {
   const input = parseInput(candidateCheckInputSchema, raw), context = moduleContext(ports, workspaceId);
   return ports.db.$transaction(async tx => {
     let set: CandidateSet | null;
     if ("receiptId" in input) set = await readCandidateSetIn(context, tx, input.receiptId);
-    else {
+    else if (!("admissionId" in input)) {
+      if (caller.kind !== "module") throw new StewardError("forbidden", "A submitter identity is required to query by key");
+      set = await readCandidateSetIn(context, tx, candidateRequestId("submission", workspaceId, caller, input.requestKey));
+    } else {
       const admission = await readCandidateAdmissionIn(context, tx, input.admissionId);
       set = admission.receiptId ? await readCandidateSetIn(context, tx, admission.receiptId) : null;
       if (set && set.requestKey !== input.requestKey) throw new StewardError("conflict", "Submission request key does not match the fixed receipt");
     }
     if (!set) throw new StewardError("not_found", "Candidate receipt not found");
-    if (caller.kind === "module" && caller.moduleId === set.submitter.moduleId) await assertCandidateSubmitter(tx, workspaceId, set.submitter, caller);
-    else await assertCandidateOwner(tx, workspaceId, caller);
+    await assertCandidateReceiptReader(tx, workspaceId, caller, set);
     return receiptView(context, tx, set);
   });
 }

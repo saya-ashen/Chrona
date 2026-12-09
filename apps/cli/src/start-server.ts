@@ -1,17 +1,15 @@
-import { copyFileSync, existsSync } from "node:fs";
-import { chronaDataDir } from "@chrona/runtime-config";
-import { homedir } from "node:os";
+import { copyFileSync, existsSync, rmSync } from "node:fs";
+import { applyChronaRuntimeConfigToEnv, chronaDataDir } from "@chrona/runtime-config";
+import { homedir, tmpdir } from "node:os";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
 import { ensurePrivateDirectory, secureGeneratedPrivateFile } from "@chrona/db/sqlite-url";
 
 
-export type ChronaStartOptions = {
-  host?: string;
-  port?: string;
-  open?: boolean;
-};
-
-export type BootChronaServer = () => Promise<void>;
+export type ChronaStartOptions = { host?: string; port?: string; open?: boolean; setupUrl?: string; explicitSetup?: boolean };
+export type BootChronaServer = (offerSetup?: () => Promise<boolean>) => Promise<void | "setup">;
 
 const packageDir = process.env.CHRONA_PACKAGE_DIR
   ?? resolve(import.meta.dirname, "../../..");
@@ -92,32 +90,58 @@ function banner() {
   console.log("");
 }
 
-function browserHost(host: string): string {
-  return host === "0.0.0.0" ? "localhost" : host;
+export function chronaLocalUrl(host: string, port: number): string {
+  if (host === "0.0.0.0" || host === "::" || host === "[::]") host = "localhost";
+  if (host.includes(":") && !host.startsWith("[")) host = `[${host}]`;
+  return `http://${host}:${port}`;
 }
 
-function openBrowser(host: string, port: number) {
-  const url = `http://${browserHost(host)}:${port}`;
+async function openSetupLink(url: string) {
+  const directory = await mkdtemp(join(tmpdir(), "chrona-login-"));
+  const file = join(directory, "index.html");
+  const cleanup = () => rm(directory, { recursive: true, force: true }).catch(error => {
+    console.error(JSON.stringify({ component: "cli", event: "setup.open_cleanup_failed", error: String(error) }));
+  });
+  try {
+    ensurePrivateDirectory(directory);
+    const escaped = url.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
+    await writeFile(file, `<meta charset="UTF-8"><meta http-equiv="refresh" content="0;url=${escaped}">`, { mode: 0o600 });
+    secureGeneratedPrivateFile(file);
+    openBrowser(pathToFileURL(file).href);
+    const cleanupOnExit = () => {
+      try { rmSync(directory, { recursive: true, force: true }); }
+      catch (error) { console.error(JSON.stringify({ component: "cli", event: "setup.open_cleanup_failed", error: String(error) })); }
+    };
+    process.once("exit", cleanupOnExit);
+    setTimeout(() => { process.off("exit", cleanupOnExit); void cleanup(); }, 30_000).unref();
+  } catch (error) {
+    await cleanup();
+    console.error(JSON.stringify({ component: "cli", event: "setup.open_failed", error: String(error) }));
+  }
+}
+
+function openBrowser(url: string) {
   try {
     if (process.platform === "darwin") {
       Bun.spawn(["open", url], { stdio: ["ignore", "ignore", "ignore"] });
     } else if (process.platform === "win32") {
-      Bun.spawn(["cmd", "/c", "start", "", url], { stdio: ["ignore", "ignore", "ignore"] });
+      Bun.spawn(["explorer.exe", url], { stdio: ["ignore", "ignore", "ignore"] });
     } else {
       Bun.spawn(["xdg-open", url], { stdio: ["ignore", "ignore", "ignore"] });
     }
   } catch (error) {
-    console.error(JSON.stringify({ component: "cli", event: "browser.open_failed", error: String(error) }));
+    console.error(JSON.stringify({ component: "cli", event: "browser.open_failed", error: error instanceof Error ? error.name : "unknown" }));
   }
 }
 
-function applyStartOptions(options: ChronaStartOptions) {
+export function applyStartOptions(options: ChronaStartOptions) {
   if (options.host) process.env.HOST = options.host;
   if (options.port) process.env.PORT = options.port;
 }
 
 export async function startChronaServer(bootServer: BootChronaServer, options: ChronaStartOptions = {}) {
   applyStartOptions(options);
+  applyChronaRuntimeConfigToEnv();
   ensureDirs();
 
   const resourceDir = findResourceDir();
@@ -139,15 +163,69 @@ export async function startChronaServer(bootServer: BootChronaServer, options: C
 
   const host = process.env.HOST ?? "127.0.0.1";
   const port = Number.parseInt(process.env.PORT ?? "3101", 10);
-  const appUrl = `http://${browserHost(host)}:${port}`;
+  const appUrl = chronaLocalUrl(host, port);
   console.log(`🚀 Starting Chrona on ${appUrl}`);
   console.log("");
 
-  if (options.open !== false && process.env.CHRONA_NO_OPEN !== "1") {
-    setTimeout(() => {
-      openBrowser(host, port);
-    }, 1500);
-  }
+  const offerSetup = canOfferSetup(options, resourceDir) ? confirmSetup : undefined;
 
-  await bootServer();
+  const booted = await bootServer(offerSetup).catch(error => { throw startupError(error, port, options.explicitSetup ? "chrona setup" : "chrona start"); });
+  if (booted === "setup") return booted;
+  await showBrowserEntry(options, appUrl);
+}
+
+export function startupError(error: unknown, port: number, command: string) {
+  if (!(error instanceof Error)) return error;
+  if (error.message.includes("database is already in use")) {
+    return new Error(`已有服务正在使用此数据目录。请在原启动终端按 Ctrl+C 停止服务，然后运行 ${command}。`, { cause: error });
+  }
+  if (!("code" in error) || error.code !== "EADDRINUSE") return error;
+  const alternative = port === 3102 ? 3103 : 3102;
+  return new Error(`端口 ${port} 已被占用。请运行 ${command} --port ${alternative}，或先释放端口 ${port}。`, { cause: error });
+}
+
+function canOfferSetup(options: ChronaStartOptions, resourceDir: string) {
+  return !options.explicitSetup && process.stdin.isTTY && process.stdout.isTTY && existsSync(join(resourceDir, "setup", "setup.mjs"));
+}
+
+async function confirmSetup() {
+  const terminal = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    for (;;) {
+      const answer = (await terminal.question("尚未完成首次初始化，是否立即运行安装向导？[Y/n] ")).trim().toLowerCase();
+      if (!answer || answer === "y") return true;
+      if (answer === "n") return false;
+    }
+  } finally { terminal.close(); }
+}
+
+function canOpenBrowser(options: ChronaStartOptions) {
+  return options.open !== false && process.env.CHRONA_NO_OPEN !== "1" && !process.env.SSH_CONNECTION &&
+    (process.platform !== "linux" || Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY));
+}
+
+async function showBrowserEntry(options: ChronaStartOptions, appUrl: string) {
+  const canOpen = canOpenBrowser(options);
+  if (options.setupUrl) {
+    const ready = await waitUntilReady(appUrl);
+    if (!ready) console.error("Chrona 尚未就绪，请查看启动日志后再打开下方链接。");
+    const firstLogin = new URL(options.setupUrl).hash.startsWith("#setup=");
+    console.log(`\n╔══════════════════════════════════════════════╗\n[3/3] ${firstLogin ? "在浏览器设置登录密码（链接 15 分钟内有效）" : "在浏览器打开 Chrona"}\n${options.setupUrl}\n${firstLogin ? "如需补发，停服后运行 chrona setup --login-link。\n" : ""}╚══════════════════════════════════════════════╝`);
+    if (ready && canOpen) await openSetupLink(options.setupUrl);
+  } else if (canOpen) {
+    setTimeout(() => openBrowser(appUrl), 1500);
+  }
+}
+
+async function waitUntilReady(appUrl: string) {
+  let ready = false;
+  const deadline = Date.now() + 10_000;
+  do {
+    try { ready = (await fetch(new URL("/ready", appUrl), { signal: AbortSignal.timeout(500) })).ok; }
+    catch (error) {
+      if (Date.now() >= deadline) console.error(JSON.stringify({ component: "cli", event: "setup.readiness_failed", error: String(error) }));
+    }
+    if (!ready) await Bun.sleep(150);
+  } while (!ready && Date.now() < deadline);
+  return ready;
 }

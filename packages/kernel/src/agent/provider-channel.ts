@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { safeProviderPayload } from "./agent-provider-redaction";
 import type { Prisma } from "@chrona/db";
+import type { Json } from "../modules/module-call-types";
 import { providerAnswerSchema, providerInteractionSchema, providerProgressSchema, providerQuestionSchema, providerResourcesSchema,
   providerUsageSchema, type ProviderAnswer, type ProviderEvents, type ProviderInteraction } from "@chrona/contracts/steward";
 import { providerRunActive, providerText, safeProviderQuestion, validProviderAnswer } from "@chrona/domain/steward/provider";
@@ -26,12 +27,44 @@ export function hasLiveProviderInteraction(ports: StewardPorts, workspaceId: str
 }
 const alreadyClosed = (entry: Pending) => entry.closed;
 type RunIdentity = { id: string; workspaceId: string; sessionId: string | null; deadlineAt: Date | null; token?: string };
+type ToolResult = { result: Json };
+type AskToolQuestion = (input: Parameters<ProviderEvents["question"]>[0], deadline: number) => Promise<ProviderAnswer>;
+type ToolQuestions = { ask: AskToolQuestion; decisions: Map<string, { digest: string; result: Promise<ToolResult> }> };
+const toolQuestions = new WeakMap<StewardPorts["db"], Map<string, ToolQuestions>>();
+export function replayToolConfirmation(ports: StewardPorts, runId: string, key: string) {
+  return toolQuestions.get(ports.db)?.get(runId)?.decisions.get(key)?.result;
+}
+export function withToolConfirmation(ports: StewardPorts, runId: string, key: string, digest: string,
+  confirm: (ask: AskToolQuestion) => Promise<ToolResult>): Promise<ToolResult> {
+  const channel = toolQuestions.get(ports.db)?.get(runId);
+  if (!channel) throw new StewardError("conflict", "Run confirmation channel is unavailable");
+  const prior = channel.decisions.get(key);
+  if (prior) {
+    if (prior.digest !== digest) throw new StewardError("conflict", "Tool confirmation request changed");
+    return prior.result;
+  }
+  const result = confirm(channel.ask);
+  channel.decisions.set(key, { digest, result });
+  return result;
+}
+
+function prepareQuestion(run: RunIdentity, raw: Parameters<ProviderEvents["question"]>[0],
+  source: ProviderInteraction["source"], deadline: number, now: StewardPorts["now"]) {
+  const input = source === "tool-confirmation" ? raw : parseInput(providerQuestionSchema, raw);
+  const safe = safeProviderQuestion(input, [run.token ?? ""]);
+  if (!safe) throw new StewardError("invalid", "Sensitive request context cannot be approved here");
+  const at = now(), expires = new Date(Math.min(run.deadlineAt?.getTime() ?? Infinity, deadline, at.getTime() + input.timeoutMs));
+  if (expires <= at) throw new StewardError("conflict", "Provider interaction expired");
+  const request = providerInteractionSchema.parse({ id: randomUUID(), runId: run.id, sessionId: run.sessionId, question: safe,
+    createdAt: at.toISOString(), expiresAt: expires.toISOString(), status: "pending", ...(source ? { source } : {}) });
+  return { at, expires, request, safe };
+}
 
 /** Technical event journal only: no raw RPC, answer body, new permission grant or replayable authorization. */
 export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onInteraction?: (request: ProviderInteraction) => Promise<void>) {
   const { db, now } = ports, write = providerJournal(db, run.id, now);
   const withdraw = () => withdrawNotice(db, ports, run.workspaceId, `provider-input:${run.id}`);
-  let closed = false, questions = 0, previous = "", observerFailure: unknown;
+  let closed = false, previous = "", observerFailure: unknown;
   async function observe(request: ProviderInteraction) {
     if (!onInteraction) return;
     const { method, title, message, options, timeoutMs } = request.question;
@@ -40,25 +73,18 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
     catch (error) { observerFailure ??= error; }
   }
   const owned = new Set<string>();
-  function checkQuestionCapacity(signal: AbortSignal) {
-    if (closed || signal.aborted) throw new StewardError("conflict", "Provider interaction is closed or cancelled");
-    if (questions >= 12) throw new StewardError("conflict", "Provider interaction budget exhausted (12 accepted questions)");
+  function checkQuestionCapacity(signal?: AbortSignal) {
+    if (closed || signal?.aborted) throw new StewardError("conflict", "Provider interaction is closed or cancelled");
     if (owned.size >= 3) throw new StewardError("conflict", "Provider interaction has 3 pending questions; wait for an answer");
   }
-  async function question(raw: Parameters<ProviderEvents["question"]>[0], signal: AbortSignal): Promise<ProviderAnswer> {
+  async function question(raw: Parameters<ProviderEvents["question"]>[0], signal?: AbortSignal, source?: ProviderInteraction["source"], deadline = Infinity): Promise<ProviderAnswer> {
     checkQuestionCapacity(signal);
-    const input = parseInput(providerQuestionSchema, raw);
-    const safe = safeProviderQuestion(input, [run.token ?? ""]);
-    if (!safe) throw new StewardError("invalid", "Sensitive request context cannot be approved here");
-    const at = now(), expires = new Date(run.deadlineAt ? Math.min(run.deadlineAt.getTime(), at.getTime() + input.timeoutMs) : at.getTime() + input.timeoutMs);
-    if (expires <= at) throw new StewardError("conflict", "Provider interaction expired");
-    const request = providerInteractionSchema.parse({ id: randomUUID(), runId: run.id, sessionId: run.sessionId, question: safe,
-      createdAt: at.toISOString(), expiresAt: expires.toISOString(), status: "pending" });
+    const { at, expires, request, safe } = prepareQuestion(run, raw, source, deadline, now);
     let resolve!: (value: ProviderAnswer) => void;
     const answer = new Promise<ProviderAnswer>(done => { resolve = done; });
     const entry: Pending = { ...run, runId: run.id, db, request, claimed: false, closed: false, async settle(value, status) {
       if (entry.closed) return;
-      entry.closed = true; clearTimeout(timer); signal.removeEventListener("abort", abort);
+      entry.closed = true; clearTimeout(timer); signal?.removeEventListener("abort", abort);
       try {
         await providerReceipt(db, run.workspaceId, request.id, status, now());
         request.status = status;
@@ -67,34 +93,31 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
           component: "provider-channel", event: "drain_calls.failed", workspaceId: run.workspaceId, error: String(error).slice(0, 2000) }))); }
       } catch (error) { resolve({ decision: "cancel" }); throw error; }
       finally { pending.delete(request.id); owned.delete(request.id); }
-      resolve(signal.aborted || closed || now() >= expires ? { decision: "cancel" } : value);
+      resolve(signal?.aborted || closed || now() >= expires ? { decision: "cancel" } : value);
     } };
-    const abort = () => { void entry.settle({ decision: "cancel" }, "interrupted").catch(error => console.error(JSON.stringify({
+    const abort = () => { void entry.settle({ decision: "cancel" }, now() >= expires ? "expired" : "interrupted").catch(error => console.error(JSON.stringify({
       component: "provider-channel", event: "interaction.settle_failed", runId: run.id, requestId: request.id, status: "interrupted",
       error: String(error).slice(0, 2000) }))); };
     const timer = setTimeout(() => { void entry.settle({ decision: "cancel" }, "expired").catch(error => console.error(JSON.stringify({
       component: "provider-channel", event: "interaction.settle_failed", runId: run.id, requestId: request.id, status: "expired",
       error: String(error).slice(0, 2000) }))); }, expires.getTime() - at.getTime());
-    pending.set(request.id, entry); owned.add(request.id); questions++;
-    signal.addEventListener("abort", abort, { once: true });
-    let admitted = false;
+    pending.set(request.id, entry); owned.add(request.id);
+    signal?.addEventListener("abort", abort, { once: true });
     try {
       await db.$transaction(async tx => {
         const { method, title, message, options, timeoutMs } = safe;
         const stored = { ...request, question: { method, title, message, options, timeoutMs } };
         await tx.runInteraction.create({ data: { id: request.id, runId: run.id, request: stored, createdAt: at } });
-        if (!signal.aborted && !closed && !entry.closed) await notifyUser(tx, ports, run.workspaceId, { kind: "provider-input-required",
+        if (!signal?.aborted && !closed && !entry.closed) await notifyUser(tx, ports, run.workspaceId, { kind: "provider-input-required",
           run: run.id, ...(run.sessionId ? { session: run.sessionId } : {}), key: `provider-input:${run.id}` });
       });
-      admitted = true;
       if (!entry.closed) await observe(request);
-      if (signal.aborted || closed) abort();
+      if (signal?.aborted || closed) abort();
       void drainCalls(ports, run.workspaceId).catch(error => console.error(JSON.stringify({ component: "provider-channel",
         event: "drain_calls.failed", workspaceId: run.workspaceId, error: String(error).slice(0, 2000) })));
       if (entry.closed && !owned.size) await withdraw();
       return await answer;
     } catch (error) {
-      if (!admitted) questions--;
       await entry.settle({ decision: "cancel" }, "interrupted");
       throw error;
     }
@@ -118,7 +141,11 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
     },
     question,
   };
+  const questionsByRun = toolQuestions.get(db) ?? new Map<string, ToolQuestions>();
+  toolQuestions.set(db, questionsByRun);
+  questionsByRun.set(run.id, { ask: (input, deadline) => question(input, undefined, "tool-confirmation", deadline), decisions: new Map() });
   return { events, async close() {
+    questionsByRun.delete(run.id);
     closed = true;
     await Promise.all([...owned].map(id => pending.get(id)?.settle({ decision: "cancel" }, "interrupted")));
     if (observerFailure) throw observerFailure;

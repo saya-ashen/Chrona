@@ -10,7 +10,7 @@ import { buildPending } from "./module-build";
 import { reviewManifest } from "./module-build-review";
 import { readStoredVersionMaterial, moduleSourceFiles, snapshotModuleMaterial, moduleMaterialDigest } from "./module-artifacts";
 import { snapshotModule } from "./module-files";
-import { moduleContext } from "./module-context";
+import { moduleContext, publicBuildReport, type BuildReport } from "./module-context";
 import { moduleEvolutionOutcomes } from "./module-evolution";
 import { createTick } from "../runtime/tick";
 import type { StewardPorts } from "../ports";
@@ -55,9 +55,9 @@ async function fixture(credentials = true) {
   const service = createStewardService(ports).forWorkspace(workspace.id);
   const root = join(dataDir, "sessions", "test"), dir = join(root, "price-watch");
   await mkdir(dir, { recursive: true });
-  const manifest = { name: "price-watch", entry: "index.ts", tools: [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "provider", "modules"], output: {}, parameters: { type: "object", properties: {} } }], effects: [], uses: ["notify.send"], tests: ["test.ts"] };
-  async function write(value = 1) {
-    await writeFile(join(dir, "module.json"), JSON.stringify({ ...manifest, ...(credentials ? { secrets: [`credential_${value}`] } : {}), params: { threshold: { type: "number", value } } }));
+  const manifest = { name: "price-watch", entry: "index.ts", tools: [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "modules"], output: {}, parameters: { type: "object", properties: {} } }], effects: [], uses: ["notify.send"], tests: ["test.ts"] };
+  async function write(value = 1, permissions?: { uses: string[]; admin?: boolean }) {
+    await writeFile(join(dir, "module.json"), JSON.stringify({ ...manifest, ...permissions, ...(credentials ? { secrets: [`credential_${value}`] } : {}), params: { threshold: { type: "number", value } } }));
     await writeFile(join(dir, "index.ts"), `console.log(${value})`);
     await writeFile(join(dir, "test.ts"), "process.exit(0)");
   }
@@ -74,7 +74,7 @@ async function fixture(credentials = true) {
     await service.modules.buildPending();
     const version = await db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: result.moduleId!, hash: result.hash } } });
     const approval = await db.approval.findFirst({ where: { workspaceId: workspace.id, status: "open" } });
-    return { ...result, status: version.status, report: version.report, approvalId: approval?.id };
+    return { ...result, status: version.status, report: publicBuildReport(version.report as BuildReport), approvalId: approval?.id };
   };
   const approve = (id: string) => service.approvals.resolve(id, { decision: "approve", scope: "once" }, "web");
   return { db, dataDir, workspace, ports, service, root, dir, calls, starts, forwarded, write, material, submit, propose, approve, fail: (value = true) => { fail = value; } };
@@ -94,6 +94,24 @@ test("checks-passing fresh apps and updates activate without a card and send dig
     expect((await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: result.moduleId!, hash: result.hash } } })).intent).toEqual(intent);
   }
   expect(await f.db.audit.count({ where: { kind: "module_auto_activated" } })).toBe(2);
+});
+
+test("[KERNEL-114] uses-only updates activate and the first admin declaration requires approval", async () => {
+  const f = await fixture(false);
+  const first = await f.propose();
+  expect(first.status).toBe("approved");
+  await f.write(1, { uses: ["notify.*"] });
+  const uses = await f.propose();
+  expect(uses).toMatchObject({ status: "approved", approvalId: undefined });
+  await f.write(1, { uses: ["notify.*"], admin: true });
+  const admin = await f.propose();
+  expect(admin.status).toBe("pending_review");
+  expect(admin.approvalId).toBeString();
+  expect((await f.service.modules.list())[0]!.activeHash).toBe(uses.hash);
+  await f.approve(admin.approvalId!);
+  await f.write(1, { uses: ["notify.*", "settings.get"], admin: true });
+  expect(await f.propose()).toMatchObject({ status: "approved", approvalId: undefined });
+  expect(await f.db.approval.count()).toBe(1);
 });
 
 test("a fresh app and an update adding credentials ask once", async () => {
@@ -492,7 +510,8 @@ test.each(["failed", "timeout", "unavailable", "throw", "output", "bytes", "syml
   if (["failed", "timeout", "output"].includes(kind)) expect(version.report).toMatchObject({ migration: { stdout: expect.stringContaining(""), stderr: "public migration stderr" } });
   expect(await f.db.approval.findUniqueOrThrow({ where: { id: result.approvalId! } })).toMatchObject({ status: "approved" });
   expect(await notice(f.db)).toMatchObject({ kind: "module-migration-failed", fact: { app: "price-watch", restore: false }, idempotencyKey: `module-migration-failed:${version.id}` });
-  await expect(stat(join(f.dataDir, "platform/data-next", f.first.moduleId!))).rejects.toMatchObject({ code: "ENOENT" });
+  const started = await f.db.moduleMigration.findUniqueOrThrow({ where: { moduleId: f.first.moduleId! } });
+  await expect(stat(join(f.dataDir, "platform/data-next", `${started.moduleId}.${started.createdAt.getTime()}`))).rejects.toMatchObject({ code: "ENOENT" });
   f.ports.sandbox!.available = true;
   let oldRan = false;
   f.ports.sandbox!.runModule = async input => {
@@ -507,10 +526,11 @@ test.each(["failed", "timeout", "unavailable", "throw", "output", "bytes", "syml
 
 test.each(["live", "rename-back", "swapped", "recent"])("tick skips migrating modules and recovers stale migrations: %s", async kind => {
   const f = await dataFixture(), moduleId = f.first.moduleId!;
-  const now = new Date("2026-10-22T01:00:00Z"), next = join(f.dataDir, "platform/data-next", moduleId), old = join(f.dataDir, "platform/data-old", moduleId);
+  const now = new Date("2026-10-22T01:00:00Z"), old = join(f.dataDir, "platform/data-old", moduleId);
+  const startedAt = new Date(now.getTime() - (kind === "recent" ? 14 : 30) * 60_000);
+  const next = join(f.dataDir, "platform/data-next", `${moduleId}.${startedAt.getTime()}`);
   await f.db.module.update({ where: { id: moduleId }, data: { status: "migrating" } });
-  const record = (minutes: number) => f.db.moduleMigration.upsert({ where: { moduleId }, create: { moduleId, hash: "new", fromSchema: 1, toSchema: 2, previousStatus: "active", createdAt: new Date(now.getTime() - minutes * 60_000) }, update: { createdAt: new Date(now.getTime() - minutes * 60_000) } });
-  await record(30); if (kind === "recent") await record(14);
+  await f.db.moduleMigration.create({ data: { moduleId, hash: "new", fromSchema: 1, toSchema: 2, previousStatus: "active", createdAt: startedAt } });
   await mkdir(next, { recursive: true }); await writeFile(join(next, "partial"), "incomplete");
   if (kind === "rename-back" || kind === "swapped") { await mkdir(join(f.dataDir, "platform/data-old"), { recursive: true }); await rename(f.live, old); }
   // Crash after the swap but before the activation commit: live holds uncommitted migrated data.
@@ -740,7 +760,7 @@ test("proposal tests a private snapshot and creates a hash-bound plain-text appr
   expect(f.starts[0]!.codeDir).toContain("/platform/staging/");
   expect(await readdir(join(f.dataDir, "platform/staging"))).toEqual([]);
   const approval = (await f.service.approvals.list())[0]!;
-  expect(approval.preview.startsWith("联网：否\n")).toBe(true);
+  expect(approval.preview.startsWith("内核权限：无\n")).toBe(true);
   expect(approval.preview).toContain(result.hash);
   expect(approval.preview).toContain("Track the price");
   expect(approval.preview).toContain("+++ proposed");
@@ -748,6 +768,26 @@ test("proposal tests a private snapshot and creates a hash-bound plain-text appr
   expect(raw.payload).toEqual({ kind: "activate_module", moduleId: result.moduleId, hash: result.hash });
   expect(await f.db.timer.count()).toBe(0);
   expect((await f.service.modules.list())[0]!.activeHash).toBeNull();
+});
+
+test("a large first-install manifest reaches approval with its exact hash and authority visible", async () => {
+  const f = await fixture();
+  const path = join(f.dir, "module.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  Object.assign(manifest, { admin: true });
+  manifest.params = Object.fromEntries(Array.from({ length: 24 }, (_, index) => [
+    `setting-${index}`, { type: "string", value: "x".repeat(1_500) },
+  ]));
+  await writeFile(path, JSON.stringify(manifest));
+  const candidate = await f.propose();
+  expect(candidate.status).toBe("pending_review");
+  const approval = (await f.service.approvals.list())[0]!;
+  expect(approval.preview.length).toBeLessThan(10_000);
+  expect(approval.preview).toContain("内核权限：管理员");
+  expect(approval.preview).toContain("凭据：credential_1");
+  expect(approval.preview).toContain(`清单差异已截断；完整版本可用 m_modules_checkout 检出 hash ${candidate.hash}`);
+  await f.approve(candidate.approvalId!);
+  expect((await f.service.modules.list())[0]!.activeHash).toBe(candidate.hash);
 });
 
 test("approval switches approved hashes atomically and rollback preserves single-app activation history", async () => {
@@ -816,7 +856,6 @@ test("huge code diff truncates with checkout hash while manifest and intent stay
   expect(preview.length).toBeLessThanOrEqual(20_000);
   expect(preview).toContain("=== index.ts (changed) ===");
   expect(preview).toContain(`意图：${JSON.stringify(intent)}`);
-  // v2-22: what changes in the manifest is always shown whole (see module-preview).
   expect(preview).toContain('+     "credential_new"');
   expect(preview.endsWith(`…代码差异过长，已截断；完整代码可用 m_modules_checkout 检出 hash ${second.hash}`)).toBe(true);
 });
@@ -909,7 +948,7 @@ test("invalid manifests reject without inventing a module identity or leaking pa
   await writeFile(join(f.dir, "module.json"), "invalid JSON");
   expect(await f.propose()).toMatchObject({ status: "rejected", moduleId: null, report: { tests: [], errors: ["module.json: missing or not valid JSON"] } });
   // Real Pi run: a human title as name must come back as a fixable field error.
-  await writeFile(join(f.dir, "module.json"), JSON.stringify({ name: "喝水提醒", entry: "index.ts", tools: [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "provider", "modules"], output: {}, parameters: { type: "object", properties: {} } }], effects: [], tests: ["test.ts"] }));
+  await writeFile(join(f.dir, "module.json"), JSON.stringify({ name: "喝水提醒", entry: "index.ts", tools: [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "modules"], output: {}, parameters: { type: "object", properties: {} } }], effects: [], tests: ["test.ts"] }));
   expect(await f.propose()).toMatchObject({ status: "rejected", moduleId: null, report: { errors: [expect.stringMatching(/^name: /)] } });
   // Every removed field fails strictly, even when its legacy value is empty.
   for (const [field, value] of Object.entries({ triggers: [], settings: {}, contributes: {}, healthCheck: "health.ts" })) {
@@ -919,15 +958,6 @@ test("invalid manifests reject without inventing a module identity or leaking pa
   expect(await f.db.module.count()).toBe(0);
   expect(await f.db.approval.count()).toBe(0);
   expect(await readdir(join(f.dataDir, "platform/staging"))).toEqual([]);
-});
-
-test("oversized review text fails closed instead of hiding manifest changes", async () => {
-  const f = await fixture();
-  const manifest = JSON.parse(await readFile(join(f.dir, "module.json"), "utf8"));
-  manifest.params = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`field-${i}`, { type: "string", value: "x".repeat(2000) }]));
-  await writeFile(join(f.dir, "module.json"), JSON.stringify(manifest));
-  expect((await f.propose()).status).toBe("rejected");
-  expect(await f.db.approval.count()).toBe(0);
 });
 
 test("pending versions cannot activate directly", async () => {
@@ -986,21 +1016,25 @@ test("application summaries bound actual SQLite history rows for every parent", 
 
 test("tick starts builds without waiting for them and reports build errors on the next tick", async () => {
   const f = await fixture();
-  let release!: () => void;
-  const gate = new Promise<void>(resolve => { release = resolve; });
+  const started = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>();
   const start = f.ports.sandbox!.startModule!;
   f.ports.sandbox!.startModule = input => {
     const process = start(input), exited = process.exited;
-    process.exited = exited.then(async result => { await gate; return result; });
+    process.exited = exited.then(async result => { await gate.promise; return result; });
+    started.resolve();
     return process;
   };
   const tick = createStewardService(f.ports).tick;
   const proposal = await f.submit();
-  expect((await tick()).failures).toEqual([]);
-  expect((await f.db.moduleVersion.findFirstOrThrow({ where: { hash: proposal.hash } })).status).toBe("testing");
-  await tick(); // a second tick while the build runs does not start another one
-  release();
-  await tick.settled();
+  try {
+    expect((await tick()).failures).toEqual([]);
+    await Promise.race([started.promise, tick.settled().then(() => { throw new Error("Build settled before starting"); })]);
+    expect((await f.db.moduleVersion.findFirstOrThrow({ where: { hash: proposal.hash } })).status).toBe("testing");
+    await tick(); // a second tick while the build runs does not start another one
+  } finally {
+    gate.resolve();
+    await tick.settled();
+  }
   expect((await f.db.moduleVersion.findFirstOrThrow({ where: { hash: proposal.hash } })).status).toBe("pending_review");
   expect(f.starts).toHaveLength(1);
   f.ports.sandbox = { available: true, isolated: true, runModule: async () => { throw new Error("sandbox crashed"); } };
@@ -1096,12 +1130,15 @@ test("proposals omit local Git metadata from the committed source", async () => 
 test("registered module routes retain fixed materials and reject removed upstream authority", async () => {
   const f = await fixture(false), proposal = await f.propose();
   const system = listSystemModules().find(module => module.name === "modules")!;
-  expect(system.tools.map(tool => tool.name)).toEqual(["list", "describe", "health", "admit", "source", "submit", "receipt", "enable", "disable", "rollback", "remove", "operation"]);
+  expect(system.tools.map(tool => tool.name)).toEqual(["list", "describe", "tools", "health", "admit", "source", "submit", "receipt", "enable", "disable", "rollback", "remove", "operation"]);
   const scope = { workspaceId: f.workspace.id, caller: { kind: "owner" as const, via: null }, chain: [], path: [] };
-  const list = modulesListOutput.parse(((await callSync(f.ports, scope, "modules.list", {})).output as {items: unknown}).items);
+  const compact = (await callSync(f.ports, scope, "modules.list", { name: "price-watch" })).output as { items: object[] };
+  expect(compact.items).toHaveLength(1);
+  expect(Object.keys(compact.items[0]!).sort()).toEqual(["activeHash", "id", "name", "status"]);
+  const list = modulesListOutput.parse(((await callSync(f.ports, scope, "modules.list", { detail: true })).output as {items: unknown}).items);
   expect(list.find(item => item.id === proposal.moduleId)?.versions[0]).toMatchObject({ hash: proposal.hash });
   expect(list.find(item => item.id === proposal.moduleId)?.versions[0]).not.toHaveProperty("git");
-  for (const caller of [scope.caller, { kind: "provider" as const, runId: "untrusted-provider" }]) {
+  for (const caller of [scope.caller, { kind: "system" as const, module: "agent" }]) {
     await expect(callSync(f.ports, { ...scope, caller }, "modules.upstream", { action: "status", moduleId: proposal.moduleId! })).rejects.toMatchObject({ code: "not_found" });
   }
 });

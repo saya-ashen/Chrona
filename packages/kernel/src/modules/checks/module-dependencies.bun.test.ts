@@ -1,7 +1,7 @@
 import { seedTestModuleRelease } from "../../__testing__/module-release-test-fixture";
 import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createModulePackages } from "../../../../host/src/packages/module-packages";
 import { createScriptSandbox } from "../../../../host/src/runtime/script-sandbox";
@@ -16,9 +16,20 @@ const intent = { changes: ["Format with a library"], preserves: [] };
 
 test("lockfile libraries install at build time, never come from the submission, and checked changes activate automatically", async () => {
   const db = testDb(), dataDir = await mkdtemp("/tmp/chrona-deps-");
-  const sandbox = createScriptSandbox({ dataDir });
+  const sandbox = createScriptSandbox({ dataDir }), packages = createModulePackages();
+  const installing = Promise.withResolvers<string>(), resume = Promise.withResolvers<void>();
+  let starts = 0;
   const ports: StewardPorts = { db, dataDir, now: () => new Date("2026-10-23T04:00:00Z"), publicUrl: null,
-    sandbox: { ...sandbox.health, isolated: true, runModule: sandbox.runModule, startModule: sandbox.startModule }, packages: createModulePackages() };
+    sandbox: { ...sandbox.health, isolated: true, runModule: sandbox.runModule, startModule(input) {
+      starts++;
+      return sandbox.startModule(input);
+    } }, packages: { ...packages, async install(input) {
+      if (existsSync(join(input.dir, "bun.lock"))) {
+        installing.resolve(input.dir);
+        await resume.promise;
+      }
+      return packages.install(input);
+    } } };
   cleanups.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "deps" } });
   const service = createStewardService(ports).forWorkspace(workspace.id);
@@ -34,21 +45,43 @@ test("lockfile libraries install at build time, never come from the submission, 
   const propose = async () => {
     await rm(join(dir, "chrona-material.json"), { force: true });
     await seedTestModuleRelease(root, "fmt");
-    const result = await service.modules.propose({ root, dir: "fmt", intent }, "provider");
-    await service.modules.buildPending();
-    return db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: result.moduleId!, hash: result.hash } } });
+    return service.modules.propose({ root, dir: "fmt", intent }, "provider");
   };
-  // Without a lockfile nothing is installed or run.
+  const version = (result: Awaited<ReturnType<typeof propose>>) => db.moduleVersion.findUniqueOrThrow({
+    where: { moduleId_hash: { moduleId: result.moduleId!, hash: result.hash } },
+  });
+  const store = join(dataDir, "platform", "store");
   const unlocked = await propose();
-  expect(unlocked.status).toBe("rejected");
-  expect(JSON.stringify(unlocked.report)).toContain("bun.lock");
+  await service.modules.buildPending();
+  const rejected = await version(unlocked);
+  expect(rejected.status).toBe("rejected");
+  expect(JSON.stringify(rejected.report)).toContain("bun.lock");
+  expect(starts).toBe(0);
+  expect(existsSync(join(store, unlocked.hash))).toBe(false);
+
   expect(Bun.spawnSync(["bun", "install", "--ignore-scripts"], { cwd: dir }).exitCode).toBe(0);
-  expect(existsSync(join(dir, "node_modules"))).toBe(true);
-  const first = await propose();
+  const submissionMarker = join("node_modules", "submission-only.txt");
+  await writeFile(join(dir, submissionMarker), "submission fixture");
+  const locked = await propose();
+  const building = service.modules.buildPending();
+  try {
+    const staging = await Promise.race([installing.promise, building.then(() => "")]);
+    expect(staging).toBe(join(dataDir, "platform", "staging", (await version(locked)).id));
+    expect(await readFile(join(staging, "package.json"))).toEqual(await readFile(join(dir, "package.json")));
+    expect(existsSync(join(staging, submissionMarker))).toBe(false);
+    expect(existsSync(join(store, locked.hash))).toBe(false);
+    expect(starts).toBe(0);
+  } finally {
+    resume.resolve();
+    await building;
+  }
+  const first = await version(locked);
   expect(first.status).toBe("approved");
   expect(first.report).toMatchObject({ dependencies: { npm: true, python: false, packages: {} } });
-  // The submission's own node_modules was not taken: Chrona installed the store copy from the lockfile.
-  expect(existsSync(join(dataDir, "platform", "store", first.hash, "node_modules", "dep"))).toBe(true);
+  expect(existsSync(join(store, first.hash, submissionMarker))).toBe(false);
+  expect(existsSync(join(store, first.hash, "node_modules", "dep"))).toBe(true);
+  expect(await readFile(join(store, first.hash, "bun.lock"))).toEqual(await readFile(join(dir, "bun.lock")));
+  expect(existsSync(join(dataDir, "platform", "staging", first.id))).toBe(false);
   expect(await db.approval.count()).toBe(0);
   expect(await service.modules.callTool("m_fmt_shout", { text: "hi" })).toEqual({ result: "HI" });
   // Same code, another checked library in the lockfile also activates automatically.
@@ -58,6 +91,7 @@ test("lockfile libraries install at build time, never come from the submission, 
   await writeFile(join(dir, "package.json"), JSON.stringify({ name: "fmt", dependencies: { dep: `file:${dep}`, extra: `file:${extra}` } }));
   expect(Bun.spawnSync(["bun", "install", "--ignore-scripts"], { cwd: dir }).exitCode).toBe(0);
   const second = await propose();
-  expect(second.status).toBe("approved");
+  await service.modules.buildPending();
+  expect((await version(second)).status).toBe("approved");
   expect(await db.approval.count()).toBe(0);
 }, 120_000);

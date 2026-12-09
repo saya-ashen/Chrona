@@ -31,6 +31,7 @@ export const moduleInstallRequestSchema = z.object({
   package: releaseNameSchema,
   mode: z.enum(["install", "update"]),
   requestKey: z.string().trim().min(1).max(120),
+  expectedReleaseHash: moduleVersionHashSchema.optional(),
 }).strict();
 export type ModuleInstallRequest = z.infer<typeof moduleInstallRequestSchema>;
 export const moduleInstallResultSchema = z.object({

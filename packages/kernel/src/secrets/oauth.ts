@@ -7,7 +7,7 @@ import { resolveOAuthDefinition, type ApprovedOAuth } from "./oauth-definition";
 export const OAUTH_CALLBACK_PATH = "/oauth/callback";
 const ACCOUNT = /^[a-z][a-z0-9_]{0,29}$/, STATE_TTL_MS = 10 * 60_000, MAX_PENDING = 20;
 
-type Pending = { workspaceId: string; approved: ApprovedOAuth; clientId: string; clientSecret: string | undefined; account: string | null;
+type Pending = { dataDir: string; workspaceId: string; approved: ApprovedOAuth; clientId: string; clientSecret: string | undefined; account: string | null;
   verifier: string; redirectUri: string; expires: number };
 const pending = new Map<string, Pending>();
 const cache = new Map<string, { accessToken: string; expires: number; fingerprint: string }>(), MAX_CACHED = 200;
@@ -34,6 +34,16 @@ function account(value: unknown) {
   return value;
 }
 const field = (base: string, account: string | null) => account ? `${base}_${account}` : base;
+
+/** Called under the credential write lock after a successful removal. */
+export function invalidatePendingOAuth(dataDir: string, name: string, removedField?: string) {
+  for (const [state, entry] of pending) {
+    if (entry.dataDir !== dataDir || entry.approved.name !== name) continue;
+    if (!removedField || ["clientId", "clientSecret", field("refreshToken", entry.account), field("oauthBinding", entry.account)].includes(removedField)) {
+      pending.delete(state);
+    }
+  }
+}
 const fingerprint = (secret: Partial<Record<string, string>>, account: string | null) =>
   createHash("sha256").update(JSON.stringify([secret.clientId, secret.clientSecret ?? "", secret[field("refreshToken", account)],
     secret[field("oauthBinding", account)]])).digest("hex");
@@ -44,8 +54,8 @@ async function post(url: string, body: Record<string, string>, fetcher: typeof f
     response = await fetcher(url, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded",
       accept: "application/json" }, body: new URLSearchParams(body), redirect: "error", signal: AbortSignal.timeout(15_000) });
   } catch { throw new CallError("unavailable", "OAuth provider unreachable"); }
-  const data = await response.json().catch(error => { console.error(JSON.stringify({ component: "oauth", event: "operation.failed",
-    error: String(error) })); return null; }) as Record<string, unknown> | null;
+  const data = await response.json().catch(() => { console.error(JSON.stringify({ component: "oauth", event: "operation.failed",
+    error: "Invalid OAuth provider JSON response", status: response.status })); return null; }) as Record<string, unknown> | null;
   return { ok: response.ok, data: data && typeof data === "object" ? data : {} };
 }
 
@@ -64,31 +74,44 @@ export async function authorizeOAuth(ports: StewardPorts, workspaceId: string, a
   if (who && !approved.definition.accounts) throw new CallError("invalid", "This OAuth definition does not support accounts");
   const scopes = authorizationScopes(approved, args.scopes);
   if (!ports.publicUrl) throw new CallError("unavailable", "CHRONA_PUBLIC_URL is not set: the provider needs a redirect address");
-  const secret = await createSecrets(ports.dataDir).read(name);
-  if (!secret?.clientId) throw new CallError("unavailable", `Save clientId (and clientSecret) in Settings → Credentials → ${name} first`);
-  const now = Date.now();
-  for (const [state, entry] of pending) if (entry.expires <= now) pending.delete(state);
-  if (pending.size >= MAX_PENDING) throw new CallError("conflict", "Too many authorizations in progress; finish or wait 10 minutes");
-  const state = randomBytes(32).toString("base64url"), verifier = randomBytes(32).toString("base64url");
-  const redirectUri = `${ports.publicUrl.replace(/\/$/, "")}${OAUTH_CALLBACK_PATH}`;
-  pending.set(state, { workspaceId, approved, clientId: secret.clientId, clientSecret: secret.clientSecret, account: who, verifier,
-    redirectUri, expires: now + STATE_TTL_MS });
-  const url = new URL(approved.definition.authorizationUrl);
-  for (const [key, value] of Object.entries({ ...approved.definition.authorizationParams, response_type: "code", client_id: secret.clientId,
-    redirect_uri: redirectUri, scope: scopes.join(" "), state,
-    code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" })) url.searchParams.set(key, value);
-  return { url: url.href, redirectUri, expiresAt: new Date(now + STATE_TTL_MS).toISOString() };
+  const publicUrl = ports.publicUrl;
+  return locked(`${ports.dataDir}\0${name}`, async () => {
+    const secret = await createSecrets(ports.dataDir).read(name);
+    if (!secret?.clientId) throw new CallError("unavailable", `Save clientId (and clientSecret) in Settings → Credentials → ${name} first`);
+    const now = Date.now();
+    for (const [state, entry] of pending) if (entry.expires <= now) pending.delete(state);
+    if (pending.size >= MAX_PENDING) throw new CallError("conflict", "Too many authorizations in progress; finish or wait 10 minutes");
+    const state = randomBytes(32).toString("base64url"), verifier = randomBytes(32).toString("base64url");
+    const redirectUri = `${publicUrl.replace(/\/$/, "")}${OAUTH_CALLBACK_PATH}`;
+    pending.set(state, { dataDir: ports.dataDir, workspaceId, approved, clientId: secret.clientId, clientSecret: secret.clientSecret, account: who, verifier,
+      redirectUri, expires: now + STATE_TTL_MS });
+    const url = new URL(approved.definition.authorizationUrl);
+    for (const [key, value] of Object.entries({ ...approved.definition.authorizationParams, response_type: "code", client_id: secret.clientId,
+      redirect_uri: redirectUri, scope: scopes.join(" "), state,
+      code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" })) url.searchParams.set(key, value);
+    return { url: url.href, redirectUri, expiresAt: new Date(now + STATE_TTL_MS).toISOString() };
+  });
 }
 
 /** The provider's redirect back (unauthenticated: the one-time state identifies the request). Returns a sentence for the page. */
 // eslint-disable-next-line complexity -- Keep one-time callback validation and credential race checks in their existing order.
 export async function completeOAuth(ports: StewardPorts, query: Record<string, string | undefined>, fetcher: typeof fetch = fetch) {
-  const entry = query.state ? pending.get(query.state) : undefined;
-  if (query.state) pending.delete(query.state);
-  if (!entry || entry.expires <= Date.now()) return { ok: false, message: "授权链接无效或已过期，请重新发起授权。" };
+  const state = query.state, candidate = state ? pending.get(state) : undefined;
+  const invalidState = { ok: false, message: "授权链接无效或已过期，请重新发起授权。" };
+  if (!state || !candidate || candidate.dataDir !== ports.dataDir) return invalidState;
+  const name = candidate.approved.name, store = createSecrets(ports.dataDir);
+  const consumed = await locked(`${ports.dataDir}\0${name}`, async () => {
+    const entry = pending.get(state);
+    pending.delete(state);
+    if (!entry || entry.expires <= Date.now()) return null;
+    // Read and consume together so a removal cannot invalidate the credential between them.
+    const secret = query.error || !query.code ? null : await store.read(name);
+    return { entry, secret };
+  });
+  if (!consumed) return invalidState;
+  const { entry, secret } = consumed;
   if (query.error) return { ok: false, message: query.error === "access_denied" ? "已取消授权。" : "提供方拒绝了授权，请检查应用设置后重试。" };
   if (!query.code) return { ok: false, message: "回调缺少授权码，请重新发起授权。" };
-  const name = entry.approved.name, store = createSecrets(ports.dataDir), secret = await store.read(name);
   if (!secret || secret.clientId !== entry.clientId || secret.clientSecret !== entry.clientSecret || !await stillApproved(ports,
     entry.workspaceId, entry.approved)) {
     return { ok: false, message: "凭据或应用授权定义已改变，请重新发起授权。" };

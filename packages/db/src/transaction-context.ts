@@ -4,6 +4,28 @@ import type { Prisma, PrismaClient } from "./generated/prisma/client";
 type Scope = { client: Prisma.TransactionClient; active: boolean; afterCommit: Array<() => void> };
 const transactions = new AsyncLocalStorage<Scope>();
 
+function activeScope() {
+  const scope = transactions.getStore();
+  if (scope && !scope.active) throw new Error("Database transaction scope has already closed");
+  return scope;
+}
+
+/** A retained model delegate still observes the transaction scope at method invocation. */
+function scopedDelegate(root: PrismaClient, property: PropertyKey, delegate: object, acquired: Scope | undefined) {
+  return new Proxy(delegate, {
+    get(target, method) {
+      const value = Reflect.get(target, method);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        if (acquired && !acquired.active) throw new Error("Database transaction scope has already closed");
+        const client = activeScope()?.client ?? acquired?.client ?? root;
+        const current = Reflect.get(client, property);
+        return Reflect.apply(Reflect.get(current, method), current, args);
+      };
+    },
+  });
+}
+
 /** Existing DB-only use cases can compose without independent/nested commits.
  * No provider/network operation may be performed inside this scope. */
 export function transactionAwareClient(root: PrismaClient): PrismaClient {
@@ -19,13 +41,11 @@ export function transactionAwareClient(root: PrismaClient): PrismaClient {
       return Reflect.set(target, property, value);
     },
     get(target, property) {
-      const scope = transactions.getStore();
-      if (scope && !scope.active) throw new Error("Database transaction scope has already closed");
+      const scope = activeScope();
       if (property === "$transaction") {
         if (!scope && transactionOverride) return transactionOverride;
         return (work: ((tx: Prisma.TransactionClient) => Promise<unknown>) | Promise<unknown>[], options?: TransactionOptions) => {
-          const current = transactions.getStore();
-          if (current && !current.active) throw new Error("Database transaction scope has already closed");
+          const current = activeScope();
           if (current) return typeof work === "function" ? work(current.client) : Promise.all(work);
           if (typeof work !== "function") return Reflect.apply(target.$transaction, target, [work, options]);
           return inDatabaseTransaction(target, () => work(transactions.getStore()!.client), options);
@@ -33,6 +53,7 @@ export function transactionAwareClient(root: PrismaClient): PrismaClient {
       }
       const client = scope?.client ?? target;
       const value = Reflect.get(client, property);
+      if (value && typeof value === "object" && typeof value.findMany === "function") return scopedDelegate(root, property, value, scope);
       return typeof value === "function" ? value.bind(client) : value;
     },
   });
@@ -40,14 +61,19 @@ export function transactionAwareClient(root: PrismaClient): PrismaClient {
 
 type TransactionOptions = { timeout?: number; maxWait?: number; isolationLevel?: Prisma.TransactionIsolationLevel };
 export async function inDatabaseTransaction<T>(root: PrismaClient, work: () => Promise<T>, options?: TransactionOptions): Promise<T> {
-  if (transactions.getStore()?.active) return work();
+  if (activeScope()) return work();
   const afterCommit: Array<() => void> = [];
   const result = await root.$transaction(async (client) => {
     const scope: Scope = { client, active: true, afterCommit };
     try { return await transactions.run(scope, work); }
     finally { scope.active = false; }
   }, { timeout: 30_000, maxWait: 30_000, ...options });
-  for (const callback of afterCommit) callback();
+  const failures: unknown[] = [];
+  for (const callback of afterCommit) {
+    try { callback(); } catch (error) { failures.push(error); }
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, "Database post-commit receipts failed");
   return result;
 }
 

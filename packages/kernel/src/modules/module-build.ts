@@ -2,12 +2,12 @@ import { moduleMaterialDigest, snapshotModuleMaterial } from "./module-artifacts
 import { installDependencies } from "./checks/module-dependencies";
 import { assertBuildOwnership, buildOwnershipError } from "./checks/module-build-ownership";
 import { StewardError } from "../errors";
-import { checkoutModule } from "./module-files";
+import { checkoutModule, moduleRelativePath } from "./module-files";
 import { publishRestoredMaterial, versionMaterial } from "./module-source";
 import { moduleModelSettings } from "../settings";
 import { assertExternalModule, ModuleIdentityError } from "./module-identity";
 import { chmod, mkdir, rm } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { notifyLifecycle } from "../notify-user";
 import { intentSchema, json, requireModule, type ModuleContext, type ModuleVersion, type BuildReport, type Proposal } from "./module-context";
@@ -42,12 +42,12 @@ async function stagingFiles(context: ModuleContext, version: ModuleVersion, repo
   }
 }
 async function installBuild(context: ModuleContext, staging: string, version: ModuleVersion) {
-  if (moduleMaterialDigest(await snapshotModuleMaterial(context.platform, relative(context.platform, staging), {
+  if (moduleMaterialDigest(await snapshotModuleMaterial(context.platform, moduleRelativePath(context.platform, staging), {
     verifyTree: true })) !== version.hash) throw new StewardError("conflict",
     "Checked material changed before installation; existing files preserved");
   await mkdir(context.store, { recursive: true });
   await publishRestoredMaterial(context.store, staging, version.hash);
-  if (moduleMaterialDigest(await snapshotModuleMaterial(context.platform, relative(context.platform, join(context.store, version.hash)), {
+  if (moduleMaterialDigest(await snapshotModuleMaterial(context.platform, moduleRelativePath(context.platform, join(context.store, version.hash)), {
     verifyTree: true })) !== version.hash) throw new StewardError("conflict",
     "Installed material differs from its SHA256 identity; existing files preserved");
 }
@@ -84,7 +84,7 @@ async function checkBuildCandidate({ context, module, version, manifest, staging
   const continuityResult = await checkContinuity(context, staging, module, manifest, continuity);
   let { passed } = continuityResult;
   const { needsMigration } = continuityResult;
-  if (passed) report.errors = await smokeRun(context, staging, manifest);
+  if (passed) report.errors = await smokeRun(context, staging, manifest, { moduleId: module.id, hash: version.hash });
   if (buildHasErrors(report)) passed = false; else delete report.errors;
   // Only engine-owned immutable copies are tested, hashed and installed.
   if (passed) {
@@ -104,6 +104,7 @@ async function finishBuild(input: { context: ModuleContext; module: Awaited<Retu
   const { passed } = checks;
   const { needsMigration } = checks;
   const status = passed ? "pending_review" : "rejected";
+  if (passed) report.checkedActivation = { activeHash: module.activeHash, activationId: module.activationId };
   await db.moduleVersion.update({ where: { id: version.id }, data: { report: json(report), status } });
   if (!passed) return { moduleId: module.id, hash, status, report };
   return requestReview(context, { version, module, report, files, needsMigration });

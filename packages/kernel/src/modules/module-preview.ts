@@ -69,11 +69,9 @@ export function codeDifference(activeFiles: import("./module-files").ModuleFile[
 export function continuityPreview(continuity: ContinuityReport, needsMigration: boolean) {
   return `数据 schema：${continuity.fromSchema ?? "null"} → ${continuity.toSchema}；${needsMigration ? "需要迁移" : "无需迁移"}\n连续性：${continuity.status}${continuity.reason ? ` (${continuity.reason})` : ""}\n应用测试由应用仓执行；数据迁移在批准后备份并执行。\n`;
 }
-export function insertCodeDiff(prefix: string, suffix: string, codeDiff: string, hash: string, limit = 20_000) {
-  const available = limit - (prefix.length + suffix.length);
-  if (codeDiff.length <= available) return prefix + codeDiff + suffix;
+export function insertCodeDiff(prefix: string, suffix: string, codeDiff: string, hash: string) {
+  const limit = 2_000;
+  if (codeDiff.length <= limit) return prefix + codeDiff + suffix;
   const marker = `…代码差异过长，已截断；完整代码可用 m_modules_checkout 检出 hash ${hash}`;
-  // Leave mandatory review text intact, even when it leaves no room for the marker.
-  if (available < marker.length + 2) return null;
-  return prefix + codeDiff.slice(0, available - marker.length - 2) + "\n" + suffix + "\n" + marker;
+  return prefix + codeDiff.slice(0, limit - marker.length - 2) + "\n" + suffix + "\n" + marker;
 }

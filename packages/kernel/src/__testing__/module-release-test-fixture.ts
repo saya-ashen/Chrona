@@ -22,13 +22,13 @@ export async function seedTestModuleRelease(resourcesRoot: string, name: string)
 }
 
 /** Reuse fixture resources' installed dependencies without package installation or network access. */
-export function testReleasePackages(resourcesRoot: string): NonNullable<StewardPorts["packages"]> {
+export function testReleasePackages(resourcesRoot: string, sourceDirectories: Record<string, string> = {}): NonNullable<StewardPorts["packages"]> {
   return { async install({ dir, packages }) {
     if (packages.length || existsSync(join(dir, "pyproject.toml"))) throw new Error("Release fixture adapter only reuses bundled npm dependencies");
     const npm = existsSync(join(dir, "package.json"));
     if (npm) {
       const manifest = JSON.parse(await readFile(join(dir, "module.json"), "utf8")) as { name: string };
-      const modules = resolve(resourcesRoot, manifest.name, "node_modules");
+      const modules = resolve(sourceDirectories[manifest.name] ?? resolve(resourcesRoot, manifest.name), "node_modules");
       const pkg = JSON.parse(await readFile(join(dir, "package.json"), "utf8")) as { dependencies?: Record<string, string>; devDependencies?: Record<string, string> };
       await mkdir(join(dir, "node_modules"), { recursive: true });
       for (const name of Object.keys({ ...pkg.dependencies, ...pkg.devDependencies })) {

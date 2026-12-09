@@ -16,7 +16,7 @@ import { buildPending } from "./module-build";
 import { onApproved, rollback } from "./module-activation";
 import { activateIn } from "./module-generation";
 import { recoverMigrations } from "./module-migration";
-import { readVersionMaterial } from "./module-source";
+import { ensureVersionMaterial, readVersionMaterial } from "./module-source";
 import { callModuleTool, moduleToolsets, moduleToolCatalog } from "./module-tools";
 import { moduleIncidents, moduleOutputMismatches, moduleHealthSummarySchema, moduleOutputContractFailureSchema, incidentSchema,
   kind as moduleIncidentKind, diagnosticText, incidentNextAction, type ModuleIncident } from "./module-diagnostics";
@@ -101,13 +101,16 @@ export async function moduleHealthSummary(ports: StewardPorts, workspaceId: stri
       truncated: truncated || summary.truncated });
 }
 
-/** Apps as Chrona records them: description from the active manifest, versions with why they were rejected, recent runs. */
-async function list(context: ModuleContext, position?: { after?: string; limit: number }) {
-  const { db, workspaceId } = context;
-  const rows = await db.module.findMany({ where: { workspaceId, ...(position?.after ? { id: { gt: position.after } } : {}) },
+type ModuleListPosition = { after?: string; limit: number; name?: string };
+function moduleRows({ db, workspaceId }: ModuleContext, position?: ModuleListPosition) {
+  return db.module.findMany({ where: { workspaceId, name: position?.name, ...(position?.after ? { id: { gt: position.after } } : {}) },
     ...(position ? { take: position.limit + 1 } : {}), orderBy: { id: "asc" }, select: {
     id: true, name: true, status: true, activeHash: true,
   } });
+}
+async function list(context: ModuleContext, position?: ModuleListPosition) {
+  const { db, workspaceId } = context;
+  const rows = await moduleRows(context, position);
   // Nested relation take is applied by Prisma after reading all parents' history.
   // Query each parent's indexed tail so LIMIT is enforced by SQLite.
   return Promise.all(rows.map(async row => {
@@ -159,8 +162,9 @@ export function createModules(ports: StewardPorts, workspaceId: string) {
     recoverMigrations: (now = ports.now()) => reconcile(recoverMigrations(context, now)),
     activate: (moduleId: string, hash: string, reason: "activate" | "rollback") => reconcile((async () => {
       await assertExternalModule(ports.db, workspaceId, moduleId, reason);
-      if (!await ports.db.moduleVersion.findFirst({ where: { moduleId, hash, status: "approved" } })) throw new StewardError("conflict",
-        "Module version is not approved");
+      const version = await ports.db.moduleVersion.findFirst({ where: { moduleId, hash, status: "approved" } });
+      if (!version) throw new StewardError("conflict", "Module version is not approved");
+      await ensureVersionMaterial(context, version);
       await fenceAgentVersionChange(ports, workspaceId, moduleId, hash);
       return ports.db.$transaction(tx => activateIn(context, tx, { moduleId, hash, reason }));
     })()),
@@ -179,7 +183,8 @@ export function createModules(ports: StewardPorts, workspaceId: string) {
         return ports.db.$transaction(tx => setStatusIn(context, tx, moduleId, status, { source: "owner",
         reason: String(args.reason ?? "owner") })); })()) : requestStatus(context, moduleId, status, String(args.reason ?? ""));
     },
-    list: (position?: { after?: string; limit: number }) => list(context, position),
+    list: (position?: ModuleListPosition) => list(context, position),
+    directory: (position: ModuleListPosition) => moduleRows(context, position),
     health: async (input: { open?: boolean; cursor?: string } = {}, targets?: string[]) => {
       const rows = await ports.db.module.findMany({ where: { workspaceId, ...(targets ? { name: { in: targets, ...(input.cursor ? {
         gt: input.cursor } : {}) } } : input.cursor ? { name: { gt: input.cursor } } : {}) }, orderBy: { name: "asc" } });
@@ -204,12 +209,12 @@ export function createModules(ports: StewardPorts, workspaceId: string) {
     checkout: (moduleId: string, hash: string | undefined, dir: string, root: string) => checkout(context, moduleId, hash, dir, root),
     /** Owner view: every workspace module tool, grouped into toolsets. */
     tools: async () => {
-      const catalog = await moduleToolCatalog(ports, { workspaceId, audience: "owner" });
+      const catalog = await moduleToolCatalog(ports, { workspaceId });
       const tools = catalog.map(({ name, inputSchema: { description, ...inputSchema } }) => ({ name, description, inputSchema }));
       return { tools, toolsets: moduleToolsets(catalog) };
     },
     /** `via`: the entry module that relayed the owner's request (recorded, grants nothing). */
-    callTool: (name: string, args: unknown, via: string | null = null) => callModuleTool(ports, { workspaceId, runId: null, via }, name, args),
+    callTool: (name: string, args: unknown, via: string | null = null) => callModuleTool(ports, { workspaceId, via }, name, args),
   };
 }
 

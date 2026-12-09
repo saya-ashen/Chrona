@@ -22,3 +22,18 @@ test("input budgets cover all properties together and retain practical numeric c
   const enumValues = Array.from({ length: 700 }, (_, i) => `${i}`.padEnd(100, "x"));
   expect(moduleToolParameterSchema.safeParse({ type: "string", enum: enumValues }).success).toBe(false);
 });
+
+test("tool parameters validate empty objects and character/byte boundaries", () => {
+  expect(moduleToolParametersSchema.parse({ type: "object" })).toEqual({ type: "object", properties: {}, required: [] });
+  expect(moduleToolParameterSchema.parse({ type: "object", properties: {} })).toEqual({ type: "object", properties: {}, required: [], additionalProperties: false });
+  expect(moduleToolParameterSchema.parse({ type: ["string", "null"], description: "x".repeat(300) })).toMatchObject({ type: ["string", "null"] });
+  for (const schema of [{ anyOf: [] }, { anyOf: [{ type: "null" }], type: "null" }, { type: ["string"] }, { type: "string", enum: [] }, { type: "null", description: "x".repeat(301) }]) {
+    expect(moduleToolParameterSchema.safeParse(schema).success).toBe(false);
+  }
+  const values = [...Array.from({ length: 322 }, () => "é".repeat(100)), "é".repeat(69)];
+  const base = { type: "string", enum: [...values, ""] };
+  const remaining = 65536 - new TextEncoder().encode(JSON.stringify(base)).byteLength;
+  const exact = { ...base, enum: [...values, "x".repeat(remaining)] };
+  expect(moduleToolParameterSchema.safeParse(exact).success).toBe(true);
+  expect(moduleToolParameterSchema.safeParse({ ...exact, enum: [...values, "x".repeat(remaining + 1)] }).success).toBe(false);
+});

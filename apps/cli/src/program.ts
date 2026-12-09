@@ -2,21 +2,32 @@ import { Command } from "commander";
 import { join, resolve } from "node:path";
 import { backupSqliteDatabase, restoreSqliteDatabase } from "@chrona/db/sqlite-backup";
 import cliPackage from "../package.json" with { type: "json" };
-import { getChronaDataDir } from "./start-server.js";
+import { getChronaDataDir, type ChronaStartOptions } from "./start-server.js";
 import { inspectExternalApps, inspectLocalChrona, repairStaleRuntimeLock } from "./doctor.js";
 
-export type StartCommandOptions = { host?: string; port?: string; open?: boolean };
+export type StartCommandOptions = ChronaStartOptions;
 type CreateProgramOptions = { startServer?: (options: StartCommandOptions) => Promise<void> };
 
 export function createProgram(options: CreateProgramOptions = {}): Command {
   const program = new Command().name("chrona").description("Chrona personal steward").version(cliPackage.version);
   program.command("start").description("Start the Chrona app server")
-    .option("--host <host>", "Host to bind", "127.0.0.1")
-    .option("--port <port>", "Port to bind", "3101")
+    .option("--host <host>", "Host to bind")
+    .option("--port <port>", "Port to bind")
     .option("--no-open", "Do not open Chrona in the default browser")
     .action(async (input: StartCommandOptions) => {
       if (!options.startServer) throw new Error("chrona start is only available in packaged Chrona binaries.");
       await options.startServer(input);
+    });
+  program.command("setup").description("Install and configure applications from a bundled Setup")
+    .option("--host <host>", "Host to bind")
+    .option("--port <port>", "Port to bind")
+    .option("--no-open", "Do not open Chrona in the default browser")
+    .option("--retry", "Retry a failed Setup installation after fixing its cause")
+    .option("--login-link", "Reissue a one-time link for an already installed Web application")
+    .action(async ({ retry, loginLink, host, port, open }: StartCommandOptions & { retry?: boolean; loginLink?: boolean }) => {
+      if (!options.startServer) throw new Error("chrona setup is only available in packaged Chrona binaries.");
+      const result = await (await import("./setup")).runSetup({ retry, loginLink, host, port });
+      if (result) await options.startServer({ host, port, open, explicitSetup: true, setupUrl: typeof result === "string" ? result : undefined });
     });
   program.command("backup").description("Back up SQLite, platform, sessions and secrets while the server is stopped")
     .argument("<output>", "Backup database path")
@@ -51,9 +62,9 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
   admin.command("catalog").description("List official external packages and saved installation receipts").action(async () => { await (await import("./admin")).runAdmin("catalog"); });
   admin.command("install <package>").description("Explicitly install an official external package while the service is stopped")
     .option("--update", "Explicitly update an already installed package", false)
-    .requiredOption("--request-key <key>", "Stable key; reuse after an uncertain receipt")
-    .action(async (name: string, input: { update: boolean; requestKey: string }) => {
-      await (await import("./admin")).runAdmin("install", [name, input.update ? "update" : "install", input.requestKey]);
+    .option("--request-key <key>", "Explicit key for a separate attempt")
+    .action(async (name: string, input: { update: boolean; requestKey?: string }) => {
+      await (await import("./admin")).runAdmin("install", [name, input.update ? "update" : "install", ...(input.requestKey ? [input.requestKey] : [])]);
     });
   admin.command("diagnostics [module]").description("Read saved module faults and recovery attempts without starting Chrona").action(async (module?: string) => { await (await import("./admin")).runAdmin("diagnostics", module ? [module] : []); });
   admin.command("approvals").description("List pending approvals, including recovery decisions").action(async () => { await (await import("./admin")).runAdmin("approvals"); });

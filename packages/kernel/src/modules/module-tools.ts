@@ -3,51 +3,53 @@ import { moduleManifestSchema } from "@chrona/contracts/steward";
 import type { ModuleTool } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { StewardError } from "../errors";
+import { isKernelOnlyTool } from "./module-call-admission";
 import { audit } from "../audit";
 import { CallError, callSync, listSystemModules, type SystemTool } from "./module-calls";
 
-/** Tools belong to the workspace; `audience` determines visibility. */
-type Scope = { workspaceId: string; audience?: "provider" | "owner" | "modules" };
-type Entry = { name: string; module: { id: string; name: string; activeHash: string | null }; manifest: { description?: string;
+type Scope = { workspaceId: string };
+type Entry = { name: string; module: { id: string; name: string; activeHash: string | null }; manifest: { description?: string; admin?: boolean;
   tools: (SystemTool | ModuleTool)[] }; tool: SystemTool | ModuleTool; direct: boolean; system?: true };
-/** Chrona's own interfaces visible to the audience (v2-13): always direct, few, and part of how the Provider works. */
-function systemEntries(audience: "provider" | "owner" | "modules"): Entry[] {
+/** Chrona's own interfaces (v2-13): always direct, few, and part of how the Provider works. */
+function systemEntries(): Entry[] {
   return listSystemModules().flatMap(system => {
-    const visible = system.tools.filter(tool => tool.visibility.includes(audience));
+    const visible = system.tools.filter(tool => !isKernelOnlyTool(tool));
     return visible.map(tool => ({ name: `m_${system.name}_${tool.name.replaceAll("-", "_")}`, module: { id: `system:${system.name}`,
       name: system.name, activeHash: "system" },
-      manifest: { tools: visible }, tool, direct: true, system: true as const }));
+      manifest: { description: system.description, tools: visible }, tool, direct: true, system: true as const }));
   });
 }
-async function addModuleTools(ports: StewardPorts, modules: Awaited<ReturnType<StewardPorts["db"]["module"]["findMany"]>>,
-  audience: "provider" | "owner" | "modules", catalog: { tools: Entry[]; names: Set<string>; toolsets: Set<string> }) {
-  const { db } = ports, { tools, names, toolsets } = catalog;
+type ToolDirectory = Pick<StewardPorts["db"], "module" | "moduleVersion">;
+async function addModuleTools(db: ToolDirectory, modules: Awaited<ReturnType<StewardPorts["db"]["module"]["findMany"]>>,
+  tools: Entry[]) {
   for (const module of modules) {
-    // One toolset per module name, like one MCP server per name.
-    if (toolsets.has(module.name)) continue;
     const version = await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: module.activeHash! } } });
     if (version?.status !== "approved") continue;
     const parsed = moduleManifestSchema.safeParse(version.manifest);
-    const visible = parsed.success ? parsed.data.tools.filter(tool => tool.visibility.includes(audience)) : [];
+    const visible = parsed.success ? parsed.data.tools.filter(tool => !isKernelOnlyTool(tool)) : [];
     if (!parsed.success || !visible.length) continue;
-    toolsets.add(module.name);
     for (const tool of visible) {
       const name = `m_${module.name.replaceAll("-", "_")}_${tool.name.replaceAll("-", "_")}`;
-      if (name.length > 64 || names.has(name)) continue;
-      names.add(name);
+      if (name.length > 64) continue;
       tools.push({ name, module, manifest: { ...parsed.data, tools: visible }, tool, direct: false });
     }
   }
 }
-/** System tools visible to the audience (v2-13), then the workspace's active module tools it may call, ordered deterministically. */
-export async function moduleTools(ports: StewardPorts, scope: Scope): Promise<Entry[]> {
-  const { db } = ports, { workspaceId, audience = "provider" } = scope;
+/** Public system tools and current approved application tools. Callers apply admission before selecting entries. */
+export async function runToolEntries({ db }: { db: ToolDirectory }, workspaceId: string): Promise<Entry[]> {
   const modules = await db.module.findMany({ where: { workspaceId, status: "active", activeHash: { not: null } }, orderBy: [{ name: "asc" }, { id: "asc" }] });
-  const tools = systemEntries(audience), names = new Set(tools.map(tool => tool.name)), toolsets = new Set<string>();
-  await addModuleTools(ports, modules, audience, { tools, names, toolsets });
+  const tools = systemEntries();
+  await addModuleTools(db, modules, tools);
   return tools;
 }
-type Resolved = Awaited<ReturnType<typeof moduleTools>>[number];
+async function ownerToolEntries(ports: StewardPorts, { workspaceId }: Scope) {
+  const byName = new Map<string, Entry>();
+  for (const entry of await runToolEntries(ports, workspaceId)) {
+    if (entry.tool.visibility.includes("owner") && !byName.has(entry.name)) byName.set(entry.name, entry);
+  }
+  return [...byName.values()];
+}
+type Resolved = Awaited<ReturnType<typeof runToolEntries>>[number];
 function toolset({ module, manifest }: Resolved) {
   return { name: `module_${module.name.replaceAll("-", "_")}`,
     description: (manifest.description ?? manifest.tools.map(tool => tool.description).join("; ")).slice(0, 500) };
@@ -61,12 +63,12 @@ export function catalogEntry(resolved: Resolved) {
     inputSchema,
     outputSchema: moduleToolContract(tool).output, examples: "examples" in tool ? tool.examples ?? null : null,
     sideEffects: "sideEffects" in tool ? tool.sideEffects ?? null : null, errors: "errors" in tool ? tool.errors ?? null : null,
-    idempotent: tool.idempotent,
+    idempotent: tool.idempotent, policy: tool.policy,
     retry: tool.idempotent ? "May be redelivered after an unknown async outcome; target declares idempotent." : "Unknown async outcomes are not redelivered automatically." };
 }
 /** Application tools are deferred; Agent admission selects direct tools for each Run. */
 export async function moduleToolCatalog(ports: StewardPorts, scope: Scope) {
-  return (await moduleTools(ports, scope)).map(catalogEntry);
+  return (await ownerToolEntries(ports, scope)).map(catalogEntry);
 }
 type CatalogEntry = Awaited<ReturnType<typeof moduleToolCatalog>>[number];
 /** Deferred tools grouped per module, like a list of MCP servers, so consumers know what to search for. */
@@ -78,9 +80,9 @@ export function moduleToolsets(catalog: CatalogEntry[]) {
   return [...sets.values()];
 }
 /** A routed call to a system tool (v2-13): the system module's own admission and validation apply, and the real caller is recorded. */
-async function callSystemTool(ports: StewardPorts, caller: { workspaceId: string; runId: string | null; via?: string | null;
+async function callSystemTool(ports: StewardPorts, caller: { workspaceId: string; via?: string | null;
   deadline?: number; key?: string }, resolved: Entry, raw: unknown) {
-  const origin = { workspaceId: caller.workspaceId, caller: caller.runId ? { kind: "provider" as const, runId: caller.runId } : {
+  const origin = { workspaceId: caller.workspaceId, caller: {
     kind: "owner" as const, via: caller.via ?? null }, chain: [], path: [], deadline: caller.deadline };
   try {
     const { output } = await callSync(ports, origin, `${resolved.module.name}.${resolved.tool.name}`, raw, { key: caller.key,
@@ -93,14 +95,12 @@ async function callSystemTool(ports: StewardPorts, caller: { workspaceId: string
     throw error;
   }
 }
-/** Runs a workspace-owned module tool for a Provider run or the owner (`via`: the entry module that relayed an owner request). */
-export async function callModuleTool(ports: StewardPorts, caller: Omit<Scope, "audience"> & { sessionId?: string | null; runId: string |
-  null; via?: string | null; deadline?: number; key?: string }, name: string, raw: unknown) {
-  const audience = caller.runId ? "provider" as const : "owner" as const;
-  const resolved = (await moduleTools(ports, { ...caller, audience })).find(tool => tool.name === name);
+/** Route a workspace tool for an authenticated owner. */
+export async function callModuleTool(ports: StewardPorts, caller: Scope & { via?: string | null; deadline?: number; key?: string },
+  name: string, raw: unknown) {
+  const resolved = (await ownerToolEntries(ports, caller)).find(tool => tool.name === name);
   if (!resolved) throw new StewardError("not_found", "Module tool not found");
-  if (!resolved.system) await audit(ports.db, { workspaceId: caller.workspaceId, actor: caller.runId ? "chrona" : "user",
-    kind: "module_tool_call", subjectId: resolved.module.id, details: { tool: name, callerRunId: caller.runId,
-    callerSessionId: caller.sessionId ?? null, via: caller.via ?? null } });
+  if (!resolved.system) await audit(ports.db, { workspaceId: caller.workspaceId, actor: "user",
+    kind: "module_tool_call", subjectId: resolved.module.id, details: { tool: name, via: caller.via ?? null } });
   return callSystemTool(ports, caller, resolved, raw);
 }

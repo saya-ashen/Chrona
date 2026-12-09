@@ -3,11 +3,13 @@ import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
 import type { StewardPorts } from "../ports";
 import { createModules } from "../modules/modules";
+import { releaseIdleProviderRun } from "../agent/agent-provider-finalization";
 import { reconcileAgentStops } from "../agent/agent-recovery";
 import { createRuns, liveRuns } from "../execution/runs";
 import { audit } from "../audit";
 import { diagnosticText } from "../modules/module-diagnostics";
 import { callsSettled, drainCalls } from "../modules/module-calls";
+import { expireModuleRequests } from "../approvals";
 import { createProviderChannel } from "../agent/provider-channel";
 import { providerStartGate } from "../agent/provider-start";
 import { startLocalProvider } from "../execution/local-runtime";
@@ -20,10 +22,13 @@ import { contextRunTools } from "../agent/agent-context-tools";
 import { contextRunImages } from "../agent/agent-context-read";
 
 type ClaimedRun = NonNullable<Awaited<ReturnType<ReturnType<typeof createRuns>["claimNext"]>>>;
-type PendingFinalization = { run: ClaimedRun; outcome: Awaited<ReturnType<ProviderAdapter["start"]>["done"]>; stopEvidence?: "provider_exited" };
+type PendingFinalization = { run: ClaimedRun; outcome: Awaited<ReturnType<ProviderAdapter["start"]>["done"]>; stopEvidence?: "provider_exited" | "provider_idle" };
 async function finishProvider(ports: StewardPorts, pending: Map<string, PendingFinalization>, entry: PendingFinalization) {
   const { run, outcome, stopEvidence } = entry;
-  try { await createRuns(ports, run.workspaceId).finish(run.id, outcome, { stopEvidence }); }
+  try {
+    await createRuns(ports, run.workspaceId).finish(run.id, outcome, { stopEvidence });
+    if (stopEvidence === "provider_idle") await releaseIdleProviderRun(ports, run.workspaceId, run.id);
+  }
   catch (error) {
     pending.set(run.id, entry);
     console.error(JSON.stringify({ component: "tick", event: "run_finalize_failed", runId: run.id,
@@ -36,7 +41,7 @@ async function finishProvider(ports: StewardPorts, pending: Map<string, PendingF
 }
 function finalizeProvider(ports: StewardPorts, run: ClaimedRun, channel: ReturnType<typeof createProviderChannel>,
   handle: ReturnType<ProviderAdapter["start"]>, pending: Map<string, PendingFinalization>) {
-  // Only the actual Provider handle proves process exit; the start gate may resolve before launch.
+  // The Provider handle confirms the Run stopped. A launch gate cannot provide that evidence.
   return handle.done.then(async outcome => {
     try { await channel.close(); }
     catch (error) {
@@ -44,7 +49,7 @@ function finalizeProvider(ports: StewardPorts, run: ClaimedRun, channel: ReturnT
         error: diagnosticText(String(error).replaceAll(run.token, "[Redacted]"), 2000) }));
       outcome = { ...outcome, outcome: "failed", error: "Execution interaction persistence failed" };
     }
-    await finishProvider(ports, pending, { run, outcome, stopEvidence: "provider_exited" });
+    await finishProvider(ports, pending, { run, outcome, stopEvidence: outcome.stopEvidence ?? "provider_exited" });
   }, async error => {
     console.error(JSON.stringify({ component: "tick", event: "provider_completion.failed", runId: run.id,
       error: diagnosticText(String(error).replaceAll(run.token, "[Redacted]"), 2000) }));
@@ -65,6 +70,16 @@ function startInstallCheck(ports: StewardPorts, installChecks: Map<string, Promi
     installChecks.set(workspaceId, createModules(ports, workspaceId).buildPending(now).then(() => undefined, error => {
       checkFailures.set(workspaceId, error); }).finally(() => { installChecks.delete(workspaceId); }));
   }
+async function claimRuns(runs: ReturnType<typeof createRuns>, now: Date, queued: number, start: (run: ClaimedRun, lane: "foreground" | "background") => void) {
+  const lanes = new Set(["foreground", "background"] as const);
+  // Process the observed backlog without chasing producers indefinitely.
+  while (lanes.size && queued > 0) for (const lane of lanes) {
+    if (queued === 0) break;
+    const run = await runs.claimNext(lane, now);
+    if (run) { queued--; start(run, lane); }
+    else lanes.delete(lane);
+  }
+}
 export function createTick(ports: StewardPorts) {
   const installChecks = new Map<string, Promise<void>>(), checkFailures = new Map<string, unknown>();
   const finalizers = new Set<Promise<unknown>>();
@@ -74,6 +89,7 @@ export function createTick(ports: StewardPorts) {
     const failures: { workspaceId: string; stage: string; error: unknown }[] = [...checkFailures].map(([workspaceId, error]) => ({
       workspaceId, stage: "modules", error }));
     checkFailures.clear();
+    const launches: Promise<void>[] = [];
     // A backlog pass can take ~100 s on a large DB (measured); never hold up runs and timers for it.
     void pruneHistory(ports.db, now).catch(error => console.error(JSON.stringify({ component: "retention", event: "prune_failed",
       error: String(error).slice(0, 300) })));
@@ -128,10 +144,10 @@ export function createTick(ports: StewardPorts) {
           }
       }
       async function launch() {
-        for (const lane of ["foreground", "background"] as const) {
-          const run = await runs.claimNext(lane, now);
-          if (run) await launchLocal(run, lane);
-        }
+        const queued = await ports.db.run.count({ where: { workspaceId, status: "queued" } });
+        await claimRuns(runs, now, queued, (run, lane) => {
+          launches.push(launchLocal(run, lane).catch(error => { failures.push({ workspaceId, stage: "launch", error }); }));
+        });
       }
       for (const [stage, action] of [
         // Keep unrelated startup stages running even if one shipped app fails registration.
@@ -146,7 +162,7 @@ export function createTick(ports: StewardPorts) {
           }
         }],
         ["reconcile", async () => { await reconcileAgentStops(ports, workspaceId); }],
-        ["launch", launch], ["expire", async () => { await runs.expireLeases(now); }],
+        ["launch", launch], ["expire", async () => { await runs.expireLeases(now); await expireModuleRequests(ports, workspaceId, now); }],
         // Routed async calls (notifications among them) are delivered beside the tick.
         ["calls", async () => { void drainCalls(ports, workspaceId).catch(error => console.error(JSON.stringify({ component: "tick",
           event: "drain_calls.failed", workspaceId: workspaceId, error: String(error).slice(0, 2000) }))); }],
@@ -156,6 +172,7 @@ export function createTick(ports: StewardPorts) {
       try { await ports.db.stewardState.upsert({ where: { workspaceId }, create: { workspaceId, lastTickAt: now }, update: { lastTickAt: now } }); }
       catch (error) { failures.push({ workspaceId, stage: "lastTickAt", error }); }
     }
+    await Promise.all(launches);
     return { failures };
   }
   return Object.assign(tick, { settled: async ({ includeRuns = false } = {}) => {
@@ -164,9 +181,15 @@ export function createTick(ports: StewardPorts) {
   } });
 }
 
+const conversationSystemPrompt = [
+  "Keep the Chrona instance serving this conversation running unless the user explicitly authorizes stopping or restarting it for this task.",
+  "This includes indirect stops or restarts through shell commands, service managers, background jobs, timers or deployment scripts. Inspect scripts before running them.",
+  "Install, upgrade and roll back applications through Chrona lifecycle tools. If the required tool or authorization is missing, or submission fails, explain the blocker and ask for what is needed. An application upgrade request does not authorize stopping Chrona. Report activation from its receipt.",
+].join("\n");
+
 async function genericInput(ports: StewardPorts, run: ClaimedRun, sessionId: string | null) {
   const tools = await contextRunTools(ports, run);
   if (!tools) return null;
   return { images: await contextRunImages(ports, run), prompt: run.prompt, inbound: null,
-    sessionId, hostPaths: [], content: [], systemPrompt: "", resources: "configured" as const };
+    sessionId, hostPaths: [], content: [], systemPrompt: run.lane === "foreground" ? conversationSystemPrompt : "", resources: "configured" as const };
 }

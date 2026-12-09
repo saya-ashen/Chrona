@@ -54,10 +54,6 @@ jobs:
             runner: ubuntu-24.04
           - target: linux-arm64
             runner: ubuntu-24.04-arm
-          - target: darwin-x64
-            runner: macos-15-intel
-          - target: darwin-arm64
-            runner: macos-15
           - target: windows-x64
             runner: windows-2025
 
@@ -80,25 +76,168 @@ jobs:
       - name: Verify native release helper and staged SDK
         run: bun test scripts/build/build-binaries.bun.test.ts
 
+      - name: Stage pinned Linux Setup materials
+        if: startsWith(matrix.target, 'linux-')
+        shell: bash
+        env:
+          SETUP_URL: ${{ vars.CHRONA_LINUX_X64_SETUP_URL }}
+          SETUP_SHA256: ${{ vars.CHRONA_LINUX_X64_SETUP_SHA256 }}
+          ARM64_SETUP_URL: ${{ vars.CHRONA_LINUX_ARM64_SETUP_URL }}
+          ARM64_SETUP_SHA256: ${{ vars.CHRONA_LINUX_ARM64_SETUP_SHA256 }}
+        run: |
+          if [[ '${{ matrix.target }}' == linux-arm64 ]]; then
+            SETUP_URL=$ARM64_SETUP_URL
+            SETUP_SHA256=$ARM64_SETUP_SHA256
+          fi
+          if [[ "$SETUP_URL" != https://* || ! "$SETUP_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+            echo 'Configure the matching CHRONA_LINUX_{X64,ARM64}_SETUP_URL and _SHA256 variables before tagging.' >&2
+            exit 1
+          fi
+          archive="$RUNNER_TEMP/chrona-setup.tar.gz"
+          setup_dir=$(mktemp -d "$RUNNER_TEMP/chrona-setup.XXXXXX")
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --output "$archive" -- "$SETUP_URL"
+          printf '%s  %s\n' "$SETUP_SHA256" "$archive" | sha256sum --check --status
+          tar -xzf "$archive" -C "$setup_dir"
+          test -s "$setup_dir/setup.mjs"
+          jq -e '.schema == 1 and (.targets | type == "object")' "$setup_dir/catalog.json" > /dev/null
+          bun -e '
+            import { resolveExternalRelease } from "./packages/kernel/src/modules/module-release";
+            const moduleExternalResources = process.argv[1];
+            for (const app of ["web", "chat", "direct", "store"]) {
+              const release = await resolveExternalRelease({ moduleExternalResources }, app);
+              console.log(app, release.hash);
+            }
+          ' "$setup_dir/modules"
+          jq -e '.providers[0] | .module == "direct" and .id == "direct"' "$setup_dir/catalog.json" > /dev/null
+          printf 'CHRONA_RELEASE_SETUP_DIR=%s\nCHRONA_RELEASE_SETUP_MODULES_DIR=%s/modules\n' "$setup_dir" "$setup_dir" >> "$GITHUB_ENV"
+
+      - name: Stage pinned Windows x64 Setup materials
+        if: matrix.target == 'windows-x64'
+        shell: pwsh
+        env:
+          SETUP_URL: ${{ vars.CHRONA_WINDOWS_X64_SETUP_URL }}
+          SETUP_SHA256: ${{ vars.CHRONA_WINDOWS_X64_SETUP_SHA256 }}
+        run: |
+          if ($env:SETUP_URL -cnotmatch '^https://' -or $env:SETUP_SHA256 -cnotmatch '^[a-f0-9]{64}$') {
+            throw 'Configure CHRONA_WINDOWS_X64_SETUP_URL and CHRONA_WINDOWS_X64_SETUP_SHA256 for this release.'
+          }
+          $archive = Join-Path $env:RUNNER_TEMP 'chrona-setup.tar.gz'
+          $setupDir = Join-Path $env:RUNNER_TEMP ('chrona-setup-' + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $setupDir | Out-Null
+          curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --output $archive -- $env:SETUP_URL
+          if ($LASTEXITCODE -ne 0) { throw 'Setup download failed' }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant() -cne $env:SETUP_SHA256) {
+            throw 'Setup archive SHA-256 mismatch'
+          }
+          tar.exe -xzf $archive -C $setupDir
+          if ($LASTEXITCODE -ne 0) { throw 'Setup extraction failed' }
+          $modules = Join-Path $setupDir 'modules'
+          $catalog = Get-Content -Raw -LiteralPath (Join-Path $setupDir 'catalog.json') | ConvertFrom-Json
+          if ($catalog.schema -ne 1 -or $catalog.targets -isnot [PSCustomObject] -or
+              $catalog.providers[0].module -cne 'direct' -or $catalog.providers[0].id -cne 'direct') {
+            throw 'Invalid Windows Setup catalog or default provider'
+          }
+          bun -e '
+            import { resolveExternalRelease } from "./packages/kernel/src/modules/module-release";
+            const moduleExternalResources = process.argv[1];
+            for (const app of ["web", "chat", "direct", "store"]) {
+              const release = await resolveExternalRelease({ moduleExternalResources }, app);
+              console.log(app, release.hash);
+            }
+          ' $modules
+          if ($LASTEXITCODE -ne 0) { throw 'Windows fixed material verification failed' }
+          "CHRONA_RELEASE_SETUP_DIR=$setupDir" >> $env:GITHUB_ENV
+          "CHRONA_RELEASE_SETUP_MODULES_DIR=$modules" >> $env:GITHUB_ENV
+
       - name: Build binary
         run: bun scripts/chrona.ts build ${{ matrix.target }}
 
       - name: Smoke test binary
         run: bun scripts/chrona.ts build smoke -- --target ${{ matrix.target }}
 
+      - name: Verify Linux complete package for macOS guests
+        if: startsWith(matrix.target, 'linux-')
+        run: |
+          unpacked=$(mktemp -d)
+          tar -xpzf dist/releases/chrona-${{ matrix.target }}.tar.gz -C "$unpacked"
+          bun scripts/build/full-release-smoke.ts "$unpacked/chrona-${{ matrix.target }}"
+          mv dist/releases/chrona-${{ matrix.target }}{,-full}.tar.gz
+
+      - name: Verify Windows fixed materials and login
+        if: matrix.target == 'windows-x64'
+        shell: pwsh
+        run: |
+          bun test packages/kernel/src/modules/module-files.bun.test.ts
+          if ($LASTEXITCODE -ne 0) { throw 'Windows module file tests failed' }
+          $unpacked = Join-Path $env:RUNNER_TEMP 'chrona-windows-full-smoke'
+          New-Item -ItemType Directory -Path $unpacked | Out-Null
+          tar.exe -xzf dist/releases/chrona-windows-x64.tar.gz -C $unpacked
+          if ($LASTEXITCODE -ne 0) { throw 'Windows release extraction failed' }
+          bun scripts/build/full-release-smoke.ts (Join-Path $unpacked 'chrona-windows-x64')
+
       - name: Verify Windows owner-only storage
         if: runner.os == 'Windows'
         run: bun scripts/windows-private-storage-smoke.ts
+
+      - name: Name Windows x64 user release
+        if: matrix.target == 'windows-x64'
+        run: Move-Item dist/releases/chrona-windows-x64.tar.gz dist/releases/chrona-windows-x64-full.tar.gz
 
       - name: Upload artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: chrona-${{ matrix.target }}
-          path: dist/releases/chrona-${{ matrix.target }}.*
+          path: dist/releases/chrona-${{ matrix.target }}*.tar.gz
+          if-no-files-found: error
+
+  macos-native:
+    needs: verify
+    uses: ./.github/workflows/macos-release-smoke.yml
+
+  macos-vm:
+    needs: build-binary
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            guest: arm64
+            runner: macos-15
+          - arch: x86_64
+            guest: x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: chrona-linux-${{ matrix.guest }}
+          path: guest
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.2
+      - name: Build and verify macOS virtual machine bundle
+        run: |
+          brew install lima
+          limactl validate scripts/build/macos-vm/lima.yaml
+          bash scripts/build/macos-vm/package.bash '${{ matrix.arch }}' guest dist
+          bash scripts/build/macos-vm/package-smoke.bash dist/chrona-macos-${{ matrix.guest }}-vm-full.tar.gz guest/chrona-linux-${{ matrix.guest }}-full.tar.gz '${{ matrix.arch }}'
+      - name: Boot VZ guest on a virtualization-capable runner
+        run: |
+          if [[ $(sysctl -n kern.hv_support) != 1 ]]; then
+            echo '::notice::VZ unavailable on this runner. Run the boot smoke on a virtualization-capable Mac.'
+            exit 0
+          fi
+          tar -xzf dist/chrona-macos-${{ matrix.guest }}-vm-full.tar.gz -C "$RUNNER_TEMP"
+          bun scripts/build/macos-vm/boot-smoke.ts "$RUNNER_TEMP/chrona-macos-${{ matrix.guest }}-vm-full"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: chrona-macos-${{ matrix.guest }}-vm
+          path: dist/chrona-macos-${{ matrix.guest }}-vm-full.tar.gz
           if-no-files-found: error
 
   create-release:
-    needs: [build-binary]
+    needs: [build-binary, macos-native, macos-vm]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -133,4 +272,6 @@ jobs:
             .release-artifacts/chrona-darwin-x64/*
             .release-artifacts/chrona-darwin-arm64/*
             .release-artifacts/chrona-windows-x64/*
+            .release-artifacts/chrona-macos-arm64-vm/*
+            .release-artifacts/chrona-macos-x64-vm/*
             .release-artifacts/SHA256SUMS

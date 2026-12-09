@@ -1,15 +1,18 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PrismaClient } from "@chrona/db/generated/prisma/client";
 import { ensureSqliteDatabase } from "@chrona/db/sqlite-migrations";
-import { acquireSqliteRuntimeLock } from "@chrona/db/sqlite-runtime-lock";
+import { acquireSqliteRuntimeLock, inspectSqliteRuntimeLock } from "@chrona/db/sqlite-runtime-lock";
 import { PrismaBunSqlite } from "prisma-adapter-bun-sqlite";
 import { createStewardService } from "@chrona/kernel";
 import { removeSecret, runAdmin, setSecret } from "./admin";
+import { cliMigrationsDir, cliTestEnv, spawnCli } from "./cli-process.fixture";
 import { createProgram } from "./program";
+import { approveCandidate } from "./setup";
 import { moduleContext } from "../../../packages/kernel/src/modules/module-context";
+import { installationId } from "../../../packages/kernel/src/modules/module-install";
 import { propose } from "../../../packages/kernel/src/modules/module-proposal";
 import { seedTestModuleRelease } from "../../../packages/kernel/src/__testing__/module-release-test-fixture";
 import { storeVersionMaterial } from "../../../packages/kernel/src/modules/module-artifacts";
@@ -45,13 +48,128 @@ async function offlineResources(dataDir: string, name: string) {
   mkdirSync(dir, { recursive: true });
   cpSync(resolve("packages/app-sdk"), join(root, "module-sdk"), { recursive: true });
   writeFileSync(join(dir, "module.json"), JSON.stringify({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], ...(name === "mcp" ? { uses: ["*"],
-      authority: "owner"
+      admin: true
 } : {}) }));
-  writeFileSync(join(dir, "index.ts"), "// synthetic offline recovery fixture\n");
+  writeFileSync(join(dir, "index.ts"), name === "mcp" ? 'import { on } from "chrona"; on("tool", async () => ({}));\n'
+    : "// synthetic offline recovery fixture\n");
   writeFileSync(join(dir, "test.ts"), "// checked on restart\n");
   await seedTestModuleRelease(external, name);
   return root;
 }
+test("[CLI-020] secret-remove confirms only the named removal and rejects an invalid name", async () => {
+  const root = mkdtempSync(join(tmpdir(), "chrona-admin-secret-remove-"));
+  const env = cliTestEnv(root);
+  const dataDir = env.CHRONA_DATA_DIR!;
+  try {
+    await setSecret("fixture_remove", '{"value":"synthetic-one"}', { dataDir });
+    await setSecret("fixture_keep", '{"value":"synthetic-two"}', { dataDir });
+    const invalid = await spawnCli(root, env, "bun-entry.ts", "admin", "secret-remove", "../fixture_remove").result;
+    expect(invalid.code).toBe(1);
+    expect(invalid.stderr).toContain("Invalid credential name");
+    expect(existsSync(join(dataDir, "secrets", "fixture_remove.json"))).toBe(true);
+    const result = await spawnCli(root, env, "bun-entry.ts", "admin", "secret-remove", "fixture_remove").result;
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe("Removed credential fixture_remove.");
+    expect(existsSync(join(dataDir, "secrets", "fixture_remove.json"))).toBe(false);
+    expect(existsSync(join(dataDir, "secrets", "fixture_keep.json"))).toBe(true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("[CLI-009] packaged Setup reuses failed and pending requests until retry or a confirmed approval", async () => {
+  const root = mkdtempSync(join(tmpdir(), "chrona-cli-setup-install-"));
+  const env = cliTestEnv(root);
+  const databaseUrl = `file:${join(env.CHRONA_DATA_DIR!, "chrona.db")}`;
+  const resources = await offlineResources(root, "mcp");
+  const external = join(resources, "external");
+  const { hash } = await seedTestModuleRelease(external, "mcp");
+  env.CHRONA_RESOURCE_DIR = resources;
+  env.DATABASE_URL = databaseUrl;
+  env.CHRONA_PROCESS_HELPER = process.env.CHRONA_PROCESS_HELPER;
+  let db: PrismaClient | undefined;
+  try {
+    mkdirSync(join(resources, "prisma"));
+    symlinkSync(cliMigrationsDir, join(resources, "prisma", "migrations"), "junction");
+    mkdirSync(join(resources, "setup"));
+    writeFileSync(join(resources, "setup", "setup.mjs"), `
+import { appendFileSync, cpSync } from "node:fs";
+import { join } from "node:path";
+const trace = ${JSON.stringify(join(root, "trace"))};
+const name = "mcp";
+export async function setup(host) {
+  const pending = await host.hasPendingInstall(name);
+  await host.install(name, candidate => {
+    appendFileSync(trace, JSON.stringify(candidate) + "\\n");
+    return process.env.CHRONA_TEST_SETUP_APPROVE === "1";
+  }, pending ? undefined : () => cpSync(${JSON.stringify(external)}, host.materials, { recursive: true }));
+  return false;
+}
+export async function reissueLoginLink(host) {
+  appendFileSync(trace, JSON.stringify({ loginLinkFor: await host.moduleId(name) }) + "\\n");
+  return false;
+}
+`);
+    const setup = (...args: string[]) => spawnCli(root, env, "bun-entry.ts", "setup", ...args).result;
+    const initial = await setup("--login-link");
+    expect(initial.code, initial.stderr).toBe(0);
+    rmSync(join(root, "trace"));
+    db = new PrismaClient({ adapter: new PrismaBunSqlite({ url: databaseUrl }) });
+    const workspaceId = "ws_default";
+    const requestKey = `setup:mcp:${hash}`;
+    const id = installationId(workspaceId, requestKey);
+    const first = await db.moduleInstallation.create({ data: { id, workspaceId, requestKey, package: "mcp",
+      mode: "install", status: "failed", errorCode: "failed", errorReason: "fixture", errorMessage: "Previous submission failed" } });
+    await db.moduleInstallationHead.create({ data: { workspaceId, package: "mcp", installationId: id } });
+    const receipts = () => db!.moduleInstallation.findMany({ orderBy: { createdAt: "asc" } });
+    const failed = await setup();
+    expect(failed.code, failed.stderr).toBe(1);
+    expect(failed.stderr).toContain("chrona setup --retry");
+    expect(await receipts()).toEqual([first]);
+    const retried = await setup("--retry");
+    expect(retried.code, retried.stderr).toBe(0);
+    const pending = (await receipts()).at(-1)!;
+    expect(pending.requestKey).toMatch(/^setup:mcp:retry:/);
+    expect(typeof pending.approvalId).toBe("string");
+    expect(pending).toMatchObject({ status: "pending_approval", hash });
+    expect((await receipts())).toHaveLength(2);
+    expect((await db.module.findUniqueOrThrow({ where: { id: pending.moduleId! } })).activeHash).toBeNull();
+    env.CHRONA_TEST_SETUP_APPROVE = "1";
+    const resumed = await setup("--retry");
+    expect(resumed.code, resumed.stderr).toBe(0);
+    expect(await receipts()).toEqual([first, expect.objectContaining({ requestKey: pending.requestKey, status: "installed", hash })]);
+    expect((await db.module.findUniqueOrThrow({ where: { id: pending.moduleId! } })).activeHash).toBe(hash);
+    const login = await setup("--login-link");
+    expect(login.code, login.stderr).toBe(0);
+    expect(readFileSync(join(root, "trace"), "utf8").trim().split("\n").map(line => JSON.parse(line))).toEqual([
+      expect.objectContaining({ name: "mcp", hash, approvalId: pending.approvalId }),
+      expect.objectContaining({ name: "mcp", hash, approvalId: pending.approvalId }),
+      { loginLinkFor: pending.moduleId },
+    ]);
+  } finally {
+    await db?.$disconnect();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 45_000);
+
+test("[CLI-009] Setup rechecks the activation approval after the owner confirms", async () => {
+  const f = await fixture();
+  try {
+    const approval = await f.api.approvals.create({ action: "activate_module", moduleId: f.module.id,
+      title: "Activate", detail: "Review", preview: "Candidate", payload: { kind: "activate_module", moduleId: f.module.id, hash: f.rollbackHash } });
+    const receipt = { package: f.module.name, requestKey: "setup-approval-race", status: "pending_approval" as const,
+      moduleId: f.module.id, hash: f.rollbackHash, approvalId: approval.id, error: null };
+    await expect(approveCandidate(f.api, receipt, async candidate => {
+      expect(candidate).toEqual({ name: f.module.name, hash: f.rollbackHash, approvalId: approval.id, detail: "Review\nCandidate" });
+      await f.api.approvals.resolve(approval.id, { decision: "deny", scope: "once" }, "cli");
+      return true;
+    })).rejects.toThrow("待批版本已变化，请重新检查");
+    expect(await f.db.approval.findUniqueOrThrow({ where: { id: approval.id } })).toMatchObject({ status: "denied" });
+    expect(await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).toMatchObject({ activeHash: f.module.activeHash });
+  } finally {
+    await f.db.$disconnect();
+    rmSync(f.options.dataDir, { recursive: true, force: true });
+  }
+});
+
 test("admin commands are registered", () => {
   const admin = createProgram().commands.find(c => c.name() === "admin")!;
   expect(admin.commands.map(c => c.name())).toEqual(["modules", "catalog", "install", "diagnostics", "approvals", "rollback", "disable", "enable", "remove", "approve", "reject", "secret-set", "secret-remove"]);
@@ -79,6 +197,34 @@ test("admin reads while runtime locked but refuses writes; approval audit source
     expect(log.mock.calls.some(call => String(call[0]).includes("Restart Chrona"))).toBe(true);
   } finally { log.mockRestore(); }
 });
+test("admin CLI allows reads while another process owns SQLite and releases its lock after a rejected write", async () => {
+  const root = mkdtempSync(join(tmpdir(), "chrona-admin-cli-"));
+  const env = cliTestEnv(root);
+  const databasePath = join(env.CHRONA_DATA_DIR!, "chrona.db");
+  const databaseUrl = `file:${databasePath}`;
+  const admin = (...args: string[]) => spawnCli(root, env, "bun-entry.ts", "admin", ...args).result;
+  try {
+    ensureSqliteDatabase({ databaseUrl, migrationsDir: cliMigrationsDir });
+    const lock = acquireSqliteRuntimeLock(databaseUrl);
+    try {
+      const list = await admin("modules");
+      expect(list.code, list.stderr).toBe(0);
+      expect(JSON.parse(list.stdout)).toEqual([]);
+      const blocked = await admin("remove", "missing");
+      expect(blocked.code).toBe(1);
+      expect(blocked.stderr).toContain("database is already in use by another running process");
+      expect(inspectSqliteRuntimeLock(databaseUrl)).toMatchObject({ state: "live", pid: process.pid });
+    } finally { lock.release(); }
+
+    const before = readFileSync(databasePath);
+    const missing = await admin("remove", "missing");
+    expect(missing.code).toBe(1);
+    expect(missing.stderr).toContain("Module not found");
+    expect(inspectSqliteRuntimeLock(databaseUrl).state).toBe("missing");
+    expect(readFileSync(databasePath)).toEqual(before);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 40_000);
+
 test("admin remove requires a target in the default workspace and retains the runtime lock", async () => {
   const f = await fixture();
   const workspace = await f.db.workspace.create({ data: { name: "Other" } });
@@ -98,7 +244,7 @@ test.each(["web", "notify"])("admin remove requests %s deletion offline and only
   const content = join(f.options.dataDir, "platform", "content", f.module.id);
   for (const dir of [data, content]) { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "keep.txt"), "valuable"); }
   await f.db.moduleVersion.updateMany({ where: { moduleId: f.module.id }, data: { manifest: { name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], uses: ["*"],
-      authority: "owner"
+      admin: true
 } } });
   try {
     const request = await runAdmin("remove", [name === "web" ? name : f.module.id], f.options) as { status: string; approvalId: string };
@@ -173,7 +319,7 @@ test("admin rollback rejects malformed hashes and builtin token without changing
   expect(await f.db.audit.count({ where: { kind: "admin_rollback" } })).toBe(0);
 });
 
-test("admin rollback still rejects unapproved or absent material hashes", async () => {
+test("[JOURNEY-008] admin rollback rejects unapproved or absent material hashes", async () => {
   const f = await fixture();
   const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.module.id, hash: f.rollbackHash } } });
   await f.db.moduleVersion.update({ where: { id: version.id }, data: { status: "pending_review" } });
@@ -254,6 +400,23 @@ test.each(["author", "files", "events", "mcp", "mind"])("stopped-service officia
     expect(await f.db.moduleRun.count()).toBe(0);
     expect(log.mock.calls.some(call => String(call[0]).includes("Restart Chrona"))).toBe(true);
     const released = acquireSqliteRuntimeLock(f.options.databaseUrl); released.release();
+  } finally {
+    if (previous === undefined) delete process.env.CHRONA_MODULE_RESOURCES; else process.env.CHRONA_MODULE_RESOURCES = previous;
+    log.mockRestore();
+  }
+});
+
+test("automatic install resumes the pending candidate without release files", async () => {
+  const f = await fixture(), log = spyOn(console, "log").mockImplementation(() => {});
+  const previous = process.env.CHRONA_MODULE_RESOURCES;
+  const external = join(await offlineResources(f.options.dataDir, "mcp"), "external");
+  process.env.CHRONA_MODULE_RESOURCES = external;
+  try {
+    const first = await runAdmin("install", ["mcp", "install"], f.options);
+    expect(first).toMatchObject({ status: "pending_approval", approvalId: expect.any(String), requestKey: expect.stringMatching(/^admin:install:/) });
+    process.env.CHRONA_MODULE_RESOURCES = join(f.options.dataDir, "absent");
+    expect(await runAdmin("install", ["mcp", "install"], f.options)).toEqual(first);
+    expect(await f.db.moduleVersion.count({ where: { module: { name: "mcp" } } })).toBe(1);
   } finally {
     if (previous === undefined) delete process.env.CHRONA_MODULE_RESOURCES; else process.env.CHRONA_MODULE_RESOURCES = previous;
     log.mockRestore();

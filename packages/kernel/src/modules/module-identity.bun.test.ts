@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { ensureVersionMaterial } from "./module-source";
 import { mkdtemp, rm } from "node:fs/promises";
 import { KERNEL_MODULE_NAMES, LOCAL_CAPABILITY_NAMES, moduleManifestSchema } from "@chrona/contracts/steward";
 import { storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
@@ -8,7 +9,7 @@ import { activateIn } from "./module-generation";
 import { rollback } from "./module-activation";
 import { buildPending } from "./module-build";
 import { requestStatus} from "./module-status";
-import { assertExternalName, assertModuleOperation, moduleIdentity } from "./module-identity";
+import { assertExternalModule, assertExternalName, assertModuleOperation, moduleCapabilities, moduleIdentity } from "./module-identity";
 import { moduleSupervisor } from "./module-supervisor";
 import type { StewardPorts } from "../ports";
 
@@ -26,7 +27,10 @@ async function fixture() {
     const oldHash = await storeTestModuleMaterial(context.platform, manifest, "old"), nextHash = await storeTestModuleMaterial(context.platform, manifest, "next");
     module.activeHash = oldHash;
     await db.module.update({ where: { id: module.id }, data: { activeHash: oldHash } });
-    for (const hash of [oldHash, nextHash]) await db.moduleVersion.create({ data: { moduleId: module.id, hash, manifest, source, status: "approved", intent: { changes: [hash] }, report: {} } });
+    for (const hash of [oldHash, nextHash]) {
+      const version = await db.moduleVersion.create({ data: { moduleId: module.id, hash, manifest, source, status: "approved", intent: { changes: [hash] }, report: {} } });
+      await ensureVersionMaterial(context, version);
+    }
     return { ...module, manifest, oldHash, nextHash };
   }
   return { db, workspace, ports, context, app, dataDir };
@@ -60,10 +64,37 @@ test("source annotations do not change application identity or removability", as
   expect(moduleIdentity({ name: "other-entry" }, { removable: false }).capabilities.remove).toBe(false);
 });
 
-test.each([...KERNEL_MODULE_NAMES, ...LOCAL_CAPABILITY_NAMES])("persisted app cannot claim reserved identity %s", async name => {
-  const f = await fixture(), app = await f.db.module.create({ data: { workspaceId: f.workspace.id, name } });
-  expect(() => assertModuleOperation(app, "activate")).toThrow();
-  await expect(assertExternalName(f.db, f.workspace.id, name, "propose")).rejects.toMatchObject({ code: "forbidden" });
+test("kernel capabilities and external configuration and removal flags are independent", () => {
+  expect(moduleCapabilities("kernel", { configurable: true, removable: true })).toEqual({
+    build: false, propose: false, activate: false, update: false, rollback: false, remove: false, install: false,
+    enable: false, disable: false, configure: true, diagnose: false,
+  });
+  expect(moduleIdentity({ name: "ordinary" }, { configurable: true, removable: false })).toEqual({
+    origin: "external", capabilities: { build: true, propose: true, activate: true, update: true, rollback: true,
+      remove: false, install: false, enable: true, disable: true, configure: true, diagnose: true },
+  });
+});
+
+test.each([...KERNEL_MODULE_NAMES, ...LOCAL_CAPABILITY_NAMES])("a reserved identity cannot be admitted or used: %s", async name => {
+  const f = await fixture();
+  await expect(assertExternalName(f.db, f.workspace.id, name, "propose"))
+    .rejects.toMatchObject({ code: "forbidden", reason: "reserved_module_name" });
+  expect(await f.db.module.findFirst({ where: { workspaceId: f.workspace.id, name } })).toBeNull();
+  const app = await f.db.module.create({ data: { workspaceId: f.workspace.id, name } });
+  await expect(assertExternalModule(f.db, f.workspace.id, app.id, "activate"))
+    .rejects.toMatchObject({ code: "conflict", reason: "module_identity_conflict" });
+});
+
+test("material identity resolves an ordinary name only in its own workspace", async () => {
+  const f = await fixture();
+  const name = "ordinary";
+  expect(await assertExternalName(f.db, f.workspace.id, name, "propose")).toBeNull();
+  const app = await f.db.module.create({ data: { workspaceId: f.workspace.id, name } });
+  const other = await f.db.workspace.create({ data: { name: "other" } });
+  const namesake = await f.db.module.create({ data: { workspaceId: other.id, name } });
+  expect(await assertExternalName(f.db, other.id, name, "propose")).toMatchObject({ id: namesake.id });
+  await expect(assertExternalModule(f.db, other.id, app.id, "build")).rejects.toMatchObject({ code: "not_found" });
+  expect(await assertExternalModule(f.db, f.workspace.id, app.id, "build")).toMatchObject({ id: app.id });
 });
 
 test.each(["building", "pending_review"])("%s candidate claiming a kernel name is rejected before dependency install, author tests or activation", async status => {

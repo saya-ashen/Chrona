@@ -1,5 +1,7 @@
 import { test, expect } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import fc from "fast-check";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { buildProcessHelper } from "../scripts/build-helper";
@@ -29,3 +31,53 @@ await task.ready; while(!await Bun.file(${JSON.stringify(join(root, "leaf"))}).e
     expect((await replay.exited).stop.state).toBe("unknown");
   } finally { owner?.kill(); await rm(root, { recursive: true, force: true }); }
 }, 15000);
+
+test.skipIf(process.platform !== "linux")("only a private regular receipt at or below 512 bytes can prove stop", async () => {
+  const root = await mkdtemp(join(tmpdir(), "chrona-receipt-storage-"));
+  const generation = "a".repeat(64);
+  const path = join(root, "stop.json");
+  const record = JSON.stringify({ version: 1, generation, state: "stopped", scope: "descendants", treeClean: true });
+  try {
+    await writeFile(path, record.padEnd(512), { mode: 0o600 });
+    expect(await readStopReceipt({ path, generation })).toEqual({ state: "stopped", scope: "descendants", treeClean: true, reason: "durable-generation-stop" });
+    await writeFile(path, record.padEnd(513));
+    await expect(readStopReceipt({ path, generation })).rejects.toThrow("Invalid stop receipt storage");
+    await writeFile(path, record);
+    await chmod(path, 0o640);
+    await expect(readStopReceipt({ path, generation })).rejects.toThrow("Invalid stop receipt storage");
+    await chmod(path, 0o600);
+    await symlink(path, join(root, "symlink"));
+    await expect(readStopReceipt({ path: join(root, "symlink"), generation })).rejects.toThrow("ELOOP");
+    await mkdir(join(root, "directory"), { mode: 0o700 });
+    await expect(readStopReceipt({ path: join(root, "directory"), generation })).rejects.toThrow("Invalid stop receipt storage");
+    await link(path, join(root, "alias"));
+    await expect(readStopReceipt({ path, generation })).rejects.toThrow("Invalid stop receipt storage");
+    await expect(readStopReceipt({ path, generation: generation.toUpperCase() })).rejects.toThrow("Unsupported stop receipt");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform !== "linux")("receipt evidence is stable on reread and rejects any generated contradictory field", async () => {
+  const root = await mkdtemp(join(tmpdir(), "chrona-receipt-record-"));
+  const path = join(root, "stop.json");
+  const generationArbitrary = fc.uint8Array({ minLength: 32, maxLength: 32 }).map(bytes => Buffer.from(bytes).toString("hex"));
+  const contradictoryField = fc.oneof(
+    fc.integer().filter(version => version !== 1).map(version => ({ version })),
+    fc.constantFrom({ state: "unknown" }, { scope: "process-group" }, { treeClean: false }, { treeClean: "true" }),
+  );
+  try {
+    await fc.assert(fc.asyncProperty(generationArbitrary, contradictoryField, async (generation, contradiction) => {
+      const expected = { path, generation };
+      const record = { version: 1, generation, state: "stopped", scope: "descendants", treeClean: true };
+      await writeFile(path, JSON.stringify(record), { mode: 0o600 });
+      const evidence = await readStopReceipt(expected);
+      expect(evidence).toMatchObject({ state: "stopped", scope: "descendants", treeClean: true });
+      expect(await readStopReceipt(expected)).toEqual(evidence);
+      const otherGeneration = `${generation[0] === "0" ? "1" : "0"}${generation.slice(1)}`;
+      await expect(readStopReceipt({ path, generation: otherGeneration })).rejects.toThrow("Unconfirmed descendant stop");
+      await writeFile(path, JSON.stringify({ ...record, ...contradiction }));
+      await expect(readStopReceipt(expected)).rejects.toThrow("Unconfirmed descendant stop");
+    }));
+    await writeFile(path, "{", { mode: 0o600 });
+    await expect(readStopReceipt({ path, generation: "0".repeat(64) })).rejects.toThrow(SyntaxError);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

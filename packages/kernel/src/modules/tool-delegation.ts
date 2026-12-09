@@ -7,7 +7,7 @@ import { tool } from "../system/shared";
 import { CallError, callSync, duplicateReply, previousCall, registerLocalModule, type Caller, type CallOrigin, type Json } from "./module-calls";
 import { moduleRequestDigest } from "./module-request-digest";
 import { assertExpectedTarget, resolveTarget, routedTargetName } from "./module-call-target";
-import { admitted, canDelegateTool } from "./module-call-admission";
+import { acceptsCallKey, admitted } from "./module-call-admission";
 import { currentCallerManifest } from "./module-owner";
 
 type Principal = Extract<Caller, { kind: "module" }>;
@@ -32,7 +32,8 @@ async function retainOrdinaryTool(ports: StewardPorts, origin: CallOrigin, targe
   const name = await routedTargetName(ports.db, workspaceId, target);
   const resolved = await resolveTarget(ports.db, workspaceId, name);
   if (resolved instanceof CallError) throw resolved;
-  if (!canDelegateTool(resolved.module.name, resolved.tool.name) || !await admitted(ports.db, authorizer, resolved.tool, workspaceId, resolved.module)) {
+  if (resolved.tool.policy === "ask") throw new CallError("forbidden", "Tool delegation requires an Agent Run for user confirmation");
+  if (resolved.tool.agentCallable === false || !await admitted(ports.db, authorizer, resolved.tool, workspaceId, resolved.module)) {
     throw new CallError("forbidden", "Tool delegation exceeds caller authority");
   }
   const expectedTarget = { moduleId: resolved.module.id, hash: resolved.module.activeHash };
@@ -46,8 +47,10 @@ async function retainOrdinaryTool(ports: StewardPorts, origin: CallOrigin, targe
     };
     await beforeDelivery();
     const delegated = { ...origin, delegate, deadline: end, beforeDelivery, waitingModuleRunId: run?.moduleRunId };
-    return (await callSync(ports, delegated, target, input, { key: `delegate:${reference}:${key}`, expectedTarget,
-      timeoutMs: Math.max(1, end - ports.now().getTime()) })).output;
+    return (await callSync(ports, delegated, target, input, {
+      key: acceptsCallKey(name) ? `delegate:${reference}:${key}` : undefined, expectedTarget,
+      timeoutMs: Math.max(1, end - ports.now().getTime()),
+    })).output;
   } });
 }
 
@@ -84,7 +87,7 @@ export async function callWithToolDelegations(ports: StewardPorts, origin: CallO
 
 export function registerToolDelegations() {
   registerLocalModule({ name: "tool-delegation", description: "Invoke an application-issued tool delegation", unrecorded: ["invoke"],
-    tools: [tool("invoke", "Invoke a tool using its bound reference", {}, [], { input, output: z.json(), visibility: ["modules"] })],
+    tools: [tool("invoke", "Invoke a tool using its bound reference", {}, [], { input, output: z.json(), visibility: ["modules"], agentCallable: false })],
     async handle({ ports, workspaceId, caller, run }, _name, raw) {
       const request = input.parse(raw);
       const scoped = grants.get(ports.db), grant = scoped?.get(request.reference);
