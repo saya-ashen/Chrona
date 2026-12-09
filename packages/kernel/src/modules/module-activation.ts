@@ -9,6 +9,7 @@ import { assertDynamicModuleActivation, expireModuleApprovals, requireModule, ty
 import { dataEmpty, snapshotAt, type Restore } from "./module-data";
 import { activateIn, startMigration } from "./module-generation";
 import { withMaterialPublication } from "./module-artifacts";
+import { moduleGitHash } from "./module-git";
 import { ensureVersionMaterial } from "./module-source";
 import { migrateData } from "./module-migration";
 import { assertCandidateVersionIn, setCandidateSetStateIn } from "./module-candidate-records";
@@ -72,7 +73,9 @@ function approvalVersions(payload: ApprovedAction["payload"]) {
   return (single?.kind === "activate_module" && single.moduleId && single.hash ? [{ moduleId: single.moduleId, hash: single.hash }] : []);
 }
 export async function onApproved(context: ModuleContext, action: ApprovedAction) {
-  await applyApproved(context, action);
+  const restore = parseRestore((action.payload as Prisma.JsonObject | null)?.restore);
+  if (restore) await withMaterialPublication(context.platform, () => applyApproved(context, action));
+  else await applyApproved(context, action);
   await completeApprovedOperations(context.ports, context.workspaceId, action.approvalId);
 }
 async function applyApproved(context: ModuleContext, action: ApprovedAction) {
@@ -139,7 +142,8 @@ async function prepareRollbackRequest(context: ModuleContext, moduleId: string, 
   return prepared;
 }
 
-export async function rollback(context: ModuleContext, moduleId: string, hash: string) {
+export async function rollback(context: ModuleContext, moduleId: string, target: string | { commit: string }) {
+  const hash = typeof target === "string" ? target : moduleGitHash(moduleId, target.commit);
   const prepared = await withMaterialPublication(context.platform, () => prepareRollbackRequest(context, moduleId, hash));
   if ("status" in prepared) return prepared;
   if (prepared.migration) await migrateData(context, prepared.migration, "rollback");

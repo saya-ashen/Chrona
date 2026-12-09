@@ -4,10 +4,11 @@ import type { Prisma } from "@chrona/db";
 import { callerSchema, moduleManifestSchema } from "@chrona/contracts/steward";
 import { candidateAdmissionInputSchema, candidateReceiptSchema } from "../../../contracts/src/steward/module-candidates";
 import type { Caller } from "./module-call-types";
-import { type ModuleContext, type ModuleVersion } from "./module-context";
+import { moduleVersionGit, type ModuleContext, type ModuleVersion } from "./module-context";
 import { StewardError } from "../errors";
 import { isAdminCaller } from "./module-owner";
 import { readStoredVersionMaterial, moduleMaterialDigest } from "./module-artifacts";
+import { assertPinnedCommit, moduleGitHash } from "./module-git";
 import { assertExternalModule, assertExternalName } from "./module-identity";
 
 export type CandidateDb = Prisma.TransactionClient;
@@ -79,7 +80,7 @@ export async function findCandidateSet(context: ModuleContext, version: Pick<Mod
   if (!binding) {
     const stored = await context.db.moduleVersion.findFirst({ where: { id: version.id, module: { workspaceId: context.workspaceId } },
       select: { source: true } });
-    if (stored?.source === "candidate") throw new StewardError("conflict", "Fixed candidate member binding is missing");
+    if (stored?.source === "candidate" || stored?.source === "git") throw new StewardError("conflict", "Fixed candidate member binding is missing");
     return null;
   }
   const ref = binding;
@@ -100,10 +101,16 @@ async function assertCandidateMemberIn(context: ModuleContext, db: CandidateDb, 
   const target = admission.input.target;
   const version = await db.moduleVersion.findUnique({ where: { id: member.versionId } });
   const binding = await db.candidateMember.findFirst({ where: { versionId: member.versionId, receipt: { admission: { workspaceId: context.workspaceId } } } });
-  if (moduleMaterialDigest(await readStoredVersionMaterial(context.platform,
-    member.hash)) !== member.materialDigest) throw new StewardError("conflict", "Fixed candidate material digest changed");
   if (!matchesCandidateTarget(member, target, module) || !version || version.moduleId !== module.id || version.hash !== member.hash ||
-    !binding || binding.receiptId !== set.receiptId) throw new StewardError("conflict", "Candidate identity, baseline or member binding changed");
+    moduleVersionGit(version)?.commit !== member.sourceCommit || !binding || binding.receiptId !== set.receiptId) {
+    throw new StewardError("conflict", "Candidate identity, baseline or member binding changed");
+  }
+  if (member.sourceCommit) {
+    if (moduleGitHash(module.id, member.sourceCommit) !== member.hash) throw new StewardError("conflict", "Fixed Git candidate identity changed");
+    await assertPinnedCommit(context, module.id, member.sourceCommit);
+  } else if (moduleMaterialDigest(await readStoredVersionMaterial(context.platform, member.hash)) !== member.materialDigest) {
+    throw new StewardError("conflict", "Fixed candidate material digest changed");
+  }
 }
 /** Final transaction fence, also called after a credential approval. */
 export async function assertCandidateSetIn(context: ModuleContext, db: CandidateDb, set: CandidateSet) {

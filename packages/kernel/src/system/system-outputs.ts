@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { moduleHealthSummarySchema } from "../modules/module-diagnostics";
-import { appSchema, approvalSchema, providerRunViewSchema, healthSchema, APPROVAL_STATUSES, routedTargetSchema } from "@chrona/contracts/steward";
+import { appSchema, approvalSchema, providerRunViewSchema, healthSchema, APPROVAL_STATUSES, routedTargetSchema, moduleSourceCommitSchema } from "@chrona/contracts/steward";
 
 export const runtimeOutput = healthSchema.extend({ at: z.string().datetime() });
 export const runsOutput = z.array(providerRunViewSchema.extend({
@@ -13,7 +13,8 @@ export const approvalRequestOutput = z.object({ approval: z.string(), decision: 
 export const approvalStatusOutput = z.object({ approval: z.string(), status: z.enum(APPROVAL_STATUSES), hash: z.string(), resolvedAt: z.string().nullable() });
 export const modulesListOutput = z.array(appSchema.extend({
   health: moduleHealthSummarySchema,
-  versions: z.array(z.object({ hash: z.string(), status: z.string(), createdAt: z.string(), errors: z.array(z.string().max(300)).max(5).nullable() })).max(5),
+  versions: z.array(z.object({ hash: z.string(), sourceCommit: moduleSourceCommitSchema.optional(), status: z.string(),
+    createdAt: z.string(), errors: z.array(z.string().max(300)).max(5).nullable() })).max(5),
   runs: z.array(z.object({ id: z.string(), hash: z.string(), triggerId: z.string(), firedAt: z.string(), exitCode: z.number(),
     error: z.string().max(1000).nullable(), createdAt: z.string() })).max(5),
 }));

@@ -158,7 +158,7 @@ async function readMaterialIndex(materials: ModuleDirectory) {
   return storedSourceSchema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(file.bytes)));
 }
 
-export async function readStoredVersionMaterial(platform: string, hash: string): Promise<ModuleFile[]> {
+export async function readStoredVersionSource(platform: string, hash: string): Promise<ModuleFile[]> {
   if (!/^[a-f0-9]{64}$/.test(hash)) throw new StewardError("invalid", "Invalid material SHA256 identity");
   const materials = await openModuleDirectory(platform, `materials/sha256/${hash}`);
   const index = await readMaterialIndex(materials).finally(() => materials.close());
@@ -171,7 +171,14 @@ export async function readStoredVersionMaterial(platform: string, hash: string):
       source.push({ path: entry.path, bytes: file.bytes, ...(entry.executable ? { executable: true } : {}) });
     }
   } finally { await objects.close(); }
-  const files = await restoreModuleArtifacts(platform, source);
+  const record = moduleMaterialRecord(source);
+  if (!record) throw new StewardError("invalid", "chrona-material.json is required");
+  assertSources(source, record);
+  return source;
+}
+
+export async function readStoredVersionMaterial(platform: string, hash: string): Promise<ModuleFile[]> {
+  const files = await restoreModuleArtifacts(platform, await readStoredVersionSource(platform, hash));
   if (moduleMaterialDigest(files) !== hash) throw new StewardError("conflict", "Stored material differs from its SHA256 identity; objects preserved");
   return files;
 }

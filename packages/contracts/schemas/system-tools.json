@@ -6063,6 +6063,10 @@
                         "hash": {
                           "type": "string"
                         },
+                        "sourceCommit": {
+                          "type": "string",
+                          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+                        },
                         "status": {
                           "type": "string"
                         },
@@ -8278,60 +8282,169 @@
   "modules.source": {
     "input": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "type": "object",
-      "properties": {
-        "moduleId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "moduleId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "hash": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "to": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500
+            },
+            "admissionId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          "required": [
+            "moduleId",
+            "hash",
+            "to",
+            "admissionId"
+          ],
+          "additionalProperties": false
         },
-        "hash": {
-          "type": "string",
-          "pattern": "^[a-f0-9]{64}$"
-        },
-        "to": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 500
-        },
-        "admissionId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128
+        {
+          "type": "object",
+          "properties": {
+            "moduleId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "hash": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "format": {
+              "type": "string",
+              "const": "git"
+            },
+            "admissionId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "seed": {
+              "type": "object",
+              "properties": {
+                "dir": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 500
+                },
+                "commit": {
+                  "type": "string",
+                  "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+                }
+              },
+              "required": [
+                "dir",
+                "commit"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "moduleId",
+            "hash",
+            "format"
+          ],
+          "additionalProperties": false
         }
-      },
-      "required": [
-        "moduleId",
-        "hash",
-        "to",
-        "admissionId"
-      ],
-      "additionalProperties": false
+      ]
     },
     "output": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "type": "object",
-      "properties": {
-        "moduleId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "moduleId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "hash": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "materialDigest": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            }
+          },
+          "required": [
+            "moduleId",
+            "hash",
+            "materialDigest"
+          ],
+          "additionalProperties": false
         },
-        "hash": {
-          "type": "string",
-          "pattern": "^[a-f0-9]{64}$"
-        },
-        "materialDigest": {
-          "type": "string",
-          "pattern": "^[a-f0-9]{64}$"
+        {
+          "type": "object",
+          "properties": {
+            "moduleId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "hash": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "repository": {
+              "type": "string"
+            },
+            "materialDigest": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "sourceCommit": {
+              "type": "string",
+              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+            },
+            "upstream": {
+              "type": "object",
+              "properties": {
+                "url": {
+                  "type": "string",
+                  "maxLength": 512,
+                  "format": "uri"
+                },
+                "branch": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                }
+              },
+              "required": [
+                "url",
+                "branch"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "moduleId",
+            "hash",
+            "repository",
+            "materialDigest",
+            "sourceCommit"
+          ],
+          "additionalProperties": false
         }
-      },
-      "required": [
-        "moduleId",
-        "hash",
-        "materialDigest"
-      ],
-      "additionalProperties": false
+      ]
     },
     "visibility": [
       "modules",
@@ -8355,57 +8468,115 @@
               "maxLength": 128
             },
             "item": {
-              "type": "object",
-              "properties": {
-                "name": {
-                  "type": "string",
-                  "pattern": "^[a-z][a-z0-9-]{1,40}$"
-                },
-                "dir": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 500
-                },
-                "intent": {
+              "anyOf": [
+                {
                   "type": "object",
                   "properties": {
-                    "changes": {
-                      "minItems": 1,
-                      "maxItems": 20,
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 500
-                      }
+                    "name": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]{1,40}$"
                     },
-                    "preserves": {
-                      "default": [],
-                      "maxItems": 20,
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 500
-                      }
+                    "dir": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 500
+                    },
+                    "intent": {
+                      "type": "object",
+                      "properties": {
+                        "changes": {
+                          "minItems": 1,
+                          "maxItems": 20,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 500
+                          }
+                        },
+                        "preserves": {
+                          "default": [],
+                          "maxItems": 20,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 500
+                          }
+                        }
+                      },
+                      "required": [
+                        "changes"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "materialDigest": {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{64}$"
                     }
                   },
                   "required": [
-                    "changes"
+                    "name",
+                    "dir",
+                    "intent"
                   ],
                   "additionalProperties": false
                 },
-                "materialDigest": {
-                  "type": "string",
-                  "pattern": "^[a-f0-9]{64}$"
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]{1,40}$"
+                    },
+                    "dir": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 500
+                    },
+                    "intent": {
+                      "type": "object",
+                      "properties": {
+                        "changes": {
+                          "minItems": 1,
+                          "maxItems": 20,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 500
+                          }
+                        },
+                        "preserves": {
+                          "default": [],
+                          "maxItems": 20,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 500
+                          }
+                        }
+                      },
+                      "required": [
+                        "changes"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "commit": {
+                      "type": "string",
+                      "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "dir",
+                    "intent",
+                    "commit"
+                  ],
+                  "additionalProperties": false
                 }
-              },
-              "required": [
-                "name",
-                "dir",
-                "intent"
-              ],
-              "additionalProperties": false
+              ]
             }
           },
           "required": [
@@ -8417,60 +8588,6 @@
         {
           "type": "object",
           "properties": {
-            "item": {
-              "type": "object",
-              "properties": {
-                "name": {
-                  "type": "string",
-                  "pattern": "^[a-z][a-z0-9-]{1,40}$"
-                },
-                "dir": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 500
-                },
-                "intent": {
-                  "type": "object",
-                  "properties": {
-                    "changes": {
-                      "minItems": 1,
-                      "maxItems": 20,
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 500
-                      }
-                    },
-                    "preserves": {
-                      "default": [],
-                      "maxItems": 20,
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 500
-                      }
-                    }
-                  },
-                  "required": [
-                    "changes"
-                  ],
-                  "additionalProperties": false
-                },
-                "materialDigest": {
-                  "type": "string",
-                  "pattern": "^[a-f0-9]{64}$"
-                }
-              },
-              "required": [
-                "name",
-                "dir",
-                "intent",
-                "materialDigest"
-              ],
-              "additionalProperties": false
-            },
             "target": {
               "type": "object",
               "properties": {
@@ -8508,11 +8625,123 @@
                 "expectedActiveHash"
               ],
               "additionalProperties": false
+            },
+            "item": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]{1,40}$"
+                    },
+                    "dir": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 500
+                    },
+                    "intent": {
+                      "type": "object",
+                      "properties": {
+                        "changes": {
+                          "minItems": 1,
+                          "maxItems": 20,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 500
+                          }
+                        },
+                        "preserves": {
+                          "default": [],
+                          "maxItems": 20,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 500
+                          }
+                        }
+                      },
+                      "required": [
+                        "changes"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "materialDigest": {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{64}$"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "dir",
+                    "intent",
+                    "materialDigest"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]{1,40}$"
+                    },
+                    "dir": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 500
+                    },
+                    "intent": {
+                      "type": "object",
+                      "properties": {
+                        "changes": {
+                          "minItems": 1,
+                          "maxItems": 20,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 500
+                          }
+                        },
+                        "preserves": {
+                          "default": [],
+                          "maxItems": 20,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 500
+                          }
+                        }
+                      },
+                      "required": [
+                        "changes"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "commit": {
+                      "type": "string",
+                      "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "dir",
+                    "intent",
+                    "commit"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
             }
           },
           "required": [
-            "item",
-            "target"
+            "target",
+            "item"
           ],
           "additionalProperties": false
         }
@@ -8612,6 +8841,10 @@
             "materialDigest": {
               "type": "string",
               "pattern": "^[a-f0-9]{64}$"
+            },
+            "sourceCommit": {
+              "type": "string",
+              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
             },
             "status": {
               "type": "string",
@@ -8817,6 +9050,10 @@
             "materialDigest": {
               "type": "string",
               "pattern": "^[a-f0-9]{64}$"
+            },
+            "sourceCommit": {
+              "type": "string",
+              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
             },
             "status": {
               "type": "string",
@@ -9378,27 +9615,54 @@
   "modules.rollback": {
     "input": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "type": "object",
-      "properties": {
-        "moduleId": {
-          "type": "string",
-          "minLength": 1
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "moduleId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1
+            },
+            "hash": {
+              "type": "string",
+              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+            }
+          },
+          "required": [
+            "moduleId",
+            "reason",
+            "hash"
+          ],
+          "additionalProperties": false
         },
-        "reason": {
-          "type": "string",
-          "minLength": 1
-        },
-        "hash": {
-          "type": "string",
-          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+        {
+          "type": "object",
+          "properties": {
+            "moduleId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1
+            },
+            "commit": {
+              "type": "string",
+              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+            }
+          },
+          "required": [
+            "moduleId",
+            "reason",
+            "commit"
+          ],
+          "additionalProperties": false
         }
-      },
-      "required": [
-        "moduleId",
-        "reason",
-        "hash"
-      ],
-      "additionalProperties": false
+      ]
     },
     "output": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",

@@ -32,6 +32,8 @@
 | `JOURNEY-016` | 持续目标自治推进、独立验收与工作台协同 | `CHAT` / `MIND` / `AUTHOR` / `NOTIFY` / `WEB` | 跨周期目标经双盲准入、受审工具与 Author 候选推进。用户处理单次审批和核对后，独立验收实读产物再结案 | 丢回执持原请求核对。激活不自动结案，「仍未解决」重开原 ID | `Browser` [mind-workbench.browser-test.ts](../../../chrona-module-web/integration/mind-workbench.browser-test.ts)（`[JOURNEY-016]`、`[MIND-041]`、`[MIND-042]`）；后台准入、工具授权和 Author 实际提交见 Mind 第 1 层 `MIND-035`–`MIND-038` | `tested` |
 | `JOURNEY-017` | 不可信外部内容隔离预览与跨协议受控写操作 | `MAIL` / `MCP` / `VIEWER` / `MERMAID` / `KERNEL` / `WEB` | 邮件与外部入口内容在沙箱/CSP 内只读预览，无外联泄露。草稿变更与调用遵守精确合同和写入授权 | 授权缺失或合同过期拒绝写入。未知写入仅按原 `key` 对账，转录与日志无凭据值 | `Browser` [external-isolation-gated-write.browser-test.ts](../../../chrona-module-web/integration/external-isolation-gated-write.browser-test.ts)（`[JOURNEY-017]`） | `tested` |
 
+| `JOURNEY-018` | 用 Git 管理应用开发、官方更新与回滚 | `AUTHOR` / `KERNEL` / `HOST` / `STORE` | 在应用仓库中保留本地历史，按 Git 提交安装、更新及回滚 | 上游冲突保留本地工作，构建失败保留当前活动版本 | `Integration` 与 `Browser` 已覆盖主要路径，见本条验收证据 | `implemented` |
+
 ---
 
 ## 旅程详情
@@ -211,6 +213,18 @@
 - **异常 / 边界表现**：陈旧或缺失合同、未获授权和过期审批均拒绝写入。未知草稿追加不删除旧稿也不重复追加。成功和失败路径均从工具结果、转录、错误与日志核对凭据值已脱敏。
 - **关联细粒度规范**：`INV-001`、`INV-002`、`INV-004`、`INV-010`、`MAIL-012`、`MAIL-016`、`MCP-007`、`MCP-008`、`WEB-036`、`WEB-047`。
 - **验收证据**：S9 `Browser` [external-isolation-gated-write.browser-test.ts](../../../chrona-module-web/integration/external-isolation-gated-write.browser-test.ts)（`[JOURNEY-017]`）。使用受控邮件服务、外联探针及 MCP 写入目标，验证邮件、文件与 Mermaid 预览零外联、零业务写入。过期合同或缺失授权拒绝，单次审批后核对一次写入，丢回复按原 `key` 核对。检查已观察到的结果、转录和日志中合成凭据均已脱敏。
+
+### `JOURNEY-018` 用 Git 管理应用开发、官方更新与回滚
+
+- **状态** `implemented`
+- **前置条件 (Given)**：用户可管理应用。获准的提交者可导入本地 Git 提交。宿主可为精确提交登记上游。商店也可依据固定目录来源与精确安装回执核实自身的官方来源关联。
+- **主流程步骤**：
+  1. 新建应用时，Agent 可在应用的持久 Git 工作区开发，也可从自选目录导入成果并提交。官方安装保留上游关联，用户之后可在应用仓库中提交自己的修改。
+  2. 在持久工作区用 `git fetch upstream` 更新上游引用，用 `git status` 和 `git log` 查看本地改动与提交关系。应用已知的官方来源在本地修改后仍保留。可以安全快进时按目标提交更新，有分叉时由用户或 Agent 使用 Git 合并，再选定提交安装。
+  3. Chrona 按选中的提交准备运行文件，通过检查和所需审批后激活，并在安装历史记录该提交。用户可用 `modules.rollback` 选择历史提交，也可在另一台受支持的机器用同一提交重新构建及安装。
+- **异常 / 边界表现**：检查更新无需为计算整包指纹而下载、展开每个发行包。存在冲突或未提交改动时保留用户工作。构建、检查或审批失败时保留当前版本和数据。丢失结果时可核对原提交回执。
+- **关联细粒度规范**：`KERNEL-194`、`KERNEL-195`、`KERNEL-196`、`KERNEL-197`、`KERNEL-198`。
+- **验收证据**：`Integration` [module-git-install.bun.test.ts](../../packages/kernel/src/modules/module-git-install.bun.test.ts) 覆盖指定提交、旧材料接入、本地分支与工作区保留、实际合并冲突及解决后安装、启动失败和清理旧产物后回滚。`Browser` [store.browser-test.ts](../../../chrona-module-store/integration/store.browser-test.ts) 使用受控上游验证官方安装、快进、无预置来源记录的商店自更新、重启后沿用原请求键，以及本地分叉拦截。Author 在隔离内核中通过真实 SDK 验证了外部 checkout 与 bare repo 导入。跨平台安装仍待验收。
 
 ## 场景测试分批实施路线（Agent 执行蓝图）
 

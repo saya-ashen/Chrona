@@ -207,6 +207,18 @@
 | `KERNEL-134` | 并行交付时断开 | 结算 | 区分已写事件与尚待写入 | 不混淆未知和未送达 | `Integration` ([`packages/kernel/src/modules/module-channel.bun.test.ts`](../../packages/kernel/src/modules/module-channel.bun.test.ts)，`closing with overlapping deliveries distinguishes a written event from a held write`) | `tested` |
 | `KERNEL-135` | 多交付且一项超时 | 晚到回复 | 独立回执 | 不结算其他请求 | `Integration` ([`packages/kernel/src/modules/module-channel.bun.test.ts`](../../packages/kernel/src/modules/module-channel.bun.test.ts)，`overlapping sends keep distinct receipts when one times out and replies late`) | `tested` |
 
+### 2.4c 应用 Git 工作区与按提交安装
+
+Git 提交与 §2.4a–2.4b 的材料提交共用准入、回执、审批、激活与数据迁移规则。Git 版本使用独立的应用版本标识 `hash`；实际源码提交通过 `sourceCommit` 查看。既有材料版本保留原标识。[应用 SDK 构建合同](../../packages/app-sdk/build-contract.md)记录工作区、可信上游、构建和回滚的调用方式。
+
+| ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `KERNEL-194` | 用户创建或安装应用 | 打开应用的源码工作区 | 每个应用拥有可继续使用的 Git 仓库。Agent 可直接在仓库内编辑、提交及切换分支，也可自行选目录开发后把成果导入仓库并提交。官方安装保留官方提交历史及上游关联 | 切分支、编辑未提交文件或导入源码均不改变活动版本 | `Integration` `module-git-install.bun.test.ts`，另有 Author 隔离 SDK 验收 | `implemented` |
+| `KERNEL-195` | 调用方获准安装或更新，应用仓库中有目标提交 | 提交应用身份与完整 Git commit hash | 从指定提交提取干净源码和构建输入，准备当前环境所需的运行文件，执行检查和所需审批后激活。运行目录使用该次安装的文件，可包括解释型入口、bundle 和二进制 | 缺失提交、构建或检查失败、审批未通过时不切换活动版本。分支移动及未提交改动不改变候选。丢回复用原请求键查询原回执 | `Integration` `module-git-install.bun.test.ts` 验证工作树变更、固定候选、审批及回执恢复 | `implemented` |
+| `KERNEL-196` | 应用提交成功激活 | 查看安装历史或取回旧版源码 | 安装历史记录实际激活的 Git commit，源码和构建输入通过应用 Git 仓库取回。安装历史中仍可选的提交在切分支及 Git 清理后仍可取得。Git 接替独立的源码快照存档 | 提交确实不可取时明确报告缺失，保留当前运行版本 | `Integration` `module-git-install.bun.test.ts` 验证切分支和 Git 清理后的历史读取 | `implemented` |
+| `KERNEL-197` | 用户选择历史安装提交回滚，或在另一台受支持机器安装同一提交 | 按目标 commit 安装 | 可复用当前机器上仍可用的运行产物，也可在目标环境按提交重新构建。构建后遵照当前环境的检查及激活规则，无需永久保存旧产物或重现原构建的字节 | 构建、检查或审批失败时保留当前活动版本及数据。涉及数据 schema 变化时遵循既有迁移与回滚审批 | `Integration` `module-git-install.bun.test.ts` 验证清理旧产物后重建。跨机器验收待补 | `implemented` |
+| `KERNEL-198` | 既有应用由材料快照安装 | 将既有应用接入 Git 工作区 | 保留现有活动版本、数据和旧回执。有可信 Git 来源时保留已核实的上游关系。只有安装材料时，可把可恢复源码作为本地起点导入，继续提交修改 | 缺少可信上游历史时保留本地起点。源码缺失时说明缺口，避免以当前官方版本冒充原源码 | `Integration` `module-git-install.bun.test.ts` 与 Store 浏览器验收覆盖官方种子和本地起点。缺失源码的专项验收待补 | `implemented` |
+
 ### 2.5 `approvals` 命名空间：用户决定、超时与版本撤回（5 工具）
 
 | ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
