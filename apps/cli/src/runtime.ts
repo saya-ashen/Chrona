@@ -4,6 +4,8 @@ import { ensureSqliteDatabase } from "@chrona/db/sqlite-migrations";
 import { recoverInterruptedSqliteRestore } from "@chrona/db/sqlite-backup";
 import { acquireSqliteRuntimeLock } from "@chrona/db/sqlite-runtime-lock";
 import { secureGeneratedSqliteSidecars } from "@chrona/db/sqlite-url";
+import { chronaDataDir } from "@chrona/runtime-config";
+import { ensurePortableGit } from "./portable-git";
 
 export async function ensureDefaultWorkspace(db: PrismaClient) {
   await db.workspace.upsert({ where: { id: "ws_default" }, create: { id: "ws_default", name: "Personal" }, update: {} });
@@ -12,6 +14,7 @@ export async function ensureDefaultWorkspace(db: PrismaClient) {
 /** Initialize storage before importing the Prisma-backed runtime graph. */
 export async function prepareChronaRuntime(options: { databaseUrl: string; port?: number; onError?: (error: unknown) => void;
   log?: (message: string) => void }) {
+  await ensurePortableGit(chronaDataDir());
   const databaseLock = acquireSqliteRuntimeLock(options.databaseUrl);
   const release = () => databaseLock.release();
   process.once("exit", release);

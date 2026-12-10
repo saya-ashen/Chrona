@@ -9,6 +9,7 @@ import { sqlitePathFromFileUrl } from "@chrona/db/sqlite-url";
 import { PrismaBunSqlite } from "prisma-adapter-bun-sqlite";
 import { createSecrets, createStewardService, moduleSupervisor, refreshInstallationReceipts, type StewardPorts } from "@chrona/kernel";
 import { getChronaDataDir } from "./start-server";
+import { ensurePortableGit } from "./portable-git";
 import { createModuleRuntimePorts } from "@chrona/host";
 import { moduleInstallRequestSchema, moduleVersionHashSchema, type ModuleInstallRequest, type ModuleInstallResult } from "@chrona/contracts/steward";
 
@@ -81,8 +82,9 @@ function adminLocation(options: { dataDir?: string; databaseUrl?: string }) {
   return { dataDir, databaseUrl };
 }
 const readOnlyAdmin = (command: AdminCommand) => ["modules", "approvals", "diagnostics", "catalog"].includes(command);
-function adminPorts(db: PrismaClient, dataDir: string, command: AdminCommand): StewardPorts {
+async function adminPorts(db: PrismaClient, dataDir: string, command: AdminCommand): Promise<StewardPorts> {
   if (!["install", "catalog", "approve", "rollback"].includes(command)) return { db, dataDir, now: () => new Date(), publicUrl: null };
+  await ensurePortableGit(dataDir);
   return createModuleRuntimePorts(db, { dataDir });
 }
 /** Local filesystem ownership, never API_KEY or Provider credentials, authorizes administration. */
@@ -95,7 +97,7 @@ export async function runAdmin(command: AdminCommand, args: string[] = [], optio
   const db = new PrismaClient({ adapter: new PrismaBunSqlite({ url: databaseUrl }) });
   let ports: StewardPorts = { db, dataDir, now: () => new Date(), publicUrl: null };
   try {
-    ports = adminPorts(db, dataDir, command);
+    ports = await adminPorts(db, dataDir, command);
     // Offline administration updates active versions without starting long-running modules.
     await moduleSupervisor(ports).stop();
     const workspaceId = "ws_default";

@@ -15,7 +15,7 @@ export const candidateTargetSchema = z.object({ name, moduleId: id.nullable(),
 /** Material admission only; this grant does not authorize any model execution. */
 export const candidateAdmissionInputSchema = z.object({ requestKey, submitter: candidateSubmitterSchema, target: candidateTargetSchema }).strict();
 export const candidateIntentSchema = z.object({ changes: z.array(z.string().trim().min(1).max(500)).min(1).max(20),
-  preserves: z.array(z.string().trim().min(1).max(500)).max(20).default([]) }).strict();
+  preserves: z.array(z.string().trim().min(1).max(500)).max(20).default([]), requireApproval: z.literal(true).optional() }).strict();
 export const moduleSourceCommitSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 const materialDigest = z.string().regex(/^[a-f0-9]{64}$/);
 const candidateItem = z.object({ name, dir: relativeDir, intent: candidateIntentSchema }).strict();

@@ -8561,6 +8561,10 @@
                             "minLength": 1,
                             "maxLength": 500
                           }
+                        },
+                        "requireApproval": {
+                          "type": "boolean",
+                          "const": true
                         }
                       },
                       "required": [
@@ -8614,6 +8618,10 @@
                             "minLength": 1,
                             "maxLength": 500
                           }
+                        },
+                        "requireApproval": {
+                          "type": "boolean",
+                          "const": true
                         }
                       },
                       "required": [
@@ -8720,6 +8728,10 @@
                             "minLength": 1,
                             "maxLength": 500
                           }
+                        },
+                        "requireApproval": {
+                          "type": "boolean",
+                          "const": true
                         }
                       },
                       "required": [
@@ -8774,6 +8786,10 @@
                             "minLength": 1,
                             "maxLength": 500
                           }
+                        },
+                        "requireApproval": {
+                          "type": "boolean",
+                          "const": true
                         }
                       },
                       "required": [
