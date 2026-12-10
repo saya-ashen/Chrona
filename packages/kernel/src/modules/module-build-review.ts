@@ -126,6 +126,7 @@ export async function requestReview(context: ModuleContext, review: Review): Pro
   const active = module.activeHash ? await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: module.activeHash } } }) : null;
   await assertExternalModule(db, context.workspaceId, module.id, "activate");
   const reasons = activationApprovalReasons(review, active, !!receipt);
+  if (receipt && intentSchema.parse(version.intent).requireApproval) reasons.push("提交者要求审批此版本");
   if (!reasons.length) {
     try { await activateChecked(context, review, !!active); }
     catch (error) {

@@ -33,6 +33,7 @@
 | `JOURNEY-017` | 不可信外部内容隔离预览与跨协议受控写操作 | `MAIL` / `MCP` / `VIEWER` / `MERMAID` / `KERNEL` / `WEB` | 邮件与外部入口内容在沙箱/CSP 内只读预览，无外联泄露。草稿变更与调用遵守精确合同和写入授权 | 授权缺失或合同过期拒绝写入。未知写入仅按原 `key` 对账，转录与日志无凭据值 | `Browser` [external-isolation-gated-write.browser-test.ts](../../../chrona-module-web/integration/external-isolation-gated-write.browser-test.ts)（`[JOURNEY-017]`） | `tested` |
 
 | `JOURNEY-018` | 用 Git 管理应用开发、官方更新与回滚 | `AUTHOR` / `KERNEL` / `HOST` / `STORE` | 在应用仓库中保留本地历史，按 Git 提交安装、更新及回滚 | 上游冲突保留本地工作，构建失败保留当前活动版本 | `Integration` 与 `Browser` 已覆盖主要路径，见本条验收证据 | `implemented` |
+| `JOURNEY-019` | 统一应用中心管理全量应用、私有/自定义远程更新与一键发布到 GitHub | `HOST` / `KERNEL` / `WEB` / `STORE` / `AUTHOR` | 在 `/apps` 统一视图查看所有已安装应用的运行态与 Git 来源（官方 / GitHub 私有 / GitHub 公开 / 自定义远程 / 仅本地），支持从 Git URL 安装、经 Chrona `secrets` 凭据拉取私有/自定义仓库更新并审批激活，以及将本地应用一键建仓（默认 Private）推送到 GitHub | 宿主机缺 `git` 时运行时自动备齐便携 `git`；未配置 GitHub 凭据时明确提示授权，凭据不写入 `.git/config`、日志或 prompt；自定义远程更新仍须经 Chrona 审批；推送仅含源码仓，不泄露运行数据与凭据 | `Browser` `chrona-module-store/integration/store.browser-test.ts` | `implemented` |
 
 ---
 
@@ -225,6 +226,18 @@
 - **异常 / 边界表现**：检查更新无需为计算整包指纹而下载、展开每个发行包。存在冲突或未提交改动时保留用户工作。构建、检查或审批失败时保留当前版本和数据。丢失结果时可核对原提交回执。
 - **关联细粒度规范**：`KERNEL-194`、`KERNEL-195`、`KERNEL-196`、`KERNEL-197`、`KERNEL-198`。
 - **验收证据**：`Integration` [module-git-install.bun.test.ts](../../packages/kernel/src/modules/module-git-install.bun.test.ts) 覆盖指定提交、旧材料接入、本地分支与工作区保留、实际合并冲突及解决后安装、启动失败和清理旧产物后回滚。`Browser` [store.browser-test.ts](../../../chrona-module-store/integration/store.browser-test.ts) 使用受控上游验证官方安装、快进、无预置来源记录的商店自更新、重启后沿用原请求键，以及本地分叉拦截。Author 在隔离内核中通过真实 SDK 验证了外部 checkout 与 bare repo 导入。跨平台安装仍待验收。
+
+### `JOURNEY-019` 统一应用中心管理全量应用、私有/自定义远程更新与一键发布到 GitHub
+
+- **状态** `implemented`
+- **前置条件 (Given)**：owner 已登录 Web 工作台，`chrona-module-web` 与 `chrona-module-store` 已启用；宿主机若未预装系统 `git`，Chrona 启动时已自动备齐便携 `git`；涉及私有仓库或发布到 GitHub 时，owner 已通过 Chrona 声明式设置配置由 `secrets` 托管的 GitHub 凭据。
+- **主流程步骤**：
+  1. **When**：owner 打开 `/apps`，在「我的应用」与「发现」（`apps.tab` 槽位）之间切换。**Then**：所有已安装应用（官方与自建）使用统一卡片展示运行/打开入口、来源徽标（`官方` / `GitHub · 私有` / `GitHub · 公开` / `自定义远程` / `仅本地`）与 Git 同步状态；「发现」页展示官方目录并提供「从 Git URL 安装」入口，无重复入口与双层标题。
+  2. **When**：owner 点击「检查更新」并对有上游更新的应用申请更新。**Then**：通过受控临时认证拉取远端引用，提供提交说明和差异。Chrona 对精确 commit 执行准入、构建检查与持有人审批，再激活新版本。
+  3. **When**：owner 预览干净工作区的已批准提交并确认上传或推送。**Then**：本地应用可创建 GitHub 仓库（默认私有）并绑定 `origin`，已有 GitHub 仓库的应用可快进推送。其他设备可凭相应访问权限通过该 Git URL 安装。
+- **异常 / 边界表现**：未配置 GitHub 凭据时明确提示先在设置中授权，不静默回退到宿主机 `.gitconfig` 或触发交互式密码提示；凭据仅在单次命令内存/临时注入，绝不写入 `.git/config`、日志、错误提示或 prompt；上游分叉或存在未提交改动时保留本地工作并引导对比/合并；推送范围严格限定为应用源码仓，不包含 `platform/data` 与 `secrets`；三档视口、深浅色与中英文均无横向溢出。
+- **关联细粒度规范**：`INV-001`、`INV-002`、`INV-004`、`INV-022`、`HOST-041`、`KERNEL-194`、`KERNEL-195`、`WEB-041`、`WEB-063`、`WEB-064`、`WEB-065`、`STORE-014`、`STORE-015`、`STORE-016`。
+- **验收证据**：`HOST-041` CLI 测试及 Linux x64 真实便携 Git 验证。Store 浏览器旅程使用模拟 GitHub API 和真实 Git 仓库，覆盖公开仓库安装、审批更新和快进推送，创建私有仓库及另一个隔离 Chrona 实例的安装，以及深浅色、中英文和三档视口。
 
 ## 场景测试分批实施路线（Agent 执行蓝图）
 
