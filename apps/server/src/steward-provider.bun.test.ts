@@ -37,7 +37,8 @@ async function start() {
   void done.then(async outcome => { await channel.close(); await runs.finish(run.id, outcome, { stopEvidence: "provider_exited" }); liveRuns.delete(run.id); });
   for (let i = 0; i < 100; i++) {
     const run = (await service.forWorkspace(workspaceId).provider.list() as ProviderRunView[])[0];
-    if (run?.interactions.length) return run; await Bun.sleep(5);
+    if (run?.interactions.length && run.progress !== null) return run;
+    await Bun.sleep(5);
   }
   throw new Error("No Provider question");
 }
