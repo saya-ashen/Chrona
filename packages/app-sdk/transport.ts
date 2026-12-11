@@ -195,3 +195,54 @@ export function connectLoopbackChannel({ endpoint, token, onMessage, onDisconnec
     },
   };
 }
+
+export const MAX_HTTP_TRANSFER_BYTES = 20 * 1024 * 1024;
+type TransferMethod = "GET" | "POST";
+export type HttpTransfer = { port: number; token: string };
+
+/** Short-lived, single-use loopback transfers granted by the owning module's tool. */
+export function createHttpTransfers() {
+  const offers = new Map<string, { method: TransferMethod; expires: number; serve: (request: Request) => Response | Promise<Response> }>();
+  let server: Bun.Server<undefined> | undefined;
+  return {
+    offer(method: TransferMethod, serve: (request: Request) => Response | Promise<Response>, token = randomBytes(32).toString("hex")): HttpTransfer {
+      const now = Date.now();
+      for (const [key, offer] of offers) if (offer.expires <= now) offers.delete(key);
+      if (offers.size >= 64) throw Object.assign(new Error("Too many pending file transfers"), { code: "capacity" });
+      if (!/^[0-9a-f]{64}$/.test(token) || offers.has(token)) throw Object.assign(new Error("Invalid file transfer credential"), { code: "invalid" });
+      server ??= Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 30, maxRequestBodySize: MAX_HTTP_TRANSFER_BYTES,
+        async fetch(request) {
+          const token = request.headers.get("authorization")?.match(/^Bearer ([0-9a-f]{64})$/)?.[1];
+          const offer = token && offers.get(token);
+          if (!token || !offer || offer.expires <= Date.now() || new URL(request.url).pathname !== "/file" || offer.method !== request.method) {
+            return new Response(null, { status: 404 });
+          }
+          offers.delete(token);
+          try { return await offer.serve(request); }
+          catch (error) {
+            const { code = "failed", message } = error as { code?: string; message?: string };
+            console.error(JSON.stringify({ component: "module-sdk", event: "file_transfer_failed", error: String(error) }));
+            const status: Record<string, number> = { invalid: 400, forbidden: 403, not_found: 404, conflict: 409, too_large: 413 };
+            return Response.json({ code, message }, { status: status[code] ?? 500 });
+          }
+        },
+      });
+      offers.set(token, { method, expires: now + 15_000, serve });
+      return { port: server.port!, token };
+    },
+    close() { offers.clear(); void server?.stop(true); server = undefined; },
+  };
+}
+
+export function boundedUpload(request: Request, limit = MAX_HTTP_TRANSFER_BYTES) {
+  const contentLength = request.headers.get("content-length");
+  const tooLarge = () => Object.assign(new Error("File exceeds the upload limit"), { code: "too_large" });
+  if (contentLength !== null && Number(contentLength) > limit) throw tooLarge();
+  if (!request.body) throw Object.assign(new Error("Missing file body"), { code: "invalid" });
+  let received = 0;
+  return request.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({ transform(chunk, controller) {
+    received += chunk.byteLength;
+    if (received > limit) throw tooLarge();
+    controller.enqueue(chunk);
+  } }));
+}

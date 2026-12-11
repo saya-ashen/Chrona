@@ -12,6 +12,7 @@ import { contextRunTools } from "../agent/agent-context-tools";
 import { createTools } from "../tools";
 import { json } from "../system/shared";
 import { registerToolDelegations, retainToolDelegation } from "../modules/tool-delegation";
+import { registerModuleCallbacks } from "../modules/module-callbacks";
 import { registerWorkspaceCallContracts } from "../modules/workspace-call-contracts";
 
 const active = new WeakMap<StewardPorts["db"], Set<ReturnType<ProviderAdapter["start"]>>>();
@@ -22,6 +23,7 @@ export function registerLocalRuntime() {
   registerProviderCallbacks();
   registerToolDelegations();
   registerWorkspaceCallContracts();
+  registerModuleCallbacks();
 }
 export async function runtimeCall<T>(ports: StewardPorts, workspaceId: string, target: RoutedTarget, args: Record<string, unknown>,
   options: { key?: string; expectedTarget?: { moduleId: string }; private?: boolean; expectedHash?: string } = {}): Promise<T> {

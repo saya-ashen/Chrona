@@ -67,6 +67,12 @@
 
 ---
 
+### 架构审计新增目标
+
+| ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `HOST-042` | 应用提供静态页面，或静态页面及按需工具 | 激活并重启宿主 | 见[设计契约 HOST-042](../../../chrona-design/architecture.md#host-042) | 无工具、无常驻声明且无激活入口的清单被拒绝 | `Unit` `packages/contracts/src/steward/module-manifest-boundary.bun.test.ts`（`[HOST-042]`）；`Browser` [tool-apps.browser-test.ts](../../../chrona-module-web/integration/tool-apps.browser-test.ts)（Linux 实机运行宿主和 Chromium，离线安装材料及 Provider 夹具，重启后两个组件保持原修订且无需模块进程，调用 `preview` 后启动 Mermaid） | `tested` |
+
 ## 3. 模块级不变量与状态转换
 
 - 模块运行结果与实际进程退出证据独立，见 `HOST-005` 至 `HOST-008`。

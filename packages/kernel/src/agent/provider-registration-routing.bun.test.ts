@@ -112,7 +112,7 @@ test("new context pins its provider, request replay keeps the same Run, and anot
   const f = await fixture(), backend = await f.install("backend-original"), caller = await f.install("entry-application");
   await registerAgentProvider(f.ports, f.workspaceId, backend.caller, declaration());
   const principal = { workspaceId: f.workspaceId, ownerId: "owner", caller: caller.caller };
-  const request = { providerRegistration: true, requestKey: "first-request", prompt: "offline test", providerOptions: {}, content: [], tools: [], lane: "background", kind: "conversation" };
+  const request = { providerRegistration: true, requestKey: "first-request", prompt: "offline test", providerOptions: {}, attachments: [], tools: [], lane: "background", kind: "conversation" };
   const result = await admitContextPrimitive(f.ports, principal, "run", request) as { contextId: string; runId: string };
   expect(await admitContextPrimitive(f.ports, principal, "run", request)).toEqual(result);
   const pinned = await f.db.agentRunProvider.findUniqueOrThrow({ where: { runId: result.runId } });

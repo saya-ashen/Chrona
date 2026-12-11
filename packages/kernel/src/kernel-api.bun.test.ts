@@ -271,7 +271,7 @@ test("run pagination includes older runs without persisting keyless read receipt
   const f = await fixture(), web = await f.app("web", false, ["activity.runs"]);
   await f.db.run.createMany({ data: Array.from({ length: 24 }, (_, i) => ({ id: `run-${String(i).padStart(3, "0")}`, workspaceId: f.workspace.id, lane: "background", trigger: "message", status: "queued", provider: "offline", tokenHash: `token-${i}`, cwd: f.ports.dataDir, prompt: "" })) });
   await f.db.agentRunAdmission.create({ data: {
-    runId: "run-012", moduleId: "origin-app", hash: "origin-hash", targets: [], content: [],
+    runId: "run-012", moduleId: "origin-app", hash: "origin-hash", targets: [], attachments: [],
   } });
   await f.db.agentRunProvider.create({ data: {
     runId: "run-012", providerId: "bound-provider", moduleId: "provider-app", hash: "provider-hash",

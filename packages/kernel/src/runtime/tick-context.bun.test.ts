@@ -43,7 +43,7 @@ test("application Agent context supplies its own prompt without kernel module-na
   expect(await f.db.agentRunProvider.findUniqueOrThrow({ where: { runId: admitted.runId } })).toMatchObject({ providerId: "fake" });
   await f.tick(); await f.tick.settled({ includeRuns: true });
   expect(f.starts).toHaveLength(1);
-  expect(f.starts[0]).toMatchObject({ prompt, resources: "configured", hostPaths: [], content: [] });
+  expect(f.starts[0]).toMatchObject({ prompt, resources: "configured", hostPaths: [] });
   expect(f.starts[0]!.systemPrompt).toContain("An application upgrade request does not authorize stopping Chrona");
   expect(f.starts[0]!.prompt).not.toContain("Chrona modules");
 });

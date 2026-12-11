@@ -82,7 +82,7 @@ async function fixture({ activated = false, stage = "unknown", fenceApplication 
   const backend = await db.module.create({ data: { workspaceId, name: "fenced-backend", status: "active", activeHash: "backend-v1", activationId: "original-activation" } });
   const string = { type: "string" }, object = { type: "object", properties: {} };
   const startProperties = Object.fromEntries(["operationId", "runId", "token", "lane", "cwd", "sessionDir", "prompt", "systemPrompt", "resources", "callbacks", "model", "configurationRevision"].map(key => [key, string]));
-  Object.assign(startProperties, { sessionId: { type: ["string", "null"] }, deadline: { type: ["string", "null"] }, providerOptions: object, searchTools: { type: "boolean" }, images: { type: "array", items: object }, tools: { type: "array", items: object }, hostPaths: { type: "array", items: string }, content: { type: "array", items: object } });
+  Object.assign(startProperties, { sessionId: { type: ["string", "null"] }, deadline: { type: ["string", "null"] }, providerOptions: object, searchTools: { type: "boolean" }, images: { type: "array", items: object }, tools: { type: "array", items: object }, hostPaths: { type: "array", items: string } });
   const parameters = (name: string) => {
     if (name === "health") return {};
     if (name === "start") return startProperties;
@@ -229,7 +229,7 @@ test.each(["queued", "running"] as const)("fenced application can stop only its 
   await expect(invoke("run", { prompt: "new admission" })).rejects.toMatchObject({ code: "forbidden" });
   await expect(invoke("write", { runId: f.run.id, input: { kind: "message", text: "new work" } })).rejects.toMatchObject({ code: "forbidden" });
   for (const name of ["run", "write", "respond", "native"] as const) {
-    await expect(admitContextPrimitive(f.ports, principal, name, { runId: f.run.id, requestKey: `blocked-${name}`, questionId: "q", answer: { decision: "cancel" }, tools: [], content: [], lane: "background", prompt: "blocked" })).rejects.toMatchObject({ code: "forbidden" });
+    await expect(admitContextPrimitive(f.ports, principal, name, { runId: f.run.id, requestKey: `blocked-${name}`, questionId: "q", answer: { decision: "cancel" }, tools: [], attachments: [], lane: "background", prompt: "blocked" })).rejects.toMatchObject({ code: "forbidden" });
   }
   expect(await f.db.run.count({ where: { workspaceId: f.workspaceId } })).toBe(1);
   const first = await invoke("stop", { runId: f.run.id }, "own-stop");
@@ -258,15 +258,15 @@ test.each(["queued", "running"] as const)("fenced application can stop only its 
   expect(await f.db.agentCommand.count({ where: { workspaceId: f.workspaceId, operation: "interrupt" } })).toBe(stage === "running" ? 2 : 1);
 });
 
-test.each(["changed hash", "paused", "removed", "revoked", "other caller", "other workspace", "other context hash"] as const)("application fence stop rejects %s at entry and at transaction admission", async state => {
+test.each(["changed hash", "paused", "removed", "revoked", "other caller", "other workspace", "other Run hash"] as const)("application fence stop rejects %s at entry and at transaction admission", async state => {
   const f = await fixture({ stage: "queued", fenceApplication: true });
   if (state === "changed hash") await f.db.module.update({ where: { id: f.app.id }, data: { activeHash: "different-version" } });
   if (state === "paused" || state === "removed") await f.db.module.update({ where: { id: f.app.id }, data: { status: state } });
   if (state === "revoked") await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: f.app.id, hash: f.caller.hash } }, data: { status: "revoked" } });
-  if (state === "other context hash") await f.db.agentContext.update({ where: { id: f.run.sessionId! }, data: { hash: "different-version" } });
+  if (state === "other Run hash") await f.db.agentRunAdmission.update({ where: { runId: f.run.id }, data: { hash: "different-version" } });
   const caller = state === "other caller" ? f.backendCaller : f.caller;
   const workspaceId = state === "other workspace" ? "another-workspace" : f.workspaceId;
-  const code = state === "other caller" || state === "other context hash" ? "not_found" : "forbidden";
+  const code = state === "other caller" || state === "other Run hash" ? "not_found" : "forbidden";
   await expect(agent.handle({ ports: f.ports, workspaceId, caller, call: { id: "invalid-stop", key: "invalid-stop" } }, "stop", { runId: f.run.id })).rejects.toMatchObject({ code });
   await expect(admitContextPrimitive(f.ports, { workspaceId, ownerId: "owner", caller }, "interrupt", { runId: f.run.id, requestKey: "invalid-direct-stop" })).rejects.toMatchObject({ code });
   expect(await f.db.run.findUniqueOrThrow({ where: { id: f.run.id } })).toMatchObject({ status: "cancelled", stopStatus: "confirmed", cancelRequestedAt: expect.any(Date) });

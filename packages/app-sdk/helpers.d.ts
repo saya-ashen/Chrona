@@ -16,7 +16,7 @@ export type CallOptions = {
     };
     delegations?: Record<string, CallTarget>;
 };
-export type KernelTarget = `${"modules" | "approvals" | "settings" | "secrets" | "activity" | "timers" | "agent" | "runtime-callback" | "tool-delegation" | "workspace-local"}.${string}`;
+export type KernelTarget = `${"modules" | "approvals" | "settings" | "secrets" | "activity" | "timers" | "agent" | "runtime-callback" | "tool-delegation" | "workspace-local" | "module-callback"}.${string}`;
 export type CallTarget = KernelTarget | {
     moduleId: string;
     tool: string;

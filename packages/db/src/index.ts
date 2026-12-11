@@ -1,2 +1,2 @@
 export * from "./generated/prisma/client";
-export { db, withDatabaseTransaction, afterDatabaseCommit } from "./db";
+export { db, withDatabaseTransaction, afterDatabaseCommit, createSqliteAdapter, DatabasePostCommitError } from "./db";

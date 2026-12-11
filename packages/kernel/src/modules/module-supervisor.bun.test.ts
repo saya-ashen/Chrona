@@ -96,7 +96,7 @@ test.each([false, true])("cold HTTP waits for authenticated readiness (reconcile
   expect(resolved).toBe(false);
   expect(f.processes).toHaveLength(1);
   f.processes[0]!.httpReady("http://127.0.0.1:43210");
-  const endpoint = { endpoint: "http://127.0.0.1:43210", token: f.processes[0]!.input.ipcToken };
+  const endpoint = { endpoint: "http://127.0.0.1:43210", token: f.processes[0]!.input.ipcToken, publicAccess: false };
   expect(await listener).toEqual(endpoint);
   expect(await f.supervisor.listener("/api/example")).toEqual(endpoint);
   expect(await f.db.moduleRun.count()).toBe(0);

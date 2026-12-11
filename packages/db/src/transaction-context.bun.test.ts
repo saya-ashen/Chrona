@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterDatabaseCommit, db, withDatabaseTransaction } from "./index";
+import { afterDatabaseCommit, DatabasePostCommitError, db, withDatabaseTransaction } from "./index";
 
 let root: string;
 let databasePath: string;
@@ -191,7 +191,7 @@ for (const outcome of ["commit", "rollback"] as const) {
   });
 }
 
-test("a receipt failure is reported after the database commit has become durable", async () => {
+test("[DB-040] a receipt failure is reported after the database commit has become durable", async () => {
   const visibleAtReceipt: string[][] = [];
   const run = withDatabaseTransaction(async () => {
     await db.workspace.create({ data: workspace("receipt-durable") });
@@ -201,7 +201,8 @@ test("a receipt failure is reported after the database commit has become durable
     });
   });
 
-  await expect(run).rejects.toThrow("injected receipt failure");
+  await expect(run).rejects.toBeInstanceOf(DatabasePostCommitError);
+  await expect(run).rejects.toMatchObject({ committed: true, cause: new Error("injected receipt failure") });
   expect(visibleAtReceipt).toEqual([["receipt-durable"]]);
   expect(persistedWorkspaceIds("receipt")).toEqual(["receipt-durable"]);
 });
@@ -238,4 +239,27 @@ test("[DB-043] a throwing receipt does not suppress a separately registered rece
   await expect(run).rejects.toThrow("first receipt failed");
   expect(persistedWorkspaceIds("callbacks")).toEqual(["callbacks-durable"]);
   expect(receipts).toEqual(["first", "second"]);
+});
+
+test("[DB-045] standalone Prisma reads see committed data during a long write", async () => {
+  await db.workspace.create({ data: workspace("wal-before") });
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const write = db.$transaction(async tx => {
+    await tx.workspace.create({ data: workspace("wal-during") });
+    expect(await tx.workspace.count({ where: { id: { startsWith: "wal-" } } })).toBe(2);
+    entered.resolve();
+    await release.promise;
+  });
+  try {
+    await Promise.race([entered.promise, write]);
+    const read = db.workspace.findMany({ where: { id: { startsWith: "wal-" } }, select: { id: true } });
+    const probe = db.$queryRaw<Array<{ ok: bigint }>>`SELECT 1 AS ok`;
+    const timeout = Symbol("read blocked by writer");
+    const result = await Promise.race([Promise.all([read, probe]), Bun.sleep(1_000).then(() => timeout)]);
+    expect(result).toEqual([[{ id: "wal-before" }], [{ ok: 1n }]]);
+  } finally {
+    release.resolve();
+    await write;
+  }
+  expect(await db.workspace.count({ where: { id: { startsWith: "wal-" } } })).toBe(2);
 });

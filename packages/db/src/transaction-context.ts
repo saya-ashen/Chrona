@@ -59,6 +59,14 @@ export function transactionAwareClient(root: PrismaClient): PrismaClient {
   });
 }
 
+export class DatabasePostCommitError extends Error {
+  readonly committed = true;
+  constructor(cause: unknown) {
+    super(`Database committed, but a receipt failed: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+    this.name = "DatabasePostCommitError";
+  }
+}
+
 type TransactionOptions = { timeout?: number; maxWait?: number; isolationLevel?: Prisma.TransactionIsolationLevel };
 export async function inDatabaseTransaction<T>(root: PrismaClient, work: () => Promise<T>, options?: TransactionOptions): Promise<T> {
   if (activeScope()) return work();
@@ -72,8 +80,8 @@ export async function inDatabaseTransaction<T>(root: PrismaClient, work: () => P
   for (const callback of afterCommit) {
     try { callback(); } catch (error) { failures.push(error); }
   }
-  if (failures.length === 1) throw failures[0];
-  if (failures.length > 1) throw new AggregateError(failures, "Database post-commit receipts failed");
+  if (failures.length === 1) throw new DatabasePostCommitError(failures[0]);
+  if (failures.length > 1) throw new DatabasePostCommitError(new AggregateError(failures, `${failures.length} receipts failed`));
   return result;
 }
 

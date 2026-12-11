@@ -35,11 +35,8 @@ export async function versionMaterial(context: ModuleContext, version: ModuleVer
 /** Same no-replace directory publication used by the CAS; even an empty winner is preserved. */
 export async function publishRestoredMaterial(store: string, staging: string, hash: string) {
   const parent = await openModuleDirectory(store);
-  try {
-    const source = await openModuleDirectory(dirname(staging));
-    try { await parent.publish(basename(staging), hash, source); }
-    finally { await source.close(); }
-  } finally { await parent.close(); }
+  const source = await openModuleDirectory(dirname(staging));
+  await parent.publish(basename(staging), hash, source);
 }
 const dependencyRepairs = new Map<string, Promise<void>>();
 const gitRestorations = new Map<string, Promise<void>>();
@@ -61,8 +58,7 @@ function publishNpmDependencies(staging: string, destination: string) {
 
 async function prepareVersionCheckout(context: ModuleContext, version: ModuleVersion, source: { files: ModuleFile[] },
   verify: (path: string) => Promise<void>, existing?: string) {
-  const store = await openModuleDirectory(context.platform, moduleRelativePath(context.platform, context.store), true);
-  await store.close();
+  await openModuleDirectory(context.platform, moduleRelativePath(context.platform, context.store), true);
   const staging = await mkdtemp(join(context.store, ".restore-"));
   ownedRestorations.add(staging);
   try {
@@ -142,8 +138,7 @@ export async function publishGitRuntime(context: ModuleContext, version: ModuleV
 async function restoreGitRuntime(context: ModuleContext, version: ModuleVersion) {
   const source = await versionMaterial(context, version), manifest = moduleManifestSchema.parse(version.manifest);
   if (processUsesModule(context.ports, version.hash)) throw new StewardError("conflict", "Cannot rebuild runtime while a process is using this application version");
-  const directory = await openModuleDirectory(context.platform, "store", true);
-  await directory.close();
+  await openModuleDirectory(context.platform, "store", true);
   const staging = await mkdtemp(join(context.store, ".restore-"));
   const path = moduleRelativePath(context.platform, staging);
   ownedRestorations.add(staging);
@@ -151,7 +146,7 @@ async function restoreGitRuntime(context: ModuleContext, version: ModuleVersion)
     await checkoutModule(context.platform, path, source.files);
     const dependencies = await installDependencies(context, staging, manifest);
     if (dependencies?.errors.length) throw new StewardError("conflict", `Git runtime dependency restoration failed: ${dependencies.errors.join("; ")}`);
-    const files = await prepareGitRuntime(context, staging, source.sourceFiles, manifest.name);
+    const files = await prepareGitRuntime(context, staging, source.sourceFiles, manifest.name, moduleVersionGit(version)!.commit);
     const errors = await smokeRun(context, staging, manifest, { moduleId: version.moduleId, hash: version.hash });
     if (errors.length) throw new StewardError("conflict", `Git runtime restoration failed: ${errors.join("; ")}`);
     if (moduleMaterialDigest(await snapshotModuleMaterial(context.platform, path, { verifyTree: true })) !== moduleMaterialDigest(files)) {

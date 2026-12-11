@@ -22,7 +22,7 @@ async function fixture() {
   const session = await db.agentContext.create({ data: { workspaceId, ownerId: "owner", moduleId: caller.id, hash: caller.activeHash! } });
   const runs = createRuns(ports, workspaceId);
   const queued = await runs.enqueue({ sessionId: session.id, lane: "background", trigger: "source", prompt: "Work" });
-  await db.agentRunAdmission.create({ data: { runId: queued.id, moduleId: caller.id, hash: caller.activeHash!, targets: [], content: [] } });
+  await db.agentRunAdmission.create({ data: { runId: queued.id, moduleId: caller.id, hash: caller.activeHash!, targets: [], attachments: [] } });
   let aborted = 0;
   async function bind(kind: "conversation" | "completion") {
     await db.agentRunProvider.create({ data: { runId: queued.id, providerId: "fixed", moduleId: provider.id, hash: provider.activeHash!, revision: "fixed-revision", declaration: {}, providerOptions: {}, kind } });

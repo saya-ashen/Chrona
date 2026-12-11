@@ -53,6 +53,8 @@ model Module {
   executionResults ModuleExecutionResult[]
   activations ModuleActivation[]
   migration ModuleMigration?
+  mountedCallbacks ModuleCallback[] @relation("CallbackOwner")
+  receivedCallbacks ModuleCallback[] @relation("CallbackRecipient")
   @@unique([workspaceId, name])
   @@index([workspaceId, status])
 }
@@ -112,6 +114,19 @@ model ModuleCall {
 
 /// A call routed by Chrona to a module tool. Async calls are stored here until delivered; sync calls are only recorded.
 /// `caller` is Chrona's record of who called (`module:<id>`, `kernel`, `provider:<runId>`, `owner`), never caller-supplied.
+/// A module mounts one of its own approved tools for one recipient application.
+model ModuleCallback {
+  id String @id @default(uuid())
+  ownerId String
+  ownerHash String
+  recipientId String
+  tool String
+  owner Module @relation("CallbackOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  recipient Module @relation("CallbackRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+  @@unique([ownerId, ownerHash, recipientId, tool])
+  @@index([recipientId])
+}
+
 model ModuleInvocation {
   id String @id @default(uuid())
   workspaceId String
@@ -128,6 +143,7 @@ model ModuleInvocation {
   targetModuleId String?
   targetHash String?
   targetContractHash String?
+  callbackId String?
   tool String
   args Json
   key String
@@ -310,13 +326,13 @@ model AgentRunProvider {
   @@index([moduleId, hash])
 }
 
-/// Exact tool/content selection admitted for one Run and its original application.
+/// Exact tool and attachment selection admitted for one Run and its original application.
 model AgentRunAdmission {
   runId String @id
   moduleId String
   hash String
   targets Json
-  content Json
+  attachments Json @map("content")
   run Run @relation(fields: [runId], references: [id], onDelete: Cascade)
 }
 

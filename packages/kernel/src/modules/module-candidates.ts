@@ -14,7 +14,7 @@ import { currentCallerManifest } from "./module-owner";
 import type { StewardPorts } from "../ports";
 import { parseInput, StewardError } from "../errors";
 import { json, legacyVersionGit, moduleContext, moduleVersionGit, type BuildReport, type ModuleContext } from "./module-context";
-import { checkoutModule } from "./module-files";
+import { publishModuleCheckout } from "./module-files";
 import { assertPinnedCommit, createLocalGitBaseline, existingRepository, gitRef, moduleGit, moduleGitHash,
   moduleRepository, recordedUpstream, releaseUpstream, retainGitSource, withGitChanges, type GitChanges } from "./module-git";
 import { materialManifest, readGitMaterial, readPinnedGitMaterial } from "./module-git-material";
@@ -283,11 +283,7 @@ export async function candidateSource(ports: StewardPorts, workspaceId: string, 
   const submitterId = await ports.db.$transaction(authorize);
   const files = await confinedMaterial(() => readVersionMaterial(context, input.moduleId, input.hash, { runtime: true }));
   const root = await confinedMaterial(() => ownContent(context, submitterId));
-  await ports.db.$transaction(async tx => {
-    await authorize(tx);
-    await confinedMaterial(() => checkoutModule(root, input.to, files));
-    await authorize(tx);
-  });
+  await confinedMaterial(() => publishModuleCheckout(root, input.to, files, () => ports.db.$transaction(authorize)));
   return { moduleId: input.moduleId, hash: input.hash, materialDigest: moduleMaterialDigest(files) };
 }
 async function openGitSource(context: ModuleContext, caller: Caller, input: Extract<CandidateSourceInput, { format: "git" }>) {
@@ -402,7 +398,7 @@ async function importLegacyGitSeed(context: ModuleContext, { moduleId, name, ref
 async function assertCandidateReceiptReader(tx: CandidateDb, workspaceId: string, caller: Caller, set: CandidateSet) {
   if (caller.kind === "owner") return;
   if (caller.kind === "module") {
-    if (caller.moduleId === set.submitter.moduleId) {
+    if (caller.moduleId === set.submitter.moduleId && caller.hash === set.submitter.hash) {
       await assertCandidateSubmitter(tx, workspaceId, set.submitter, caller);
       return;
     }

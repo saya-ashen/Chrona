@@ -26,7 +26,7 @@ async function stagingFiles(context: ModuleContext, version: ModuleVersion, repo
     const staging = join(context.platform, "staging", version.id);
     assertBuildOwnership(context, staging);
     const source = await versionMaterial(context, version);
-    if (version.source === "git" && (!receipt || moduleMaterialDigest(source.files) !== receipt.member.materialDigest)) {
+    if (version.source === "git" && moduleMaterialDigest(source.files) !== (receipt?.member.materialDigest ?? report.git?.initialMaterialDigest)) {
       throw new StewardError("conflict", "Git source differs from the fixed submission");
     }
     await rm(staging, { recursive: true, force: true });
@@ -76,20 +76,26 @@ async function validateBuildManifest(context: ModuleContext, version: ModuleVers
   await db.moduleVersion.update({ where: { id: version.id }, data: { status: "rejected", report: json(report) } });
   return { moduleId: version.moduleId, hash: version.hash, status: "rejected" as const, report };
 }
+type BuildStage = "dependencies" | "artifacts" | "checks" | "save" | "review";
+export type BuildProgress = (versionId: string, stage: BuildStage) => void;
+
 function buildHasErrors(report: BuildReport) { return Boolean(report.errors?.length); }
-async function checkBuildCandidate({ context, module, version, manifest, staging, report, files }: { context: ModuleContext;
+async function checkBuildCandidate({ context, module, version, manifest, staging, report, files, progress }: { context: ModuleContext;
   module: Awaited<ReturnType<typeof requireModule>>; version: ModuleVersion; manifest: ReturnType<typeof moduleManifestSchema.parse>;
-  staging: string; report: BuildReport; files: NonNullable<Awaited<ReturnType<typeof stagingFiles>>> }): Promise<{ passed: boolean; needsMigration: boolean }> {
+  staging: string; report: BuildReport; progress: (stage: BuildStage) => void;
+  files: NonNullable<Awaited<ReturnType<typeof stagingFiles>>> }): Promise<{ passed: boolean; needsMigration: boolean }> {
+  progress("dependencies");
   const dependencies = await installDependencies(context, staging, manifest);
   if (dependencies) report.dependencies = dependencies.installed;
   if (dependencies?.errors.length) {
     report.errors = dependencies.errors.map(error => error.slice(0, 4000));
     return { passed: false, needsMigration: false };
   }
+  progress("artifacts");
   let runtimeHash: string | undefined;
   if (version.source === "git") {
     try {
-      runtimeHash = moduleMaterialDigest(await prepareGitRuntime(context, staging, files, manifest.name));
+      runtimeHash = moduleMaterialDigest(await prepareGitRuntime(context, staging, files, manifest.name, moduleVersionGit(version)!.commit));
     } catch (error) {
       if (!(error instanceof StewardError)) throw error;
       console.error(JSON.stringify({ component: "module-build", event: "git_runtime.failed", versionId: version.id, error: error.message }));
@@ -97,6 +103,7 @@ async function checkBuildCandidate({ context, module, version, manifest, staging
       return { passed: false, needsMigration: false };
     }
   }
+  progress("checks");
   const continuity = { status: "skipped" as const, reason: "no data", fromSchema: module.dataSchema, toSchema: manifest.data.schema, migrated: false };
   report.continuity = continuity;
   const continuityResult = await checkContinuity(context, staging, module, manifest, continuity);
@@ -106,6 +113,7 @@ async function checkBuildCandidate({ context, module, version, manifest, staging
   if (buildHasErrors(report)) passed = false; else delete report.errors;
   // Only engine-owned immutable copies are tested, hashed and installed.
   if (passed) {
+    progress("save");
     try { await installBuild(context, staging, version, runtimeHash); }
     catch (error) {
       if (!(error instanceof StewardError)) throw error;
@@ -128,7 +136,7 @@ async function finishBuild(input: { context: ModuleContext; module: Awaited<Retu
   if (!passed) return { moduleId: module.id, hash, status, report };
   return requestReview(context, { version, module, report, files, needsMigration });
 }
-async function buildVersion(context: ModuleContext, version: ModuleVersion): Promise<Proposal> {
+async function buildVersion(context: ModuleContext, version: ModuleVersion, progress: (stage: BuildStage) => void): Promise<Proposal> {
   const { db, platform } = context, { hash } = version;
   const staging = join(platform, "staging", version.id);
   const { exactReleaseUpdate } = version.report as BuildReport;
@@ -146,7 +154,8 @@ async function buildVersion(context: ModuleContext, version: ModuleVersion): Pro
     // Manifest capabilities are checked before dependencies or code can run.
     const invalidManifest = await validateBuildManifest(context, version, manifest, report);
     if (invalidManifest) return invalidManifest;
-    const checks = await checkBuildCandidate({ context, module, version, manifest, staging, report, files });
+    const checks = await checkBuildCandidate({ context, module, version, manifest, staging, report, files, progress });
+    if (checks.passed) progress("review");
     return await finishBuild({ context, module, version, manifest, report, checks, files });
   } finally { if (!buildOwnershipError(context, staging)) await rm(staging, { recursive: true, force: true }); }
 }
@@ -184,7 +193,7 @@ async function reportFailure(context: ModuleContext, version: ModuleVersion, res
       hash: version.hash, report: publicReport.slice(0, 8000) } });
   }
 }
-export async function buildPending(context: ModuleContext, now = context.ports.now()) {
+export async function buildPending(context: ModuleContext, now = context.ports.now(), progress: BuildProgress = () => {}) {
   const { db, workspaceId } = context;
   await recoverBuilds(context, now);
   await recoverReviews(context);
@@ -198,7 +207,7 @@ export async function buildPending(context: ModuleContext, now = context.ports.n
     });
     if (!claimed) continue;
     let result: Proposal, identityRejected = false;
-    try { result = await buildVersion(context, version); }
+    try { result = await buildVersion(context, version, progress.bind(null, version.id)); }
     catch (error) {
       if (!(error instanceof ModuleIdentityError || error instanceof ExactReleaseUpdateError || error instanceof CandidateIdentityError)) throw error;
       identityRejected = true;

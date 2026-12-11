@@ -34,11 +34,11 @@ async function installNpm(dir: string, timeoutMs: number, has: (file: string) =>
   if (!has("bun.lock")) return "package.json needs bun.lock: run bun install and submit the lockfile";
   const bun = bunCommand();
   if (!bun) return "bun is not available on this host";
-  // Bun's isolated linker hardlinks local directory dependencies despite --backend=copyfile.
-  const local = cache && /["@](?:file:|link:|workspace:)/.test(await readFile(join(dir, "bun.lock"), "utf8"));
-  const args = cache ? ["--linker", local ? "hoisted" : "isolated"] : [];
+  const local = /["@](?:file:|link:|workspace:)/.test(await readFile(join(dir, "bun.lock"), "utf8"));
+  // Local directory dependencies may alias the module's own selected material under the isolated linker.
+  const args = local ? ["--linker", "hoisted", "--backend=copyfile"] : cache ? ["--linker", "isolated"] : [];
   const env = { ...bun.env, ...(cache && !local ? { BUN_INSTALL_CACHE_DIR: cache, BUN_INSTALL_GLOBAL_STORE: "1" } : {}) };
-  const result = await run([bun.program, "install", "--frozen-lockfile", "--ignore-scripts", "--no-progress", "--backend=copyfile", ...args],
+  const result = await run([bun.program, "install", "--frozen-lockfile", "--ignore-scripts", "--no-progress", ...args],
     dir, timeoutMs, processHelper, env);
   if (result.code !== 0) return installFailure("bun install --frozen-lockfile", result.output);
   await mkdir(join(dir, "node_modules"), { recursive: true });

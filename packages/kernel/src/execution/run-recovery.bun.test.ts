@@ -26,7 +26,7 @@ afterEach(async () => {
   await rm(ports.dataDir, { recursive: true, force: true });
 });
 async function queueContext(requestKey = "run") {
-  return await admitContextPrimitive(ports, principal, "run", { contextId: sessionId, requestKey, lane: "foreground", prompt: "Keep this", tools: [], content: [] }) as { runId: string };
+  return await admitContextPrimitive(ports, principal, "run", { contextId: sessionId, requestKey, lane: "foreground", prompt: "Keep this", tools: [], attachments: [] }) as { runId: string };
 }
 test("a context retains one execution identity and rejects another owner or detached module", async () => {
   const queued = await queueContext();
@@ -177,6 +177,26 @@ test("an idle Provider cannot confirm a cancelled Run until its process stops", 
   expect(view(await ownedRun(db, principal, run.id))).toMatchObject({ status: "unknown", active: true });
   await runs.finish(run.id, outcome, { stopEvidence: "provider_exited" });
   expect(view(await ownedRun(db, principal, run.id))).toMatchObject({ status: "cancelled", active: false });
+});
+
+test.each(["unrequested", "expired", "requested"] as const)("[KERNEL-199] native turn settlement with %s cancellation", async state => {
+  const runs = createRuns(ports, workspaceId);
+  await queueContext(`native-cancel-${state}`);
+  const run = (await runs.claimNext("foreground"))!;
+  if (state !== "unrequested") await db.run.update({ where: { id: run.id }, data: { cancelRequestedAt: ports.now(),
+    ...(state === "expired" ? { leaseUntil: ports.now() } : {}) } });
+  const outcome = { outcome: "failed" as const, sessionId: "native-session", error: "Native turn stopped" };
+  await runs.finish(run.id, outcome, { stopEvidence: "turn_cancelled" });
+  const expectRun = () => ownedRun(db, principal, run.id).then(view);
+  if (state === "requested") {
+    expect(await expectRun()).toMatchObject({ status: "cancelled", active: false });
+    return;
+  }
+  expect(await expectRun()).toMatchObject({ status: "unknown", active: true });
+  await runs.finish(run.id, outcome, { stopEvidence: "turn_cancelled" });
+  expect(await expectRun()).toMatchObject({ status: "unknown", active: true });
+  await runs.finish(run.id, outcome, { stopEvidence: "provider_exited" });
+  expect((await expectRun()).active).toBe(false);
 });
 
 test("cancellation and observer loss converge once the Provider exits", async () => {

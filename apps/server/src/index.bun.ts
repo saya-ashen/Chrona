@@ -1,26 +1,20 @@
 import type { StewardRuntime } from "./steward-runtime";
 import { createLogger } from "./logger";
 import { createServerApp } from "./app";
-import { isUnsafePublicBindOverride, readEnv, resolveAllowedOrigins, resolvePort } from "./config/env";
+import { assertSafeBind, isUnsafePublicBindOverride, readEnv, resolveAllowedOrigins, resolvePort } from "./config/env";
 
 const log = createLogger("apps.server");
 
 export async function startBunHttp(steward: StewardRuntime, env: ReturnType<typeof readEnv>) {
   const host = env.HOST, port = resolvePort(env);
-  const app = await createServerApp({ steward });
+  await assertSafeBind(env);
+  const app = await createServerApp({ steward, env });
   let stopping = false;
   if (await isUnsafePublicBindOverride(env)) {
     log.warn("unsafe public bind enabled", {
       host,
       port,
-      warning: "A non-loopback HOST without API_KEY exposes Chrona to your network.",
-    });
-  }
-  if (!env.API_KEY) {
-    log.warn("api authentication disabled", {
-      host,
-      port,
-      warning: "Set API_KEY before exposing Chrona beyond localhost.",
+      warning: "A non-loopback HOST without API_KEY accepts network requests. Ordinary module entries still require a host API key.",
     });
   }
   if (resolveAllowedOrigins(env).includes("*")) {

@@ -12,7 +12,7 @@ import { requestStatus, setStatusIn } from "./module-status";
 import { requestRemove } from "./module-remove";
 import { moduleContext, moduleVersionGit, requireModule, type ModuleContext, type ModuleSource } from "./module-context";
 import { propose } from "./module-proposal";
-import { buildPending } from "./module-build";
+import { buildPending, type BuildProgress } from "./module-build";
 import { onApproved, rollback } from "./module-activation";
 import { activateIn } from "./module-generation";
 import { recoverMigrations } from "./module-migration";
@@ -161,7 +161,7 @@ export function createModules(ports: StewardPorts, workspaceId: string) {
   }
   return {
     propose: (input: Parameters<typeof propose>[1], source: ModuleSource) => propose(context, input, source),
-    buildPending: (now = ports.now()) => reconcile(buildPending(context, now)),
+    buildPending: (now = ports.now(), progress?: BuildProgress) => reconcile(buildPending(context, now, progress)),
     recoverMigrations: (now = ports.now()) => reconcile(recoverMigrations(context, now)),
     activate: (moduleId: string, hash: string, reason: "activate" | "rollback") => reconcile((async () => {
       await assertExternalModule(ports.db, workspaceId, moduleId, reason);

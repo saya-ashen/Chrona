@@ -34,12 +34,12 @@ const runInputs = fc.record({
 test("Agent Run defaults and explicit tool permissions survive a JSON round trip", () => {
   fc.assert(fc.property(runInputs, raw => {
     const parsed = agentRunInput.parse(raw);
-    expect(parsed).toMatchObject({ lane: "background", content: [], tools: raw.tools, providerOptions: raw.providerOptions });
+    expect(parsed).toMatchObject({ lane: "background", attachments: [], tools: raw.tools, providerOptions: raw.providerOptions });
     expect(JSON.stringify(parsed.providerOptions)).toBe(JSON.stringify(raw.providerOptions));
     const wire = JSON.stringify(parsed);
     expect(JSON.stringify(agentRunInput.parse(JSON.parse(wire)))).toBe(wire);
   }));
-  expect(agentRunInput.parse({ prompt: "", content: ["fixture/image"] })).toMatchObject({ kind: "conversation", tools: [], providerOptions: {} });
+  expect(agentRunInput.parse({ prompt: "", attachments: ["fixture/image"] })).toMatchObject({ kind: "conversation", tools: [], providerOptions: {} });
 });
 
 // Shrunk from Run PBT, seed -232444806, path 5:0:1:0:0:1:1:2:1:3:87:87:87:87 (original fc.jsonValue generator).
@@ -66,7 +66,7 @@ test("Agent rejects invalid role, permission and Provider endpoint combinations"
     { ...target, expectedContractHash: "A".repeat(64) }, { ...target, expectedHash: "" }, { ...target, owner: true },
   ]) expect(agentRunToolSchema.safeParse(tool).success).toBe(false);
   for (const raw of [
-    { prompt: " \n" }, { prompt: "", kind: "completion", content: ["fixture/image"] },
+    { prompt: " \n" }, { prompt: "", kind: "completion", attachments: ["fixture/image"] },
     { prompt: "ok", turnSource: { ...source, epoch: 1 } }, { prompt: "ok", turnSource: { ...source, messageId: "" } },
     { prompt: "ok", turnSource: { ...source, admission: "a".repeat(513) } },
   ]) expect(agentRunInput.safeParse(raw).success).toBe(false);

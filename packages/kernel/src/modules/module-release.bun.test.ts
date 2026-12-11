@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { resolveExternalRelease } from "./module-release";
@@ -21,6 +21,17 @@ test("offline interpreted release uses full SHA256 material identity without Git
   expect(release.hash).toMatch(/^[a-f0-9]{64}$/);
   expect(release.hash).toBe(f.release.hash);
   expect(release).not.toHaveProperty("git");
+});
+test("[REL-012] resource override shadows bundled material and only absence falls through", async () => {
+  const f = await fixture();
+  const moduleBundledResources = join(f.root, "bundled");
+  await cp(f.ports.moduleExternalResources, moduleBundledResources, { recursive: true });
+  const ports = { ...f.ports, moduleBundledResources };
+  expect((await resolveExternalRelease(ports, "fixture")).codeDir).toBe(f.code);
+  await rm(join(f.code, "chrona-material.json"));
+  await expect(resolveExternalRelease(ports, "fixture")).rejects.toMatchObject({ reason: "invalid_release" });
+  await rm(f.code, { recursive: true });
+  expect((await resolveExternalRelease(ports, "fixture")).codeDir).toBe(join(moduleBundledResources, "fixture"));
 });
 test.each(["bytes", "mode"])("release selection detects source %s drift", async kind => {
   const f = await fixture();

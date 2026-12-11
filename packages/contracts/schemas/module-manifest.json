@@ -260,6 +260,22 @@
         }
       ]
     },
+    "publicListen": {
+      "maxItems": 4,
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "type": "string",
+            "const": "/"
+          },
+          {
+            "type": "string",
+            "pattern": "^\\/api\\/[a-z][a-z0-9-]{1,40}$"
+          }
+        ]
+      }
+    },
     "uses": {
       "default": [],
       "type": "array",

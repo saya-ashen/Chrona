@@ -1,7 +1,7 @@
 import { PrismaClient } from "@/generated/prisma/client";
 import { inDatabaseTransaction, transactionAwareClient } from "./transaction-context";
 import { guardSqliteAdapter } from "./sqlite-adapter-guards";
-export { afterDatabaseCommit } from "./transaction-context";
+export { afterDatabaseCommit, DatabasePostCommitError } from "./transaction-context";
 import { applyChronaRuntimeConfigToEnv } from "@chrona/runtime-config";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,7 +39,7 @@ function resolveEffectiveDatabaseUrl(): string {
   return resolveRuntimeDatabaseUrl(process.env);
 }
 
-function createAdapter(databaseUrl: string) {
+export function createSqliteAdapter(databaseUrl: string) {
   return guardSqliteAdapter(new PrismaBunSqlite({
     url: resolveSqliteAdapterUrl(databaseUrl),
     // Keep committed receipts durable while avoiding rollback-journal fsyncs on
@@ -58,7 +58,7 @@ function createDbClient() {
     });
   }
 
-  const adapter = createAdapter(databaseUrl);
+  const adapter = createSqliteAdapter(databaseUrl);
 
   const client = new PrismaClient({
     adapter,

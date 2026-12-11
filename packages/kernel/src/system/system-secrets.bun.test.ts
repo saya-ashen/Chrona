@@ -95,8 +95,9 @@ test("host failure is sanitized and unsafe saved files cannot fall through to ho
   const f = await fixture("other_service");
   const errors: string[] = [], logger = spyOn(console, "error").mockImplementation(value => { errors.push(String(value)); });
   cleanups.push(() => { logger.mockRestore(); return Promise.resolve(); });
+  await expect(f.routed()).rejects.toMatchObject({ code: "unavailable", reason: "unconfigured", message: "Secret not configured" });
   f.ports.secrets = async () => { throw Object.assign(new Error("host-secret-private"), { code: "EACCES" }); };
-  await expect(f.routed()).rejects.toMatchObject({ code: "unavailable", message: "Secret not configured" });
+  await expect(f.routed()).rejects.toMatchObject({ code: "unavailable", reason: undefined, message: "Secret not configured" });
   expect(JSON.parse(errors[0]!)).toMatchObject({ component: "secrets", event: "read.failed", source: "host", error: { reason: "credential_read_failed", code: "EACCES" } });
   expect(JSON.stringify([errors, await f.db.moduleInvocation.findMany()])).not.toContain("host-secret-private");
   if (process.platform !== "win32") {
