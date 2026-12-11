@@ -16,8 +16,9 @@ import { createTick } from "../runtime/tick";
 import type { StewardPorts } from "../ports";
 import type { ApprovedAction } from "../ports";
 import { testDb } from "../__testing__/test-db";
-import { testModuleSandbox } from "../__testing__/module-test-process";
+import { testModuleProcess, testModuleSandbox } from "../__testing__/module-test-process";
 import { moduleSupervisor } from "./module-supervisor";
+import { approvedModuleListener } from "./module-http-ready";
 import { notice, notices } from "../__testing__/test-notices";
 import { modulesListOutput } from "../system/system-outputs";
 import { callSync, listSystemModules } from "./module-calls";
@@ -26,7 +27,7 @@ import { MODULE_SOURCE_MAX_BYTES } from "../../../contracts/src/steward/module-m
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 const intent = { changes: ["Track the price"], preserves: ["Keep existing data"] };
-async function fixture(credentials = true) {
+async function fixture(credentials = true, listener = false) {
   const db = testDb(), dataDir = await mkdtemp(join(tmpdir(), "chrona-modules-"));
   cleanups.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "test" } });
@@ -46,17 +47,22 @@ async function fixture(credentials = true) {
     } },
   };
   const start = testModuleSandbox(input => ports.sandbox!.runModule!(input)).startModule;
+  const peer = testModuleProcess(async () => ({}));
   ports.sandbox!.startModule = input => {
     starts.push(input);
     if (fail) throw new Error("Synthetic startup failure");
-    return start(input);
+    if (!listener) return start(input);
+    const process = peer.startModule(input);
+    const connection = peer.processes.at(-1)!;
+    connection.socket.once("connect", () => connection.httpReady("http://127.0.0.1:32123"));
+    return process;
   };
   cleanups.push(() => moduleSupervisor(ports).stop());
   const service = createStewardService(ports).forWorkspace(workspace.id);
   const root = join(dataDir, "sessions", "test"), dir = join(root, "price-watch");
   await mkdir(dir, { recursive: true });
   const manifest = { name: "price-watch", entry: "index.ts", tools: [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "modules"], output: {}, parameters: { type: "object", properties: {} } }], effects: [], uses: ["notify.send"], tests: ["test.ts"] };
-  async function write(value = 1, permissions?: { uses: string[]; admin?: boolean }) {
+  async function write(value = 1, permissions?: { uses?: string[]; admin?: boolean; keepAlive?: boolean; listen?: string[]; publicListen?: string[] }) {
     await writeFile(join(dir, "module.json"), JSON.stringify({ ...manifest, ...permissions, ...(credentials ? { secrets: [`credential_${value}`] } : {}), params: { threshold: { type: "number", value } } }));
     await writeFile(join(dir, "index.ts"), `console.log(${value})`);
     await writeFile(join(dir, "test.ts"), "process.exit(0)");
@@ -112,6 +118,28 @@ test("[KERNEL-114] uses-only updates activate and the first admin declaration re
   await f.write(1, { uses: ["notify.*", "settings.get"], admin: true });
   expect(await f.propose()).toMatchObject({ status: "approved", approvalId: undefined });
   expect(await f.db.approval.count()).toBe(1);
+});
+
+test("[HTTP-006] opening an additional listener entry requires exact version approval", async () => {
+  const f = await fixture(false, true);
+  const listen = ["/api/price-watch", "/api/price-watch-callback"];
+  await f.write(1, { keepAlive: true, listen });
+  const first = await f.propose();
+  expect(first).toMatchObject({ status: "approved", approvalId: undefined });
+  await f.write(1, { keepAlive: true, listen, publicListen: [listen[1]!] });
+  const candidate = await f.propose();
+  expect(candidate.status).toBe("pending_review");
+  expect((await f.service.modules.list())[0]?.activeHash).toBe(first.hash);
+  expect(await approvedModuleListener(f.db, listen[1]!)).toMatchObject({ publicAccess: false });
+  const approval = (await f.service.approvals.list("open")).find(row => row.id === candidate.approvalId);
+  expect(approval?.preview).toContain("自行鉴权或公开回调入口：/api/price-watch-callback");
+  await f.approve(candidate.approvalId!);
+  expect((await f.service.modules.list())[0]?.activeHash).toBe(candidate.hash);
+  expect(await approvedModuleListener(f.db, listen[1]!)).toMatchObject({ publicAccess: true });
+  await f.write(2, { keepAlive: true, listen, publicListen: listen });
+  expect(await f.propose()).toMatchObject({ status: "pending_review", approvalId: expect.any(String) });
+  expect((await f.service.modules.list())[0]?.activeHash).toBe(candidate.hash);
+  expect(await approvedModuleListener(f.db, listen[0]!)).toMatchObject({ publicAccess: false });
 });
 
 test("a fresh app and an update adding credentials ask once", async () => {

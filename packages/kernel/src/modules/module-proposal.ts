@@ -1,3 +1,5 @@
+import { moduleGitHash, retainGitSource, withGitChanges } from "./module-git";
+import { materialManifest, readGitMaterial } from "./module-git-material";
 import { randomUUID } from "node:crypto";
 import { bunCommand } from "@chrona/process";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -19,7 +21,7 @@ type ProposalInput = { dir: string; intent: z.input<typeof intentSchema>; root: 
   /** Internal official installation/update path; never part of routed tool input. */
   exactReleaseUpdate?: ExactReleaseBaseline; expectedHash?: string; expectedModuleId?: string | null; retryInitialInstall?: boolean };
 type Submission = { moduleId: string; hash: string; versionId: string; manifest: Manifest; intent: z.output<typeof intentSchema>;
-  source: ModuleSource; report: BuildReport };
+  source: ModuleSource | "git"; report: BuildReport };
 export class InitialInstallRetryConflict extends StewardError {
   constructor(message: string) { super("conflict", message); }
 }
@@ -163,4 +165,31 @@ async function submitProposal(context: ModuleContext, input: ProposalInput, sour
     const { retained: _retained, ...proposal } = result;
     return proposal;
   } finally { if (!retained) await rm(staging, { recursive: true, force: true }); }
+}
+
+/** Host setup submits an initial Git version without impersonating an application caller. */
+export async function proposeInitialGit(context: ModuleContext, input: {
+  name: string; commit: string; upstream: NonNullable<NonNullable<BuildReport["git"]>["upstream"]>;
+  root: string; dir: string; retry: boolean;
+}) {
+  const { db, workspaceId } = context;
+  const { name, commit, upstream, root, dir } = input;
+  const existing = await assertExternalName(db, workspaceId, name, "propose");
+  if (existing && (existing.activeHash || existing.dataSchema !== null || existing.status !== "active")) {
+    throw new StewardError("conflict", "Git setup only installs an application that has never been activated");
+  }
+  const id = existing?.id ?? randomUUID(), hash = moduleGitHash(id, commit);
+  const previous = await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: id, hash } } });
+  if (previous && (previous.status !== "rejected" || !input.retry)) return previous;
+  if (existing) await assertInitialInstallRetry(db, existing);
+  return withMaterialPublication(context.platform, () => withGitChanges(async changes => {
+    const { manifest, digest } = await retainGitSource(context, { moduleId: id, name, commit, from: { root, dir }, upstream }, changes, async repo => {
+      const { files, digest } = await readGitMaterial(repo, commit);
+      return { manifest: materialManifest(files, name), digest };
+    });
+    if (!existing) await db.module.create({ data: { id, workspaceId, name } });
+    return queueVersion(context, { moduleId: id, hash, versionId: randomUUID(), manifest, source: "git",
+      intent: { changes: [`Install ${name} from ${upstream.url} at ${commit}`], preserves: [], requireApproval: true },
+      report: { tests: [], git: { commit, upstream, initialMaterialDigest: digest } } });
+  }));
 }

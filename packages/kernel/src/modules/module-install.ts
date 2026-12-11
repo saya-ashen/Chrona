@@ -31,6 +31,7 @@ export function rejectionSummary(report: unknown): string {
 export const installationId = (workspaceId: string,
   requestKey: string) => `module-install:${createHash("sha256").update(workspaceId).update("\0").update(requestKey).digest("hex")}`;
 const submissionId = (workspaceId: string, key: string) => `${installationId(workspaceId, key)}:submission`;
+const recoverableInstallers = new WeakSet<ExternalModuleInstaller>();
 const activeSubmissions = new WeakMap<StewardPorts["db"], Set<string>>();
 const submissionSchema = z.object({
   hash: z.string(), moduleId: z.string().nullable(), existingVersionId: z.string().nullable(), marker: z.string(),
@@ -51,7 +52,7 @@ function failure(result: ModuleInstallResult, reason: string, message: string,
   return { ...result, status: "failed", approvalId: null, error: { code, reason, message: redactSensitiveText(message).slice(0, 1000) } };
 }
 export function createExternalModuleInstaller(ports: StewardPorts): ExternalModuleInstaller {
-  return async ({ workspaceId, request, release, exactReleaseUpdate }) => {
+  const installer: ExternalModuleInstaller = async ({ workspaceId, request, release, exactReleaseUpdate }) => {
     // Re-resolve immediately before copying; never trust an adapter argument as a host path.
     const trusted = await revalidateInstallationRelease(ports, request.package, release);
     const { id, marker, submission } = await prepareSubmission(ports, workspaceId, request, release.hash);
@@ -94,6 +95,8 @@ export function createExternalModuleInstaller(ports: StewardPorts): ExternalModu
       throw error;
     } finally { await rm(root, { recursive: true, force: true }); }
   };
+  recoverableInstallers.add(installer);
+  return installer;
 }
 async function revalidateInstallationRelease(ports: StewardPorts, name: ModuleInstallRequest["package"],
   release: Parameters<ExternalModuleInstaller>[0]["release"]) {
@@ -105,7 +108,7 @@ async function revalidateInstallationRelease(ports: StewardPorts, name: ModuleIn
 async function prepareSubmission(ports: StewardPorts, workspaceId: string, request: InstallationRequest, hash: string) {
   const id = submissionId(workspaceId, request.requestKey);
   const previous = await ports.db.moduleInstallationSubmission.findUnique({ where: { id } });
-  if (previous) throw new StewardError("conflict", "Installation submission already exists; reconcile the original request");
+  if (previous && previous.phase !== "prepared") throw new StewardError("conflict", "Installation submission already exists; reconcile the original request");
   const module = await assertExternalName(ports.db, workspaceId, request.package, "install");
   const receipt = await ports.db.moduleInstallation.findUniqueOrThrow({ where: { id: installationId(workspaceId, request.requestKey) } });
   if (receipt.moduleId !== (module?.id ?? null)) throw new StewardError("conflict",
@@ -114,7 +117,8 @@ async function prepareSubmission(ports: StewardPorts, workspaceId: string, reque
   const marker = `Official installation ${installationId(workspaceId, request.requestKey)}`;
   const submission: Submission = { hash, moduleId: module?.id ?? null, existingVersionId: existing?.id ?? null, marker, phase: "prepared", error: null };
   // This evidence survives a crash after propose has queued a version but before the receipt returns.
-  await ports.db.moduleInstallationSubmission.create({ data: { id, installationId: installationId(workspaceId, request.requestKey), ...submission } });
+  await ports.db.moduleInstallationSubmission.upsert({ where: { id }, update: submission,
+    create: { id, installationId: installationId(workspaceId, request.requestKey), ...submission } });
   return { id, marker, submission };
 }
 async function copyRelease(trusted: Awaited<ReturnType<typeof resolveExternalRelease>>, root: string, name: string) {
@@ -235,6 +239,15 @@ async function assertInitialInstallClaim(tx: Prisma.TransactionClient, workspace
   }
   await assertInitialInstallRetry(tx, module);
 }
+async function recordPreparation(tx: Prisma.TransactionClient, installer: ExternalModuleInstaller | undefined, id: string,
+  moduleId: string | null, hash: string | undefined) {
+  if (!installer || !recoverableInstallers.has(installer)) return;
+  await tx.moduleInstallationSubmission.create({ data: { id: `${id}:submission`, installationId: id, hash: hash ?? "", moduleId,
+    marker: `Official installation ${id}`, phase: "prepared" } });
+}
+function uncertainProposal(submission: { phase: string; error: string | null } | null, error: unknown) {
+  return submission && (submission.phase !== "prepared" || submission.error) && !(error instanceof InitialInstallRetryConflict);
+}
 async function installRequest(ports: StewardPorts, workspaceId: string, request: InstallationRequest): Promise<ModuleInstallResult> {
   const id = installationId(workspaceId, request.requestKey);
   const claim = await ports.db.$transaction(async tx => {
@@ -249,6 +262,7 @@ async function installRequest(ports: StewardPorts, workspaceId: string, request:
       hash: null, approvalId: null, error: null };
     const result = pending;
     await tx.moduleInstallation.create({ data: { id, workspaceId, mode: request.mode, ...resultData(result), createdAt: ports.now() } });
+    await recordPreparation(tx, ports.moduleExternalInstaller, id, moduleId, request.expectedReleaseHash);
     await tx.moduleInstallationHead.upsert({ where: { workspaceId_package: { workspaceId, package: request.package } }, create: {
       workspaceId, package: request.package, installationId: id }, update: { installationId: id } });
     return { result, claimed: true, exactReleaseUpdate };
@@ -279,8 +293,7 @@ async function installRequest(ports: StewardPorts, workspaceId: string, request:
     console.error(JSON.stringify({ component: "module-install", event: "submission.failed", package: request.package,
       requestKey: request.requestKey, error: redactSensitiveText(String(error)) }));
     const submission = await ports.db.moduleInstallationSubmission.findUnique({ where: { id: submissionId(workspaceId, request.requestKey) } });
-    result = submission && !(error instanceof InitialInstallRetryConflict)
-      ? { ...claim.result, status: "pending", error: null } : installationFailure(claim.result, error);
+    result = uncertainProposal(submission, error) ? claim.result : installationFailure(claim.result, error);
   }
   try {
     await recordInstallationResult(ports, workspaceId, result);
@@ -307,10 +320,18 @@ export async function recordInstallationResult(ports: StewardPorts, workspaceId:
   });
 }
 export async function externalPackageCatalog(ports: StewardPorts, workspaceId: string) {
-  const entries = ports.moduleExternalResources ? await readdir(ports.moduleExternalResources, { withFileTypes: true }) : [];
-  const names = entries.filter(entry => entry.isDirectory() &&
-    moduleInstallRequestSchema.shape.package.safeParse(entry.name).success).map(entry => entry.name).sort();
-  return Promise.all(names.map(async name => {
+  const names = new Set<string>();
+  for (const root of [ports.moduleExternalResources, ports.moduleBundledResources]) {
+    if (!root) continue;
+    try {
+      for (const entry of await readdir(root, { withFileTypes: true })) {
+        if (entry.isDirectory() && moduleInstallRequestSchema.shape.package.safeParse(entry.name).success) names.add(entry.name);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || !ports.moduleBundledResources) throw error;
+    }
+  }
+  return Promise.all([...names].sort().map(async name => {
     const module = await ports.db.module.findUnique({ where: { workspaceId_name: { workspaceId, name } } });
     const pointer = await ports.db.moduleInstallationHead.findUnique({ where: { workspaceId_package: { workspaceId, package: name } },
       include: { installation: true } });

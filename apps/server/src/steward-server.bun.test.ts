@@ -73,10 +73,16 @@ test("the owner HTTP API and workspace discovery are gone (v2-9): modules serve 
 });
 
 test("origin policy and body limit apply to /api routes", async () => {
-  const app = await createServerApp();
-  expect((await app.request("/api/fixture/today", { method: "OPTIONS", headers: { origin: "https://untrusted.example" } })).status).toBe(403);
-  expect((await app.request("/api/fixture/today", { method: "OPTIONS", headers: { origin: "https://trusted.example" } })).status).toBe(204);
-  expect((await app.request("/api/fixture/input", { method: "POST", headers: owner, body: "x".repeat(21 * 1024 * 1024 + 1) })).status).toBe(413);
+  const steward = createStewardRuntime(db, {});
+  const listener = spyOn(steward, "listener").mockResolvedValue({ endpoint: "http://127.0.0.1:1", token: "fixture-transport", publicAccess: false });
+  try {
+    const app = await createApp({ steward });
+    expect((await app.request("/api/fixture/today", { method: "OPTIONS", headers: { origin: "https://untrusted.example" } })).status).toBe(403);
+    expect((await app.request("/api/fixture/today", { method: "OPTIONS", headers: { origin: "https://trusted.example" } })).status).toBe(204);
+    const body = "x".repeat(21 * 1024 * 1024 + 1);
+    expect((await app.request("/api/fixture/input", { method: "POST", headers: { ...owner, "content-length": String(body.length) }, body })).status).toBe(413);
+    expect(listener).toHaveBeenCalledWith("/api/fixture");
+  } finally { listener.mockRestore(); }
 });
 
 test("Provider tools use the SDK channel and have no HTTP endpoints", async () => {

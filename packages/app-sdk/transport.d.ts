@@ -32,3 +32,16 @@ export declare function connectLoopbackChannel({ endpoint, token, onMessage, onD
     onMessage(value: unknown): void;
     onDisconnect?(error: Error): void;
 }): LoopbackConnection;
+export declare const MAX_HTTP_TRANSFER_BYTES: number;
+type TransferMethod = "GET" | "POST";
+export type HttpTransfer = {
+    port: number;
+    token: string;
+};
+/** Short-lived, single-use loopback transfers granted by the owning module's tool. */
+export declare function createHttpTransfers(): {
+    offer(method: TransferMethod, serve: (request: Request) => Response | Promise<Response>, token?: string): HttpTransfer;
+    close(): void;
+};
+export declare function boundedUpload(request: Request, limit?: number): ReadableStream<Uint8Array<ArrayBufferLike>>;
+export {};

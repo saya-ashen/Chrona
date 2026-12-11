@@ -2,9 +2,11 @@ import { installTestModuleVersion } from "../../../packages/kernel/src/__testing
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { isEntryModule, moduleManifestSchema } from "@chrona/contracts/steward";
+import { OAUTH_CALLBACK_PATH } from "@chrona/kernel";
+import { startBunHttp } from "./index.bun";
 import { createServerApp } from "./app";
 import { createStewardRuntime } from "./steward-runtime";
-import { resetEnvCacheForTests } from "./config/env";
+import { readEnv, resetEnvCacheForTests } from "./config/env";
 import { createScriptSandbox } from "../../../packages/host/src/runtime/script-sandbox";
 import { db, resetTestDb, seedWorkspace } from "./__tests__/bun-test-helpers";
 
@@ -36,13 +38,18 @@ test("listen needs keepAlive and a path Chrona does not reserve", () => {
   expect(moduleManifestSchema.safeParse({ ...base, listen: "/" }).success).toBe(true);
   for (const listen of ["/api/steward", "/api/steward-agent", "/api/workspaces", "/api/health", "/api/a/b", "/x"]) expect(moduleManifestSchema.safeParse({ ...base, listen }).success).toBe(false);
   // Several paths (v2-8): each checked; serving "/" makes it an entry module.
-  expect(moduleManifestSchema.safeParse({ ...base, listen: ["/", "/api/web"] }).success).toBe(true);
+  expect(moduleManifestSchema.parse({ ...base, listen: ["/", "/api/web"] }).publicListen).toBeUndefined();
+  expect(moduleManifestSchema.parse({ ...base, publicListen: [] }).publicListen).toEqual([]);
+  expect(moduleManifestSchema.parse({ ...base, listen: ["/", "/api/web"], publicListen: ["/api/web"] }).publicListen).toEqual(["/api/web"]);
+  for (const publicListen of [["/api/web", "/api/web"], ["/api/web-extra"], ["/api/web/callback"]]) {
+    expect(moduleManifestSchema.safeParse({ ...base, listen: ["/", "/api/web"], publicListen }).success).toBe(false);
+  }
   for (const listen of [["/", "/api/steward"], ["/api/web", "/api/web"], []]) expect(moduleManifestSchema.safeParse({ ...base, listen }).success).toBe(false);
   expect(isEntryModule({ listen: ["/api/x", "/"] })).toBe(true);
   expect(isEntryModule({ listen: ["/api/x"] })).toBe(true);
 });
 
-test("generic listener preserves application authentication and replaces the transport token", async () => {
+test("[HTTP-006] [SDK-064] generic listener preserves application authentication and replaces the transport token", async () => {
   const selected = createScriptSandbox({ dataDir, executionMode: "trusted-local" });
   const { workspaceId } = await seedWorkspace("Listen");
   const manifest = moduleManifestSchema.parse({ name: "echo", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["modules.list"], keepAlive: true, listen: "/api/echo" });
@@ -56,10 +63,10 @@ chrona.serve(async request => {
   stop = () => steward.stop();
   const app = await createServerApp({ steward });
   expect((await app.request("/api/echo/x")).status).toBe(200);
-  const response = await app.request("/api/echo/x?y=1", { method: "POST", headers: { authorization: "Bearer listen-test", cookie: "s=1", "x-chrona-module-token": "attacker-supplied" }, body: "hi" });
+  const response = await app.request("/api/echo/x?y=1", { method: "POST", headers: { authorization: "Bearer application-client", cookie: "s=1", "x-chrona-module-token": "untrusted-token" }, body: "hi" });
   expect(response.status).toBe(200);
   expect(response.headers.get("set-cookie")).toBe("module=session");
-  expect(await response.json()).toEqual({ path: "/api/echo/x", query: "?y=1", auth: "Bearer listen-test", cookie: "s=1", transportToken: null, body: "hi", apps: true });
+  expect(await response.json()).toEqual({ path: "/api/echo/x", query: "?y=1", auth: "Bearer application-client", cookie: "s=1", transportToken: null, body: "hi", apps: true });
   expect((await (await app.request("/api/echo", { headers: { authorization: "Bearer listen-test" } })).json()).path).toBe("/api/echo");
   expect((await app.request("/api/nothing/x", { headers: { authorization: "Bearer listen-test" } })).status).toBe(404);
 }, 30_000);
@@ -296,3 +303,58 @@ test("an upstream SSE error after the first frame ends the stream without a repl
   else expect(terminal.result).toEqual({ done: true, value: undefined });
   expect(await (await request("/api/relay/stats")).json()).toEqual({ opened: 1, cancelled: 0, finished: 0, failed: 1, active: [] });
 });
+
+test("[HTTP-006] [HTTP-017] public binding protects ordinary entries and delegates only approved listener paths", async () => {
+  const { workspaceId } = await seedWorkspace("Public listener");
+  const manifest = moduleManifestSchema.parse({ name: "multi", entry: "index.ts", keepAlive: true,
+    listen: ["/", "/api/callbacks", "/api/callbacks-private"], publicListen: ["/api/callbacks"] });
+  const module = await db.module.create({ data: { workspaceId, name: manifest.name } });
+  await installTestModuleVersion({ db, dataDir }, module, manifest, "public-listener", `import { chrona } from "chrona";
+chrona.serve(request => {
+  const path = new URL(request.url).pathname, auth = request.headers.get("authorization");
+  if (path === "/api/callbacks/client" && auth !== "Bearer application-client") {
+    return Response.json({ code: "APP_UNAUTHORIZED" }, { status: 401 });
+  }
+  return Response.json({ path, auth, cookie: request.headers.get("cookie"), internal: request.headers.get("x-chrona-module-token") });
+});`);
+  const sandbox = createScriptSandbox({ dataDir, executionMode: "trusted-local" });
+  const steward = createStewardRuntime(db, { dataDir, sandbox: { ...sandbox.health, startModule: sandbox.startModule } });
+  stop = () => steward.stop();
+  const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const port = String(probe.port);
+  await probe.stop(true);
+  const env = { ...readEnv(), HOST: "0.0.0.0", PORT: port, CHRONA_UNSAFE_PUBLIC_BIND: undefined };
+  await expect(startBunHttp(steward, { ...env, API_KEY: undefined })).rejects.toThrow("Refusing to start");
+  const http = await startBunHttp(steward, env);
+  stop = async () => { http.stop(); await steward.stop(); };
+  const request = (path: string, headers?: HeadersInit) => fetch(`http://127.0.0.1:${port}${path}`, { headers, signal: AbortSignal.timeout(5000) });
+  const owner = { authorization: "Bearer listen-test", "x-chrona-module-token": "client-spoof" };
+  for (const path of ["/", "/api/callbacks-private/child", "/health", "/ready"]) {
+    expect((await request(path)).status).toBe(401);
+    expect((await request(path, { authorization: "Bearer application-client" })).status).toBe(401);
+    expect((await request(path, owner)).status).toBe(200);
+  }
+  expect(await (await request("/api/callbacks-private/child", owner)).json()).toEqual({ path: "/api/callbacks-private/child", auth: null, cookie: null, internal: null });
+  const approved = "/api/callbacks/hook";
+  expect((await request(approved)).status).toBe(200);
+  expect(await (await request(approved, { ...owner, authorization: "Bearer application-client", cookie: "app=session" })).json())
+    .toEqual({ path: approved, auth: "Bearer application-client", cookie: "app=session", internal: null });
+  expect(await (await request(approved, owner)).json()).toEqual({ path: approved, auth: null, cookie: null, internal: null });
+  expect((await request(`${OAUTH_CALLBACK_PATH}?state=invalid`)).status).toBe(400);
+
+  http.stop();
+  const withoutKey = await startBunHttp(steward, { ...env, API_KEY: undefined, CHRONA_UNSAFE_PUBLIC_BIND: "1" });
+  stop = async () => { withoutKey.stop(); await steward.stop(); };
+  for (const path of ["/", "/api/callbacks-private/child"]) {
+    expect((await request(path)).status).toBe(401);
+    expect((await request(path, owner)).status).toBe(401);
+  }
+  expect((await request("/health")).status).toBe(200);
+  expect((await request("/ready")).status).toBe(200);
+  expect((await request(approved)).status).toBe(200);
+  const appProtected = "/api/callbacks/client";
+  const appDenied = await request(appProtected);
+  expect(appDenied.status).toBe(401);
+  expect(await appDenied.json()).toEqual({ code: "APP_UNAUTHORIZED" });
+  expect((await request(appProtected, { authorization: "Bearer application-client" })).status).toBe(200);
+}, 15_000);

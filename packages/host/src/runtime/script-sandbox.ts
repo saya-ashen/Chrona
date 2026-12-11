@@ -75,7 +75,9 @@ function moduleEnvironment(dirs: ModuleDirs, sdkEnabled: boolean, interpreter: s
   const hostKeys = ["HOME", ...(process.platform === "win32" ? ["SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "PATHEXT"]
     : process.platform === "linux" ? ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] : [])];
   const host = Object.fromEntries(hostKeys.flatMap(key => process.env[key] ? [[key, process.env[key]!]] : []));
-  return { ...extra, ...host, PATH: [dirname(interpreter), process.env.PATH ?? ""].join(delimiter), LANG: "C.UTF-8",
+  const releases = Object.fromEntries(["CHRONA_MODULE_RESOURCES", "CHRONA_BUNDLED_MODULE_RESOURCES"].flatMap(key =>
+    process.env[key] ? [[key, resolve(process.env[key]!)]] : []));
+  return { ...extra, ...host, ...releases, PATH: [dirname(interpreter), process.env.PATH ?? ""].join(delimiter), LANG: "C.UTF-8",
     CHRONA_PROCESS_HELPER: helper, CHRONA_MODULE: dirs.codeDir, CHRONA_DATA: dirs.dataDir,
     ...(dirs.identity ? { CHRONA_MODULE_ID: dirs.identity.moduleId, CHRONA_MODULE_NAME: dirs.identity.name, CHRONA_MODULE_HASH: dirs.identity.hash } : {}),
     ...(dirs.contentDir ? { CHRONA_CONTENT: dirs.contentDir } : {}),

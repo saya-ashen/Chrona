@@ -18,9 +18,10 @@ export async function isAdminCaller(db: StewardPorts["db"] | Prisma.TransactionC
   return caller.kind === "module" && (await currentCallerManifest(db, workspaceId, caller))?.admin === true;
 }
 
-/** Credential and admin expansion require the same approval on every activation path. */
-export function requiresCapabilityApproval(manifest: ModuleManifest, previous: Pick<ModuleManifest, "admin" | "secrets"> | null) {
+/** Credential, admin and public listener expansion require owner approval. */
+export function requiresCapabilityApproval(manifest: ModuleManifest, previous: Pick<ModuleManifest, "admin" | "secrets" | "publicListen"> | null) {
   const had = previous ? secretNames(previous) : [];
   return secretNames(manifest).some(name => !had.includes(name)) || addsOAuthDefinitions(manifest, previous)
-    || (manifest.admin && previous?.admin !== true);
+    || (manifest.admin && previous?.admin !== true)
+    || (manifest.publicListen ?? []).some(path => !previous?.publicListen?.includes(path));
 }

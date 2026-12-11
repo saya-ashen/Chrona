@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import fc from "fast-check";
 import { testDb } from "./__testing__/test-db";
 import { createApprovals } from "./approvals";
+import { pruneHistory } from "./retention";
 import { CallError, callStatus, callSync, runDueCalls } from "./modules/module-calls";
 import { acknowledgeKernelFacts, factConsumer, readKernelFacts, recordApprovalFact, recordKernelFact, recordWithdrawal, selectFactConsumer } from "./notification-facts";
 import { factIntegrationFixture, privateFacts } from "./__testing__/notification-facts.fixture";
@@ -226,7 +227,11 @@ async function reconcileAckAfterRestart(interruption: "lost reply" | "interrupte
   if (interruption === "interrupted receipt") await f.crashDuringAck(consumer.origin, revision, [local.id], request.key);
   else {
     await f.ack(consumer.origin, revision, [local.id], request.key);
+    const { consumedAt } = await f.db.kernelFact.findUniqueOrThrow({ where: { id: local.id } });
+    const afterRetention = new Date(consumedAt!.getTime() + 8 * 24 * 3_600_000);
+    expect(await pruneHistory(f.db, afterRetention)).toMatchObject({ facts: 1 });
     await f.reopen();
+    expect((await f.db.kernelFact.findUniqueOrThrow({ where: { id: local.id } })).payload).toEqual({});
   }
   expect(await runDueCalls(f.ports, f.workspaceId)).toBe(0);
   expect(spool().pending()).toEqual([local]);
@@ -253,7 +258,7 @@ async function reconcileAckAfterRestart(interruption: "lost reply" | "interrupte
   return receipt;
 }
 
-test("ack with a lost reply reconciles private persistence and delivery after restart", async () => {
+test("[KERNEL-083] ack with a lost reply reconciles private persistence and delivery after restart and payload expiry", async () => {
   expect(await reconcileAckAfterRestart("lost reply")).toMatchObject({ status: "succeeded" });
 });
 
@@ -449,4 +454,27 @@ test("duplicate writes and acknowledgements preserve original projection and dra
       await db.workspace.delete({ where: { id: workspace.id } });
     }
   }), { numRuns: 10 });
+});
+
+test("[KERNEL-201] aged ACKs and withdrawals survive compaction, while unacknowledged facts can still be delivered", async () => {
+  const f = await factIntegrationFixture(cleanups), first = await f.app("first-consumer"), second = await f.app("second-consumer");
+  const { revision } = await f.select(first.row.id);
+  const saved = await recordKernelFact(f.db, f.workspaceId, providerNotice.data.key, providerNotice, f.ports.now());
+  const withdrawn = await recordWithdrawal(f.db, f.workspaceId, providerNotice.data.key, f.ports.now());
+  const pending = await recordKernelFact(f.db, f.workspaceId, pausedLifecycle.data.key, pausedLifecycle, f.ports.now());
+  expect(await f.ack(first.origin, revision, [saved.id, withdrawn.id])).toEqual({ acknowledged: expect.arrayContaining([saved.id, withdrawn.id]) });
+  const { consumedAt } = await f.db.kernelFact.findUniqueOrThrow({ where: { id: saved.id } });
+  const afterRetention = new Date(consumedAt!.getTime() + 8 * 24 * 3_600_000);
+  expect(await pruneHistory(f.db, afterRetention)).toMatchObject({ facts: 2 });
+  await f.reopen();
+  expect(await pruneHistory(f.db, afterRetention)).toMatchObject({ facts: 0 });
+  expect(await f.ack(first.origin, revision, [saved.id])).toEqual({ acknowledged: [saved.id] });
+  const duplicate = await recordKernelFact(f.db, f.workspaceId, providerNotice.data.key, providerNotice, f.ports.now());
+  expect(duplicate).toMatchObject({ id: saved.id, consumedBy: first.row.id, payload: {} });
+  await f.db.module.update({ where: { id: first.row.id }, data: { status: "paused" } });
+  const next = await f.select(second.row.id);
+  expect(await f.withdrawals(second.origin, next.revision, [providerNotice.data.key])).toEqual({ withdrawn: [providerNotice.data.key] });
+  expect(await f.ack(second.origin, next.revision, [saved.id])).toEqual({ acknowledged: [] });
+  expect(await f.facts(second.origin)).toEqual({ revision: next.revision, facts: [{ id: pending.id, at: f.ports.now().toISOString(), ...pausedLifecycle }] });
+  expect(await f.ack(second.origin, next.revision, [pending.id])).toEqual({ acknowledged: [pending.id] });
 });

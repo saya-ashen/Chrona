@@ -1,5 +1,6 @@
-import { realpath, stat } from "node:fs/promises";
-import { isAbsolute, relative, sep } from "node:path";
+import { lstat, mkdir, realpath, rmdir, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { Prisma } from "@chrona/db";
 import { providerAnswerSchema } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
@@ -7,8 +8,8 @@ import { CallError } from "../modules/module-call-error";
 import { createProviderControl } from "./provider-channel";
 import { assertApprovedAgentPrincipal } from "./agent-context-admission";
 import { selectContextTools } from "./agent-context-tools";
-import { selectAgentProvider, providerView, type ProviderBinding } from "./agent-provider";
-import { agentCommandId, contextRequestDigest, modulePrincipal, ownedContext, ownedRun, type AgentPrincipal, type ModulePrincipal } from "./agent-context-state";
+import { selectAgentProvider, providerSnapshot, providerView, type ProviderBinding } from "./agent-provider";
+import { agentCommandId, assertRunReceiptOwner, contextRequestDigest, continuationContext, modulePrincipal, ownedContext, ownedRun, type AgentPrincipal, type ModulePrincipal } from "./agent-context-state";
 import { executeContextCommand, type ContextCommand } from "./agent-context-admission";
 
 export { ownedRun, view, type ModulePrincipal } from "./agent-context-state";
@@ -27,19 +28,24 @@ async function preparedCwd(value: unknown) {
 }
 
 async function selectContextProvider(ports: StewardPorts, principal: ModulePrincipal, args: Record<string, unknown>) {
-  let providerId = args.providerId as string | undefined;
-  if (args.contextId) {
-    const context = await ownedContext(ports.db, principal, String(args.contextId));
-    if (!context.providerId || !context.providerRevision) throw new CallError("conflict", "Context has no registered provider binding");
-    if (providerId && context.providerId !== providerId) throw new CallError("conflict", "Context provider cannot change");
-    providerId = context.providerId;
-    const previous = await ports.db.agentRunProvider.findFirst({ where: { run: { workspaceId: principal.workspaceId,
-      sessionId: context.id }, providerId, revision: context.providerRevision }, orderBy: { run: { createdAt: "desc" } } });
-    if (!previous || !(await providerView(ports, principal.workspaceId, previous)).available) throw new CallError("unavailable",
-      "Context provider revision is unavailable");
-    return previous;
-  }
-  return selectAgentProvider(ports, principal.workspaceId, providerId);
+  const requested = args.providerId as string | undefined;
+  const { workspaceId } = principal;
+  if (!args.contextId) return selectAgentProvider(ports, workspaceId, requested);
+  const context = await continuationContext(ports.db, principal, String(args.contextId));
+  const { providerId, providerRevision } = context;
+  if (!providerId || !providerRevision) throw new CallError("conflict", "Context has no registered provider binding");
+  if (requested && providerId !== requested) throw new CallError("conflict", "Context provider cannot change");
+  const unavailable = () => new CallError("unavailable", "Context provider is unavailable. Check the provider before continuing this conversation.");
+  const current = await ports.db.agentProvider.findUnique({ where: { workspaceId_id: { workspaceId, id: providerId } } });
+  if (!current) throw unavailable();
+  const previous = context.hash === principal.caller.hash && !providerSnapshot(current.declaration).capabilities.remote &&
+    await ports.db.agentRunProvider.findFirst({
+      where: { run: { workspaceId, sessionId: context.id }, providerId, revision: providerRevision, hash: current.hash },
+      orderBy: { run: { createdAt: "desc" } },
+    });
+  const binding = previous || { ...current, providerId };
+  if (!(await providerView(ports, workspaceId, binding)).available) throw unavailable();
+  return binding;
 }
 
 async function registeredRunReceipt(ports: StewardPorts, principal: ModulePrincipal, args: Record<string, unknown>) {
@@ -48,13 +54,14 @@ async function registeredRunReceipt(ports: StewardPorts, principal: ModulePrinci
   await assertApprovedAgentPrincipal(ports.db, principal);
   if (prior.hash !== principal.caller.hash || prior.requestDigest !== contextRequestDigest(args)) throw new CallError("conflict",
     "Agent request identity changed");
+  await assertRunReceiptOwner(ports.db, principal, prior.output);
   return prior;
 }
 
 async function selectRunTools(ports: StewardPorts, principal: ModulePrincipal, args: Record<string, unknown>) {
   const selection = await selectContextTools(ports, principal, args.tools as import("@chrona/contracts/steward").AgentRunTool[]);
-  if ((args.content as string[]).some(ref => !ref.startsWith(`${selection.caller.module}/`))) throw new CallError("forbidden",
-    "Agent input content must belong to the originating module");
+  if ((args.attachments as string[]).some(ref => !ref.startsWith(`${selection.caller.module}/`))) throw new CallError("forbidden",
+    "Agent attachments must belong to the originating module");
   return selection;
 }
 
@@ -97,6 +104,59 @@ async function prepareRunDirectory(args: Record<string, unknown>) {
   return args.cwd === undefined ? undefined : preparedCwd(args.cwd);
 }
 
+async function prepareSessionDirectory(dataDir: string, existingContextId: string | undefined, cwd: string | undefined) {
+  const contextId = existingContextId ?? randomUUID();
+  const directory = cwd ?? join(dataDir, "sessions", contextId);
+  const preparedRun = { contextId, cwd: directory };
+  if (existingContextId || cwd) {
+    await mkdir(directory, { recursive: true });
+    return { preparedRun };
+  }
+  // Only an exclusively created default session directory can be cleaned up on failure.
+  try { await mkdir(directory); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    await mkdir(dirname(directory), { recursive: true });
+    await mkdir(directory);
+  }
+  const identity = await lstat(directory, { bigint: true });
+  return { preparedRun, createdSession: { ...preparedRun, identity } };
+}
+
+type CreatedSession = NonNullable<Awaited<ReturnType<typeof prepareSessionDirectory>>["createdSession"]>;
+
+async function discardUnusedSession({ db }: StewardPorts, { contextId, cwd, identity }: CreatedSession) {
+  try {
+    // A failed return alone does not establish that the admission rolled back.
+    const context = await db.agentContext.findFirst({ where: { OR: [{ id: contextId }, { cwd }] }, select: { id: true } });
+    if (context || await db.run.findFirst({ where: { cwd }, select: { id: true } })) return;
+    const current = await lstat(cwd, { bigint: true });
+    if (current.isDirectory() && current.dev === identity.dev && current.ino === identity.ino) await rmdir(cwd);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    console.error(JSON.stringify({ component: "agent", event: "unused_session_cleanup_failed", contextId, error: String(error) }));
+  }
+}
+
+async function executePreparedCommand(ports: StewardPorts, command: ContextCommand, createdSession?: CreatedSession) {
+  let result: Awaited<ReturnType<typeof executeContextCommand>> | undefined;
+  try {
+    result = await ports.db.$transaction(tx => executeContextCommand(ports, tx, command));
+    return result;
+  } finally {
+    if (createdSession && (!result || result.duplicate)) await discardUnusedSession(ports, createdSession);
+  }
+}
+
+async function prepareRun(ports: StewardPorts, principal: ModulePrincipal, args: Record<string, unknown>, binding?: ProviderBinding) {
+  await assertApprovedAgentPrincipal(ports.db, principal, false);
+  const cwd = await prepareRunDirectory(args);
+  const inherited = args.parentRunId ? cwd ?? (await ownedRun(ports.db, principal, String(args.parentRunId))).cwd : undefined;
+  const context = args.contextId && binding ? await continuationContext(ports.db, principal, String(args.contextId))
+    : !binding ? await ownedContext(ports.db, principal, String(args.contextId)) : null;
+  return { cwd, ...await prepareSessionDirectory(ports.dataDir, context?.id, inherited ?? context?.cwd ?? cwd) };
+}
+
 async function selectAdmissionProvider(ports: StewardPorts, principal: ContextCommand["principal"], args: Record<string, unknown>) {
   if (typeof args.parentRunId !== "string") return selectContextProvider(ports, principal, args);
   const parent = await ownedRun(ports.db, principal, args.parentRunId);
@@ -117,9 +177,10 @@ export async function admitContextPrimitive(ports: StewardPorts, rawPrincipal: A
   }
   const selection = name === "run" && !args.parentRunId ? await selectRunTools(ports, principal, args) : undefined;
   const answer = name === "respond" ? parseAnswer(args.answer) : undefined;
-  const cwd = name === "run" ? await prepareRunDirectory(args) : undefined;
-  const command: ContextCommand = { principal, name, args, settle, settledOutput, binding, selection, answer, cwd, delegationTarget: args.delegationTarget as ContextCommand["delegationTarget"] };
-  const result = await ports.db.$transaction(tx => executeContextCommand(ports, tx, command));
+  const { cwd, preparedRun, createdSession } = name === "run" ? await prepareRun(ports, principal, args, binding) : {};
+  const command: ContextCommand = { principal, name, args, settle, settledOutput, binding, selection, answer, cwd, preparedRun,
+    delegationTarget: args.delegationTarget as ContextCommand["delegationTarget"] };
+  const result = await executePreparedCommand(ports, command, createdSession);
   if (result.duplicate) return duplicateOutput(name, result.output);
   return applyEffects(ports, command, result.output);
 }

@@ -1,10 +1,13 @@
+import { wakeRunReaders } from "./run-event-wake";
 import type { Prisma } from "@chrona/db";
 import { redactSensitiveValue } from "@chrona/logging/redaction";
 
 /** One transactional cursor shared by telemetry and actual routed tool results. */
 export async function appendRunEventIn(tx: Prisma.TransactionClient, runId: string, kind: string, payload: Prisma.InputJsonValue, at: Date) {
   const run = await tx.run.update({ where: { id: runId }, data: { eventSequence: { increment: 1 } }, select: { eventSequence: true } });
-  return tx.runEvent.create({ data: { runId, sequence: run.eventSequence, kind, payload, createdAt: at } });
+  const row = await tx.runEvent.create({ data: { runId, sequence: run.eventSequence, kind, payload, createdAt: at } });
+  wakeRunReaders(runId);
+  return row;
 }
 
 // A full 100-event page stays below the IPC frame limit even with a 16 MiB transcript.

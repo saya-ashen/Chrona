@@ -120,7 +120,7 @@ export declare const chrona: {
         /** Only for modules declaring `content`. */
         content: string;
     };
-    /** Symbolic build dependencies bind to actual application IDs supplied with each event. */
+    /** Symbolic dependencies use the current event or HTTP request's binding snapshot. */
     readonly dependencies: Record<string, string>;
     /**
      * Calls a routed tool through Chrona. The active application's `uses` must match the target.

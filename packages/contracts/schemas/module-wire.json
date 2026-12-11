@@ -426,7 +426,7 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "pattern": "^(?:modules|approvals|settings|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local)\\.[a-z][a-z0-9-]*$",
+                          "pattern": "^(?:modules|approvals|settings|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
                           "description": "Kernel or local capability target. For an application use {moduleId, tool}."
                         },
                         {
@@ -666,7 +666,7 @@
                   "anyOf": [
                     {
                       "type": "string",
-                      "pattern": "^(?:modules|approvals|settings|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local)\\.[a-z][a-z0-9-]*$",
+                      "pattern": "^(?:modules|approvals|settings|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
                       "description": "Kernel or local capability target. For an application use {moduleId, tool}."
                     },
                     {
@@ -750,7 +750,7 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "pattern": "^(?:modules|approvals|settings|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local)\\.[a-z][a-z0-9-]*$",
+                        "pattern": "^(?:modules|approvals|settings|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
                         "description": "Kernel or local capability target. For an application use {moduleId, tool}."
                       },
                       {
@@ -829,7 +829,7 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "pattern": "^(?:modules|approvals|settings|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local)\\.[a-z][a-z0-9-]*$",
+                          "pattern": "^(?:modules|approvals|settings|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
                           "description": "Kernel or local capability target. For an application use {moduleId, tool}."
                         },
                         {

@@ -40,41 +40,37 @@ export function moduleSourceFiles(files: ModuleFile[]): ModuleFile[] {
 /** Explicit materials include ignored source/build inputs and bounded binary artifacts. */
 export async function snapshotModuleMaterial(root: string, path: string, options: { verifyTree?: boolean } = {}): Promise<ModuleFile[]> {
   const snapshot = new ModuleSnapshot();
-  try {
-    const directory = await openModuleDirectory(root, path, false, snapshot);
-    let recordFile: ModuleFile;
-    try { recordFile = await directory.read(MODULE_MATERIAL_FILE, MODULE_SOURCE_MAX_BYTES); }
-    catch (error) { throw Object.assign(new StewardError("invalid", "chrona-material.json is required and must be readable"), { cause: error }); }
-    const record = moduleMaterialRecord([recordFile])!;
-    if (process.platform === "win32" && record.artifacts.some(artifact => artifact.executable)) {
-      throw new StewardError("invalid", "Windows module materials cannot require POSIX executable bits");
-    }
-    const files = [recordFile];
-    let sourceTotal = recordFile.bytes.byteLength, artifactTotal = 0;
-    for (const path of record.source) {
-      const file = await directory.read(path, MODULE_SOURCE_MAX_BYTES - sourceTotal);
-      sourceTotal += file.bytes.byteLength;
-      files.push(file);
-    }
-    for (const artifact of record.artifacts) {
-      const file = await directory.read(artifact.path, Math.min(MODULE_ARTIFACT_MAX_FILE_BYTES, MODULE_ARTIFACT_MAX_BYTES - artifactTotal));
-      artifactTotal += file.bytes.byteLength;
-      files.push(file);
-    }
-    if (options.verifyTree) await directory.verifyTree(new Set(files.map(file => file.path)));
-    await snapshot.verify();
-    moduleSourceFiles(files);
-    return sorted(files);
-  } finally { await snapshot.close(); }
+  const directory = await openModuleDirectory(root, path, false, snapshot);
+  let recordFile: ModuleFile;
+  try { recordFile = await directory.read(MODULE_MATERIAL_FILE, MODULE_SOURCE_MAX_BYTES); }
+  catch (error) { throw Object.assign(new StewardError("invalid", "chrona-material.json is required and must be readable"), { cause: error }); }
+  const record = moduleMaterialRecord([recordFile])!;
+  if (process.platform === "win32" && record.artifacts.some(artifact => artifact.executable)) {
+    throw new StewardError("invalid", "Windows module materials cannot require POSIX executable bits");
+  }
+  const files = [recordFile];
+  let sourceTotal = recordFile.bytes.byteLength, artifactTotal = 0;
+  for (const path of record.source) {
+    const file = await directory.read(path, MODULE_SOURCE_MAX_BYTES - sourceTotal);
+    sourceTotal += file.bytes.byteLength;
+    files.push(file);
+  }
+  for (const artifact of record.artifacts) {
+    const file = await directory.read(artifact.path, Math.min(MODULE_ARTIFACT_MAX_FILE_BYTES, MODULE_ARTIFACT_MAX_BYTES - artifactTotal));
+    artifactTotal += file.bytes.byteLength;
+    files.push(file);
+  }
+  if (options.verifyTree) await directory.verifyTree(new Set(files.map(file => file.path)));
+  await snapshot.verify();
+  moduleSourceFiles(files);
+  return sorted(files);
 }
 /** A CAS winner must be a complete, ordinary object, without unbound side files. */
 async function readArtifact(directory: Awaited<ReturnType<typeof openModuleDirectory>>, digest: string, limit: number) {
   const object = await directory.directory(digest);
-  try {
-    const file = await object.read("bytes", limit), entries = await object.entries();
-    if (entries.length !== 1 || entries[0]?.name !== "bytes" || file.executable || sha256(file.bytes) !== digest) throw new StewardError("conflict", "Stored artifact digest or object layout mismatch; object preserved");
-    return file;
-  } finally { await object.close(); }
+  const file = await object.read("bytes", limit), entries = await object.entries();
+  if (entries.length !== 1 || entries[0]?.name !== "bytes" || file.executable || sha256(file.bytes) !== digest) throw new StewardError("conflict", "Stored artifact digest or object layout mismatch; object preserved");
+  return file;
 }
 /** Store only verified bytes. Existing objects are verified, never repaired or overwritten. */
 export async function storeModuleArtifacts(platform: string, files: ModuleFile[]): Promise<ModuleFile[]> {
@@ -82,19 +78,17 @@ export async function storeModuleArtifacts(platform: string, files: ModuleFile[]
   if (!record?.artifacts.length) return source;
   await mkdir(platform, { recursive: true });
   const directory = await openModuleDirectory(platform, "artifacts/sha256", true);
-  try {
-    for (const artifact of record.artifacts) {
-      const file = files.find(file => file.path === artifact.path)!;
-      // An existing corrupt or unsafe object must fail without changing it.
-      let existing: ModuleFile | undefined;
-      try { existing = await readArtifact(directory, artifact.sha256, MODULE_ARTIFACT_MAX_FILE_BYTES); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-      if (!existing) {
-        await directory.publishImmutable(artifact.sha256, file.bytes);
-        existing = await readArtifact(directory, artifact.sha256, MODULE_ARTIFACT_MAX_FILE_BYTES);
-      }
+  for (const artifact of record.artifacts) {
+    const file = files.find(file => file.path === artifact.path)!;
+    // An existing corrupt or unsafe object must fail without changing it.
+    let existing: ModuleFile | undefined;
+    try { existing = await readArtifact(directory, artifact.sha256, MODULE_ARTIFACT_MAX_FILE_BYTES); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    if (!existing) {
+      await directory.publishImmutable(artifact.sha256, file.bytes);
+      existing = await readArtifact(directory, artifact.sha256, MODULE_ARTIFACT_MAX_FILE_BYTES);
     }
-  } finally { await directory.close(); }
+  }
   return source;
 }
 /** Reconstruct exact version material; never run build commands or use a mutable output. */
@@ -106,13 +100,11 @@ export async function restoreModuleArtifacts(platform: string, source: ModuleFil
   if (record.artifacts.length) {
     const directory = await openModuleDirectory(platform, "artifacts/sha256");
     let total = 0;
-    try {
-      for (const artifact of record.artifacts) {
-        const file = await readArtifact(directory, artifact.sha256, Math.min(MODULE_ARTIFACT_MAX_FILE_BYTES, MODULE_ARTIFACT_MAX_BYTES - total));
-        total += file.bytes.byteLength;
-        files.push({ path: artifact.path, bytes: file.bytes, ...(artifact.executable ? { executable: true } : {}) });
-      }
-    } finally { await directory.close(); }
+    for (const artifact of record.artifacts) {
+      const file = await readArtifact(directory, artifact.sha256, Math.min(MODULE_ARTIFACT_MAX_FILE_BYTES, MODULE_ARTIFACT_MAX_BYTES - total));
+      total += file.bytes.byteLength;
+      files.push({ path: artifact.path, bytes: file.bytes, ...(artifact.executable ? { executable: true } : {}) });
+    }
   }
   return sorted(files);
 }
@@ -137,17 +129,14 @@ export async function storeVersionMaterial(platform: string, files: ModuleFile[]
   const source = await storeModuleArtifacts(platform, files), hash = moduleMaterialDigest(files);
   await mkdir(platform, { recursive: true });
   const objects = await openModuleDirectory(platform, "artifacts/sha256", true);
-  try {
-    for (const file of source) {
-      const digest = sha256(file.bytes);
-      await objects.publishImmutable(digest, file.bytes);
-      await readArtifact(objects, digest, MODULE_SOURCE_MAX_BYTES);
-    }
-  } finally { await objects.close(); }
+  for (const file of source) {
+    const digest = sha256(file.bytes);
+    await objects.publishImmutable(digest, file.bytes);
+    await readArtifact(objects, digest, MODULE_SOURCE_MAX_BYTES);
+  }
   const index = source.map(file => ({ path: file.path, sha256: sha256(file.bytes), executable: !!file.executable }));
   const materials = await openModuleDirectory(platform, "materials/sha256", true);
-  try { await materials.publishImmutable(hash, Buffer.from(JSON.stringify(index))); }
-  finally { await materials.close(); }
+  await materials.publishImmutable(hash, Buffer.from(JSON.stringify(index)));
   await readStoredVersionMaterial(platform, hash);
   return hash;
 }
@@ -161,16 +150,14 @@ async function readMaterialIndex(materials: ModuleDirectory) {
 export async function readStoredVersionSource(platform: string, hash: string): Promise<ModuleFile[]> {
   if (!/^[a-f0-9]{64}$/.test(hash)) throw new StewardError("invalid", "Invalid material SHA256 identity");
   const materials = await openModuleDirectory(platform, `materials/sha256/${hash}`);
-  const index = await readMaterialIndex(materials).finally(() => materials.close());
+  const index = await readMaterialIndex(materials);
   const objects = await openModuleDirectory(platform, "artifacts/sha256"), source: ModuleFile[] = [];
   let total = 0;
-  try {
-    for (const entry of index) {
-      const file = await readArtifact(objects, entry.sha256, MODULE_SOURCE_MAX_BYTES - total);
-      total += file.bytes.byteLength;
-      source.push({ path: entry.path, bytes: file.bytes, ...(entry.executable ? { executable: true } : {}) });
-    }
-  } finally { await objects.close(); }
+  for (const entry of index) {
+    const file = await readArtifact(objects, entry.sha256, MODULE_SOURCE_MAX_BYTES - total);
+    total += file.bytes.byteLength;
+    source.push({ path: entry.path, bytes: file.bytes, ...(entry.executable ? { executable: true } : {}) });
+  }
   const record = moduleMaterialRecord(source);
   if (!record) throw new StewardError("invalid", "chrona-material.json is required");
   assertSources(source, record);
@@ -198,15 +185,13 @@ export async function collectMaterialObjects(platform: string, versions: Set<str
   const indexesRemoved = await sweepModuleDirectories(platform, "materials/sha256", versions);
   const objects = await openOptionalModuleDirectory(platform, "artifacts/sha256");
   if (!objects) return { indexesRemoved, objectsRemoved: 0 };
-  try {
-    const keep = new Set<string>();
-    for (const hash of versions) {
-      if (!/^[a-f0-9]{64}$/.test(hash)) continue;
-      const files = await readStoredVersionMaterial(platform, hash).catch(error => {
-        throw new Error(`Cannot verify retained material ${hash}: ${String(error)}`, { cause: error });
-      });
-      for (const file of files) keep.add(sha256(file.bytes));
-    }
-    return { indexesRemoved, objectsRemoved: await objects.sweepDigests(keep) };
-  } finally { await objects.close(); }
+  const keep = new Set<string>();
+  for (const hash of versions) {
+    if (!/^[a-f0-9]{64}$/.test(hash)) continue;
+    const files = await readStoredVersionMaterial(platform, hash).catch(error => {
+      throw new Error(`Cannot verify retained material ${hash}: ${String(error)}`, { cause: error });
+    });
+    for (const file of files) keep.add(sha256(file.bytes));
+  }
+  return { indexesRemoved, objectsRemoved: await objects.sweepDigests(keep) };
 }

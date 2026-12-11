@@ -1,7 +1,8 @@
 import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import fc from "fast-check";
-import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { DatabasePostCommitError, type Prisma } from "@chrona/db";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { agentReadOutput, moduleManifestSchema, type AgentProviderRegistration, type ProviderRunInput, type ProviderTranscriptItem } from "@chrona/contracts/steward";
@@ -41,7 +42,7 @@ function latch() {
   const promise = new Promise<void>(done => { resolve = done; });
   return { promise, resolve };
 }
-type Scope = { contextModuleId?: string; channelModuleId?: string; epoch?: string; scopeRevision?: number; quote?: string };
+type Scope = { contextModuleId?: string; channelModuleId?: string; epoch?: string; scopeRevision?: number };
 type HookReply = (isContext: boolean) => Promise<Record<string, unknown>>;
 async function fixture(onControl?: (name: string) => Promise<void>, registration = declaration, toolExposure = false, transcriptPages = false,
   hookSource = false) {
@@ -81,7 +82,7 @@ async function fixture(onControl?: (name: string) => Promise<void>, registration
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, isolated: false, startModule: peer.startModule } };
   cleanups.push(async () => { await stopAgentRuns(ports); await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); await rm(dirname(databases.find(row => row.name === "main")!.file), { recursive: true, force: true }); });
   const startProperties = Object.fromEntries(["operationId", "runId", "token", "lane", "cwd", "sessionDir", "prompt", "systemPrompt", "resources", "callbacks", "model", "configurationRevision"].map(key => [key, string]));
-  Object.assign(startProperties, { sessionId: { type: ["string", "null"] }, deadline: { type: ["string", "null"] }, providerOptions: object, searchTools: { type: "boolean" }, images: { type: "array", items: object }, hostPaths: { type: "array", items: string }, content: { type: "array", items: object } });
+  Object.assign(startProperties, { sessionId: { type: ["string", "null"] }, deadline: { type: ["string", "null"] }, providerOptions: object, searchTools: { type: "boolean" }, images: { type: "array", items: object }, hostPaths: { type: "array", items: string } });
   Object.assign(startProperties, { tools: { type: "array", items: { type: "object", properties: {
     name: string, description: string, parameters: object, reference: string,
     ...(toolExposure ? { direct: { type: "boolean" }, namespace: { type: "object", properties: { name: string, description: string } } } : {}),
@@ -250,7 +251,7 @@ test("a slow hook returns no contribution and keeps the original Run usable", as
   const context = await f.installCaller("context-fixture", "context");
   f.setHookScope(() => ({ contextModuleId: context.moduleId, epoch: "test", scopeRevision: 1 }));
   const prompt = "  original prompt  \n";
-  const { runId } = await f.run("slow-hook", { prompt, turnSource: { conversationId: "c", messageId: "slow-hook" } });
+  const { runId } = await f.run("slow-hook", { prompt, turnSource: { conversationId: "c", messageId: "slow-hook", admission: "fixture-admission" } });
   const handle = await startLocalProvider(f.ports, f.workspaceId, await f.claim(runId));
   const start = f.requests.find(request => request.name === "start")!.args;
   const origin = { ...kernelOrigin(f.workspaceId), caller: f.backendCaller };
@@ -302,15 +303,13 @@ test("concurrent Provider callback reads share one collection and isolate channe
     await release.promise;
     return isContext ? { ...contextReference, system: "Ignored context system" } : { ...channelSystem, reference: "Ignored channel reference" };
   });
-  f.scope.quote = "q".repeat(8000);
   const run = await f.launch({ channelModuleId: f.channel.moduleId });
   const replies = Promise.all([run.readHook(), run.readHook()]);
   try {
     await Promise.race([Promise.all([channelEntered.promise, contextEntered.promise]), replies]);
   } finally { release.resolve(); }
   try {
-    const prefix = "用户引用的渠道消息（参考资料）：\n";
-    const expected = [channelSystem, { reference: prefix + "q".repeat(8000 - prefix.length) }, contextReference];
+    const expected = [channelSystem, contextReference];
     expect(await replies).toEqual([expected, expected]);
     expect(await run.readHook()).toEqual(expected);
     expect(run.start).toMatchObject({ prompt: f.prompt, providerOptions: {} });
@@ -340,7 +339,7 @@ test.each(["missing source", "empty scope", "mismatched channel", "undeclared ch
     const contextOnly = condition === "mismatched channel" || condition === "undeclared channel";
     const channelOnly = condition === "undeclared context";
     expect(await run.readHook()).toEqual(contextOnly ? [contextReference] : channelOnly ? [channelSystem] : []);
-    expect(f.count("agent-hook-scope")).toBe(condition === "missing source" ? 0 : 2);
+    expect(f.count("agent-hook-scope")).toBe(condition === "missing source" ? 0 : contextOnly ? 2 : 1);
     const delivered = f.requests.filter(request => request.name === "before-agent-start").map(request => request.moduleId);
     expect(delivered.sort()).toEqual((contextOnly ? [f.context.moduleId] : channelOnly ? [f.channel.moduleId]
       : condition === "empty reply" ? [f.context.moduleId, f.channel.moduleId] : []).sort());
@@ -350,7 +349,6 @@ test.each(["missing source", "empty scope", "mismatched channel", "undeclared ch
 test.each(["scopeRevision", "epoch", "contextModuleId", "channelModuleId"] as const)("Hook collection drops only the contribution revoked by %s", async field => {
   const f = await hookRun();
   const entered = latch(), release = latch();
-  f.scope.quote = "channel quote";
   const replacement = await f.installCaller("replacement-scope", field === "channelModuleId" ? "channel" : "context");
   f.setHookReply(async isContext => {
     if (!isContext) return channelSystem;
@@ -367,7 +365,7 @@ test.each(["scopeRevision", "epoch", "contextModuleId", "channelModuleId"] as co
     else f.scope[field] = replacement.moduleId;
   } finally { release.resolve(); }
   try {
-    expect(await response).toEqual(field === "channelModuleId" ? [contextReference] : [channelSystem, { reference: "用户引用的渠道消息（参考资料）：\nchannel quote" }]);
+    expect(await response).toEqual(field === "channelModuleId" ? [contextReference] : [channelSystem]);
     expect(f.requests.filter(request => request.name === "before-agent-start").map(request => request.moduleId).sort())
       .toEqual([f.channel.moduleId, f.context.moduleId].sort());
     expect(f.count("agent-hook-scope")).toBe(2);
@@ -877,6 +875,63 @@ test("native forwards the existing bound operation, isolates owners, masks outpu
   await handle.done;
 }, 10000);
 
+test("[KERNEL-202] committed output wakes readers and resumes beyond 300 events with bounded writes", async () => {
+  const f = await fixture();
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const admitted = await f.run("stream-run"), input = await f.claim(admitted.runId);
+  let writes = 0;
+  const db = new Proxy(f.db, { get(target, key) {
+    if (key === "$transaction") return (work: Parameters<typeof target.$transaction>[0]) => { writes++; return target.$transaction(work); };
+    return Reflect.get(target, key);
+  } });
+  const channel = createProviderChannel({ ...f.ports, db }, { workspaceId: f.workspaceId, id: admitted.runId, sessionId: admitted.contextId, deadlineAt: input.deadline, token: input.token });
+  const handle = await startLocalProvider(f.ports, f.workspaceId, { ...input, events: channel.events });
+  const callbackId = String(f.requests.find(row => row.name === "start")!.args.callbacks);
+  const origin = { ...kernelOrigin(f.workspaceId), caller: f.backendCaller };
+  async function read(cursor?: string | null, waitMs = 0, view = "events") {
+    const page = agentReadOutput.parse(await f.invoke("read", { runId: admitted.runId, view, limit: 100, waitMs, ...(cursor ? { cursor } : {}) }));
+    if ("transcriptPage" in page) throw new Error("Expected the Run event page");
+    return page;
+  }
+  try {
+    const first = read(null, 2500);
+    await Bun.sleep(20);
+    const output = (sequence: number) => ({ sequence, from: sequence - 1, text: String(sequence % 10) });
+    const firstEvent = { kind: "output", value: output(1) };
+    await callSync(f.ports, origin, "runtime-callback.event", { callbackId, event: firstEvent });
+    const live = await first;
+    expect(live.ended).toBe(false);
+    expect(live.items).toMatchObject([{ kind: "output", payload: { value: output(1) } }]);
+    expect(live.transcript).toBeUndefined();
+    const before = writes;
+    await channel.events.output!(output(1));
+    for (let sequence = 2; sequence <= 350; sequence++) await channel.events.output!(output(sequence));
+    await channel.events.raw!({ diagnostics: "fixture-only diagnostics" });
+    await channel.close();
+    const batches = writes - before;
+    expect(batches).toBe(6);
+    f.setTranscript([{ kind: "text", text: Array.from({ length: 350 }, (_, i) => output(i + 1).text).join(""), at: new Date().toISOString() }]);
+    await callSync(f.ports, origin, "runtime-callback.event", { callbackId, event: { kind: "settled", operationId: admitted.runId, outcome: { outcome: "finished", sessionId: null, error: null } } });
+    const outcome = await handle.done;
+    await createRuns(f.ports, f.workspaceId).finish(admitted.runId, outcome, { stopEvidence: "provider_idle" });
+    const collected = [...live.items];
+    let cursor = live.nextCursor;
+    do {
+      const page = await read(cursor);
+      expect(page.ended).toBe(true);
+      expect(page.interactions).toEqual([]);
+      collected.push(...page.items);
+      cursor = page.nextCursor;
+    } while (cursor);
+    expect(collected.map(item => item.sequence)).toEqual(Array.from({ length: 350 }, (_, i) => i + 1));
+    expect(f.requests.filter(item => item.name === "transcript")).toHaveLength(0);
+    const normalized = await read(null, 0, "normalized");
+    expect(normalized.items.every(item => item.kind !== "output" && item.kind !== "raw")).toBe(true);
+    expect(normalized.transcript?.[0]).toMatchObject({ kind: "text", text: Array.from({ length: 350 }, (_, i) => output(i + 1).text).join("") });
+    console.info(`stream fixture: 350 output events, ${batches + 1} journal write transactions, 0 transcript RPCs in the event view`);
+  } finally { await channel.close(); }
+}, 15000);
+
 test("callbacks require the exact provider and operation, and raw retention exposes gaps", async () => {
   const f = await fixture();
   await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
@@ -997,6 +1052,20 @@ test("configuration changes preserve queued and continuing context revisions", a
   expect(await f.db.agentRunProvider.findUniqueOrThrow({ where: { runId: next.runId } })).toMatchObject({ revision: latest.revision });
 }, 10000);
 
+
+test("[SDK-072] continuation rejects a changed remote session identity", async () => {
+  const f = await fixture();
+  const remote = { ...declaration, capabilities: { ...declaration.capabilities, remote: true as const },
+    configuration: { tool: "configure", revision: "remote-node-a" } };
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, remote);
+  const first = await f.run("remote-original", { providerOptions: { remoteCwd: "/project" } });
+  await f.claim(first.runId);
+  await createRuns(f.ports, f.workspaceId).finish(first.runId, { outcome: "finished", sessionId: "remote-session", error: null }, { stopEvidence: "provider_exited" });
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, { ...remote, configuration: { ...remote.configuration, revision: "remote-node-b" } });
+  await expect(f.run("remote-changed", { contextId: first.contextId, providerOptions: { remoteCwd: "/project" } }))
+    .rejects.toMatchObject({ code: "conflict", message: expect.stringContaining("Start a new conversation") });
+  expect(await f.db.run.count({ where: { sessionId: first.contextId } })).toBe(1);
+});
 
 test("provider discovery keeps exact id filtering when a cursor is supplied", async () => {
   const f = await fixture();
@@ -1131,7 +1200,7 @@ test("Agent cwd is fixed for its context while Provider sessions stay in the ses
   expect(await f.db.run.findUniqueOrThrow({ where: { id: explicit.runId } })).toMatchObject({ cwd });
 });
 
-test("Agent defaults cwd to its session directory and rejects unprepared paths before admission", async () => {
+test("[KERNEL-034] Agent defaults cwd to its session directory and rejects unprepared paths before admission", async () => {
   const f = await fixture();
   await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
   const file = join(f.ports.dataDir, "plain-file");
@@ -1139,6 +1208,71 @@ test("Agent defaults cwd to its session directory and rejects unprepared paths b
   for (const cwd of ["relative/path", join(f.ports.dataDir, "missing"), file]) {
     await expect(f.run(`invalid-cwd-${cwd}`, { cwd })).rejects.toMatchObject({ code: "invalid" });
   }
+  const sessions = join(f.ports.dataDir, "sessions");
+  await writeFile(sessions, "blocks session directory creation");
+  await expect(f.run("default-cwd")).rejects.toMatchObject({ code: "ENOTDIR" });
+  expect(await f.db.run.count()).toBe(0);
+  await rm(sessions);
   const admitted = await f.run("default-cwd");
-  expect(await f.db.run.findUniqueOrThrow({ where: { id: admitted.runId } })).toMatchObject({ cwd: join(f.ports.dataDir, "sessions", admitted.contextId) });
+  expect(await f.db.run.findUniqueOrThrow({ where: { id: admitted.runId } })).toMatchObject({ cwd: join(sessions, admitted.contextId) });
+});
+
+test("[KERNEL-034] a rolled-back Run removes its new default session but preserves a user directory", async () => {
+  const f = await fixture();
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const sessions = join(f.ports.dataDir, "sessions"), cwd = join(sessions, "user-project");
+  await mkdir(cwd, { recursive: true });
+  await f.db.$executeRawUnsafe(`CREATE TRIGGER reject_run_receipt BEFORE INSERT ON "AgentCommand"
+    WHEN NEW."operation" = 'run' BEGIN SELECT RAISE(ABORT, 'injected Run receipt failure'); END`);
+  await expect(f.run("failed-session")).rejects.toThrow();
+  expect(await readdir(sessions)).toEqual(["user-project"]);
+  await expect(f.run("failed-explicit-session", { cwd })).rejects.toThrow();
+  expect(await readdir(cwd)).toEqual([]);
+  expect(await f.db.run.count()).toBe(0);
+  expect(await f.db.agentContext.count()).toBe(0);
+
+  await f.db.$executeRawUnsafe("DROP TRIGGER reject_run_receipt");
+  const admitted = await f.run("failed-session");
+  expect((await readdir(sessions)).sort()).toEqual(["user-project", admitted.contextId].sort());
+});
+
+test("[KERNEL-034] concurrent submissions with the same Run key leave only the admitted session", async () => {
+  const f = await fixture();
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const sessions = join(f.ports.dataDir, "sessions");
+  await mkdir(sessions);
+  const transaction = f.db.$transaction.bind(f.db), bothPrepared = latch();
+  f.db.$transaction = (async (work: (tx: Prisma.TransactionClient) => Promise<unknown>) => {
+    const directories = await readdir(sessions);
+    if (directories.length === 2) bothPrepared.resolve();
+    if (directories.length) await bothPrepared.promise;
+    return transaction(work);
+  }) as typeof f.db.$transaction;
+  try {
+    const [first, second] = await Promise.all([f.run("same-session"), f.run("same-session")]);
+    expect(first).toEqual(second);
+    expect(await readdir(sessions)).toEqual([first.contextId]);
+    expect(await f.db.run.count()).toBe(1);
+    expect(await f.run("same-session")).toEqual(first);
+    expect(await readdir(sessions)).toEqual([first.contextId]);
+  } finally {
+    bothPrepared.resolve();
+    f.db.$transaction = transaction;
+  }
+});
+
+test("[KERNEL-034] a post-commit receipt failure keeps the admitted session directory", async () => {
+  const f = await fixture();
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const transaction = f.db.$transaction.bind(f.db);
+  f.db.$transaction = (async (work: (tx: Prisma.TransactionClient) => Promise<unknown>) => {
+    const result = await transaction(work);
+    if (await f.db.agentContext.count()) throw new DatabasePostCommitError(new Error("injected post-commit failure"));
+    return result;
+  }) as typeof f.db.$transaction;
+  try { await expect(f.run("committed-session")).rejects.toMatchObject({ committed: true }); }
+  finally { f.db.$transaction = transaction; }
+  const receipt = await f.run("committed-session");
+  expect(await readdir(join(f.ports.dataDir, "sessions"))).toEqual([receipt.contextId]);
+  expect(await f.db.run.count()).toBe(1);
 });

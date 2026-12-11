@@ -23,6 +23,7 @@ const toolErrorOutput = z.object({ code: z.string(), description: z.string(), re
 export const modulesToolIndex = z.object({ moduleId: z.string().optional(), hash: z.string().optional(),
   target: routedTargetSchema, label: z.string(), description: z.string(), policy: z.enum(["allow", "ask"]).optional() });
 export const modulesToolsOutput = z.array(modulesToolIndex.extend({ inputSchema: z.record(z.string(), z.json()),
+  visibility: z.array(z.enum(["kernel", "owner", "modules"])).optional(), agentCallable: z.boolean().optional(),
   outputSchema: z.json().nullable(), examples: z.array(toolExampleOutput).nullable(), sideEffects: z.array(z.string()).nullable(),
   errors: z.array(toolErrorOutput).nullable(), retry: z.string(), idempotent: z.boolean() }));
 export const secretGetOutput = z.object({ value: z.record(z.string(), z.string()) });

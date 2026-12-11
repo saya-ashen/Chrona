@@ -92,7 +92,7 @@ test("lease expiry blocks only the affected foreground session until actual stop
   now = running.leaseUntil!;
   expect(await api.runs.expireLeases()).toBe(1);
   expect(await api.runs.expireLeases()).toBe(0);
-  expect(await db.run.findUniqueOrThrow({ where: { id: running.id } })).toMatchObject({ status: "failed", stopStatus: "unknown", leaseUntil: null });
+  expect(await db.run.findUniqueOrThrow({ where: { id: running.id } })).toMatchObject({ status: "failed", stopStatus: "unknown", leaseUntil: running.leaseUntil });
   expect(await api.runs.claimNext("background")).toBeNull();
   const independentBackground = await enqueue((await createTestAgentContext(db, workspaceId)).id, "background");
   expect((await api.runs.claimNext("background"))?.id).toBe(independentBackground.id);
@@ -102,6 +102,7 @@ test("lease expiry blocks only the affected foreground session until actual stop
   expect((await api.runs.claimNext("foreground"))?.id).toBe(otherSession.id);
   expect(await api.runs.claimNext("foreground")).toBeNull();
   await api.runs.finish(running.id, finished, { stopEvidence: "provider_exited" });
+  expect(await db.run.findUniqueOrThrow({ where: { id: running.id } })).toMatchObject({ status: "timed_out", stopStatus: "confirmed", leaseUntil: null });
   expect((await api.runs.claimNext("foreground"))?.id).toBe(sameSession.id);
   await api.runs.finish(sameSession.id, finished, { stopEvidence: "provider_exited" });
   expect((await api.runs.claimNext("background"))?.id).toBe(background.id);

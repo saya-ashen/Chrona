@@ -1,19 +1,19 @@
 import { join } from "node:path";
 import { z } from "zod";
-import { gitUpstreamSchema, moduleSourceCommitSchema } from "@chrona/contracts/steward";
+import { candidateIntentSchema, gitUpstreamSchema, moduleSourceCommitSchema } from "@chrona/contracts/steward";
 import type { Prisma } from "@chrona/db";
 import type { StewardPorts } from "../ports";
 import { StewardError } from "../errors";
 import { assertExternalModule } from "./module-identity";
 import { recordWithdrawal } from "../notification-facts";
 
-export const intentSchema = z.object({ changes: z.array(z.string().trim().min(1).max(500)).min(1).max(20),
-  preserves: z.array(z.string().trim().min(1).max(500)).max(20).default([]) }).strict();
+export const intentSchema = candidateIntentSchema;
 export type TestReport = { stdout: string; stderr: string; exitCode: number }[];
 export type ContinuityReport = { status: "passed" | "failed" | "skipped"; reason?: string; fromSchema: number | null; toSchema: number; migrated: boolean };
 const gitSourceSchema = z.object({ commit: moduleSourceCommitSchema, upstream: gitUpstreamSchema.optional() }).strict();
 const legacyGitSchema = gitSourceSchema.extend({ seeded: z.boolean().optional() });
-const gitVersionSchema = gitSourceSchema.extend({ runtimeDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() });
+const gitVersionSchema = gitSourceSchema.extend({ runtimeDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  initialMaterialDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() });
 export type BuildReport = { git?: z.infer<typeof gitVersionSchema>; legacyGit?: z.infer<typeof legacyGitSchema>; exactReleaseUpdate?: import("./module-install-types").ExactReleaseBaseline; tests: TestReport;
   continuity?: ContinuityReport; migration?: TestReport[number]; errors?: string[];
   checkedActivation?: { activeHash: string | null; activationId: string | null };

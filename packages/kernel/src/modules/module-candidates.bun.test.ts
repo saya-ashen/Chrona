@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
@@ -75,7 +75,13 @@ test("admission and receipt access require current exact caller and owner identi
   await expect(checkCandidates(f.ports, f.workspace.id, recipient, { requestKey: receipt.requestKey })).rejects.toMatchObject({ code: "not_found" });
   const other = await f.db.workspace.create({ data: { name: "other" } });
   await expect(checkCandidates(f.ports, other.id, owner, { receiptId: receipt.receiptId })).rejects.toMatchObject({ code: "not_found" });
-  await f.db.module.update({ where: { id: f.author.id }, data: { activeHash: "b".repeat(64) } });
+  const upgraded = { ...f.caller, hash: "b".repeat(64) };
+  await f.db.moduleVersion.create({ data: { moduleId: f.author.id, hash: upgraded.hash, manifest: manifest("author", true),
+    source: "user", intent: {}, report: {}, status: "approved" } });
+  await f.db.module.update({ where: { id: f.author.id }, data: { activeHash: upgraded.hash } });
+  expect(await checkCandidates(f.ports, f.workspace.id, upgraded, { receiptId: receipt.receiptId })).toEqual(receipt);
+  expect(await checkCandidates(f.ports, f.workspace.id, upgraded, { requestKey: receipt.requestKey, admissionId: receipt.admissionId })).toEqual(receipt);
+  await expect(submitCandidates(f.ports, f.workspace.id, upgraded, f.submission)).rejects.toMatchObject({ code: "forbidden" });
   await expect(checkCandidates(f.ports, f.workspace.id, f.caller, { receiptId: receipt.receiptId })).rejects.toMatchObject({ code: "forbidden" });
 });
 
@@ -137,7 +143,7 @@ test("a name occupied during material retention prevents publishing the new cand
   }
 });
 
-test("source exports only the admitted baseline and preserves an occupied destination", async () => {
+test("[KERNEL-107] source exports only the admitted baseline and preserves an occupied destination", async () => {
   const f = await fixture();
   const module = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "existing" } });
   const files: ModuleFile[] = [{ path: "module.json", bytes: Buffer.from(JSON.stringify(manifest("existing"))) },
@@ -148,7 +154,26 @@ test("source exports only the admitted baseline and preserves an occupied destin
   await f.db.module.update({ where: { id: module.id }, data: { activeHash: hash } });
   const admission = await admitCandidates(f.ports, f.workspace.id, owner, { ...f.input, requestKey: "baseline", target: { name: "existing", moduleId: module.id, expectedActiveHash: hash } });
   const request = { admissionId: admission.admissionId, moduleId: module.id, hash: hash, to: "baseline" };
-  expect(await candidateSource(f.ports, f.workspace.id, f.caller, request)).toEqual({ moduleId: module.id, hash, materialDigest: hash });
+  const checkout = () => candidateSource(f.ports, f.workspace.id, f.caller, request);
+  await mkdir(join(f.root, "baseline"));
+  const write = ModuleDirectory.prototype.write;
+  const staging = spyOn(ModuleDirectory.prototype, "write").mockImplementation(async function (this: ModuleDirectory, file) {
+    await write.call(this, file);
+    await f.db.workspace.update({ where: { id: f.workspace.id }, data: { name: "write during checkout" } });
+    throw new Error("injected disk failure while staging checkout");
+  });
+  try { await expect(checkout()).rejects.toMatchObject({ code: "invalid" }); }
+  finally { staging.mockRestore(); }
+  expect(await readdir(join(f.root, "baseline"))).toEqual([]);
+  expect((await f.db.workspace.findUniqueOrThrow({ where: { id: f.workspace.id } })).name).toBe("write during checkout");
+
+  const publication = spyOn(ModuleDirectory.prototype, "publish").mockRejectedValueOnce(new Error("injected checkout publication failure"));
+  try { await expect(checkout()).rejects.toMatchObject({ code: "invalid" }); }
+  finally { publication.mockRestore(); }
+  expect(await readdir(join(f.root, "baseline"))).toEqual([]);
+  expect((await readdir(f.root)).filter(name => name.startsWith(".checkout-"))).toEqual([]);
+
+  expect(await checkout()).toEqual({ moduleId: module.id, hash, materialDigest: hash });
   expect(moduleMaterialDigest(await snapshotModuleMaterial(f.root, "baseline", { verifyTree: true }))).toBe(hash);
   const exported = join(f.root, "baseline/index.ts");
   expect((await stat(exported)).mode & 0o777).toBe(0o755);

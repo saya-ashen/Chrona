@@ -86,10 +86,14 @@ test("seven-day boundary is strict for every expiring model; current failure-pol
     f.db.moduleInvocation.findMany({ select: { id: true }, orderBy: { id: "asc" } }),
     f.db.moduleCall.findMany({ select: { id: true }, orderBy: { id: "asc" } }),
     f.db.moduleRun.findMany({ select: { id: true }, orderBy: { id: "asc" } }),
-    f.db.kernelFact.findMany({ select: { id: true }, orderBy: { id: "asc" } }),
     f.db.audit.findMany({ select: { id: true }, orderBy: { id: "asc" } }),
   ]);
   for (const rows of retainedRows) expect(rows).toEqual([{ id: "boundary" }, { id: "new" }]);
+  const facts = await f.db.kernelFact.findMany({ orderBy: { id: "asc" } });
+  expect(facts).toHaveLength(3);
+  expect(facts[0]?.payload).toMatchObject({ type: "lifecycle" });
+  expect(facts[1]?.payload).toMatchObject({ type: "lifecycle" });
+  expect(facts[2]).toMatchObject({ id: "old", payload: {}, consumedBy: "removed-app", consumedAt: old });
   expect((await f.db.moduleExecutionResult.findMany({ select: { id: true }, orderBy: { id: "asc" } })).map(r => r.id)).toEqual(["boundary", "current-policy", "new"]);
   expect(await f.db.run.findUniqueOrThrow({ where: { id: "old" } })).toMatchObject({ eventSequence: 1 });
   await f.db.$transaction(tx => appendRunEventIn(tx, "old", "progress", { afterPrune: true }, now));
@@ -199,7 +203,7 @@ test("completed provider reservations and completion events remain replayable af
     runId: "completion", kind: "completion", providerId: "provider", moduleId: f.moduleId, hash: "hash", revision: "r1",
     declaration: {}, providerOptions: {}, completion: { reservationId: "reservation", maxOutputTokens: 20, limits: { maxOutputTokens: 20, eventTimeoutMs: 1000 } },
   } });
-  await f.db.agentRunAdmission.create({ data: { runId: "completion", moduleId: f.moduleId, hash: "hash", targets: [], content: {} } });
+  await f.db.agentRunAdmission.create({ data: { runId: "completion", moduleId: f.moduleId, hash: "hash", targets: [], attachments: {} } });
   await f.event("completion", 1, { kind: "completion", payload: { text: "retained" } });
   await f.event("completion", 2);
   const ports = { db: f.db, now: () => now, dataDir: "/tmp", publicUrl: null };
@@ -220,9 +224,13 @@ test("facts preserve active or paused consumer ACKs, pending pages, withdrawals 
   await f.fact("future-type", { payload: { type: "future" } });
   await f.fact("recent-ack", { consumedAt: now });
   await f.fact("orphan");
-  expect(await pruneHistory(f.db, now)).toMatchObject({ facts: 1 });
-  expect(await f.db.kernelFact.findUnique({ where: { id: "orphan" } })).toBeNull();
-  expect(await f.db.kernelFact.count()).toBe(5);
+  expect(await pruneHistory(f.db, now)).toMatchObject({ facts: 3 });
+  expect(await f.db.kernelFact.findMany({ where: { id: { in: ["ack-retry", "withdraw", "orphan"] } },
+    select: { payload: true } })).toEqual([{ payload: {} }, { payload: {} }, { payload: {} }]);
+  expect(await f.db.kernelFact.findUnique({ where: { id: "pending" } })).toMatchObject({ payload: { type: "lifecycle" } });
+  expect(await f.db.kernelFact.findUnique({ where: { id: "recent-ack" } })).toMatchObject({ payload: { type: "lifecycle" } });
+  expect(await f.db.kernelFact.findUnique({ where: { id: "future-type" } })).toMatchObject({ payload: { type: "future" } });
+  expect(await pruneHistory(f.db, new Date(now.getTime() + 3600_000))).toMatchObject({ facts: 0 });
   expect(await f.db.kernelFactConsumer.findUniqueOrThrow({ where: { workspaceId: f.workspaceId } })).toMatchObject({ revision: "selection", moduleId: f.moduleId });
 });
 

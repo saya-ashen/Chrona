@@ -40,7 +40,7 @@ test.each(["unknown", "confirmed", "rotation"] as const)("restart reconciles per
     endpoints: { health: "health", start: "start", status: "status", inject: "inject", abort: "abort", release: "release" },
   });
   const context = await admitContextPrimitive(ports, principal, "context", { requestKey: "context" }) as { contextId: string };
-  await admitContextPrimitive(ports, principal, "run", { contextId: context.contextId, requestKey: "run", prompt: "offline", lane: "foreground", tools: [], content: [] });
+  await admitContextPrimitive(ports, principal, "run", { contextId: context.contextId, requestKey: "run", prompt: "offline", lane: "foreground", tools: [], attachments: [] });
   const runs = createRuns(ports, workspace.id), run = (await runs.claimNext("foreground"))!;
   // Admission already froze the selected Provider before this host died.
   expect(await db.agentRunProvider.findUniqueOrThrow({ where: { runId: run.id } })).toMatchObject({ providerId: binding.id, moduleId: backend.id, hash: backend.activeHash });

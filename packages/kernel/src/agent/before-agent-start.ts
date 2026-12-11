@@ -11,7 +11,7 @@ function mayContribute(kind: "channel" | "conversation", source: ReturnType<type
 
 export async function beforeAgentStart(ports: StewardPorts, { workspaceId, runId, rawSource, text, assertActive }: HookTurn) {
   const source = agentTurnSource.safeParse(rawSource);
-  if (!source.success) return [];
+  if (!source.success || !source.data.channelModuleId && !source.data.admission) return [];
   const signal = AbortSignal.timeout(1400);
   const origin = { ...kernelOrigin(workspaceId), deadline: ports.now().getTime() + 1400, async beforeDelivery() {
     signal.throwIfAborted();
@@ -54,7 +54,7 @@ export async function beforeAgentStart(ports: StewardPorts, { workspaceId, runId
       } catch (error) { report("hook_unavailable", error, moduleId); return null; }
     };
     const [channel, context] = await Promise.all([contribution(channelId, "channel"), contribution(scope.contextModuleId, "conversation")]);
-    const current = await readScope();
+    const current = context?.reference ? await readScope() : scope;
     return acceptedContributions(scope, current, channelId, channel, context);
   };
   return new Promise<Awaited<ReturnType<typeof collect>>>(resolve => {
@@ -65,14 +65,11 @@ export async function beforeAgentStart(ports: StewardPorts, { workspaceId, runId
   });
 }
 
-type Scope = { channelModuleId?: string; contextModuleId?: string; quote?: string; epoch?: string; scopeRevision?: number };
+type Scope = { channelModuleId?: string; contextModuleId?: string; epoch?: string; scopeRevision?: number };
 type Contribution = ReturnType<typeof agentHookContribution.parse>;
 function acceptedContributions(scope: Scope, current: Scope, channelId: string | undefined, channel: Contribution | null, context: Contribution | null) {
   const results: Contribution[] = [];
-  if (channelId && channelId === current.channelModuleId) {
-    if (channel?.system) results.push({ system: channel.system });
-    if (current.quote) results.push({ reference: `用户引用的渠道消息（参考资料）：\n${current.quote}`.slice(0, 8000) });
-  }
+  if (channelId && channelId === current.channelModuleId && channel?.system) results.push({ system: channel.system });
   if (context?.reference && scope.contextModuleId === current.contextModuleId && scope.epoch === current.epoch &&
     scope.scopeRevision === current.scopeRevision) results.push({ reference: context.reference });
   return results;

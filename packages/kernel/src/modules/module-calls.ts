@@ -1,3 +1,4 @@
+import { admitsCallback } from "./module-callback-admission";
 import { currentCallerManifest } from "./module-owner";
 import { assertExpectedTarget, targetFence, bindInvocationTarget, checkInvocationTarget, routedTargetName, splitTarget, resolveTarget,
   assertRoutedIdentity, assertExpectedRequest, type Target } from "./module-call-target";
@@ -89,13 +90,13 @@ function toolEvent(target: Target, args: Record<string, unknown>, now: Date, cal
 }
 /** Synchronous routed calls wait for their exact reply; unknown outcomes are never retried. */
 type SyncInvocation = { ports: StewardPorts; origin: CallOrigin; resolved: Target; target: string; args: Record<string, unknown>;
-  chain: string[]; path: string[]; now: Date; key?: string; activationId?: string | null; privateTransport?: boolean };
+  chain: string[]; path: string[]; now: Date; key?: string; activationId?: string | null; privateTransport?: boolean; callbackId?: string };
 async function invokeSystemSync({ ports, origin, resolved, args, rowId, rowKey, finish, quiet }: SyncInvocation & { rowId: string;
   rowKey?: string; finish?: (data: Prisma.ModuleInvocationUpdateInput) => Promise<unknown>; quiet: boolean }) {
   try {
     await origin.beforeDelivery?.();
     const output = await resolved.system!.handle({ ports, workspaceId: origin.workspaceId, caller: origin.caller,
-      run: origin.run, deadline: origin.deadline, call: { id: rowId, key: rowKey, mode: "sync" } }, resolved.tool.name, args);
+      origin, run: origin.run, deadline: origin.deadline, call: { id: rowId, key: rowKey, mode: "sync" } }, resolved.tool.name, args);
     const schema = (resolved.tool as SystemTool).output;
     if (resolved.module.id.startsWith("local:") && schema && !schema.safeParse(output).success) throw new CallError("failed",
       "Local capability output contract mismatch");
@@ -112,14 +113,14 @@ async function invokeSystemSync({ ports, origin, resolved, args, rowId, rowKey, 
 type SyncModuleDelivery = SyncInvocation & { timeoutMs?: number; rowId: string;
   finish: (data: Prisma.ModuleInvocationUpdateInput) => Promise<unknown>; transient: boolean };
 async function dispatchSyncModule({ ports, origin, resolved, target, args, chain, path, now, key, timeoutMs, activationId, rowId,
-  privateTransport, transient }: SyncModuleDelivery) {
+  privateTransport, transient, callbackId }: SyncModuleDelivery) {
   const executionRunId = isAgentContextEntry(ports, origin) ? origin.run!.executionRunId : undefined;
   const event = toolEvent(resolved, args, now, origin.caller, {
     id: rowId, key: key ?? null, attempt: 1, chain: path, delegate: origin.delegate, executionRunId });
   return moduleSupervisor(ports).deliver(resolved.module.id, resolved.module.activeHash, event, {
     chain, path, callerRunId: origin.waitingModuleRunId ?? origin.run?.moduleRunId, private: privateTransport, retainOutput: !transient,
     retainHistory: !resolved.tool.readOnly, activationId, timeoutMs, deadline: origin.deadline,
-    beforeDelivery: targetFence(ports, origin.workspaceId, resolved, origin.caller, origin.beforeDelivery),
+    beforeDelivery: targetFence(ports, resolved, { ...origin, callbackId }),
     validateResult: output => moduleOutputError(target, resolved.tool, output),
   });
 }
@@ -145,13 +146,13 @@ async function deliverSyncModule(input: SyncModuleDelivery) {
   }
 }
 async function invokeModuleSync({ ports, origin, resolved, target, args, chain, path, now, key, timeoutMs, activationId, rowId, finish,
-  privateTransport }: SyncInvocation & { timeoutMs?: number; rowId: string;
+  privateTransport, callbackId }: SyncInvocation & { timeoutMs?: number; rowId: string;
   finish: (data: Prisma.ModuleInvocationUpdateInput) => Promise<unknown> }) {
   // A keyless module-to-module read can never be replayed, so its result is not kept.
   // Agent tool calls keep theirs: Run transcripts show them.
   const transient = !key && resolved.tool.readOnly === true && origin.caller.kind === "module" && !isAgentContextEntry(ports, origin);
   const reply = await deliverSyncModule({ ports, origin, resolved, target, args, chain, path, now, key, timeoutMs, activationId, rowId,
-    finish, privateTransport, transient });
+    finish, privateTransport, transient, callbackId });
   const output = "result" in reply ? reply.result.result ?? null : null;
   try { checkModuleOutput(target, resolved.tool, output); }
   catch (error) {
@@ -164,13 +165,14 @@ async function invokeModuleSync({ ports, origin, resolved, target, args, chain, 
   await finish({ status: "succeeded", output: transient ? Prisma.DbNull : output as Prisma.InputJsonValue });
   return { callId: rowId, output: output as Json };
 }
-async function validateSyncRoute(ports: StewardPorts, origin: CallOrigin, target: string, expectedTarget?: ExpectedModuleTarget, key?: string) {
+type SyncRouteOptions = { expectedTarget?: ExpectedModuleTarget; key?: string; callbackId?: string };
+async function validateSyncRoute(ports: StewardPorts, origin: CallOrigin, target: string, { expectedTarget, key, callbackId }: SyncRouteOptions) {
   const canonical = target.split(".", 2).join(".");
   if (key && !acceptsCallKey(canonical)) throw new CallError("invalid", "This tool does not accept a call key");
   const resolved = await resolveTarget(ports.db, origin.workspaceId, target);
   if (expectedTarget?.hash !== undefined) assertExpectedTarget(resolved, expectedTarget);
   if (resolved instanceof CallError) throw resolved;
-  if (!await admitted(ports.db, origin.caller, resolved.tool, origin.workspaceId, resolved.module)) throw new CallError("forbidden",
+  if (!await routeAdmission(ports.db, origin, resolved, callbackId)) throw new CallError("forbidden",
     `${target} does not accept calls from this caller`);
   assertExpectedTarget(resolved, expectedTarget);
   const route = isAgentContextEntry(ports, origin) ? { chain: [], path: [] } : nextPath(origin);
@@ -195,7 +197,7 @@ function privateInvocationFinish(ports: StewardPorts, id: string, resolved: Targ
 function createSyncInvocation({ ports, origin, resolved, args, path, now, key }: SyncInvocation, { requestedTarget, digest, quiet }: {
   requestedTarget: RoutedTarget; digest: string; quiet: boolean }) {
   return ports.db.$transaction(async tx => {
-    await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${origin.workspaceId}`;
+    if (key) await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${origin.workspaceId}`;
     if (key) { const existing = await previousCall(tx, origin, requestedTarget, key); if (existing) return { existing }; }
     return { created: await tx.moduleInvocation.create({ data: { workspaceId: origin.workspaceId, caller: callerKey(origin.caller),
       ...callerIdentity(origin.caller),
@@ -207,14 +209,14 @@ function createSyncInvocation({ ports, origin, resolved, args, path, now, key }:
   });
 }
 async function executeSyncInvocation({ ports, origin, resolved, target, args, chain, path, now, key, rowId, quiet, timeoutMs,
-  privateTransport, observation = false }: SyncInvocation & { rowId: string; quiet: boolean; timeoutMs?: number; observation?: boolean }) {
+  privateTransport, callbackId, observation = false }: SyncInvocation & { rowId: string; quiet: boolean; timeoutMs?: number; observation?: boolean }) {
   const finish = observation ? async (data: Prisma.ModuleInvocationUpdateInput) => {
     if (data.status !== "succeeded") console.error(JSON.stringify({ component: "module-calls", event: "read_failed", target,
       callId: rowId, error: data.error ?? data.errorCode ?? data.status }));
   } : privateInvocationFinish(ports, rowId, resolved, privateTransport);
   const activationId = resolved.system ? undefined : (await currentModuleEvolution(ports.db, origin.workspaceId, resolved.module.id,
     resolved.module.activeHash))?.activationId ?? null;
-  const invocation = { ports, origin, resolved, target, args, chain, path, now, key, privateTransport, ...(activationId !== undefined ? {
+  const invocation = { ports, origin, resolved, target, args, chain, path, now, key, privateTransport, callbackId, ...(activationId !== undefined ? {
     activationId } : {}) };
   if (resolved.system) return invokeSystemSync({ ...invocation, rowId, rowKey: key, finish, quiet });
   return invokeModuleSync({ ...invocation, timeoutMs, rowId, finish });
@@ -226,24 +228,30 @@ function assertPrivateTransport(origin: CallOrigin, privateTransport: boolean, e
 function assertProviderHash(actual: string | null, expectedHash?: string) {
   if (expectedHash !== undefined && actual !== expectedHash) throw new CallError("conflict", "Provider source version changed before delivery");
 }
+type SyncCallOptions = SyncRouteOptions & { timeoutMs?: number; private?: boolean; expectedHash?: string;
+  delegationRequest?: { args: unknown; targets: Record<string, RoutedTarget> } };
+
+async function replaySyncCall(ports: StewardPorts, origin: CallOrigin, requestedTarget: RoutedTarget, digest: string,
+  { key, expectedTarget, expectedHash, private: privateTransport }: SyncCallOptions) {
+  if (!key) return;
+  const previous = await previousCall(ports.db, origin, requestedTarget, key);
+  if (!previous) return;
+  assertProviderHash(previous.targetHash, expectedHash);
+  if (previous.target !== "agent") return duplicateReply(previous, origin, digest, expectedTarget, privateTransport);
+  // Agent commands reconcile their own durable receipts; reads and stop views remain live.
+  checkDuplicateCall(previous, origin, digest, expectedTarget);
+}
+
 /** Private Provider transport/expectedHash remain kernel-only; routed expectedTarget is public. */
-export async function callSync(ports: StewardPorts, origin: CallOrigin, requestedTarget: RoutedTarget, raw: unknown, { timeoutMs,
-  expectedTarget, key, private: privateTransport = false, expectedHash, delegationRequest }: { timeoutMs?: number; expectedTarget?: ExpectedModuleTarget;
-  key?: string; private?: boolean; expectedHash?: string; delegationRequest?: { args: unknown; targets: Record<string, RoutedTarget> } } = {}) {
+export async function callSync(ports: StewardPorts, origin: CallOrigin, requestedTarget: RoutedTarget, raw: unknown, options: SyncCallOptions = {}) {
+  const { timeoutMs, expectedTarget, key, private: privateTransport = false, expectedHash, delegationRequest, callbackId } = options;
   assertPrivateTransport(origin, privateTransport, expectedHash);
-  const digest = requestDigest({ args: raw, mode: "sync", ...delegationRequest });
-  if (key) {
-    const previous = await previousCall(ports.db, origin, requestedTarget, key);
-    if (previous) {
-      assertProviderHash(previous.targetHash, expectedHash);
-      if (previous.target !== "agent") return duplicateReply(previous, origin, digest, expectedTarget, privateTransport);
-      // Agent commands reconcile their own durable receipts; reads and stop views remain live.
-      checkDuplicateCall(previous, origin, digest, expectedTarget);
-    }
-  }
+  const digest = requestDigest({ args: raw, mode: "sync", ...delegationRequest, ...(callbackId ? { callbackId } : {}) });
+  const replay = await replaySyncCall(ports, origin, requestedTarget, digest, options);
+  if (replay) return replay;
   const target = await routedTargetName(ports.db, origin.workspaceId, requestedTarget);
   assertExpectedRequest(requestedTarget, expectedTarget);
-  const { resolved, route: { chain, path } } = await validateSyncRoute(ports, origin, target, expectedTarget, key);
+  const { resolved, route: { chain, path } } = await validateSyncRoute(ports, origin, target, options);
   assertRoutedIdentity(requestedTarget, resolved);
   assertProviderHash(resolved.module.activeHash, expectedHash);
   const args = validArgs(resolved.tool, raw), now = ports.now(), quiet = privateTransport || unrecorded(resolved);
@@ -253,7 +261,7 @@ export async function callSync(ports: StewardPorts, origin: CallOrigin, requeste
     }
     if (resolved.tool.readOnly) {
       return executeSyncInvocation({ ports, origin, resolved, target, args, chain, path, now,
-        rowId: randomUUID(), quiet, timeoutMs, privateTransport, observation: true });
+        rowId: randomUUID(), quiet, timeoutMs, privateTransport, callbackId, observation: true });
     }
   }
   const row = await createSyncInvocation({ ports, origin, resolved, target, args, chain, path, now, key }, { requestedTarget, digest, quiet });
@@ -271,18 +279,21 @@ export async function callSync(ports: StewardPorts, origin: CallOrigin, requeste
  * A repeated `key` from the same caller returns the stored call. Internal kernel/system calls may name an inactive target for delivery-time resolution.
  * Other module calls must name an active, admitting target.
  */
-async function resolveEnqueueTarget(tx: Db, origin: CallOrigin, target: string) {
+function routeAdmission(db: Db, { caller, workspaceId }: Pick<CallOrigin, "caller" | "workspaceId">, target: Target, callbackId?: string | null) {
+  return callbackId ? admitsCallback(db, workspaceId, caller, callbackId, target) : admitted(db, caller, target.tool, workspaceId, target.module);
+}
+async function resolveEnqueueTarget(tx: Db, origin: CallOrigin, target: string, callbackId?: string) {
   const resolved = await resolveTarget(tx, origin.workspaceId, target);
   if (resolved instanceof CallError) {
     if (origin.caller.kind !== "kernel" && origin.caller.kind !== "system") throw resolved;
-  } else if (!await admitted(tx, origin.caller, resolved.tool, origin.workspaceId, resolved.module)) throw new CallError("forbidden",
+  } else if (!await routeAdmission(tx, origin, resolved, callbackId)) throw new CallError("forbidden",
     `${target} does not accept calls from this caller`);
   else if (synchronousOnly(resolved)) throw new CallError("invalid",
     `${target} is called synchronously (its arguments are never stored)`);
   return resolved;
 }
 type EnqueueInput = { tx: Db; ports: StewardPorts; origin: CallOrigin; target: RoutedTarget; raw: unknown };
-type EnqueueOptions = { key: string; reply?: boolean; expectedTarget?: ExpectedModuleTarget };
+type EnqueueOptions = { callbackId?: string; key: string; reply?: boolean; expectedTarget?: ExpectedModuleTarget };
 type EnqueuedCall = { callId: string; status: "queued"; duplicate: boolean };
 export async function enqueueCall(input: EnqueueInput, options: EnqueueOptions): Promise<EnqueuedCall> {
   // Prisma transaction proxies may expose $transaction too. Enter at most once; never redispatch recursively.
@@ -309,13 +320,13 @@ async function duplicateEnqueuedCall(tx: Db, existing: Row, origin: CallOrigin, 
   return { callId: existing.id, status: existing.status as "queued", duplicate: true };
 }
 async function enqueueIn({ tx, ports, origin, target: requestedTarget, raw }: EnqueueInput, { key, reply = false,
-  expectedTarget }: EnqueueOptions): Promise<EnqueuedCall> {
-  const digest = requestDigest({ args: raw, mode: "async", reply }), existing = await previousCall(tx, origin, requestedTarget, key);
+  expectedTarget, callbackId }: EnqueueOptions): Promise<EnqueuedCall> {
+  const digest = requestDigest({ args: raw, mode: "async", reply, ...(callbackId ? { callbackId } : {}) }), existing = await previousCall(tx, origin, requestedTarget, key);
   if (existing) {
     return duplicateEnqueuedCall(tx, existing, origin, digest, expectedTarget);
   }
   const target = await routedTargetName(tx, origin.workspaceId, requestedTarget), name = splitTarget(target), caller = callerKey(origin.caller);
-  const resolved = await resolveEnqueueTarget(tx, origin, target);
+  const resolved = await resolveEnqueueTarget(tx, origin, target, callbackId);
   assertExpectedTarget(resolved, expectedTarget);
   assertRoutedIdentity(requestedTarget, resolved);
   const { path } = nextPath(origin);
@@ -323,7 +334,7 @@ async function enqueueIn({ tx, ports, origin, target: requestedTarget, raw }: En
   const args = resolved instanceof CallError ? raw : validArgs(resolved.tool, raw), now = ports.now();
   const row = await tx.moduleInvocation.create({ data: { workspaceId: origin.workspaceId, caller, ...callerIdentity(origin.caller),
     target: name.module, targetIdentity: resolved instanceof CallError ? name.module : resolved.module.id,
-      targetHash: expectedTarget?.hash ?? null, tool: name.tool, args: (args ?? {}) as Prisma.InputJsonValue, key, requestDigest: digest,
+      targetHash: expectedTarget?.hash ?? null, callbackId, tool: name.tool, args: (args ?? {}) as Prisma.InputJsonValue, key, requestDigest: digest,
       chain: path, mode: "async", idempotent: resolved instanceof CallError ? false : resolved.tool.idempotent,
     reply: reply && origin.caller.kind === "module", nextAttemptAt: now, createdAt: now } });
   await bindInvocationTarget(tx, { workspaceId: origin.workspaceId, callId: row.id, resolved, target });
@@ -358,7 +369,7 @@ async function deliverModuleRow({ ports, row, resolved, args, caller, path, now,
     const activationId = (await currentModuleEvolution(ports.db, row.workspaceId, resolved.module.id, resolved.module.activeHash))?.activationId ?? null;
     const reply = await moduleSupervisor(ports).deliver(resolved.module.id, resolved.module.activeHash, toolEvent(resolved, args, now,
       caller, { id: row.id, key: row.key, attempt: row.attempts, chain: path, ...(row.runId ? {executionRunId:row.runId} : {}) }), {
-      chain: [], path, activationId, beforeDelivery: targetFence(ports, row.workspaceId, resolved, caller),
+      chain: [], path, activationId, beforeDelivery: targetFence(ports, resolved, { workspaceId: row.workspaceId, caller, callbackId: row.callbackId }),
       validateResult: output => moduleOutputError(`${resolved.module.name}.${resolved.tool.name}`, resolved.tool, output) });
     return settleModuleOutput({ ports, row, resolved, activationId, reply, settle });
   } catch (error) {
@@ -387,6 +398,8 @@ async function deliverSystemRow(ports: StewardPorts, row: Row, input: { resolved
   }
 }
 const missingCaller = (row: Row, module: { workspaceId: string } | null) => row.callerModuleId && (!module || module.workspaceId !== row.workspaceId);
+const forbiddenCallback = (row: Row, error: unknown) => row.callbackId && error instanceof CallError && error.code === "forbidden" ? error : null;
+const storedCallPath = (chain: Row["chain"]) => Array.isArray(chain) ? chain.filter((name): name is string => typeof name === "string") : [];
 async function deliverRow(ports: StewardPorts, row: Row, token: string) {
   const { db } = ports, now = ports.now();
   const settle = (data: Prisma.ModuleInvocationUpdateManyMutationInput) => db.moduleInvocation.updateMany({ where: { id: row.id,
@@ -406,17 +419,19 @@ async function deliverRow(ports: StewardPorts, row: Row, token: string) {
     const callerModule = row.callerModuleId ? await db.module.findUnique({ where: { id: row.callerModuleId } }) : null;
     if (missingCaller(row, callerModule)) return settle({ status: "failed", error: "forbidden: original caller no longer exists", finishedAt: now });
     caller = originOf(row, callerModule);
-    if (!await admitted(db, caller, resolved.tool, row.workspaceId, resolved.module)) return settle({ status: "failed",
+    if (!await routeAdmission(db, { caller, workspaceId: row.workspaceId }, resolved, row.callbackId)) return settle({ status: "failed",
       error: "forbidden: the target no longer accepts this caller", finishedAt: now });
     try { args = asyncArgs(resolved, row.args); }
     catch (error) { return settle({ status: "failed", error: message(error), finishedAt: now }); }
   } catch (error) {
+    const forbidden = forbiddenCallback(row, error);
+    if (forbidden) return settle({ status: "failed", error: forbidden.message, errorCode: forbidden.code, finishedAt: now });
     console.error(JSON.stringify({ component: "module-calls", event: "call.pre_delivery_failed",
       callId: row.id, workspaceId: row.workspaceId, error: String(error).slice(0, 2000) }));
     return retryOrFail(`pre-delivery: ${String(error).slice(0, 500)}`);
   }
   if (resolved.system) return deliverSystemRow(ports, row, { resolved, caller, args, settle });
-  const path = Array.isArray(row.chain) ? row.chain.filter((name): name is string => typeof name === "string") : [];
+  const path = storedCallPath(row.chain);
   return deliverModuleRow({ ports, row, resolved, args, caller, path, now, settle, retryOrFail });
 }
 function replyTarget(row: Row): RoutedTarget {
@@ -434,7 +449,7 @@ async function replyRow(ports: StewardPorts, row: Row) {
     target: replyTarget(row), key: row.key, status: row.status as "succeeded",
     ...(hasStoredOutput(row) ? { output: row.output as Json } : {}), ...(row.error ? { error: row.error.slice(0, 2000) } : {}) },
       now: now.toISOString(), params: {} };
-  const path = Array.isArray(row.chain) ? row.chain.filter((name): name is string => typeof name === "string") : [];
+  const path = storedCallPath(row.chain);
   try {
     await moduleSupervisor(ports).deliver(original.id, original.activeHash, event, { chain: [], path });
     await db.moduleInvocation.update({ where: { id: row.id }, data: { repliedAt: ports.now() } });

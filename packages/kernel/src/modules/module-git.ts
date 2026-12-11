@@ -18,13 +18,32 @@ const gitEnvironment = { ...safeEnvironment, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFI
 const gitActor = { GIT_AUTHOR_NAME: "Chrona", GIT_AUTHOR_EMAIL: "chrona@localhost",
   GIT_COMMITTER_NAME: "Chrona", GIT_COMMITTER_EMAIL: "chrona@localhost" };
 
-export function moduleGit(repo: string, args: string[], options: { input?: Buffer; maxBuffer?: number } = {}): Promise<Buffer> {
+type GitProgress = (phase: "receive" | "resolve", percent: number) => void;
+
+function gitProgressReader(report: GitProgress) {
+  let pending = "";
+  return (chunk: Buffer) => {
+    const lines = (pending + chunk.toString()).split(/[\r\n]/);
+    pending = lines.pop()!.slice(-256);
+    for (const line of lines) {
+      const match = /^(Receiving objects|Resolving deltas):\s*(\d{1,3})%/.exec(line);
+      if (match) report(match[1] === "Receiving objects" ? "receive" : "resolve", Number(match[2]));
+    }
+  };
+}
+
+export function moduleGit(repo: string, args: string[], options: {
+  input?: Buffer; maxBuffer?: number; fetchHttps?: boolean; onProgress?: GitProgress;
+} = {}): Promise<Buffer> {
   const command = ["--no-replace-objects", "-c", `core.hooksPath=${noHooks}`, "-c", "core.fsmonitor=false",
     "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
+    ...(options.fetchHttps ? ["-c", "protocol.https.allow=always", "-c", "http.followRedirects=false"] : []),
     "-C", repo, ...args];
   return new Promise((accept, reject) => {
-    const child = execFile("git", command, { env: { ...gitEnvironment, ...gitActor, GIT_CEILING_DIRECTORIES: dirname(repo) }, encoding: "buffer",
-      maxBuffer: options.maxBuffer ?? 2 * 1024 * 1024, timeout: 30_000 }, (error, stdout, stderr) => {
+    const env = { ...gitEnvironment, PATH: process.env.PATH, ...gitActor, GIT_CEILING_DIRECTORIES: dirname(repo),
+      ...(options.onProgress ? { LC_ALL: "C" } : {}) };
+    const child = execFile("git", command, { env, encoding: "buffer",
+      maxBuffer: options.maxBuffer ?? 2 * 1024 * 1024, timeout: options.fetchHttps ? 120_000 : 30_000 }, (error, stdout, stderr) => {
       if (!error) return accept(stdout);
       const { code, killed } = error;
       const reason = code === "ENOENT" ? "Git is required for application source repositories"
@@ -32,6 +51,7 @@ export function moduleGit(repo: string, args: string[], options: { input?: Buffe
       console.error(JSON.stringify({ component: "module-git", event: "git.failed", operation: args[0], error: reason, code, detail: redactSensitiveText(stderr.toString().slice(-2000)) }));
       reject(new StewardError(code === "ENOENT" ? "not_found" : "conflict", reason));
     });
+    if (options.onProgress) child.stderr?.on("data", gitProgressReader(options.onProgress));
     child.stdin?.on("error", error => console.error(JSON.stringify({ component: "module-git", event: "git.stdin.failed", error: error.message })));
     child.stdin?.end(options.input);
   });
@@ -188,7 +208,7 @@ export async function withGitChanges<T>(operation: (changes: GitChanges) => Prom
   }
 }
 
-type InstalledSource = { moduleId: string; name: string; commit: string; from: { root: string; dir: string } };
+type InstalledSource = { moduleId: string; name: string; commit: string; from: { root: string; dir: string }; upstream?: Upstream };
 export async function retainGitSource<T>(context: ModuleContext, source: InstalledSource, changes: GitChanges, read: (repo: string) => Promise<T>) {
   const { commit, from, moduleId, name } = source;
   const current = await existingRepository(context, moduleId);
@@ -206,7 +226,7 @@ export async function retainGitSource<T>(context: ModuleContext, source: Install
   return createRepository(context, moduleId, commit, changes, async repo => {
     await importGitCommit(repo, from.root, from.dir, commit);
     const value = await read(repo);
-    const upstream = await releaseUpstream(context, name, commit);
+    const upstream = source.upstream ?? await releaseUpstream(context, name, commit);
     if (upstream) await setUpstream(repo, upstream, commit);
     return { commit, value };
   });
@@ -216,17 +236,15 @@ async function createRepository<T>(context: ModuleContext, moduleId: string, obj
   prepare: (repo: string) => Promise<{ commit: string; value: T }>) {
   await mkdir(context.platform, { recursive: true });
   const parent = await openModuleDirectory(context.platform, "repos", true);
+  const staging = await mkdtemp(join(context.platform, "repos", ".import-"));
   try {
-    const staging = await mkdtemp(join(context.platform, "repos", ".import-"));
-    try {
-      await initGit(staging, objectFormat);
-      const { commit, value } = await prepare(staging);
-      await moduleGit(staging, ["checkout", "--quiet", "-B", "main", commit]);
-      await parent.publish(basename(staging), moduleId, parent);
-      changes.push(() => rm(moduleRepository(context.platform, moduleId), { recursive: true, force: true }));
-      return value;
-    } finally { await rm(staging, { recursive: true, force: true }); }
-  } finally { await parent.close(); }
+    await initGit(staging, objectFormat);
+    const { commit, value } = await prepare(staging);
+    await moduleGit(staging, ["checkout", "--quiet", "-B", "main", commit]);
+    if (!await parent.publish(basename(staging), moduleId)) throw new StewardError("conflict", "Module repository was published concurrently");
+    changes.push(() => rm(moduleRepository(context.platform, moduleId), { recursive: true, force: true }));
+    return value;
+  } finally { await rm(staging, { recursive: true, force: true }); }
 }
 
 type GitTree = Map<string, string | GitTree>;

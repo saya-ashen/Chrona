@@ -63,11 +63,12 @@
 | `DB-037` | 嵌套交互与批量事务 | 提交 | 只提交一次，提交后执行回执 | 未提交不执行回执 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`nested interactive and batch work commits once before receipts run`) | `tested` |
 | `DB-038` | 外层事务失败 | 回滚 | 嵌套写入也回滚 | 丢弃本次回执，允许重试 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`an outer fault rolls back completed nested work and discards its receipts before retry`) | `tested` |
 | `DB-039` | 事务与独立写操作交错 | 回滚其中一个事务 | 其他事务与根写入保留 | 回滚影响限于自身事务 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`an overlapping transaction and root write survive rollback independently`) | `tested` |
-| `DB-040` | 数据库已提交 | 提交后回执失败 | 报告回执失败 | 已持久提交不撤回 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`a receipt failure is reported after the database commit has become durable`) | `tested` |
+| `DB-040` | 数据库已提交 | 提交后回执失败 | 报告提交已完成及回执失败 | 已持久提交不撤回 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`a receipt failure is reported after the database commit has become durable`) | `tested` |
 | `DB-041` | 事务已结束 | 使用先前获得的数据库访问接口提交迟到写入 | 拒绝已关闭事务作用域的写入 | 提交和回滚后都拒绝迟到写入 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`[DB-041]`) | `tested` |
 | `DB-042` | 事务已结束 | 直接进入事务入口提交迟到工作 | 拒绝已关闭事务作用域 | 直接入口不得重新打开已关闭的作用域 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`[DB-042]`) | `tested` |
 | `DB-043` | 事务已提交且有多个独立提交后回执 | 其中一个回执抛错 | 报告该失败并仍执行其余独立回执各一次 | 事务已持久提交，回执失败仍向调用方报告 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`[DB-043]`) | `tested` |
 | `DB-044` | 运行服务或私有应用进程仍占用数据 | 请求完整备份 | 拒绝备份 | 条件用例依赖 Linux 进程检查 | `Integration` ([`packages/db/src/sqlite-backup.bun.test.ts`](../../packages/db/src/sqlite-backup.bun.test.ts)，`refuses a still-running orphan app after the service lock was released`) | `tested` |
+| `DB-045` | SQLite WAL 写事务仍未提交 | 发起独立读取 | 在写事务结束前返回已提交数据，提交后可读到新数据 | 事务内部仍可读取自身未提交写入 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`[DB-045]`) | `tested` |
 
 ---
 

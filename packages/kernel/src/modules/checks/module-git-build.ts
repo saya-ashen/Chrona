@@ -1,7 +1,7 @@
-import { requireSupervisedStop, spawnSupervised } from "@chrona/process";
+import { bunCommand, requireSupervisedStop, spawnSupervised } from "@chrona/process";
 import { redactSensitiveText } from "@chrona/logging/redaction";
-import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { delimiter, dirname, join } from "node:path";
 import { MODULE_MATERIAL_FILE, MODULE_SOURCE_MAX_BYTES, MODULE_ARTIFACT_MAX_BYTES,
   MODULE_ARTIFACT_MAX_FILE_BYTES } from "../../../../contracts/src/steward/module-material";
 import { StewardError } from "../../errors";
@@ -12,10 +12,23 @@ import { materialManifest, runtimeMaterialRecord } from "../module-git-material"
 import { assertBuildOwnership, buildOwnershipError, holdBuildOwnership } from "./module-build-ownership";
 
 // Build commands receive the toolchain environment and build SDK, without an application identity or its credentials.
-function buildEnvironment(context: ModuleContext, sdkPackages: string) {
+async function buildEnvironment(context: ModuleContext, sdkPackages: string, sourceCommit: string) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|HOME|USERPROFILE|LANG|TMPDIR|TMP|TEMP|CC|CXX|SSL_CERT_FILE)$/i.test(key)));
-  return { ...env, NODE_PATH: sdkPackages, ...(context.ports.moduleSdk ? { CHRONA_SDK: context.ports.moduleSdk } : {}) };
+  const bun = bunCommand();
+  if (bun?.env?.BUN_BE_BUN) {
+    const bin = join(sdkPackages, ".bin");
+    const windows = process.platform === "win32";
+    await mkdir(bin);
+    await writeFile(join(bin, windows ? "bun.cmd" : "bun"), windows
+      ? '@echo off\r\nset "BUN_BE_BUN=1"\r\n"%CHRONA_BUILD_BUN%" %*\r\n'
+      : '#!/bin/sh\nBUN_BE_BUN=1 exec "$CHRONA_BUILD_BUN" "$@"\n', { mode: 0o700 });
+    const pathKey = Object.keys(env).find(key => key.toUpperCase() === "PATH") ?? "PATH";
+    env[pathKey] = [bin, env[pathKey]].filter(Boolean).join(delimiter);
+    env.CHRONA_BUILD_BUN = bun.program;
+  }
+  return { ...env, NODE_PATH: sdkPackages, CHRONA_BUILD_SOURCE_COMMIT: sourceCommit,
+    ...(context.ports.moduleSdk ? { CHRONA_SDK: context.ports.moduleSdk } : {}) };
 }
 
 function sdkPackageName(file: ModuleFile) {
@@ -59,12 +72,12 @@ async function exposeDependencySdks(context: ModuleContext, sourceFiles: ModuleF
   }
 }
 
-async function runCommand(context: ModuleContext, staging: string, command: string, sdkPackages: string) {
+async function runCommand(context: ModuleContext, staging: string, command: string, env: NodeJS.ProcessEnv) {
   assertBuildOwnership(context, staging);
   const windows = process.platform === "win32";
   try {
     const task = spawnSupervised(windows ? process.env.COMSPEC ?? "cmd.exe" : "sh", windows ? ["/d", "/s", "/c", command] : ["-ec", command], {
-      cwd: staging, env: buildEnvironment(context, sdkPackages), timeoutMs: 600_000, helperPath: context.ports.processHelper,
+      cwd: staging, env, timeoutMs: 600_000, helperPath: context.ports.processHelper,
     });
     task.process.stdin.end();
     let output = "";
@@ -87,7 +100,7 @@ export async function lockModuleFiles(staging: string, files: ModuleFile[]) {
   await Promise.all(files.map(file => chmod(join(staging, file.path), file.executable ? 0o555 : 0o444)));
 }
 
-async function buildGitRuntime(context: ModuleContext, staging: string, sourceFiles: ModuleFile[], name: string) {
+async function buildGitRuntime(context: ModuleContext, staging: string, sourceFiles: ModuleFile[], name: string, sourceCommit: string) {
   const original = moduleMaterialRecord(sourceFiles)!;
   if (!original.build.commands.length) return;
   await lockModuleFiles(staging, sourceFiles.filter(file => file.path !== MODULE_MATERIAL_FILE));
@@ -96,7 +109,8 @@ async function buildGitRuntime(context: ModuleContext, staging: string, sourceFi
   const sdkPackages = await mkdtemp(join(shimRoot, "build-sdk-"));
   try {
     await exposeDependencySdks(context, sourceFiles, name, sdkPackages);
-    for (const command of original.build.commands) await runCommand(context, staging, command, sdkPackages);
+    const env = await buildEnvironment(context, sdkPackages, sourceCommit);
+    for (const command of original.build.commands) await runCommand(context, staging, command, env);
   } finally {
     if (!buildOwnershipError(context, staging)) await rm(sdkPackages, { recursive: true, force: true });
   }
@@ -122,11 +136,11 @@ async function buildGitRuntime(context: ModuleContext, staging: string, sourceFi
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     throw Object.assign(new StewardError("conflict", "Git build did not produce its required runtime material"), { cause: error });
-  } finally { await snapshot.close(); }
+  }
 }
 
-export async function prepareGitRuntime(context: ModuleContext, staging: string, sourceFiles: ModuleFile[], name: string) {
-  await buildGitRuntime(context, staging, sourceFiles, name);
+export async function prepareGitRuntime(context: ModuleContext, staging: string, sourceFiles: ModuleFile[], name: string, sourceCommit: string) {
+  await buildGitRuntime(context, staging, sourceFiles, name, sourceCommit);
   const files = await snapshotModuleMaterial(context.platform, moduleRelativePath(context.platform, staging), { verifyTree: true });
   const sourceDigest = (material: ModuleFile[]) => moduleMaterialDigest(material.filter(file => file.path !== MODULE_MATERIAL_FILE));
   if (sourceDigest(moduleSourceFiles(files)) !== sourceDigest(sourceFiles)) {

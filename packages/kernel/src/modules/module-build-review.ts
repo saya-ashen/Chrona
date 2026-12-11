@@ -44,7 +44,7 @@ function reviewPrefix(manifest: ReturnType<typeof moduleManifestSchema.parse>, r
   const exposed = exposedTools(manifest);
   const oauth = manifest.secrets.flatMap(secret => typeof secret === "object" && secret.oauth ? [secret.name] : []);
   const uses = manifest.uses.includes("*") ? "所有对该应用开放的工具（*）" : `${manifest.uses.length} 项`;
-  return `内核权限：${manifest.admin ? "管理员" : "无"}\n凭据：${showList(secretNames(manifest))}；OAuth：${showList(oauth)}\n调用声明：${uses}；对外工具：${exposed.length} 项\n监听路径：${showList(listenPaths(manifest))}\n系统程序：${showList(manifest.packages)}；语言库：${libraries || "无"}\n${diff}\n`;
+  return `内核权限：${manifest.admin ? "管理员" : "无"}\n凭据：${showList(secretNames(manifest))}；OAuth：${showList(oauth)}\n调用声明：${uses}；对外工具：${exposed.length} 项\n监听路径：${showList(listenPaths(manifest))}\n自行鉴权或公开回调入口：${showList(manifest.publicListen ?? [])}\n系统程序：${showList(manifest.packages)}；语言库：${libraries || "无"}\n${diff}\n`;
 }
 export function reviewManifest(value: unknown) {
   const digest = (part: unknown) => { const text = JSON.stringify(part);
@@ -79,7 +79,8 @@ async function supersedeCandidates(context: ModuleContext, moduleId: string, has
   }
 }
 // Compare historical capability fields without reopening the old tool contract.
-const previousCapabilities = z.object({ admin: moduleManifestSchema.shape.admin, secrets: moduleManifestSchema.shape.secrets });
+const previousCapabilities = z.object({ admin: moduleManifestSchema.shape.admin, secrets: moduleManifestSchema.shape.secrets,
+  publicListen: moduleManifestSchema.shape.publicListen });
 
 async function assertCheckedActivation(tx: Prisma.TransactionClient, version: ModuleVersion, current: ActivationBaseline) {
   const stored = await tx.moduleVersion.findUnique({ where: { id: version.id } });
@@ -126,6 +127,7 @@ export async function requestReview(context: ModuleContext, review: Review): Pro
   const active = module.activeHash ? await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: module.activeHash } } }) : null;
   await assertExternalModule(db, context.workspaceId, module.id, "activate");
   const reasons = activationApprovalReasons(review, active, !!receipt);
+  if ((receipt || report.git?.initialMaterialDigest) && intentSchema.parse(version.intent).requireApproval) reasons.push("提交者要求审批此版本");
   if (!reasons.length) {
     try { await activateChecked(context, review, !!active); }
     catch (error) {
@@ -158,7 +160,7 @@ function activationApprovalReasons({ version, module, needsMigration }: Review, 
   return [
     ...(fixed && !module.activeHash ? ["此应用尚未启用"] : []),
     ...(needsMigration ? ["此版本需要迁移已有数据"] : schemaChanges ? ["此版本将升级数据格式，启用时可能需要迁移数据"] : []),
-    ...(requiresCapabilityApproval(manifest, previous) ? ["此版本需要新的凭据或内核权限"] : []),
+    ...(requiresCapabilityApproval(manifest, previous) ? ["此版本申请新的凭据、内核权限或公网入口"] : []),
   ];
 }
 

@@ -51,7 +51,7 @@ test("Agent authenticates current approved module identities before any Run effe
   } finally { await f.close(); }
 }, 30000);
 
-test("Agent context, reads and mutations stay scoped to the original application and hash", async () => {
+test("Agent isolates old Run reads and refuses continuation while the original context is active", async () => {
   const f = await fixture();
   try {
     const other = await f.caller("other-context-owner");
@@ -70,7 +70,7 @@ test("Agent context, reads and mutations stay scoped to the original application
     await f.ports.db.module.update({ where: { id: identity.moduleId }, data: { activeHash: "caller-v2" } });
     const updated = { ...f.origin, caller: { ...f.origin.caller, hash: "caller-v2" } };
     await expect(f.call("read", target, undefined, updated)).rejects.toMatchObject({ code: "not_found" });
-    await expect(f.call("run", { ...f.input, contextId: f.admitted.contextId }, "updated-context", updated)).rejects.toMatchObject({ code: "not_found" });
+    await expect(f.call("run", { ...f.input, contextId: f.admitted.contextId }, "updated-context", updated)).rejects.toMatchObject({ code: "conflict", message: "Agent context already has an active run" });
     expect(await f.ports.db.run.count({ where: { sessionId: f.admitted.contextId } })).toBe(2);
     expect(await f.ports.db.providerLaunch.count()).toBe(0);
   } finally { await f.close(); }

@@ -37,9 +37,9 @@
 | `SDK-059` | 测试 host 收到不支持的异步 Agent 请求 | 处理调用 | 返回 invalid | 无论是否有 fixture stub 都不执行 | `Integration` ([`packages/host/src/module-sdk-agent.bun.test.ts`](../../packages/host/src/module-sdk-agent.bun.test.ts)，`testing host rejects raw async Agent requests before both default fixtures and explicit stubs`) | `tested` |
 | `SDK-062` | 应用已声明凭据 | chrona.secret / chrona.token | 向 kernel 返回当前声明凭据或短时 token 的路由结果 | 未配置凭据返回 unavailable，授权失效需重新授权 | `Integration` ([`packages/app-sdk/sdk-wire.bun.test.ts`](../../packages/app-sdk/sdk-wire.bun.test.ts)，`[SDK-062]`) | `tested` |
 | `SDK-063` | SDK 执行命令并提供 stdin 与输出上限 | chrona.exec | 输入送达，独立返回 stdout/stderr 和截断信息 | 交付凭据脱敏并保持监督 | `Integration` ([`packages/host/src/module-sdk-exec.bun.test.ts`](../../packages/host/src/module-sdk-exec.bun.test.ts)，`secret redaction, stdin and independent output limits survive supervision`) | `tested` |
-| `SDK-064` | 应用声明 listener 并通过 SDK 启动 HTTP | chrona.serve | 应用 HTTP 请求通过宿主路由，保留应用鉴权 | 传输凭据不暴露给应用请求处理器 | `Integration` ([`apps/server/src/listen.bun.test.ts`](../../apps/server/src/listen.bun.test.ts)，`generic listener preserves application authentication and replaces the transport token`) | `tested` |
+| `SDK-064` | 应用声明 listener 并通过 SDK 启动 HTTP | chrona.serve | 应用 HTTP 请求通过宿主按[公网 HTTP 与应用入口](../../../chrona-design/architecture.md#公网-http-与应用入口)路由，获准入口保留应用客户端鉴权 | 宿主 API key 和传输身份不暴露给应用请求处理器 | `Integration` ([`apps/server/src/listen.bun.test.ts`](../../apps/server/src/listen.bun.test.ts)，`generic listener preserves application authentication and replaces the transport token`) | `tested` |
 | `SDK-065` | 已有合法工具委托 reference | chrona.invokeDelegated | 路由引用和原生 args，使用指定 key 或生成 key | 失败由路由调用返回 | `Integration` ([`packages/app-sdk/sdk-wire.bun.test.ts`](../../packages/app-sdk/sdk-wire.bun.test.ts)，`[SDK-065]`) | `tested` |
-| `SDK-066` | 应用调用 SDK 读取身份及路径 | chrona.self / chrona.paths / chrona.dependencies | 返回宿主绑定的身份、目录和依赖映射 | 事件内使用该事件的依赖映射 | `Integration` ([`packages/app-sdk/sdk-wire.bun.test.ts`](../../packages/app-sdk/sdk-wire.bun.test.ts)，`[SDK-066]`) | `tested` |
+| `SDK-066` | 应用调用 SDK 读取身份及路径 | chrona.self / chrona.paths / chrona.dependencies | 返回宿主绑定的身份、目录和依赖映射 | 事件与 HTTP 请求在各自处理期间使用进入时的依赖映射 | `Integration` ([`packages/app-sdk/sdk-wire.bun.test.ts`](../../packages/app-sdk/sdk-wire.bun.test.ts)，`[SDK-066]` 含并发 HTTP 与事件) | `tested` |
 
 ### 2.2 传输帧协议、进程入口与类型检查生成（`transport` / `process` / `typecheck`）
 
@@ -112,6 +112,15 @@
 | `SDK-068` | manifest 包含已退役的旧 `scopes` 字段 | 解析 `module.json` | 彻底拒绝旧 `scopes` 字段，仅接受 `admin` 与 `uses`，不保留兼容层 | 非法 `scopes` 值或混合非法字段均拒绝 | `Unit` ([`packages/contracts/src/steward/module-manifest-boundary.bun.test.ts`](../../packages/contracts/src/steward/module-manifest-boundary.bun.test.ts)（`[SDK-068]`）) | `tested` |
 
 ---
+
+### 架构审计新增目标
+
+| ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `SDK-071` | 调用方启动或继续 Agent 会话 | 提交会话请求 | 省略 `content` 时正常运行，保留消息正文及 `attachments` 文件引用语义（[契约](../../../chrona-design/architecture.md#sdk-071)，审计 #12） | 启动和续接时携带旧 `content` 字段均拒绝，包含空数组；旧 MCP 记录的文件引用保存后仍可读取 | `Integration` [HTTP 会话合同](../../apps/server/src/__tests__/api/execution-workbench.bun.test.ts)；[MCP 兼容用例](../../../chrona-module-mcp/conversation-snapshot.bun.test.ts)；[MCP、Mind、QQ 回归](../../../.stage2-cli-probe.A2KxFdmR/final-business.log) | `tested` |
+| `SDK-072` | Provider 通过自身原生插件服务会话 | 在同一会话连续运行两轮并变更工具授权和系统指令 | 各轮用原生 hook 获取当轮指令和工具权限，并延续已有对话（[契约](../../../chrona-design/architecture.md#sdk-072)，审计 #7、#11、#12） | 撤销工具不可调用；兼容升级延续原生会话，已完成 Run 仍绑定原版本；不兼容时拒绝续接 | Linux 真机：[Pi 同进程](../../../.stage2-cli-probe.A2KxFdmR/pi-two-turn-probe.log)及[冷恢复](../../../.stage2-cli-probe.A2KxFdmR/pi-cold-resume.log)、[Codex 卸载线程并恢复](../../../.stage2-cli-probe.A2KxFdmR/codex-plugin-approval-probe.log)、[Chat 批准升级后经内核和 Pi 续接](../../../.stage2-cli-probe.A2KxFdmR/chat-pi-upgrade.log)；[Chat 升级与旧 Run 权限夹具](../../../chrona-module-chat/host-agent.integration.test.ts)；[Antigravity 插件](../../../.stage2-cli-probe.A2KxFdmR/antigravity-release-plugin.log)及 [ACP、Remote 夹具](../../../.stage2-cli-probe.A2KxFdmR/final-native-modules.log)已检查，待验有凭据的 Antigravity 模型请求与其他平台的真实 CLI | `implemented` |
+
+Antigravity 1.5.27 在新建空配置目录的复测中允许匿名 ACP 创建、关闭和恢复空会话，模型清单为云端模型。官方离线 OpenAI 兼容端点配置属于 Python SDK。当前 CLI 文档和 `agy acp --help` 未列出可供 Chrona ACP Provider 使用的免认证本地生成入口。[匿名 ACP 复测](../../../.stage2-cli-probe.A2KxFdmR/agy-anonymous-acp.log) · [CLI 能力核对](../../../.stage2-cli-probe.A2KxFdmR/agy-cli-capabilities.log) · [官方 ACP 文档](https://antigravity.google/docs/cli/acp/) · [官方 SDK 本地模型文档](https://antigravity.google/docs/sdk/local-models/)
 
 ## 3. 模块级不变量与状态转换
 

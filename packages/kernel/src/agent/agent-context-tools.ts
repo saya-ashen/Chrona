@@ -59,12 +59,12 @@ export async function contextRunTools(ports: ToolLookup, run: { id: string; sess
   if (!run.sessionId) return null;
   const context = await ports.db.agentContext.findFirst({ where: { id: run.sessionId, workspaceId: run.workspaceId } });
   if (!context) return null;
-  const { hash, moduleId, ownerId } = context;
-  if (!moduleId) throw new CallError("forbidden", "Agent context owner is missing");
-  const principal: ModulePrincipal = { workspaceId: run.workspaceId, ownerId, caller: { kind: "module", moduleId, hash } };
-  await assertApprovedAgentPrincipal(ports.db, principal, false);
-  const tools = await ports.db.agentRunAdmission.findFirst({ where: { runId: run.id, moduleId, hash } });
+  const tools = await ports.db.agentRunAdmission.findUnique({ where: { runId: run.id } });
   if (!tools) return null;
+  const { hash, moduleId } = tools;
+  if (moduleId !== context.moduleId) throw new CallError("forbidden", "Agent Run owner does not match its context");
+  const principal: ModulePrincipal = { workspaceId: run.workspaceId, ownerId: context.ownerId, caller: { kind: "module", moduleId, hash } };
+  await assertApprovedAgentPrincipal(ports.db, principal, false);
   const { targets } = z.object({ targets: z.array(z.object({ target: z.string(), moduleId: z.string(),
     direct: z.boolean().optional(), contractHash: z.string().optional(), activeHash: z.string().nullable().optional(), expectedHash: z.string().optional(),
     launchHash: z.string().optional(),

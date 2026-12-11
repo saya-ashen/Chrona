@@ -7,7 +7,7 @@ import { createScriptSandbox } from "../../../packages/host/src/runtime/script-s
 import { verifyKernelConsumer } from "../../../scripts/acceptance/kernel-api-consumer";
 import { createServerApp } from "./app";
 import { createStewardRuntime } from "./steward-runtime";
-import { resetEnvCacheForTests } from "./config/env";
+import { readEnv } from "./config/env";
 import { PrismaClient } from "@chrona/db/generated/prisma/client";
 import { ensureSqliteDatabase } from "@chrona/db/sqlite-migrations";
 import { PrismaBunSqlite } from "prisma-adapter-bun-sqlite";
@@ -22,7 +22,7 @@ on("tool", async event => {
   return { result: { value: event.args.value, count } };
 });
 chrona.serve(async request => {
-  if (request.headers.get("authorization") !== "Bearer consumer-fixture-key") return new Response("Unauthorized", { status: 401 });
+  if (request.headers.has("authorization")) return new Response("Host credential forwarded", { status: 400 });
   try {
     const body = await request.json();
     const value = body.status ? await chrona.callStatus(body.status) : await chrona.call(body.target, body.args, body.options);
@@ -32,14 +32,14 @@ chrona.serve(async request => {
 });`;
 
 test("independent consumer crosses HTTP and real SDK, then resumes persisted receipts and approvals after host restart", async () => {
-  const saved = process.env.API_KEY, dataDir = await mkdtemp("/tmp/chrona-consumer-");
+  const dataDir = await mkdtemp("/tmp/chrona-consumer-");
+  const env = { ...readEnv(), HOST: "0.0.0.0", API_KEY: "consumer-fixture-key" };
   const databaseUrl = `file:${join(dataDir, "platform.db")}`;
   ensureSqliteDatabase({ databaseUrl, migrationsDir: join(process.cwd(), "packages/db/prisma/migrations") });
   const connect = () => new PrismaClient({ adapter: new PrismaBunSqlite({ url: databaseUrl }) });
   let db = connect();
   let runtime: ReturnType<typeof createStewardRuntime> | undefined;
   let server: ReturnType<typeof Bun.serve> | undefined;
-  process.env.API_KEY = "consumer-fixture-key"; resetEnvCacheForTests();
   try {
     const { id: workspaceId } = await db.workspace.create({ data: { name: "Independent consumer" } });
     const installed = [];
@@ -54,7 +54,7 @@ test("independent consumer crosses HTTP and real SDK, then resumes persisted rec
       server?.stop(true); await runtime?.stop(); await db.$disconnect(); db = connect();
       const selected = createScriptSandbox({ dataDir, executionMode: "trusted-local" });
       runtime = createStewardRuntime(db, { dataDir, sandbox: { ...selected.health, startModule: selected.startModule } });
-      const app = await createServerApp({ steward: runtime });
+      const app = await createServerApp({ steward: runtime, env });
       server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: app.fetch });
     }
     await restart();
@@ -107,7 +107,5 @@ test("independent consumer crosses HTTP and real SDK, then resumes persisted rec
     expect(await readFile(join(removedRoot, backups[0]!, "data", "count"), "utf8")).toBe("1");
   } finally {
     server?.stop(true); await runtime?.stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true });
-    if (saved === undefined) delete process.env.API_KEY; else process.env.API_KEY = saved;
-    resetEnvCacheForTests();
   }
 }, 60000);

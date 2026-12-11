@@ -13,7 +13,7 @@ import { switchActiveIn } from "../../../../../packages/kernel/src/modules/modul
 import { requestRemove } from "../../../../../packages/kernel/src/modules/module-remove";
 import { requestStatus } from "../../../../../packages/kernel/src/modules/module-status";
 import { createServerApp } from "../../app";
-import { resetEnvCacheForTests } from "../../config/env";
+import { readEnv, resetEnvCacheForTests } from "../../config/env";
 import { createStewardRuntime } from "../../steward-runtime";
 
 type Outcome = Awaited<ReturnType<ProviderAdapter["start"]>["done"]>;
@@ -63,7 +63,7 @@ let entry: { id: string; hash: string }, errors: unknown[];
 async function boot() {
   runtime = createStewardRuntime(db, { dataDir: join(root, "data"), onError: error => { errors.push(error); } });
   await testProviderPorts(Object.assign(runtime.ports, { provider: fake.provider }));
-  app = await createServerApp({ steward: runtime });
+  app = await createServerApp({ steward: runtime, env: { ...readEnv(), HOST: "0.0.0.0" } });
 }
 beforeEach(async () => {
   saved = savedKeys.map(key => process.env[key]);
@@ -83,7 +83,7 @@ const methods = new Set(${JSON.stringify(methods)});
 async function dispatch(tool, input, key) { if (!methods.has(tool)) throw new ModelError("forbidden", "Fixture method denied"); return chrona.call("agent." + tool, input, key ? { key } : {}); }
 on("tool", async event => ({ result: await dispatch(event.args.tool, JSON.parse(event.args.input), event.args.key) }));
 chrona.serve(async request => {
-  if (request.headers.get("authorization") !== "Bearer execution-integration-test") return new Response("Unauthorized", { status: 401 }); try { const { tool, input, key } = await request.json(); return Response.json({ result: await dispatch(tool, input, key) }); }
+  try { const { tool, input, key } = await request.json(); return Response.json({ result: await dispatch(tool, input, key) }); }
 catch (error) { return Response.json({ error: { code: error.code, message: error.message } }, { status: 409 }); } });`);
   entry = { id: module.id, hash };
   await boot();
@@ -108,6 +108,11 @@ async function refused(tool: string, input: unknown, code: string, key?: string)
   expect(response.status).toBe(409); expect(await response.json()).toMatchObject({ error: { code } });
 }
 const startInput = (extra: Record<string, unknown> = {}) => ({ providerId: fake.provider.name, prompt: "Report only checks actually run.", ...extra });
+
+test("[SDK-071] Agent rejects the retired content field in start and continuation requests", async () => {
+  await refused("run", startInput({ content: [] }), "invalid", "legacy-start");
+  await refused("run", startInput({ contextId: "prior-context", content: [] }), "invalid", "legacy-continue");
+});
 const target = (view: RunView) => ({ runId: view.runId });
 async function start(key: string) {
   const view = await command("run", startInput(), key) as RunView;
@@ -139,7 +144,7 @@ test("HTTP Agent Runs retain auth, actual SDK caller identity, private fences, q
   const run = (await until(async () => fake.started.find(row => row.input.runId === view.runId), Boolean, "queued Provider launch"))!;
   expect(run.input.cwd).toBe(join(root, "data/sessions", view.contextId));
   await writeFile(join(run.input.cwd, "existing.txt"), "existing\n");
-  expect(run.input).not.toHaveProperty("execution"); expect(run.input.content).toEqual([]); expect(run.input.hostPaths).toEqual([]);
+  expect(run.input).not.toHaveProperty("execution"); expect(run.input).not.toHaveProperty("content"); expect(run.input.hostPaths).toEqual([]);
   expect(await db.agentRunAdmission.findUniqueOrThrow({ where: { runId: view.runId } })).toMatchObject({ moduleId: entry.id, hash: entry.hash });
   expect(await db.agentContext.findUniqueOrThrow({ where: { id: view.contextId } })).toMatchObject({ workspaceId, moduleId: entry.id, hash: entry.hash, providerId: fake.provider.name });
   const providerModule = await db.module.findUniqueOrThrow({ where: { workspaceId_name: { workspaceId, name: "test-provider" } } });
@@ -179,7 +184,8 @@ test("HTTP Agent Runs retain auth, actual SDK caller identity, private fences, q
   }
   await run.input.events!.progress({ phase: "reading", tool: "read" });
   await run.input.events!.raw!({ type: "assistant_message", text: "No check command was run." });
-  const before = await command("read", { ...target(view), limit: 1 });
+  const before = await until(() => command("read", { ...target(view), limit: 1 }), result => result.items.length === 1, "initial progress commit");
+  expect(before.items[0]).toMatchObject({ kind: "progress", payload: { value: { phase: "reading", tool: "read" } } });
   expect(before.nextCursor).toBeString();
   await run.input.events!.progress({ phase: "writing", tool: "write" });
   expect((await command("read", { ...target(view), view: "native" })).items).toContainEqual(expect.objectContaining({ kind: "raw", payload: expect.objectContaining({ value: { type: "assistant_message", text: "No check command was run." } }) }));
@@ -235,8 +241,11 @@ test("HTTP stop completes without a handler deadlock when the ordinary Provider 
 test("unknown stop survives a fresh HTTP runtime, allows independent work, retains lifecycle evidence, and rejects stale callers", async () => {
   const { view, run } = await start("restart");
   await run.input.events!.progress({ phase: "reading", tool: "read" });
-  const before = await command("read", { ...target(view), limit: 1 });
+  const before = await until(() => command("read", { ...target(view), limit: 1 }), result => result.items.length === 1, "initial progress commit");
+  expect(before.items[0]).toMatchObject({ kind: "progress", payload: { value: { phase: "reading", tool: "read" } } });
+  expect(before.nextCursor).toBeString();
   await run.input.events!.progress({ phase: "waiting", tool: null });
+  await until(() => command("read", { ...target(view), cursor: before.nextCursor }), result => result.items.length === 1, "waiting progress commit");
   expect(await command("stop", target(view), "stop-before-restart")).toMatchObject({ status: "running", active: true, stopConfirmed: false });
   const aborted = run.aborted;
   expect(aborted).toBe(1);

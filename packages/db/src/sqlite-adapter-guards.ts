@@ -20,10 +20,9 @@ function affectedRows<T extends SqlQueryable>(target: T, connection: Database): 
   } });
 }
 
-/** The adapter shares one SQLite connection. Its transaction-only mutex does
- * not fence ordinary queries; those must not accidentally join another caller's
- * uncommitted transaction. Hold this gate for a transaction's entire lifetime. */
-function guardConnection(adapter: BunSqliteAdapter): SqlDriverAdapter {
+/** The writer gate keeps root writes and transactions from sharing an uncommitted scope.
+ * Standalone SELECTs use the separate query-only connection and see committed WAL data. */
+function guardConnection(adapter: BunSqliteAdapter, reader?: SqlDriverAdapter): SqlDriverAdapter {
   let tail: Promise<void> = Promise.resolve();
   async function acquire() {
     const before = tail;
@@ -35,8 +34,12 @@ function guardConnection(adapter: BunSqliteAdapter): SqlDriverAdapter {
   const root = affectedRows(adapter, adapter.getDatabase());
   return new Proxy(root, { get(object, property) {
     if (property === "queryRaw" || property === "executeRaw") return async (query: Parameters<SqlQueryable["queryRaw"]>[0]) => {
+      if (property === "queryRaw" && reader && /^\s*SELECT\b/i.test(query.sql)) return reader.queryRaw(query);
       const release = await acquire();
       try { return await object[property](query); } finally { release(); }
+    };
+    if (property === "dispose" && reader) return async () => {
+      try { await adapter.dispose(); } finally { await reader.dispose(); }
     };
     if (property === "startTransaction") return async (...args: Parameters<SqlDriverAdapter["startTransaction"]>) => {
       const release = await acquire();
@@ -58,8 +61,20 @@ export function guardSqliteAdapter(factory: PrismaBunSqlite): PrismaBunSqlite {
     if (property === "connect") return async () => {
       const adapter = await target.connect();
       if (!(adapter instanceof BunSqliteAdapter)) throw new Error("Unsupported Bun SQLite adapter implementation");
-      adapter.getDatabase().exec("PRAGMA foreign_keys = ON");
-      return guardConnection(adapter);
+      let reader: SqlDriverAdapter | undefined;
+      try {
+        const database = adapter.getDatabase();
+        database.exec("PRAGMA foreign_keys = ON");
+        if (database.filename !== ":memory:") {
+          reader = await target.connect();
+          if (!(reader instanceof BunSqliteAdapter)) throw new Error("Unsupported Bun SQLite adapter implementation");
+          reader.getDatabase().exec("PRAGMA query_only = ON");
+        }
+        return guardConnection(adapter, reader);
+      } catch (error) {
+        try { await reader?.dispose(); } finally { await adapter.dispose(); }
+        throw error;
+      }
     };
     const value = Reflect.get(target, property);
     return typeof value === "function" ? value.bind(target) : value;

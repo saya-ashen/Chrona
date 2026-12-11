@@ -74,13 +74,17 @@ export async function readCandidateSetIn(context: ModuleContext, db: CandidateDb
     moduleId: row.admission.submitterModuleId, hash: row.admission.submitterHash }, state: row.state, approvalId: row.approvalId,
     member: z.array(candidateSetSchema.shape.member).length(1).parse(row.members)[0] }) : null;
 }
+async function assertUnboundVersion(context: ModuleContext, id: string) {
+  const stored = await context.db.moduleVersion.findFirst({ where: { id, module: { workspaceId: context.workspaceId } },
+    select: { source: true, report: true } });
+  if (stored?.source === "git" && moduleVersionGit(stored)?.initialMaterialDigest) return;
+  if (stored?.source === "candidate" || stored?.source === "git") throw new StewardError("conflict", "Fixed candidate member binding is missing");
+}
 export async function findCandidateSet(context: ModuleContext, version: Pick<ModuleVersion, "id" | "moduleId" | "hash">): Promise<CandidateSet | null> {
   const binding = await context.db.candidateMember.findFirst({ where: { versionId: version.id, receipt: { admission: {
     workspaceId: context.workspaceId } } } });
   if (!binding) {
-    const stored = await context.db.moduleVersion.findFirst({ where: { id: version.id, module: { workspaceId: context.workspaceId } },
-      select: { source: true } });
-    if (stored?.source === "candidate" || stored?.source === "git") throw new StewardError("conflict", "Fixed candidate member binding is missing");
+    await assertUnboundVersion(context, version.id);
     return null;
   }
   const ref = binding;
@@ -139,10 +143,21 @@ export async function setCandidateSetStateIn(context: ModuleContext, db: Candida
 export class CandidateIdentityError extends StewardError {
   constructor(message: string) { super("conflict", message); }
 }
+async function assertInitialGitVersion(context: ModuleContext, db: CandidateDb, version: Pick<ModuleVersion, "id" | "moduleId" | "hash">) {
+  const stored = await db.moduleVersion.findUnique({ where: { id: version.id }, select: { source: true, report: true } });
+  const git = stored && moduleVersionGit(stored);
+  if (!git?.initialMaterialDigest) return;
+  const module = await assertExternalModule(db, context.workspaceId, version.moduleId, "activate");
+  if (module.activeHash || module.dataSchema !== null || moduleGitHash(module.id, git.commit) !== version.hash) {
+    throw new StewardError("conflict", "Git bootstrap activation baseline changed");
+  }
+  await assertPinnedCommit(context, module.id, git.commit);
+}
 export async function assertCandidateVersionIn(context: ModuleContext, db: CandidateDb, version: Pick<ModuleVersion, "id" | "moduleId" | "hash">) {
   try {
     const receipt = await findCandidateSet({ ...context, db: db as ModuleContext["db"] }, version);
     if (receipt) await assertCandidateSetIn(context, db, receipt);
+    else await assertInitialGitVersion(context, db, version);
     return receipt;
   } catch (error) {
     if (!(error instanceof StewardError)) throw error;

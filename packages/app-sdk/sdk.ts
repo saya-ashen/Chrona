@@ -24,7 +24,10 @@ export type Trigger = Exclude<WireTrigger, { kind: "schedule" }>;
 type EventResult = { result?: unknown };
 const initialBindings: unknown = JSON.parse(process.env.CHRONA_MODULE_BINDINGS ?? "{}");
 if (!initialBindings || typeof initialBindings !== "object" || Array.isArray(initialBindings) || Object.values(initialBindings).some(id => typeof id !== "string" || !id.length || id.length > 128)) throw new Error("Invalid module bindings");
-const dependencies: Record<string, string> = Object.assign(Object.create(null), initialBindings);
+function dependencySnapshot(bindings: object): Record<string, string> {
+  return Object.freeze(Object.assign(Object.create(null), bindings));
+}
+let dependencies = dependencySnapshot(initialBindings);
 type NamedContract = keyof ChronaCalls & string;
 type Contract = NamedContract & KernelTarget;
 type ArgsOf<K extends NamedContract> = ChronaCalls[K] extends { args: infer A } ? A : never;
@@ -44,7 +47,7 @@ type Handler = (event: WireTrigger & { now: string; params: Record<string, strin
 const handlers = new Map<WireTrigger["kind"], Handler>();
 const pending = new Map<string, { resolve(result: unknown): void; reject(error: Error): void }>();
 let stopped = false;
-const eventContext = new AsyncLocalStorage<{ id: string; active: boolean; bindings: Record<string, string> }>();
+const eventContext = new AsyncLocalStorage<{ id?: string; active: boolean; bindings: Record<string, string> }>();
 const disconnectHandlers = new Set<() => void>();
 /** Release module-owned resources when the kernel connection is lost; this does not prove cleanup to the kernel. */
 export function onDisconnect(handler: () => void) { disconnectHandlers.add(handler); }
@@ -69,13 +72,13 @@ function ensureChannel() {
 function send(message: unknown) { ensureChannel().send(message); }
 async function event(message: { id: string; event: { trigger: WireTrigger; now: string; bindings?: Record<string, string>; params: Record<string, string | number | boolean> } }) {
   try {
-    for (const key of Object.keys(dependencies)) delete dependencies[key];
-    Object.assign(dependencies, message.event.bindings ?? {});
+    const bindings = dependencySnapshot(message.event.bindings ?? {});
+    dependencies = bindings;
     const handler = handlers.get(message.event.trigger.kind);
     // Results of async calls are optional to handle (callStatus reads them too), and so is `activated`.
     if (!handler && (message.event.trigger.kind === "call_result" || message.event.trigger.kind === "activated")) { send({ id: message.id, result: {} }); return; }
     if (!handler) throw new Error("No handler for " + message.event.trigger.kind);
-    const context = { id: message.id, active: true, bindings: { ...dependencies } };
+    const context = { id: message.id, active: true, bindings };
     try {
       const result = await eventContext.run(context, () => handler({ ...message.event.trigger, now: message.event.now, params: message.event.params }));
       send({ id: message.id, result: result ?? {} });
@@ -108,7 +111,8 @@ function call<T = unknown>(method: string, params: unknown): Promise<T> {
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve: result => resolve(result as T), reject });
     const context = eventContext.getStore();
-    try { send({ id, method, params, ...(context?.active ? { eventId: context.id } : {}) }); } catch (error) { pending.delete(id); reject(error); }
+    try { send({ id, method, params, ...(context?.active && context.id ? { eventId: context.id } : {}) }); }
+    catch (error) { pending.delete(id); reject(error); }
   });
 }
 /** Where this module's directories are; set by Chrona with or without a sandbox. */
@@ -126,7 +130,7 @@ const self = Object.freeze({
 export const chrona = {
   get self() { return self; },
   paths,
-  /** Symbolic build dependencies bind to actual application IDs supplied with each event. */
+  /** Symbolic dependencies use the current event or HTTP request's binding snapshot. */
   get dependencies() {
     const context = eventContext.getStore();
     return context?.active ? context.bindings : dependencies;
@@ -246,7 +250,7 @@ export const chrona = {
       if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) return new Response("Unauthorized", { status: 401 });
       const headers = new Headers(request.headers);
       headers.delete("x-chrona-module-token");
-      return fetch(new Request(request, { headers }));
+      return eventContext.run({ active: true, bindings: dependencies }, () => fetch(new Request(request, { headers })));
     } });
     onDisconnect(() => { void server.stop(true); });
     send({ type: "http-ready", endpoint: `http://127.0.0.1:${server.port}` });

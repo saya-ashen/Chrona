@@ -2,11 +2,12 @@ import { randomUUID } from "node:crypto";
 import { safeProviderPayload } from "./agent-provider-redaction";
 import type { Prisma } from "@chrona/db";
 import type { Json } from "../modules/module-call-types";
-import { providerAnswerSchema, providerInteractionSchema, providerProgressSchema, providerQuestionSchema, providerResourcesSchema,
+import { providerAnswerSchema, providerInteractionSchema, providerOutputSchema, providerProgressSchema, providerQuestionSchema, providerResourcesSchema,
   providerUsageSchema, type ProviderAnswer, type ProviderEvents, type ProviderInteraction } from "@chrona/contracts/steward";
 import { providerRunActive, providerText, safeProviderQuestion, validProviderAnswer } from "@chrona/domain/steward/provider";
 import type { StewardPorts } from "../ports";
 import { parseInput, StewardError } from "../errors";
+import { wakeRunReaders } from "../execution/run-event-wake";
 import { liveRuns } from "../execution/runs";
 import { cancelProviderRun } from "./provider-cancel";
 import { notifyUser, withdrawNotice } from "../notify-user";
@@ -62,7 +63,9 @@ function prepareQuestion(run: RunIdentity, raw: Parameters<ProviderEvents["quest
 
 /** Technical event journal only: no raw RPC, answer body, new permission grant or replayable authorization. */
 export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onInteraction?: (request: ProviderInteraction) => Promise<void>) {
-  const { db, now } = ports, write = providerJournal(db, run.id, now);
+  const { db, now } = ports, journal = providerJournal(db, run.id, now);
+  const write = journal.write;
+  let outputSequence = 0;
   const withdraw = () => withdrawNotice(db, ports, run.workspaceId, `provider-input:${run.id}`);
   let closed = false, previous = "", observerFailure: unknown;
   async function observe(request: ProviderInteraction) {
@@ -88,6 +91,7 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
       try {
         await providerReceipt(db, run.workspaceId, request.id, status, now());
         request.status = status;
+        wakeRunReaders(run.id);
         await observe(request);
         if (owned.size === 1) { await withdraw(); void drainCalls(ports, run.workspaceId).catch(error => console.error(JSON.stringify({
           component: "provider-channel", event: "drain_calls.failed", workspaceId: run.workspaceId, error: String(error).slice(0, 2000) }))); }
@@ -111,6 +115,7 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
         if (!signal?.aborted && !closed && !entry.closed) await notifyUser(tx, ports, run.workspaceId, { kind: "provider-input-required",
           run: run.id, ...(run.sessionId ? { session: run.sessionId } : {}), key: `provider-input:${run.id}` });
       });
+      wakeRunReaders(run.id);
       if (!entry.closed) await observe(request);
       if (signal?.aborted || closed) abort();
       void drainCalls(ports, run.workspaceId).catch(error => console.error(JSON.stringify({ component: "provider-channel",
@@ -123,6 +128,14 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
     }
   }
   const events: ProviderEvents = {
+    async output(raw) {
+      if (closed) return;
+      const value = parseInput(providerOutputSchema, raw);
+      if (value.sequence <= outputSequence) return;
+      if (value.sequence !== outputSequence + 1) throw new StewardError("conflict", "Provider output sequence has a gap");
+      write("output", { ...value, text: providerText(value.text, [run.token ?? ""], 24_000, true) });
+      outputSequence = value.sequence;
+    },
     async raw(value) { if (!closed) await write("raw", safeProviderPayload(value, [run.token ?? ""])); },
     async progress(raw) {
       if (closed) return;
@@ -148,6 +161,7 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
     questionsByRun.delete(run.id);
     closed = true;
     await Promise.all([...owned].map(id => pending.get(id)?.settle({ decision: "cancel" }, "interrupted")));
+    await journal.flush();
     if (observerFailure) throw observerFailure;
   } };
 }

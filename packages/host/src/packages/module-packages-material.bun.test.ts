@@ -22,10 +22,10 @@ test("local vendored material keeps single-link files through dependency prepara
     for (const [path, bytes] of Object.entries({ ...source, ...artifacts })) await writeFile(join(dir, path), bytes);
     await writeFile(join(dir, "chrona-material.json"), JSON.stringify({ schema: 1, source: Object.keys(source), artifacts: Object.entries(artifacts).map(([path, bytes]) => ({ path, sha256: createHash("sha256").update(bytes).digest("hex") })), build: { commands: ["fixture"], toolchain: "fixture", target: "bun" } }));
     const original = moduleMaterialDigest(await snapshotModuleMaterial(root, "module", { verifyTree: true }));
-    // This is the unsafe topology produced by Bun's default file: dependency backend.
+    // Snapshotting permits existing hard links without changing the selected bytes.
     await mkdir(installed, { recursive: true });
     await link(join(vendor, "index.js"), join(installed, "index.js"));
-    await expect(snapshotModuleMaterial(root, "module", { verifyTree: true })).rejects.toMatchObject({ code: "forbidden", message: "Unsafe module file" });
+    expect(moduleMaterialDigest(await snapshotModuleMaterial(root, "module", { verifyTree: true }))).toBe(original);
     await rm(join(dir, "node_modules"), { recursive: true });
     // A local process fixture models the backend choice; it never invokes a package manager.
     await writeFile(executable, `#!${process.execPath}

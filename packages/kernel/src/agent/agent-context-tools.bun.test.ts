@@ -93,7 +93,7 @@ async function fixture(selectedTargets: AgentRunTool[] | ((moduleId: string) => 
   }
   const principal = { workspaceId, ownerId: "owner", caller: { kind: "module" as const, moduleId: origin.id, hash: origin.activeHash! } };
   const admitted = await admitContextPrimitive(ports, principal, "context", { requestKey: "context" }) as { contextId: string };
-  await admitContextPrimitive(ports, principal, "run", { requestKey: "run", contextId: admitted.contextId, lane: "background", prompt: "offline", tools: typeof selectedTargets === "function" ? selectedTargets(origin.id) : selectedTargets, content: [] });
+  await admitContextPrimitive(ports, principal, "run", { requestKey: "run", contextId: admitted.contextId, lane: "background", prompt: "offline", tools: typeof selectedTargets === "function" ? selectedTargets(origin.id) : selectedTargets, attachments: [] });
   const run = (await createRuns(ports, workspaceId).claimNext("background"))!;
   const context = (await contextRunTools(ports, run))!;
   const invoke = (name: string, candidate = context) => callContextTool(ports, candidate, name, {}, { deadline: Date.now() + 5000 });
@@ -126,7 +126,7 @@ test.each(["new", "registered", "active"])("a tool explicitly marked ask still c
     build: { commands: [], toolchain: "bun", target: "test" } }));
   const materialDigest = moduleMaterialDigest(await snapshotModuleMaterial(content, dir));
   await admitContextPrimitive(f.ports, f.principal, "run", { requestKey: "publish-run", contextId: f.run.sessionId, lane: "background",
-    prompt: "Submit Mail", content: [], confirmationTimeoutSeconds: 180,
+    prompt: "Submit Mail", attachments: [], confirmationTimeoutSeconds: 180,
     tools: [{ moduleId: submitter.id, tool: "submit", confirmation: false },
       { moduleId: submitter.id, tool: "checkout", confirmation: false, expectedHash: submitterHash }] });
   const run = (await runs.claimNext("background"))!;
@@ -211,7 +211,7 @@ test("delegated tool confirmation holds delivery, replays decisions, and revokes
   await channel.close();
   await runs.finish(f.run.id, { outcome: "finished", sessionId: null, error: null }, { stopEvidence: "provider_exited" });
 
-  await admitContextPrimitive(f.ports, f.principal, "run", { requestKey: "next", contextId: f.run.sessionId, lane: "background", prompt: "next", tools: targets(f.origin.id), content: [] });
+  await admitContextPrimitive(f.ports, f.principal, "run", { requestKey: "next", contextId: f.run.sessionId, lane: "background", prompt: "next", tools: targets(f.origin.id), attachments: [] });
   const next = (await runs.claimNext("background"))!;
   await bind(next);
   const nextCall = (key: string, timeoutSeconds = 4) => tools.call(next.token, "m_context_origin_observe", {}, { key, timeoutSeconds });
@@ -239,7 +239,7 @@ test("confirmation distinguishes changed arguments, contracts, contexts and targ
     { moduleId: f.origin.id, tool: "observe" }];
   let notify: (item: ProviderInteraction) => void;
   async function launch(key: string, contextId: string) {
-    await admitContextPrimitive(f.ports, f.principal, "run", { requestKey: key, contextId, lane: "background", prompt: key, tools: selection, content: [] });
+    await admitContextPrimitive(f.ports, f.principal, "run", { requestKey: key, contextId, lane: "background", prompt: key, tools: selection, attachments: [] });
     const run = (await runs.claimNext("background"))!;
     liveRuns.set(run.id, { done: new Promise(() => {}), inject: async () => {}, abort: async () => {} });
     const channel = createProviderChannel(f.ports, run, async item => { if (item.status === "pending") notify(structuredClone(item)); });

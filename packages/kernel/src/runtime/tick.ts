@@ -22,7 +22,7 @@ import { contextRunTools } from "../agent/agent-context-tools";
 import { contextRunImages } from "../agent/agent-context-read";
 
 type ClaimedRun = NonNullable<Awaited<ReturnType<ReturnType<typeof createRuns>["claimNext"]>>>;
-type PendingFinalization = { run: ClaimedRun; outcome: Awaited<ReturnType<ProviderAdapter["start"]>["done"]>; stopEvidence?: "provider_exited" | "provider_idle" };
+type PendingFinalization = { run: ClaimedRun; outcome: Awaited<ReturnType<ProviderAdapter["start"]>["done"]>; stopEvidence?: "provider_exited" | "provider_idle" | "turn_cancelled" };
 async function finishProvider(ports: StewardPorts, pending: Map<string, PendingFinalization>, entry: PendingFinalization) {
   const { run, outcome, stopEvidence } = entry;
   try {
@@ -107,7 +107,7 @@ export function createTick(ports: StewardPorts) {
       function providerInput(run: ClaimedRun, lane: "foreground" | "background", sessionDir: string, ordinary: Awaited<ReturnType<typeof runInput>>) {
         return { runId: run.id, token: run.token, lane, cwd: run.cwd, sessionDir, sessionId: ordinary.sessionId,
           prompt: ordinary.prompt, systemPrompt: ordinary.systemPrompt, resources: ordinary.resources, images: ordinary.images, deadline: run.deadlineAt,
-          hostPaths: ordinary.hostPaths, content: ordinary.content };
+          hostPaths: ordinary.hostPaths };
       }
       async function launchLocal(run: ClaimedRun, lane: "foreground" | "background") {
           const gate = providerStartGate();
@@ -191,5 +191,5 @@ async function genericInput(ports: StewardPorts, run: ClaimedRun, sessionId: str
   const tools = await contextRunTools(ports, run);
   if (!tools) return null;
   return { images: await contextRunImages(ports, run), prompt: run.prompt, inbound: null,
-    sessionId, hostPaths: [], content: [], systemPrompt: run.lane === "foreground" ? conversationSystemPrompt : "", resources: "configured" as const };
+    sessionId, hostPaths: [], systemPrompt: run.lane === "foreground" ? conversationSystemPrompt : "", resources: "configured" as const };
 }
