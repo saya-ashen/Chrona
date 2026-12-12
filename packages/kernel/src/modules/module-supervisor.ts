@@ -2,8 +2,8 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { ModuleActivationAnnouncements } from "./module-supervisor-activation";
-import { moduleHttpReady } from "./module-http-ready";
-import { listenPaths, moduleManifestSchema, RUN_LIMITS, type ModuleEvent } from "@chrona/contracts/steward";
+import { approvedModuleListener, moduleHttpReady } from "./module-http-ready";
+import { moduleManifestSchema, RUN_LIMITS, type ModuleEvent } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { createModuleChannel, ModuleEventTimeout } from "./module-channel";
 import { diagnosticText, recordModuleFailure, recordModuleRecovery, type ModuleFailureEvidence } from "./module-diagnostics";
@@ -445,24 +445,20 @@ class ModuleSupervisor {
   }
   /** Authenticated HTTP endpoint of the active module serving path; null when unavailable. */
   async listener(path: string) {
-    for (const module of await this.ports.db.module.findMany({ where: { status: "active", activeHash: { not: null } } })) {
-
-      const version = await this.ports.db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: module.activeHash! } } });
-      if (!listenPaths(moduleManifestSchema.safeParse(version?.manifest).data ?? {}).includes(path)) continue;
-      if (this.stopped || this.restarts.has(module.id)) return null;
-      try {
-        const instance = await this.get(module.id, module.activeHash!);
-        if (instance.idle) this.timers.clearTimeout(instance.idle);
-        await (instance.start ??= this.startInstance(instance));
-        const endpoint = await (instance.httpReady ??= moduleHttpReady(instance.channel!, this.timers));
-        await this.assertCurrentActivation(instance); return endpoint;
-      } catch (error) {
-        console.error(JSON.stringify({ component: "module-supervisor", event: "listener.failed", moduleId: module.id,
-          hash: module.activeHash, path, error: diagnosticText(String(error), 1000) }));
-        return null;
-      }
+    const listener = await approvedModuleListener(this.ports.db, path);
+    if (!listener || this.stopped || this.restarts.has(listener.moduleId)) return null;
+    const { moduleId, hash, publicAccess } = listener;
+    try {
+      const instance = await this.get(moduleId, hash);
+      if (instance.idle) this.timers.clearTimeout(instance.idle);
+      await (instance.start ??= this.startInstance(instance));
+      const endpoint = await (instance.httpReady ??= moduleHttpReady(instance.channel!, this.timers));
+      await this.assertCurrentActivation(instance);
+      return { ...endpoint, publicAccess };
+    } catch (error) {
+      console.error(JSON.stringify({ component: "module-supervisor", event: "listener.failed", moduleId, hash, path, error: diagnosticText(String(error), 1000) }));
+      return null;
     }
-    return null;
   }
   status(moduleId: string, hash: string | null, keepAlive: boolean) {
     const held = [...this.instances.values()].find(instance => instance.moduleId === moduleId && instance.stopUnknown);

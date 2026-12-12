@@ -119,8 +119,10 @@ export function spawnSupervised(command: string, args: readonly string[] = [], o
   let resolveReady!: (ready: Ready) => void;
   let rejectReady!: (error: Error) => void;
   const ready = new Promise<Ready>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
-  // Callers that only wait for exited should not receive an unhandled rejection.
-  void ready.catch(() => {});
+  // Callers that only wait for exited still need readiness failures in the logs.
+  void ready.catch(error => {
+    console.error(JSON.stringify({ component: "process-guardian", event: "readiness.failed", pid: child.pid, error: String(error) }));
+  });
   let record: { code: number; signal: number; reason: string; groupStopped: boolean; descendantsStopped: boolean } | undefined;
   let buffer = "", invalid = false, readySeen = false;
   status?.setEncoding("utf8");

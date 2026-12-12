@@ -1,6 +1,6 @@
 export type CallState = { callId: string; status: "queued" | "running" | "waiting" | "succeeded" | "failed" | "unknown"; duplicate?: boolean; output?: unknown; error?: string };
 export type CallOptions = { mode?: "sync" | "async"; key?: string; reply?: boolean; timeoutMs?: number; expectedTarget?: { moduleId: string; hash?: string }; delegations?: Record<string, CallTarget> };
-export type KernelTarget = `${"modules" | "approvals" | "settings" | "secrets" | "activity" | "timers" | "agent" | "runtime-callback" | "tool-delegation" | "workspace-local"}.${string}`;
+export type KernelTarget = `${"modules" | "approvals" | "settings" | "secrets" | "activity" | "timers" | "agent" | "runtime-callback" | "tool-delegation" | "workspace-local" | "module-callback"}.${string}`;
 export type CallTarget = KernelTarget | { moduleId: string; tool: string };
 
 export class ModelError extends Error {
@@ -9,7 +9,7 @@ export class ModelError extends Error {
 
 type Args = Record<string, unknown>;
 type RawCall = <T = unknown>(target: CallTarget, args?: Args, options?: CallOptions) => Promise<T>;
-const kernel = /^(agent|modules|approvals|settings|secrets|activity|timers|runtime-callback|tool-delegation|workspace-local)\./;
+const kernel = /^(agent|modules|approvals|settings|secrets|activity|timers|runtime-callback|tool-delegation|workspace-local|module-callback)\./;
 const queryReceiptTargets = new Set(["modules.receipt", "agent.recover"]);
 
 function resolveTarget(

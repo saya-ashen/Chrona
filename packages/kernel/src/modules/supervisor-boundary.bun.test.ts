@@ -63,7 +63,7 @@ test.each(["paused-entry"])("installed paused %s cannot launch through events, H
   });
   await f.supervisor.reconcile();
   f.peer.processes[0]!.httpReady("http://127.0.0.1:32123");
-  expect(await f.supervisor.listener("/api/ordinary")).toEqual({ endpoint: "http://127.0.0.1:32123", token: f.peer.processes[0]!.input.ipcToken });
+  expect(await f.supervisor.listener("/api/ordinary")).toEqual({ endpoint: "http://127.0.0.1:32123", token: f.peer.processes[0]!.input.ipcToken, publicAccess: false });
   expect(f.peer.processes).toHaveLength(1);
   expect(seen.map(input => input.trigger.kind)).toEqual(["activated"]);
   expect(await f.db.moduleRun.count({ where: { moduleId: paused.row.id } })).toBe(0);

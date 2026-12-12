@@ -43,9 +43,17 @@ export type ProviderQuestion = z.infer<typeof providerQuestionSchema>;
 export type ProviderAnswer = z.infer<typeof providerAnswerSchema>;
 export type ProviderInteraction = z.infer<typeof providerInteractionSchema>;
 export type ProviderRunView = z.infer<typeof providerRunViewSchema>;
+export const providerOutputSchema = z.object({
+  sequence: z.number().int().positive(),
+  from: z.number().int().nonnegative(),
+  text: z.string().max(24_000),
+}).strict();
+export type ProviderOutput = z.infer<typeof providerOutputSchema>;
+
 export type ProviderEvents = {
   /** Bounded redacted native protocol event, retained under the owning Run. */
   raw?(value: Record<string, unknown>): Promise<void>;
+  output?(value: ProviderOutput): Promise<void>;
   progress(value: ProviderProgress): Promise<void>;
   usage(value: ProviderUsage): Promise<void>;
   resources(value: ProviderResources): Promise<void>;

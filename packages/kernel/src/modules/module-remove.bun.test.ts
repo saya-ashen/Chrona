@@ -51,7 +51,7 @@ test.each(["dependency", "unknown-call", "unhandled-reply", "unknown-effect"])("
   expect(await f.db.module.findUnique({ where: { id: f.module.id } })).not.toBeNull();
 });
 
-test.each(["pi", "web", "notify", "other-entry", "files", "events"])("ordinary entry %s can be removed after approval with a data backup", async name => {
+test.each(["pi", "web", "notify", "other-entry", "files"])("ordinary entry %s can be removed after approval with a data backup", async name => {
   const f = await fixture(name, true);
   const timer = await f.db.timer.create({ data: { workspaceId: f.workspace.id, moduleId: f.module.id, timerId: "retained timer", rule: { kind: "every", minutes: 60 }, status: "active", nextAt: f.ports.now() } });
   const action = await f.approved();

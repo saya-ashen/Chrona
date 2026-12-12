@@ -30,7 +30,9 @@ async function fixture() {
   return { root, dir, binary, record, manifest, repository };
 }
 test("explicit material keeps ignored source inputs and binary bytes in retained CAS, restoring executable copies", async () => {
-  const f = await fixture(), files = await snapshotModuleMaterial(f.root, "submitted");
+  const f = await fixture();
+  await link(join(f.dir, "bin/program"), join(f.root, "cache-program"));
+  const files = await snapshotModuleMaterial(f.root, "submitted");
   expect(files).toHaveLength(8);
   await expect(snapshotModule(f.root, "submitted")).rejects.toMatchObject({ code: "invalid" });
   const revision = await storeVersionMaterial(f.repository.platform, files);
@@ -48,6 +50,7 @@ test("explicit material keeps ignored source inputs and binary bytes in retained
   expect((await stat(join(f.root, "checkout/bin/program"))).mode & 0o777).toBe(0o755);
   expect((await stat(blob)).nlink).toBe(1);
   await writeFile(join(f.root, "checkout/bin/program"), "edited copy");
+  await writeFile(join(f.root, "cache-program"), "edited hard link");
   expect(await readFile(blob)).toEqual(f.binary);
 });
 test("artifact bytes and executable mode bind the receipt and material version", async () => {
@@ -74,11 +77,9 @@ test("digest mismatch and mode mismatch fail before persistence", async () => {
   await writeFile(join(f.dir, "bin/program"), f.binary); await chmod(join(f.dir, "bin/program"), 0o644);
   await expect(snapshotModuleMaterial(f.root, "submitted")).rejects.toMatchObject({ code: "conflict" });
 });
-test("unsafe source/artifact symlinks, parents and hardlinks are rejected", async () => {
+test("unsafe source/artifact symlinks and parents are rejected", async () => {
   const f = await fixture(), binaryPath = join(f.dir, "bin/program");
   await rm(binaryPath); await symlink(join(f.dir, "index.ts"), binaryPath);
-  await expect(snapshotModuleMaterial(f.root, "submitted")).rejects.toMatchObject({ code: "forbidden" });
-  await rm(binaryPath); await link(join(f.dir, "index.ts"), binaryPath);
   await expect(snapshotModuleMaterial(f.root, "submitted")).rejects.toMatchObject({ code: "forbidden" });
   await rm(join(f.dir, "bin"), { recursive: true }); await symlink(f.root, join(f.dir, "bin"));
   await expect(snapshotModuleMaterial(f.root, "submitted")).rejects.toMatchObject({ code: "forbidden" });

@@ -108,12 +108,14 @@ export const moduleManifestSchema = z.object({
   content: z.boolean().default(false),
   /**
    * Serves HTTP under this path (v2-4 entry modules): `chrona.serve` binds authenticated HTTP on an ephemeral IPv4 loopback port and reports it over the module channel
-   * and Chrona forwards requests with an internal transport token. The application authenticates its own clients;
-   * Authorization, Cookie and Set-Cookie remain application-owned. One active module per path.
+   * and Chrona forwards requests with an internal transport token. One active module per path.
+   * Public requests to ordinary entries require the host API key. Application credentials belong to the application.
    * Kernel paths (`/api/steward*`, `/api/workspaces`, `/api/health`) are reserved. Requires keepAlive.
    * `"/"` receives GET/HEAD outside /api, /health and /ready. An array declares several listener paths.
    */
   listen: z.union([listenPath, z.array(listenPath).min(1).max(4)]).optional(),
+  /** Listener entries requesting owner approval to handle their own client authentication or public callbacks. */
+  publicListen: z.array(listenPath).max(4).optional(),
   /** Routed call targets: a tool, a module wildcard, or the global wildcard. */
   uses: z.array(z.union([interfaceRefSchema, moduleWildcardRefSchema, z.literal("*")])).default([]),
   /** Allows matched kernel governance calls after version approval. */
@@ -138,7 +140,9 @@ export const moduleManifestSchema = z.object({
   for (const [key, param] of Object.entries(manifest.params)) {
     if (typeof param.value !== param.type) ctx.addIssue({ code: "custom", path: ["params", key, "value"], message: "Value must match parameter type" });
   }
-  if (!manifest.tools.length && !manifest.keepAlive) ctx.addIssue({ code: "custom", path: ["tools"], message: "A module needs a tool or keepAlive" });
+  if (!manifest.tools.length && !manifest.keepAlive && !manifest.activated) {
+    ctx.addIssue({ code: "custom", path: ["tools"], message: "A module needs a tool, keepAlive, or an activation handler" });
+  }
   const hookTool = manifest.beforeAgentStart?.tool;
   if (hookTool && !manifest.tools.some(tool => tool.name === hookTool && tool.readOnly && tool.visibility.includes("kernel"))) {
     ctx.addIssue({ code: "custom", path: ["beforeAgentStart"], message: "Hook must declare a kernel-visible read-only tool" });
@@ -151,7 +155,12 @@ export const moduleManifestSchema = z.object({
   if (new Set(manifest.uses).size !== manifest.uses.length) ctx.addIssue({ code: "custom", path: ["uses"], message: "Uses must be unique" });
   if (manifest.listen && !manifest.keepAlive) ctx.addIssue({ code: "custom", path: ["listen"], message: "listen requires keepAlive" });
   if (listenPaths(manifest).some(own => RESERVED_LISTEN_PATHS.some(path => own === path || own.startsWith(`${path}-`)))) ctx.addIssue({ code: "custom", path: ["listen"], message: "Path is reserved by Chrona" });
-  if (new Set(listenPaths(manifest)).size !== listenPaths(manifest).length) ctx.addIssue({ code: "custom", path: ["listen"], message: "Listen paths must be unique" });
+  const paths = listenPaths(manifest);
+  if (new Set(paths).size !== paths.length) ctx.addIssue({ code: "custom", path: ["listen"], message: "Listen paths must be unique" });
+  if (manifest.publicListen && (new Set(manifest.publicListen).size !== manifest.publicListen.length ||
+    manifest.publicListen.some(path => !paths.includes(path)))) {
+    ctx.addIssue({ code: "custom", path: ["publicListen"], message: "Public listener paths must be unique declared listen paths" });
+  }
   if (manifest.model && !matchesUse(manifest.uses, "agent", "run")) ctx.addIssue({ code: "custom", path: ["model"], message: "Model limits require agent.run" });
   const names = new Set<string>();
   manifest.tools.forEach((tool, index) => {
@@ -169,7 +178,7 @@ export const isEntryModule = (manifest: { listen?: string | readonly string[] })
  * `chrona` and find their directories through `chrona.paths`, with or without a sandbox.
  * Chrona → module: an event `{ id, event }`; the module answers `{ id, result }` or `{ id, error }`.
  * Module → Chrona: a call `{ id, method, params }`; Chrona answers `{ id, result }` or `{ id, error }`.
- * Events of one module are delivered one at a time; calls made meanwhile belong to that event.
+ * Tool events may overlap. SDK calls carry their active event identity.
  */
 const channelId = z.string().min(1).max(64);
 const moduleResultSchema = z.json().optional();
@@ -331,8 +340,6 @@ export type ProviderRunInput = {
   searchTools?: boolean;
   /** Absolute host paths the user approved for this run (read-write). */
   hostPaths?: string[];
-  /** Provider-owned read-only content snapshots mounted at <cwd>/content/<name>. */
-  content?: { name: string; dir: string; writable: boolean }[];
   /** Safe summaries and explicit, run-bound UI requests; never raw thinking or tool payloads. */
   events?: ProviderEvents;
 };
@@ -346,7 +353,7 @@ export type ProviderAdapter = {
   /** Read normalized session history without exposing backend file formats to the kernel. */
   transcript?(input: { sessionDir: string; limit: number; runId?: string }): Promise<ProviderTranscriptItem[]>;
   /** Starts a run; returns a handle that can receive messages while running. */
-  start(input: ProviderRunInput): { contextUsage?(): Promise<{ windowTokens: number | null; usedTokens: number | null }>; native?(request: Record<string, unknown>): Promise<Record<string, unknown>>; inject(message: string, images?: { mime: string; base64: string }[]): Promise<void>; abort(): Promise<void>; done: Promise<{ outcome: "finished" | "failed" | "timed_out" | "unavailable"; sessionId: string | null; error: string | null; stopEvidence?: "provider_idle" }> };
+  start(input: ProviderRunInput): { contextUsage?(): Promise<{ windowTokens: number | null; usedTokens: number | null }>; native?(request: Record<string, unknown>): Promise<Record<string, unknown>>; inject(message: string, images?: { mime: string; base64: string }[]): Promise<void>; abort(): Promise<void>; done: Promise<{ outcome: "finished" | "failed" | "timed_out" | "unavailable"; sessionId: string | null; error: string | null; stopEvidence?: "provider_idle" | "turn_cancelled" }> };
 };
 
 // ---------------------------------------------------------------- types ----

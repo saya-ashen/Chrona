@@ -1,5 +1,7 @@
 # Chrona — 开发指引
 
+修改跨仓行为前，从独立设计仓 [chrona-design/README.md](../chrona-design/README.md) 查阅相关契约。实现偏差按设计修复；用户决定变更行为时，先更新设计，再同步实现和带行为编号的测试。单独检出本仓时可按仓库名和路径定位同一份设计。
+
 Chrona 仓库只维护通用内核、宿主、CLI、数据库及
 SDK。具体应用实现、应用共享业务、专属配置、页面、测试和固定发行材料均归独立应用仓；不得在主仓保留临时应用接线。默认中文，代码、命令和标识符保持原样。
 技术栈：Vite + Hono monorepo、Bun、严格 TypeScript、SQLite/Prisma；没有

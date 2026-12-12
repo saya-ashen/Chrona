@@ -73,9 +73,9 @@ async function readSecret(ports: StewardPorts, store: ReturnType<typeof createSe
     const reason = error instanceof SyntaxError ? "invalid_json"
       : error instanceof Error && ["Unsafe secret file", "Unsafe secrets directory", "Unsafe data directory", "Invalid secret file", "Invalid secret id"].includes(error.message) ? error.message : "credential_read_failed";
     console.error(JSON.stringify({ component: "secrets", event: "read.failed", source, error: { reason, code: ["EACCES", "EPERM", "ELOOP", "EIO", "ENOENT", "ENOTDIR"].includes(code ?? "") ? code : undefined } }));
-    return null;
+    throw new CallError("unavailable", "Secret not configured");
   });
-  if (!value) throw new CallError("unavailable", "Secret not configured");
+  if (!value) throw new CallError("unavailable", "Secret not configured", "unconfigured");
   // Refresh tokens the kernel manages stay in the kernel (v2-30 §4); modules get access tokens from secrets.token.
   return json({ value: Object.fromEntries(Object.entries(value).filter(([field]) => !hiddenField(field, value))) });
 }

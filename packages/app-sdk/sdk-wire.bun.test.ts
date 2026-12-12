@@ -157,3 +157,38 @@ test("wire replies settle parallel calls by ID, map errors and never replay call
     expect([...replies.keys()].sort()).toEqual(["first", "second"]);
   } finally { await channel.close(); child.kill(); await child.exited; }
 });
+
+test("[SDK-066] overlapping HTTP requests retain their own dependencies across SDK events", async () => {
+  const waiting = Promise.withResolvers<{ id: string; eventId?: string }>();
+  const eventReply = Promise.withResolvers<unknown>();
+  const channel = await createLoopbackChannel({ onMessage(value) {
+    const message = moduleWireMessageSchema.parse(value);
+    if ("method" in message && message.method === "call") waiting.resolve(message);
+    else eventReply.resolve(message);
+  } });
+  const sdk = new URL("./sdk.ts", import.meta.url).href;
+  const child = Bun.spawn([process.execPath, "--no-install", "-e", `
+    import { chrona, on } from ${JSON.stringify(sdk)};
+    on("tool", () => ({ result: chrona.dependencies.peer }));
+    chrona.serve(async request => {
+      const before = chrona.dependencies;
+      if (new URL(request.url).pathname === "/hold") await chrona.call("activity.runs");
+      return Response.json([before.peer, chrona.dependencies.peer]);
+    });
+  `], { env: { ...process.env, CHRONA_IPC_ENDPOINT: channel.endpoint, CHRONA_IPC_TOKEN: channel.token,
+    CHRONA_MODULE_BINDINGS: '{"peer":"initial"}' }, stdout: "ignore", stderr: "inherit" });
+  const ended = child.exited.then(code => { throw new Error(`SDK HTTP fixture exited early (${code})`); });
+  try {
+    const { endpoint, token } = await Promise.race([channel.httpReady, ended]);
+    const request = (path: string) => fetch(endpoint + path, { headers: { "x-chrona-module-token": token }, signal: AbortSignal.timeout(3000) });
+    const first = request("/hold");
+    const call = await Promise.race([waiting.promise, ended]);
+    expect(call.eventId).toBeUndefined();
+    const message = event("update");
+    channel.send({ ...message, event: { ...message.event, bindings: { peer: "updated" } } });
+    expect(await Promise.race([eventReply.promise, ended])).toEqual({ id: "update", result: { result: "updated" } });
+    expect(await (await request("/next")).json()).toEqual(["updated", "updated"]);
+    channel.send({ id: call.id, result: { output: null } });
+    expect(await (await first).json()).toEqual(["initial", "initial"]);
+  } finally { await channel.close(); child.kill(); await child.exited; }
+});

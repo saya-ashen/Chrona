@@ -2,7 +2,7 @@
 
 待确认。主仓扫描基线为 `f000a9c8` 加当前工作树，包含尚未提交的 Agent 启动前 Hook 等变更。兄弟应用按当前可见源码盘点，供各仓实施和跨仓验收。本次验证了 runner 发现结果和覆盖率小样，尚未跑全量测试、测全仓覆盖率或验证发行组合。
 
-Events（`chrona-module-events`）和 Memory Local（`chrona-module-memory-local`）暂时废弃，移出本轮补测、测试夹具与验收范围。Chat 与 Mind 的观察及撤回流程使用 Chat 自身的观察接口。
+Chat 与 Mind 的观察及撤回流程使用 Chat 自身的观察接口。
 
 ## 1. 测试基础设施与目录约定
 
@@ -68,7 +68,7 @@ printf '%s\n' "$report_dir/lcov.info"
 | Notify 与 Remind | [ ] Notify `budget.ts`、`facts.ts`、`approval.ts`、`registry.ts` 测预算日界、安静时段跨午夜、同事实重复和渠道不可用。 [ ] Remind `rules.ts`、`reminders.ts` 测一次性及重复计算、DST、分页游标、取消。**PBT** 重复计划向前推进、同实例同 key 不重复投递。 |
 | QQ 与 MCP | [ ] QQ `agent-conversations.ts`、`delivery.ts`、`official.ts`、`configuration.ts` 测归属、消息类型、附件和分片顺序、绑定生命周期。 [ ] MCP `authentication.ts`、`validation.ts`、`delivery.ts`、`agent-conversations.ts`、`redaction.ts` 测身份分流、游标和可见字段。**PBT** 合成消息/分片往返；真实调用见集成。 |
 | Files、File Viewer、Mermaid | [ ] Files `files.ts` 测路径规范、历史排序、恢复冲突。 [ ] File Viewer `index.ts`、`src/page.tsx` 测文件与目录分派、空文件、编码和不支持格式。 [ ] Mermaid `index.ts`、`page.tsx` 测有效输入、错误图、显示切换和清理。**PBT** Files 路径映射、预览数据往返。 |
-| Mail Attachments、Setup | [ ] Mail `attachment-refs.ts`、`draft-mime.ts`、`message-attachments.ts`、`server-drafts.ts` 测 MIME、编码、大小限制、draft id。 [ ] Setup `setup.mjs` 的可独立判断逻辑与 `catalog.json` 测合同和非法条目，安装结果走公开入口。**PBT** MIME 与引用往返。 |
+| Mail Attachments、首次引导 | [ ] Mail `attachment-refs.ts`、`draft-mime.ts`、`message-attachments.ts`、`server-drafts.ts` 测 MIME、编码、大小限制、draft id。 [ ] CLI `setup`、Store 目录与 Web `/onboarding` 按公开入口验证非法材料及安装结果。**PBT** MIME 与引用往返。 |
 
 ## 3. 集成测试清单
 

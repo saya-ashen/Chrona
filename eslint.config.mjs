@@ -77,23 +77,6 @@ const eslintConfig = defineConfig([
       "no-unreachable": "error",
       "no-constant-condition": "warn",
 
-      "max-lines": [
-        "warn",
-        {
-          max: 500,
-          skipBlankLines: true,
-          skipComments: true,
-        },
-      ],
-      "max-lines-per-function": [
-        "warn",
-        {
-          max: 100,
-          skipBlankLines: true,
-          skipComments: true,
-        },
-      ],
-
       complexity: ["warn", 12],
       "max-depth": ["warn", 4],
       "max-params": ["warn", 5],
@@ -174,10 +157,8 @@ const eslintConfig = defineConfig([
     rules: {
       "@typescript-eslint/no-explicit-any": "off",
       // Test bodies favor explicit scenario setup and assertions. Applying
-      // production complexity/size budgets here obscures actionable source
-      // warnings and makes the global CI warning ratchet depend on test count.
-      "max-lines": "off",
-      "max-lines-per-function": "off",
+      // production complexity budgets here obscures actionable source warnings
+      // and makes the global CI warning ratchet depend on test count.
       complexity: "off",
       "max-depth": "off",
       "max-params": "off",

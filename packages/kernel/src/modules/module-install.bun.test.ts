@@ -69,7 +69,7 @@ test.each(["custom-entry", "custom-backend"])("offline %s installation keeps an 
   expect(f.executions()).toBe(0);
 });
 
-test.each(["qq", "files", "events"] as const)("optional %s installs, stays removed on restart and explicitly reinstalls through checks", async name => {
+test.each(["qq", "files"] as const)("optional %s installs, stays removed on restart and explicitly reinstalls through checks", async name => {
   const f = await fixture(); await f.resource(name, name === "files" ? { uses: ["*"] } : {});
   expect(await f.db.module.findUnique({ where: { workspaceId_name: { workspaceId: f.workspaceId, name } } })).toBeNull();
   expect((await externalPackageCatalog(f.ports, f.workspaceId)).find(item => item.name === name)).toMatchObject({ available: true, moduleId: null });

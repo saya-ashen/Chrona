@@ -1,4 +1,4 @@
-import { finishRunIn, runExpired } from "./run-finish";
+import { finishRunIn, runExpired, type StopEvidence } from "./run-finish";
 import { liveRuns } from "./run-live";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir } from "node:fs/promises";
@@ -38,20 +38,29 @@ export function createRuns(ports: StewardPorts, workspaceId: string) {
 }
 class RunService {
   constructor(private readonly ports: StewardPorts, private readonly workspaceId: string) {}
-  async enqueue(input: EnqueueRun, tx?: Prisma.TransactionClient): Promise<Prisma.RunGetPayload<Record<string, never>>> {
-    const { ports, workspaceId } = this;
-    if (!tx) return ports.db.$transaction(writer => this.enqueue(input, writer));
-    await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${workspaceId}`;
-    const context = input.sessionId ? await tx.agentContext.findFirst({ where: { id: input.sessionId, workspaceId, status: "active" } }) : null;
-    if (!context) throw new StewardError(input.sessionId ? "not_found" : "invalid", "Active Agent context not found");
+  private async enqueueContext(tx: Prisma.TransactionClient, sessionId: string | undefined) {
+    const { workspaceId } = this;
+    const context = sessionId ? await tx.agentContext.findFirst({ where: { id: sessionId, workspaceId, status: "active" } }) : null;
+    if (!context) throw new StewardError(sessionId ? "not_found" : "invalid", "Active Agent context not found");
     if (!context.moduleId) throw new StewardError("forbidden", "Agent context owner is missing");
     const module = await tx.module.findFirst({ where: { id: context.moduleId, workspaceId, activeHash: context.hash, status: "active",
       executionFenceAt: null }, select: { id: true } });
     const version = module ? await tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: context.hash } },
       select: { status: true } }) : null;
     if (version?.status !== "approved") throw new StewardError("forbidden", "Agent context module is no longer its approved active version for new work");
+    return context;
+  }
+  async enqueue(input: EnqueueRun, tx?: Prisma.TransactionClient): Promise<Prisma.RunGetPayload<Record<string, never>>> {
+    const { ports, workspaceId } = this;
+    if (!tx) {
+      const context = await this.enqueueContext(ports.db, input.sessionId);
+      const cwd = input.cwd ?? join(ports.dataDir, "sessions", context.id);
+      await mkdir(cwd, { recursive: true });
+      return ports.db.$transaction(writer => this.enqueue({ ...input, cwd }, writer));
+    }
+    await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${workspaceId}`;
+    const context = await this.enqueueContext(tx, input.sessionId);
     const cwd = input.cwd ?? join(ports.dataDir, "sessions", context.id);
-    await mkdir(cwd, { recursive: true });
     const { providerId, providerOptions, ...record } = input;
     const run = await tx.run.create({ data: { ...record, workspaceId, provider: "unconfigured",
       tokenHash: hash(randomBytes(32).toString("hex")), cwd, createdAt: ports.now() } });
@@ -95,7 +104,7 @@ class RunService {
       return null;
     });
   }
-  async finish(runId: string, outcome: RunOutcome, options: { stopEvidence?: "provider_exited" | "provider_idle" | "never_started" } = {}) {
+  async finish(runId: string, outcome: RunOutcome, options: { stopEvidence?: StopEvidence } = {}) {
     const finalized = await this.ports.db.$transaction(async tx => {
       await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${this.workspaceId}`;
       return this.finishRunIn(tx, runId, outcome, this.ports.now(), options.stopEvidence);
@@ -104,8 +113,7 @@ class RunService {
     liveRuns.delete(runId);
     await this.ports.onRunFinished?.(this.workspaceId, runId);
   }
-  async finishRunIn(tx: Prisma.TransactionClient, runId: string, outcome: RunOutcome, now: Date, evidence?: "provider_exited" | "provider_idle" |
-    "never_started"): Promise<boolean> {
+  async finishRunIn(tx: Prisma.TransactionClient, runId: string, outcome: RunOutcome, now: Date, evidence?: StopEvidence): Promise<boolean> {
     return finishRunIn(tx, this.workspaceId, runId, outcome, { now, evidence });
   }
   async expireLeases(now = this.ports.now()) {

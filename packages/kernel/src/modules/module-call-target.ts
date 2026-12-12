@@ -4,6 +4,7 @@ import type { StewardPorts } from "../ports";
 import type { Caller, RoutedTool } from "./module-call-types";
 import type { SystemModule } from "./module-system-types";
 import { CallError } from "./module-call-error";
+import { admitsCallback } from "./module-callback-admission";
 import { admitted } from "./module-call-admission";
 import { injectedModules, localModules, systemModules } from "./module-registry";
 
@@ -25,13 +26,16 @@ export function assertExpectedTarget(resolved: Target | CallError, expected?: Ex
       "Registered target identity or version changed; register again");
 }
 /** Kernel-only closure used at the supervisor's final never-sent boundary. */
-export function targetFence(ports: StewardPorts, workspaceId: string, resolved: Target, caller: Caller, beforeDelivery?: () => Promise<void>) {
+export function targetFence(ports: StewardPorts, resolved: Target, { workspaceId, caller, beforeDelivery, callbackId }: {
+  workspaceId: string; caller: Caller; beforeDelivery?: () => Promise<void>; callbackId?: string | null;
+}) {
   return async () => {
     const current = await resolveTarget(ports.db, workspaceId, `${resolved.module.name}.${resolved.tool.name}`);
     try {
       assertExpectedTarget(current, { moduleId: resolved.module.id, hash: resolved.module.activeHash });
       if (current instanceof CallError) throw current;
-      if (!await admitted(ports.db, caller, current.tool, workspaceId, current.module)) throw new CallError("forbidden", "Target no longer accepts this caller");
+      if (!(callbackId ? await admitsCallback(ports.db, workspaceId, caller, callbackId, current) :
+        await admitted(ports.db, caller, current.tool, workspaceId, current.module))) throw new CallError("forbidden", "Target no longer accepts this caller");
       await beforeDelivery?.();
     } catch (error) { throw Object.assign(error instanceof Error ? error : new Error(String(error)), { stage: "unavailable" }); }
   };

@@ -2,7 +2,7 @@ import type { PrismaClient, Prisma } from "@chrona/db";
 import { providerInteractionSchema, providerProgressSchema, providerResourcesSchema, providerRunViewSchema, providerUsageSchema,
   type ProviderInteraction, type ProviderRunView, type ProviderQuestion } from "@chrona/contracts/steward";
 import { providerRequestStatus, providerRunActive } from "@chrona/domain/steward/provider";
-import { appendRunEventIn } from "../execution/run-events";
+import { wakeRunReaders } from "../execution/run-event-wake";
 import type { StewardPorts } from "../ports";
 type RecordContext = Pick<StewardPorts, "db" | "now"> & { workspaceId: string };
 
@@ -19,20 +19,49 @@ export async function providerReceipt(db: Prisma.TransactionClient, _workspaceId
   return db.runInteraction.updateMany({ where: { id, status: "pending" }, data: { status, settledAt: now } });
 }
 export function providerJournal(db: PrismaClient, runId: string, now: () => Date) {
-  let progress = 0, raw = 0, gap = false;
-  return async (type: "progress" | "usage" | "resources" | "raw", value: Prisma.InputJsonValue) => {
-    if (type === "progress" && ++progress > 300) return;
-    if (type === "raw" && ++raw > 300) {
-      if (gap) return;
-      gap = true;
-      value = { type: "chrona_raw_gap", reason: "retention_limit", retainedEvents: 300, detail: "Subsequent raw events are not retained for this Run" };
-    }
-    const at = now();
-    await db.$transaction(async tx => {
-      // An old Provider can still hold the callback while draining after cancellation.
-      const run = await tx.run.findFirst({ where: { id: runId, status: "running", cancelRequestedAt: null }, select: { id: true } });
-      if (run) await appendRunEventIn(tx, runId, type, { type, value, at: at.toISOString() }, at);
+  let raw = 0, progress = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let queue: { kind: string; payload: Prisma.InputJsonValue; createdAt: Date }[] = [];
+  let writing = Promise.resolve();
+  let failure: unknown;
+  function flush() {
+    clearTimeout(timer);
+    timer = undefined;
+    const batch = queue;
+    queue = [];
+    if (!batch.length) return writing;
+    writing = writing.then(async () => {
+      await db.$transaction(async tx => {
+        const run = await tx.run.updateManyAndReturn({ where: { id: runId, status: "running", cancelRequestedAt: null },
+          data: { eventSequence: { increment: batch.length } }, select: { eventSequence: true } });
+        if (!run.length) return;
+        const from = run[0]!.eventSequence - batch.length;
+        await tx.runEvent.createMany({ data: batch.map((event, index) => ({ ...event, runId, sequence: from + index + 1 })) });
+        wakeRunReaders(runId);
+      });
+    }).catch(error => {
+      failure ??= error;
+      console.error(JSON.stringify({ component: "provider-journal", event: "batch_failed", runId, error: String(error) }));
     });
+    return writing;
+  }
+  return {
+    write(kind: "progress" | "usage" | "resources" | "raw" | "output", value: Prisma.InputJsonValue) {
+      if (failure) throw failure;
+      if (kind === "progress" && ++progress > 300) return;
+      if (kind === "raw" && ++raw > 300) {
+        if (raw !== 301) return;
+        value = { type: "chrona_raw_gap", reason: "retention_limit", retainedEvents: 300, detail: "Subsequent diagnostic events are not retained for this Run" };
+      }
+      const createdAt = now();
+      queue.push({ kind, payload: { type: kind, value, at: createdAt.toISOString() }, createdAt });
+      if (queue.length >= 64) void flush();
+      else timer ??= setTimeout(() => void flush(), 40);
+    },
+    async flush() {
+      await flush();
+      if (failure) throw failure;
+    },
   };
 }
 function eventValue(row: { payload: unknown }) {

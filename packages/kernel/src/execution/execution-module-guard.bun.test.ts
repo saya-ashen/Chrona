@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { moduleManifestSchema, type AgentProviderRegistration } from "@chrona/contracts/steward";
@@ -40,12 +40,17 @@ async function fixture() {
   const caller = await install("caller");
   const principal = { workspaceId, ownerId: "owner", caller: { kind: "module" as const, moduleId: caller.id, hash: caller.activeHash! } };
   const selection = await selectContextTools(ports, principal, []);
-  function command(name: string, args: Record<string, unknown>, settle = false, binding?: ProviderBinding) {
-    return db.$transaction(tx => executeContextCommand(ports, tx, { principal, name, args, settle, selection, binding } satisfies ContextCommand));
+  function command(name: string, args: Record<string, unknown>, settle = false) {
+    return db.$transaction(tx => executeContextCommand(ports, tx, { principal, name, args, settle } satisfies ContextCommand));
   }
   const runs = createRuns(ports, workspaceId);
   async function run(binding: ProviderBinding) {
-    const admitted = await command("run", { requestKey: crypto.randomUUID(), kind: "conversation", lane: "background", prompt: "drain test", tools: [], content: [] }, false, binding);
+    const contextId = crypto.randomUUID(), cwd = join(dataDir, "sessions", contextId);
+    await mkdir(cwd, { recursive: true });
+    const args = { requestKey: crypto.randomUUID(), kind: "conversation", lane: "background", prompt: "drain test", tools: [], attachments: [] };
+    const admitted = await db.$transaction(tx => executeContextCommand(ports, tx, {
+      principal, name: "run", args, settle: false, selection, binding, preparedRun: { contextId, cwd },
+    }));
     const runId = (admitted.output as { runId: string }).runId;
     expect((await runs.claimNext("background"))?.id).toBe(runId);
     return runId;

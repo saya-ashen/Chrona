@@ -79,6 +79,21 @@ async function expirePayloads(db: StewardPorts["db"], cutoff: Date) {
   }
 }
 
+/** The row identity and ACK columns also answer replays and withdrawal lookups. */
+async function expireFactPayloads(db: StewardPorts["db"], cutoff: Date) {
+  let total = 0;
+  for (let batch = 0; batch < MAX_BATCHES; batch++) {
+    const changed = await db.$executeRaw(Prisma.sql`UPDATE "KernelFact" SET "payload" = '{}'
+      WHERE rowid IN (SELECT rowid FROM "KernelFact"
+        WHERE "createdAt" < ${cutoff} AND "consumedAt" < ${cutoff} AND "consumedBy" IS NOT NULL
+        AND json_extract("payload", '$.type') IN ('notice', 'lifecycle', 'approval', 'withdraw')
+        ORDER BY "createdAt", rowid LIMIT ${DELETE_BATCH})`);
+    total += changed;
+    if (changed < DELETE_BATCH) break;
+  }
+  return total;
+}
+
 /** Shared by tick instances using this client. Reserve before awaiting so overlap,
  * failure, and backwards clocks cannot cause a tight retry loop. Each hourly pass
  * drains every table in 500-row batches, at most MAX_BATCHES per table. */
@@ -132,15 +147,7 @@ export async function pruneHistory(db: StewardPorts["db"], now: Date) {
       "createdAt" < ${cutoff} AND EXISTS (SELECT 1 FROM "Run" r WHERE r."id" = "RunEvent"."runId" AND ${stoppedRun(cutoff)})
       AND NOT ("kind" = 'completion' AND EXISTS (SELECT 1 FROM "AgentRunProvider" p
         WHERE p."runId" = "RunEvent"."runId" AND p."kind" = 'completion'))`);
-    // An existing consumer may retry a staged ACK after an indefinite pause.
-    // Removal closes that caller identity. Withdrawals remain cross-consumer
-    // tombstones even when their original consumer has been removed.
-    const facts = await deleteBatch(db, Prisma.sql`"KernelFact"`, Prisma.sql`
-      "createdAt" < ${cutoff} AND "consumedAt" < ${cutoff} AND "consumedBy" IS NOT NULL
-      AND json_extract("payload", '$.type') IN ('notice', 'lifecycle', 'approval')
-      AND NOT EXISTS (SELECT 1 FROM "Module" m WHERE m."id" = "KernelFact"."consumedBy")
-      AND NOT EXISTS (SELECT 1 FROM "KernelFactConsumer" c WHERE c."workspaceId" = "KernelFact"."workspaceId"
-        AND c."moduleId" = "KernelFact"."consumedBy")`);
+    const facts = await expireFactPayloads(db, cutoff);
     await expirePayloads(db, new Date(at - RECEIPT_MS));
     const audit = await deleteBatch(db, Prisma.sql`"Audit"`, Prisma.sql`"createdAt" < ${cutoff} AND "kind" IN (${Prisma.join(LOG_KINDS)})`);
     return { calls, invocations, runs, results, events, facts, audit };

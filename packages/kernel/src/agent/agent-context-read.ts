@@ -9,11 +9,11 @@ import { readRunContent } from "../execution/run-content";
 
 export async function contextRunImages(ports: StewardPorts, run: { id: string; workspaceId: string }) {
   const receipt = await ports.db.agentRunAdmission.findUniqueOrThrow({ where: { runId: run.id } });
-  const { content } = z.object({ content: z.array(z.string().max(1000)).max(10).default([]) }).parse(receipt);
+  const { attachments } = z.object({ attachments: z.array(z.string().max(1000)).max(10).default([]) }).parse(receipt);
   const images: { mime: string; base64: string }[] = []; let bytes = 0;
-  for (const ref of content) {
+  for (const ref of attachments) {
     const file = await readRunContent(ports, run.workspaceId, receipt.moduleId, ref); bytes += file.bytes.byteLength;
-    if (bytes > 20 * 1024 * 1024) throw new Error("Agent content exceeds 20 MiB");
+    if (bytes > 20 * 1024 * 1024) throw new Error("Agent attachments exceed 20 MiB");
     if (["image/png", "image/jpeg", "image/gif", "image/webp"].includes(file.mime)) images.push({ mime: file.mime,
       base64: Buffer.from(file.bytes).toString("base64") });
   }

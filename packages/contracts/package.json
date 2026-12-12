@@ -3,6 +3,6 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "exports": { ".": "./src/index.ts", "./steward": "./src/steward/index.ts" },
+  "exports": { ".": "./src/index.ts", "./steward": "./src/steward/index.ts", "./module-material": "./src/steward/module-material.ts" },
   "dependencies": { "zod": "^4.6.6" }
 }

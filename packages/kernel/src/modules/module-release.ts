@@ -26,12 +26,19 @@ async function releaseDirectory(rootPath: string, name: string) {
 export function readReleaseMaterial(codeDir: string): Promise<ModuleFile[]> {
   return snapshotModuleMaterial(dirname(codeDir), basename(codeDir), { verifyTree: true });
 }
+async function findExternalRelease(ports: Pick<StewardPorts, "moduleExternalResources" | "moduleBundledResources">, name: string) {
+  for (const root of [ports.moduleExternalResources, ports.moduleBundledResources]) {
+    if (!root) continue;
+    try { return await releaseDirectory(root, name); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  }
+  throw new ModuleReleaseError("not_found", "release_not_found", `Release resources missing for ${name}`);
+}
 /** Only host configuration supplies the release root; request arguments cannot grant a host path. */
-export async function resolveExternalRelease(ports: Pick<StewardPorts, "moduleExternalResources">, name: string, expectedHash?: string): Promise<ModuleRelease> {
+export async function resolveExternalRelease(ports: Pick<StewardPorts, "moduleExternalResources" | "moduleBundledResources">, name: string, expectedHash?: string): Promise<ModuleRelease> {
   if (!moduleInstallRequestSchema.shape.package.safeParse(name).success) throw new ModuleReleaseError("not_found", "release_not_found", `Unknown release ${name}`);
-  if (!ports.moduleExternalResources) throw new ModuleReleaseError("not_found", "release_not_found", "External release resources are not configured");
+  const codeDir = await findExternalRelease(ports, name);
   try {
-    const codeDir = await releaseDirectory(ports.moduleExternalResources, name);
     const files = await readReleaseMaterial(codeDir), hash = moduleMaterialDigest(files);
     const file = files.find(file => file.path === "module.json");
     if (!file) throw new ModuleReleaseError("invalid", "invalid_release", "Release manifest missing");
@@ -40,7 +47,6 @@ export async function resolveExternalRelease(ports: Pick<StewardPorts, "moduleEx
     return { name, origin: "external", codeDir, hash, manifest };
   } catch (error) {
     if (error instanceof ModuleReleaseError) throw error;
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw Object.assign(new ModuleReleaseError("not_found", "release_not_found", `Release resources missing for ${name}`), { cause: error });
     if (error instanceof StewardError) throw Object.assign(new ModuleReleaseError(error.code === "conflict" ? "conflict" : "invalid", error.code === "conflict" ? "release_drift" : "invalid_release", error.message), { cause: error });
     throw error;
   }

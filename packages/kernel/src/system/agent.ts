@@ -13,6 +13,7 @@ import { recoverAgentRun } from "../agent/agent-run-recovery";
 import { callProviderEndpoint, listAgentProviders, registerAgentProvider, runProviderBinding, providerSnapshot } from "../agent/agent-provider";
 import { maskProviderPayload } from "../agent/agent-provider-redaction";
 import { diagnosticText } from "../modules/module-diagnostics";
+import { watchRunEvents } from "../execution/run-event-wake";
 import { liveRuns } from "../execution/runs";
 import { finishRunFromProviderStatus } from "../agent/agent-provider-finalization";
 import type { StewardPorts } from "../ports";
@@ -77,15 +78,25 @@ async function readTranscriptPage(ports: StewardPorts, principal: ModulePrincipa
 async function read(ports: StewardPorts, principal: ModulePrincipal, args: Exclude<AgentReadInput, { transcriptPage: unknown }>) {
   await assertApprovedAgentPrincipal(ports.db, principal);
   const after = cursorSequence(args.cursor, args.runId, args.view), until = Date.now() + args.waitMs;
-  let run = await ownedRun(ports.db, principal, args.runId);
-  let rows;
+  const kind = args.view === "native" ? "raw" : { notIn: args.view === "events" ? ["raw"] : ["raw", "output"] };
+  let run, rows;
   for (;;) {
-    rows = await ports.db.runEvent.findMany({ where: { runId: run.id, sequence: { gt: after }, kind: args.view === "native" ? "raw" : { not: "raw" } }, orderBy: { sequence: "asc" }, take: args.limit });
-    if (rows.length || !view(run).active || Date.now() >= until) break;
-    await new Promise(resolve => setTimeout(resolve, Math.min(100, until - Date.now())));
-    await assertApprovedAgentPrincipal(ports.db, principal);
-    run = await ownedRun(ports.db, principal, args.runId);
+    const watch = watchRunEvents(args.runId, Math.max(0, until - Date.now()));
+    try {
+      run = await ownedRun(ports.db, principal, args.runId);
+      rows = await ports.db.runEvent.findMany({ where: { runId: run.id, sequence: { gt: after },
+        kind }, orderBy: { sequence: "asc" }, take: args.limit });
+      if (rows.length || !view(run).active || Date.now() >= until || !await watch.changed) break;
+      // Interaction changes can wake an event read without advancing the output cursor.
+      if (args.view !== "native") {
+        run = await ownedRun(ports.db, principal, args.runId);
+        rows = await ports.db.runEvent.findMany({ where: { runId: run.id, sequence: { gt: after }, kind },
+          orderBy: { sequence: "asc" }, take: args.limit });
+        break;
+      }
+    } finally { watch.close(); }
   }
+  if (args.waitMs > 0) await assertApprovedAgentPrincipal(ports.db, principal);
   let transcript;
   let transcriptState: { status: "available" | "pending" | "unavailable"; reason?: string } = { status: "unavailable", reason: "Provider does not expose normalized transcripts" };
   if (args.view === "native" && !rows.length && after === 0 && !view(run).active) throw new CallError("unavailable", "Provider retained no native output for this Run");
@@ -124,10 +135,11 @@ function matchesInspection(result: { query: string; version: number }, request: 
 async function inspect(ports: StewardPorts, principal: ModulePrincipal, args: ReturnType<typeof kernelAgentInputs.inspect.parse>) {
   const { workspaceId } = principal;
   await assertApprovedAgentPrincipal(ports.db, principal);
-  let binding, operationId, scope: "run" | "provider";
+  let binding, operationId, cwd, scope: "run" | "provider";
   if ("runId" in args) {
     const run = await ownedRun(ports.db, principal, args.runId);
     operationId = run.id;
+    cwd = run.cwd;
     binding = await runProviderBinding(ports, workspaceId, run.id);
     if (!await ports.db.providerLaunch.findUnique({ where: { runId: run.id } })) {
       throw new CallError("unavailable", "Provider operation has not started");
@@ -143,8 +155,11 @@ async function inspect(ports: StewardPorts, principal: ModulePrincipal, args: Re
   if (!declaration.inspections?.some(item => item.query === query && item.version === version && item.scope === scope)) {
     throw new CallError("unavailable", "Provider does not support this inspection query, version or scope");
   }
+  // A run-scoped preview derives its root from the owned Run on every inspection.
+  const input = scope === "run" && query === "preview" && version === 2
+    ? { ...args.args, cwd } : args.args;
   const raw = await callProviderEndpoint(ports, workspaceId, binding, "inspect", {
-    query, version, args: args.args, operationId, configurationRevision: declaration.configuration?.revision,
+    query, version, args: input, operationId, configurationRevision: declaration.configuration?.revision,
   });
   const result = agentInspectOutput.safeParse(raw);
   if (!result.success || !matchesInspection(result.data, { query, version })) {

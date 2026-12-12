@@ -34,6 +34,14 @@ test("[SDK-043] uses accepts exact, module-wide and global matches", () => {
   }
 });
 
+test("[HOST-042] an activation handler is a valid entry for a non-resident module with no tools", () => {
+  const manifest = { ...current, keepAlive: false, tools: [] };
+  const activationOnly = { ...manifest, activated: true };
+  expect(moduleManifestSchema.parse(activationOnly)).toMatchObject(activationOnly);
+  expect(committedManifest.safeParse(activationOnly).success).toBe(true);
+  expect(moduleManifestSchema.safeParse(manifest).error?.issues).toContainEqual(expect.objectContaining({ path: ["tools"] }));
+});
+
 test("current manifests reject retired fields", () => {
   for (const field of [{ channel: "web" }, { dynamicSchedules: true }, { triggers: [] }, { triggers: [{ id: "daily", schedule: { kind: "daily", time: "08:00" } }] }, { settings: {} }, { healthCheck: false }, { healthCheck: true }, { contributes: { events: { emits: [{ name: "updated" }] } } }]) {
     const parsed = moduleManifestSchema.safeParse({ ...current, ...field });

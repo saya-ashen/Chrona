@@ -10,7 +10,7 @@ architecture=$1
 input=$2
 output=$3
 name=chrona-macos-$guest-vm-full
-payload=$input/chrona-linux-$guest-full.tar.gz
+payload=$input/chrona-linux-$guest.tar.gz
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 root=$stage/$name

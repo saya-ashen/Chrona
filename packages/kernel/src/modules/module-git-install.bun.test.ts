@@ -1,3 +1,5 @@
+import { moduleContext } from "./module-context";
+import { proposeInitialGit } from "./module-proposal";
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -69,7 +71,7 @@ function commitAll(dir: string, message: string) {
 
 type Target = { name: string; moduleId: string | null; expectedActiveHash: string | null };
 type Receipt = CandidateReceipt & { member: CandidateReceipt["member"] & { sourceCommit?: string } };
-const update = ({ moduleId, hash }: Receipt["member"]): Target => ({ name, moduleId, expectedActiveHash: hash });
+const update = ({ moduleId, hash }: Pick<Receipt["member"], "moduleId" | "hash">): Target => ({ name, moduleId, expectedActiveHash: hash });
 
 async function fixture() {
   const dataDir = await mkdtemp(join(tmpdir(), "chrona-git-install-"));
@@ -107,7 +109,7 @@ async function fixture() {
   const receipt = async (requestKey: string) => (await authorCall("modules.receipt", { requestKey })).output as unknown as Receipt;
   const describe = async () => (await ownerCall("modules.describe", { name })).output;
   const history = async () => (await ownerCall("modules.list", { name, detail: true })).output;
-  const repository = async ({ moduleId, hash }: Receipt["member"]) => {
+  const repository = async ({ moduleId, hash }: Pick<Receipt["member"], "moduleId" | "hash">) => {
     const reply = (await ownerCall("modules.source", { format: "git", moduleId, hash })).output;
     expect(reply).toMatchObject({ moduleId, hash });
     const { repository, sourceCommit, upstream } = reply as { repository: string; sourceCommit: string; upstream?: unknown };
@@ -147,8 +149,33 @@ async function fixture() {
     await submit({ admissionId }, "legacy", "legacy");
     return install("legacy");
   }
-  return { content, dataDir, resources, ports, modules, admit, ownerCall, authorCall, submit, receipt, describe, history, repository, state, resolve, install, legacy };
+  return { content, dataDir, resources, workspace, ports, modules, admit, ownerCall, authorCall, submit, receipt, describe, history, repository, state, resolve, install, legacy };
 }
+
+test("[CLI-009] Git bootstrap keeps its official update baseline through approval and a later Git update", async () => {
+  const f = await fixture(), directory = join(f.content, "source");
+  await writeApp(directory, "initial");
+  initRepo(directory);
+  const commit = commitAll(directory, "Initial official release");
+  const upstream = { url: "https://official.example/git-fixture", branch: "main" };
+  const context = moduleContext(f.ports, f.workspace.id);
+  const input = { name, commit, upstream, root: f.content, dir: "source", retry: false };
+  const version = await proposeInitialGit(context, input);
+  expect((await proposeInitialGit(context, input)).id).toBe(version.id);
+  await f.modules.buildPending();
+  expect(await f.describe()).toMatchObject({ activeHash: null });
+  const approval = await f.ports.db.approval.findFirstOrThrow({ where: { moduleId: version.moduleId, action: "activate_module", status: "open" } });
+  await f.resolve(approval.id, "approve");
+  const baseline = await f.repository(version);
+  expect(baseline).toMatchObject({ sourceCommit: commit, upstream });
+  expect(git(baseline.repository, ["remote", "get-url", "upstream"])).toBe(upstream.url);
+  await writeFile(join(directory, "marker.txt"), "updated");
+  const next = commitAll(directory, "Next official release");
+  const receipt = await f.submit({ target: update(version) }, "source", "next-release", next);
+  expect(receipt.member).toMatchObject({ sourceCommit: next, expectedActiveHash: version.hash });
+  const installed = await f.install("next-release");
+  expect(await f.repository(installed.member)).toMatchObject({ sourceCommit: next, upstream });
+}, 30_000);
 
 test("[KERNEL-194] [KERNEL-195] [JOURNEY-018] an admitted full commit survives divergent HEAD, local edits and approval", async () => {
   const f = await fixture(), dir = join(f.content, "checkout");
@@ -249,6 +276,34 @@ test("[KERNEL-195] [JOURNEY-018] a commit that fails startup leaves the installe
   expect(await f.receipt("broken")).toMatchObject({ receiptId: submitted.receiptId, state: "rejected", approvalId: null,
     member: { sourceCommit: broken, selected: false } });
   expect(await f.describe()).toMatchObject({ activeHash: active.member.hash, status: "active" });
+  expect(await f.state(active.member)).toEqual({ marker: "legacy bytes", saved: "keep me" });
+}, 30_000);
+
+test("[KERNEL-195] Git build receives the submitted commit and a failed attachment recipe preserves the active version", async () => {
+  const f = await fixture(), active = await f.legacy(), target = update(active.member);
+  const dir = join(f.content, "attachment");
+  await writeApp(dir, "initial");
+  initRepo(dir);
+  const material = join(dir, "chrona-material.json");
+  const record = await Bun.file(material).json();
+  record.artifacts.push({ path: "marker.txt", sha256: "0".repeat(64) });
+  record.source = record.source.filter((path: string) => path !== "marker.txt").concat("build.ts");
+  record.build.commands.push("bun build.ts");
+  await rm(join(dir, "marker.txt"));
+  await writeFile(material, JSON.stringify(record));
+  await writeFile(join(dir, "build.ts"), 'await Bun.write("marker.txt", process.env.CHRONA_BUILD_SOURCE_COMMIT ?? "missing");\n');
+  const commit = commitAll(dir, "Pinned attachment recipe");
+  await f.submit({ target }, "attachment", "fixed-attachment", commit);
+  await writeFile(join(dir, "build.ts"), 'throw new Error("release attachment is missing");\n');
+  const broken = commitAll(dir, "Missing attachment fixture");
+  const selected = await f.install("fixed-attachment");
+  expect(await f.state(selected.member, "keep me")).toEqual({ marker: commit, saved: "keep me" });
+  await f.submit({ target: update(selected.member) }, "attachment", "missing-attachment", broken);
+  await f.modules.buildPending();
+  expect(await f.receipt("missing-attachment")).toMatchObject({ state: "rejected", approvalId: null, member: { selected: false } });
+  expect(await f.state(selected.member)).toEqual({ marker: commit, saved: "keep me" });
+  expect(await f.ownerCall("modules.rollback", { moduleId: selected.member.moduleId, hash: active.member.hash,
+    reason: "Restore retained version" }, "rollback-attachment")).toMatchObject({ output: { status: "done", result: { activeHash: active.member.hash } } });
   expect(await f.state(active.member)).toEqual({ marker: "legacy bytes", saved: "keep me" });
 }, 30_000);
 

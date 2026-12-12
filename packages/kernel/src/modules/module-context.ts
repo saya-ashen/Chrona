@@ -12,7 +12,8 @@ export type TestReport = { stdout: string; stderr: string; exitCode: number }[];
 export type ContinuityReport = { status: "passed" | "failed" | "skipped"; reason?: string; fromSchema: number | null; toSchema: number; migrated: boolean };
 const gitSourceSchema = z.object({ commit: moduleSourceCommitSchema, upstream: gitUpstreamSchema.optional() }).strict();
 const legacyGitSchema = gitSourceSchema.extend({ seeded: z.boolean().optional() });
-const gitVersionSchema = gitSourceSchema.extend({ runtimeDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() });
+const gitVersionSchema = gitSourceSchema.extend({ runtimeDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  initialMaterialDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() });
 export type BuildReport = { git?: z.infer<typeof gitVersionSchema>; legacyGit?: z.infer<typeof legacyGitSchema>; exactReleaseUpdate?: import("./module-install-types").ExactReleaseBaseline; tests: TestReport;
   continuity?: ContinuityReport; migration?: TestReport[number]; errors?: string[];
   checkedActivation?: { activeHash: string | null; activationId: string | null };

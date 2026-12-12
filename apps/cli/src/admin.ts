@@ -3,10 +3,11 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { approveCandidate, openActivation } from "./setup";
+import { serviceLockError } from "./start-server";
 import { PrismaClient } from "@chrona/db/generated/prisma/client";
 import { acquireSqliteRuntimeLock } from "@chrona/db/sqlite-runtime-lock";
 import { sqlitePathFromFileUrl } from "@chrona/db/sqlite-url";
-import { PrismaBunSqlite } from "prisma-adapter-bun-sqlite";
+import { createSqliteAdapter } from "@chrona/db";
 import { createSecrets, createStewardService, moduleSupervisor, refreshInstallationReceipts, type StewardPorts } from "@chrona/kernel";
 import { getChronaDataDir } from "./start-server";
 import { ensurePortableGit } from "./portable-git";
@@ -93,8 +94,12 @@ export async function runAdmin(command: AdminCommand, args: string[] = [], optio
   const path = sqlitePathFromFileUrl(databaseUrl);
   if (!path || !existsSync(path)) throw new Error("Chrona database not found. Start Chrona once before using chrona admin.");
   const readOnly = readOnlyAdmin(command);
-  const lock = readOnly ? undefined : acquireSqliteRuntimeLock(databaseUrl);
-  const db = new PrismaClient({ adapter: new PrismaBunSqlite({ url: databaseUrl }) });
+  let lock: ReturnType<typeof acquireSqliteRuntimeLock> | undefined;
+  if (!readOnly) {
+    try { lock = acquireSqliteRuntimeLock(databaseUrl); }
+    catch (error) { throw serviceLockError(error, `chrona admin ${command}`); }
+  }
+  const db = new PrismaClient({ adapter: createSqliteAdapter(databaseUrl) });
   let ports: StewardPorts = { db, dataDir, now: () => new Date(), publicUrl: null };
   try {
     ports = await adminPorts(db, dataDir, command);

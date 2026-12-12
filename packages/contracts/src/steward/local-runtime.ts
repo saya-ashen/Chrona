@@ -1,11 +1,11 @@
 import { z } from "zod";
-import { providerQuestionSchema, providerProgressSchema, providerUsageSchema, providerResourcesSchema } from "./provider";
+import { providerQuestionSchema, providerProgressSchema, providerUsageSchema, providerResourcesSchema, providerOutputSchema } from "./provider";
 import { subagentProjectionSchema } from "./subagent-projection";
 
 /** Local capability modules use the routed JSON contract; handles and callbacks stay inside their owner. */
 export const runtimeOperationSchema = z.object({ operationId: z.string().min(1).max(128) }).strict();
 export const runtimeOutcomeSchema = z.object({ outcome: z.enum(["finished", "failed", "timed_out", "unavailable"]), sessionId: z.string().nullable(), error: z.string().nullable(),
-  stopEvidence: z.literal("provider_idle").optional() }).strict();
+  stopEvidence: z.enum(["provider_idle", "turn_cancelled"]).optional() }).strict();
 export const runtimeHealthSchema = z.object({ name: z.string().min(1), supportsRunModel: z.boolean(), complete: z.boolean(), available: z.boolean(), sandboxed: z.boolean(), error: z.string().nullable() }).strict();
 export const runtimeCompletionSchema = z.object({ text: z.string(), inputTokens: z.number().int().nonnegative().nullable(), outputTokens: z.number().int().nonnegative().nullable() }).strict();
 export const runtimeBatchDetailsSchema = z.strictObject({
@@ -50,12 +50,12 @@ export const runtimeStartSchema = z.object({
   images: z.array(runtimeImageSchema).max(10).optional(), extraTools: z.array(z.string().max(200)).max(2000).optional(),
   searchTools: z.boolean().optional(), tools: z.array(runtimeToolSchema).optional(),
   hostPaths: z.array(z.string().max(8192)).max(1000).optional(),
-  content: z.array(z.object({ name: z.string().max(200), dir: z.string().max(8192), writable: z.boolean() }).strict()).max(100).optional(),
   providerOptions: z.record(z.string(), z.json()).optional(),
   configurationRevision: z.string().min(1).max(128).optional(),
   callbacks: z.string().uuid().optional(),
 }).strict();
 export const runtimeEventSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("output"), value: providerOutputSchema }).strict(),
   z.object({ kind: z.literal("raw"), value: z.record(z.string(), z.json()) }).strict(),
   z.object({ kind: z.literal("settled"), operationId: runtimeOperationSchema.shape.operationId, outcome: runtimeOutcomeSchema }).strict(),
   z.object({ kind: z.literal("progress"), value: providerProgressSchema }).strict(),

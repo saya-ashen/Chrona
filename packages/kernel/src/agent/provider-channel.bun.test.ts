@@ -116,11 +116,12 @@ test("owner cancel blocks tools and holds unknown capacity until actual Provider
 test("progress is safe, deduplicated and bounded; requests publish durable notification facts", async () => {
   const f = await fixture();
   for (let i = 0; i < 350; i++) await f.channel.events.progress({ phase: i % 2 ? "reading" : "writing", tool: null });
-  expect(await db.runEvent.count()).toBe(300);
   const result = f.channel.events.question(question(), f.controller.signal), request = await waiting();
   // Notification budgets belong to notify; the kernel publishes a normal request fact.
   expect(await notice(db)).toMatchObject({ kind: "provider-input-required", idempotencyKey: `provider-input:${f.run.id}` });
   await api.provider.answer(request.id, { decision: "cancel" }); expect(await result).toEqual({ decision: "cancel" });
+  await f.channel.close();
+  expect(await db.runEvent.count()).toBe(300);
 });
 test("telemetry cannot crowd a live question or the latest usage out of the projection", async () => {
   const f = await fixture(), result = f.channel.events.question(question(), f.controller.signal), request = await waiting();

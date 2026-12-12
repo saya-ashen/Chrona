@@ -10,9 +10,9 @@ import { contextRunTools, type selectContextTools } from "./agent-context-tools"
 import type { AgentRunTool } from "@chrona/contracts/steward";
 import { runExpired } from "../execution/run-finish";
 import { moduleCallbackContractHash } from "../modules/module-tool-contract";
-import { assertProviderBinding, providerSnapshot, type ProviderBinding } from "./agent-provider";
+import { assertProviderBinding, providerDigest, providerSnapshot, type ProviderBinding } from "./agent-provider";
 import { reserveCompletionIn, refused } from "../modules/module-model-budget";
-import { agentCommandId, assertApprovedAgentPrincipal, contextRequestDigest, view, ownedContext, ownedRun, type ModulePrincipal } from "./agent-context-state";
+import { agentCommandId, assertApprovedAgentPrincipal, assertRunReceiptOwner, contextRequestDigest, continuationContext, view, ownedContext, ownedRun, type ModulePrincipal } from "./agent-context-state";
 
 export { assertApprovedAgentPrincipal } from "./agent-context-state";
 
@@ -25,6 +25,7 @@ export type ContextCommand = {
   selection?: Awaited<ReturnType<typeof selectContextTools>>;
   binding?: ProviderBinding;
   cwd?: string;
+  preparedRun?: { contextId: string; cwd: string };
   delegationTarget?: ReturnType<typeof agentRunInput.parse>["delegationTarget"];
   answer?: ReturnType<typeof providerAnswerSchema.parse>;
 };
@@ -51,12 +52,15 @@ async function replayReceipt(tx: Prisma.TransactionClient, receipt: CommandRecei
     receipt.hash !== principal.caller.hash) throw new CallError("forbidden", "Agent command belongs to another module version");
   if (receipt.operation !== name || receipt.requestDigest !== contextRequestDigest(args)) throw new CallError("conflict", "Agent request identity changed");
   await assertApprovedAgentPrincipal(tx, principal);
+  if (name === "run") await assertRunReceiptOwner(tx, principal, receipt.output);
   const confirmed = await confirmedInterrupt(tx, receipt, command);
   if (confirmed) return confirmed;
-  if (settle && !receipt.settled) {
-    await tx.agentCommand.update({ where: { id: receipt.id }, data: { settled: true, ...(settledOutput === undefined ? {} : { output: settledOutput }) } });
-  } else if (["write", "interrupt", "respond", "native"].includes(name) && !receipt.settled) throw new CallError("unknown",
-    "Agent control outcome requires reconciliation");
+  if (!receipt.settled) {
+    if (settle) {
+      await tx.agentCommand.update({ where: { id: receipt.id }, data: { settled: true, ...(settledOutput === undefined ? {} : { output: settledOutput }) } });
+    } else if (["write", "interrupt", "respond", "native"].includes(name)) throw new CallError("unknown",
+      "Agent control outcome requires reconciliation");
+  }
   return { output: receipt.output, duplicate: true };
 }
 
@@ -70,9 +74,11 @@ async function createContext(ports: StewardPorts, tx: Prisma.TransactionClient, 
 
 async function runContext(ports: StewardPorts, tx: Prisma.TransactionClient, command: ContextCommand) {
   const { principal, args, binding } = command;
-  if (!binding || args.contextId) return ownedContext(tx, principal, String(args.contextId));
+  if (!binding) return ownedContext(tx, principal, String(args.contextId));
+  if (args.contextId) return continuationContext(tx, principal, String(args.contextId));
   return tx.agentContext.create({ data: {
-    workspaceId: principal.workspaceId, ownerId: principal.ownerId, moduleId: principal.caller.moduleId, hash: principal.caller.hash,
+    id: command.preparedRun!.contextId, workspaceId: principal.workspaceId, ownerId: principal.ownerId,
+    moduleId: principal.caller.moduleId, hash: principal.caller.hash,
     providerId: binding.providerId, providerRevision: binding.revision, createdAt: ports.now(), lastActivityAt: ports.now(),
   } });
 }
@@ -81,14 +87,53 @@ async function assertRunProvider(tx: Prisma.TransactionClient, context: Awaited<
   const { principal, binding, args } = command;
   if (!binding) return;
   const declaration = await assertProviderBinding(tx, principal.workspaceId, binding);
-  if (context.providerId !== binding.providerId || context.providerRevision !== binding.revision) throw new CallError("conflict",
-    "Context provider revision cannot change");
+  if (context.providerId !== binding.providerId) throw new CallError("conflict", "Context provider cannot change");
   const kind = args.kind === "completion" ? "completion" : "conversation";
   if (!declaration.capabilities[kind]) throw new CallError("unavailable", `Provider does not support ${kind}`);
   if (args.contextId && !declaration.capabilities.resume && kind === "conversation") throw new CallError("unavailable",
     "Provider does not support context continuation");
-  if ((args.content as string[]).length && !declaration.capabilities.images) throw new CallError("unavailable", "Provider does not support images");
+  if ((args.attachments as string[]).length && !declaration.capabilities.images) throw new CallError("unavailable", "Provider does not support images");
   return declaration;
+}
+
+const incompatibleContinuation = () => new CallError("conflict",
+  "The current application and Provider cannot continue this native session. Start a new conversation.");
+
+async function priorConversationBinding(tx: Prisma.TransactionClient, context: Awaited<ReturnType<typeof runContext>>, binding: ProviderBinding) {
+  if (!context.providerSessionId || !context.cwd || !context.providerRevision) throw incompatibleContinuation();
+  const latest = await tx.run.findFirst({ where: { workspaceId: context.workspaceId, sessionId: context.id },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }], include: { agentProvider: true } });
+  const previous = latest?.agentProvider;
+  if (latest?.stopStatus !== "confirmed" || !previous || previous.kind !== "conversation" || previous.providerId !== binding.providerId ||
+    previous.moduleId !== binding.moduleId || previous.revision !== context.providerRevision) throw incompatibleContinuation();
+  return previous;
+}
+
+function canResumeWithBinding(previous: Awaited<ReturnType<typeof priorConversationBinding>>, binding: ProviderBinding, command: ContextCommand) {
+  const oldDeclaration = providerSnapshot(previous.declaration), newDeclaration = providerSnapshot(binding.declaration);
+  const previousOptions = previous.providerOptions as Record<string, unknown> | null;
+  const newOptions = providerOptionsForRun(command);
+  const storageOptions = ["remoteCwd", "chronaRestrictedRoot", "__chronaLocalDelegationRoot"];
+  return oldDeclaration.capabilities.resume && newDeclaration.capabilities.resume &&
+    Boolean(oldDeclaration.capabilities.remote) === Boolean(newDeclaration.capabilities.remote) &&
+    oldDeclaration.configuration?.revision === newDeclaration.configuration?.revision &&
+    storageOptions.every(key => providerDigest([previousOptions?.[key]]) === providerDigest([newOptions[key]]));
+}
+
+async function rebindContinuation(tx: Prisma.TransactionClient, context: Awaited<ReturnType<typeof runContext>>, command: ContextCommand) {
+  const { principal, binding, args } = command;
+  if (!binding || !args.contextId || context.hash === principal.caller.hash && context.providerRevision === binding.revision) return;
+  const current = await tx.agentProvider.findUnique({ where: { workspaceId_id: { workspaceId: principal.workspaceId, id: binding.providerId } } });
+  if (current?.revision !== binding.revision) throw new CallError("conflict", "Context provider changed during admission");
+  if (args.kind === "completion" || args.parentRunId) throw incompatibleContinuation();
+  const previous = await priorConversationBinding(tx, context, binding);
+  if (!canResumeWithBinding(previous, binding, command)) throw incompatibleContinuation();
+  // Legacy runs without admission evidence derive their caller from the existing context version.
+  if (context.hash !== principal.caller.hash && await tx.run.findFirst({ where: { sessionId: context.id, agentAdmission: null }, select: { id: true } })) {
+    throw incompatibleContinuation();
+  }
+  await tx.agentContext.update({ where: { id: context.id }, data: { hash: principal.caller.hash,
+    providerRevision: binding.revision, toolAllowances: Prisma.DbNull } });
 }
 
 async function reserveCompletion(ports: StewardPorts, tx: Prisma.TransactionClient, command: ContextCommand): Promise<Prisma.InputJsonValue | undefined> {
@@ -215,9 +260,12 @@ async function assertIdleContext(tx: Prisma.TransactionClient, workspaceId: stri
 }
 
 async function bindRunDirectory(ports: StewardPorts, tx: Prisma.TransactionClient, context: { id: string; cwd: string | null },
-  requested: string | undefined, inherited: string | undefined) {
+  command: ContextCommand, inherited: string | undefined) {
+  const { cwd: requested, preparedRun } = command;
   const cwd = inherited ?? context.cwd ?? requested ?? join(ports.dataDir, "sessions", context.id);
-  if ((requested ?? cwd) !== cwd) throw new CallError("conflict", "Context working directory cannot change");
+  if (preparedRun?.cwd !== cwd || preparedRun.contextId !== context.id || (requested ?? cwd) !== cwd) {
+    throw new CallError("conflict", "Context working directory cannot change");
+  }
   if (!context.cwd) await tx.agentContext.update({ where: { id: context.id }, data: { cwd } });
   return cwd;
 }
@@ -229,17 +277,18 @@ async function admitRun(ports: StewardPorts, tx: Prisma.TransactionClient, comma
   const context = await runContext(ports, tx, command);
   await assertIdleContext(tx, workspaceId, context);
   const provider = await assertRunProvider(tx, context, command);
+  await rebindContinuation(tx, context, command);
   const confirmationTimeoutSeconds = args.confirmationTimeoutSeconds as number | undefined;
   const targets = inherited
     ? inherited.entries.flatMap(entry => runToolBindings([entry], provider, false, entry.confirmation?.timeoutSeconds))
     : runToolBindings(selection!.entries, provider, args.kind === "completion", confirmationTimeoutSeconds);
-  const cwd = await bindRunDirectory(ports, tx, context, command.cwd, inherited?.cwd);
+  const cwd = await bindRunDirectory(ports, tx, context, command, inherited?.cwd);
   const run = await createRuns(ports, workspaceId).enqueue({ cwd, sessionId: context.id, lane: args.lane as "foreground" | "background",
     trigger: "source", prompt: String(args.prompt), ...(inherited ? {
       deadlineAt: new Date(ports.now().getTime() + Number(args.delegationTimeoutSeconds ?? 300) * 1000),
     } : {}) }, tx);
   await tx.agentRunAdmission.create({ data: { runId: run.id, moduleId: principal.caller.moduleId, hash: principal.caller.hash,
-    targets, content: args.content as string[] } });
+    targets, attachments: args.attachments as string[] } });
   await bindProviderRun(ports, tx, run.id, inherited ? { ...command, args: { ...args, providerOptions: inherited.options } } : command);
   return view(run);
 }

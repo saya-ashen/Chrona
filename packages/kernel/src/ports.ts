@@ -35,6 +35,7 @@ export type StewardPorts = {
   processHelper?: string;
   /** Explicit host-configured release input directory; never a request-provided host path. */
   moduleExternalResources?: string;
+  moduleBundledResources?: string;
   /** B's bounded adapter to the existing proposal/build/activation queue. Must not run checks inline. */
   moduleExternalInstaller?: ExternalModuleInstaller;
   onQueued?: () => Promise<unknown>;

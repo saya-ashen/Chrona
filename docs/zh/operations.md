@@ -1,6 +1,6 @@
 # Chrona 运维
 
-本仓库维护通用内核、宿主、CLI、数据库及 SDK。发行不预装应用，应用页面、登录、客户端鉴权、Provider 配置和业务绑定由各应用维护。旧部署记录中的固定应用名单和环境桥接不适用于当前源码。
+本仓库维护通用内核、宿主、CLI、数据库及 SDK。通用包启动时没有应用，联网用户包在首次安装时获取 Web 和 Store 的固定 Git 提交。应用页面、登录、客户端鉴权、Provider 配置和业务绑定由各应用维护。旧部署记录中的固定应用名单和环境桥接不适用于当前源码。
 
 2026-11-17 已按用户明确授权停止 `chrona-local-3005.service` 与 `chrona-provider-preview.service`，未禁用其自动启动配置；已删除源码根 `prisma/` 的数据库和运行材料。两服务对应的外部数据、其他部署、历史恢复根及备份未删除。本轮只编辑源码和静态核对，未构建、运行检查或部署。
 
@@ -22,13 +22,17 @@ schema 和唯一初始 SQL 位于 `packages/db/prisma/`，Client 生成路径为
 
 ## 管理与安装
 
-写管理前停止使用同一数据目录的服务。`chrona admin modules`、`catalog`、`approvals` 用于核对状态；`approve <approvalId>` 只批准具体动作。安装使用显式应用资源目录 `CHRONA_MODULE_RESOURCES`，不从源码或固定名单恢复材料。
+写管理前停止使用同一数据目录的服务。`chrona admin modules`、`catalog`、`approvals` 用于核对状态；`approve <approvalId>` 只批准具体动作。`chrona admin install` 使用 `CHRONA_MODULE_RESOURCES` 指定的材料。也可通过 Store 按官方 Git 提交安装。
 
 停服后可在交互式终端运行 `chrona admin install <package>`，从固定发行材料构建并继续原安装回执。内核若产生待批版本，命令会展示该版本并询问是否激活。`--request-key <key>` 保留原有脚本排队入口，查询未知结果使用原 key，明确重试才使用新 key。已有应用用 `--update` 提交更新。首次登录链接过期时，停服后运行 `chrona setup --login-link` 补发。
 
 Git checkout、worktree、历史和可选 bundle 由 Author 或发行方通过现有工具维护。内核不提供 Git 关联或推送命令；安装、源码导出与回滚使用精确 SHA256 完整材料。参见[材料与 Git 边界](module-git.md)。
 
 `chrona doctor` 检查本地运行配置、数据库、完整性、权限、锁、迁移及显式安装资源。它不调用真实模型、不验证应用业务。确认进程退出后才使用 `--repair-stale-lock`；畸形锁须核对原因。
+
+## 用户级服务
+
+运行 `chrona service install --start` 注册并启动当前用户的后台服务。可用 `--host`、`--port` 和 `--data-dir` 指定实例，使用 `--dry-run` 查看配置。`service start`、`stop`、`restart`、`status`、`logs` 和 `uninstall` 使用相同的 `--name` 选择实例。Linux 使用 systemd 用户服务，需注销后常驻时可为当前用户启用 `loginctl enable-linger $USER`。macOS 使用 LaunchAgent，Windows 使用用户登录触发的计划任务。服务会沿用显式的实例路径与 `BUN_INSTALL_CACHE_DIR`。对外监听所需的 API key 请通过 `CHRONA_CONFIG_FILE` 配置。
 
 ## 停止与恢复
 
