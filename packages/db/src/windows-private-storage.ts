@@ -114,7 +114,7 @@ const ACL_AUDIT_SCRIPT = [
 export function buildWindowsAclAuditCommand(path: string): WindowsAclCommand {
   return {
     command: "powershell.exe",
-    args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ACL_AUDIT_SCRIPT],
+    args: ["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-ExecutionPolicy", "Bypass", "-Command", ACL_AUDIT_SCRIPT],
     env: { [ACL_AUDIT_PATH_ENV]: path },
   };
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { Database } from "bun:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -111,6 +111,8 @@ async function assertRuntimeStarts(binaryPath: string) {
   const configDir = join(tempRoot, "config");
 
   const env = releaseSmokeEnvironment(dataDir, configDir);
+  if (env.APPDATA) await mkdir(env.APPDATA, { recursive: true });
+  if (env.LOCALAPPDATA) await mkdir(env.LOCALAPPDATA, { recursive: true });
   env.CHRONA_RESOURCE_DIR = join(dirname(binaryPath), buildArtifacts.resourcesRoot);
   const proc = Bun.spawn([binaryPath, "start", "--host", "127.0.0.1", "--port", String(port), "--no-open"], {
     cwd: tempRoot,
