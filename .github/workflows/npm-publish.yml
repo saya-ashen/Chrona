@@ -1,0 +1,41 @@
+name: Publish @chrona-org/sdk
+
+on:
+  push:
+    tags: ['sdk-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.4.4'
+      - name: Check release version
+        run: |
+          version=$(jq -er '.version' packages/app-sdk/package.json)
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$GITHUB_REF_NAME" = "sdk-v$version"
+          fi
+          tag=latest
+          if [[ "$version" == *-* ]]; then tag=next; fi
+          echo "dist_tag=$tag" >> "$GITHUB_ENV"
+          echo "archive=./dist/chrona-org-sdk-$version.tgz" >> "$GITHUB_ENV"
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun test ./scripts/build/pack-sdk.bun.test.ts
+      - run: bun run pack:sdk
+      - run: npm publish "$archive" --tag "$dist_tag" --ignore-scripts --access public --dry-run
+      - if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: npm publish "$archive" --tag "$dist_tag" --ignore-scripts --access public
