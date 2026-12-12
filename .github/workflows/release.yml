@@ -77,12 +77,16 @@ jobs:
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vsPath) { throw 'Visual Studio C++ build tools not found' }
           $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          $existingPath = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($entry in ($env:PATH -split ';')) {
+            if ($entry) { [void]$existingPath.Add($entry.TrimEnd('\')) }
+          }
           cmd.exe /c "`"$vcvars`" >nul && set" | ForEach-Object {
             if ($_ -match '^([^=]+)=(.*)$') {
               $name = $matches[1]
               $value = $matches[2]
               if ($name -ieq 'PATH') {
-                $value -split ';' | Where-Object { $_ } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+                $value -split ';' | Where-Object { $_ -and -not $existingPath.Contains($_.TrimEnd('\')) } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
               } elseif ($name -in @('INCLUDE', 'LIB', 'LIBPATH', 'VCToolsInstallDir', 'VCToolsVersion', 'WindowsSdkDir', 'WindowsSDKVersion', 'UniversalCRTSdkDir', 'UCRTVersion', 'VisualStudioVersion', 'VCINSTALLDIR')) {
                 "$name=$value" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
               }
