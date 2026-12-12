@@ -1,6 +1,6 @@
 # Chrona on macOS with Lima
 
-Use `chrona-macos-arm64-vm-full.tar.gz` on Apple Silicon or `chrona-macos-x64-vm-full.tar.gz` on Intel. The package runs Chrona and its applications in an Ubuntu VM on macOS 13.5 or later with Virtualization.framework (VZ) support. Install Lima 2.x for your Mac’s architecture with `brew install lima`. Allow time and disk space for the first Linux image download. The VM is configured with 2 CPUs, 3 GiB of memory, and a 20 GiB disk. First Setup may also download application dependencies.
+Use `chrona-macos-arm64-vm-full.tar.gz` on Apple Silicon or `chrona-macos-x64-vm-full.tar.gz` on Intel. The package runs Chrona and its applications in an Ubuntu VM on macOS 13.5 or later with Virtualization.framework (VZ) support. Install Lima 2.x for your Mac’s architecture with `brew install lima`. Allow time and disk space for the first Linux image download. The VM is configured with 2 CPUs, 3 GiB of memory, and a 20 GiB disk. First setup downloads the pinned Web and Store releases and their dependencies.
 
 Extract the archive, open a Mac terminal in the extracted directory, and run `./chrona-vm setup`. Approve the applications you want, then copy the one-time link printed by Setup into the Mac browser. Keep the terminal open. Web is forwarded to `http://127.0.0.1:43120` on the Mac. The link opens password setup and then model settings. Direct requires a compatible model endpoint and API key.
 

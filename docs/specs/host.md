@@ -64,6 +64,7 @@
 | `HOST-038` | 运行一次性脚本 | runModule | JSON 输入直接传入脚本，输出分别受限 | timeout 返回 timed_out，非法入口拒绝；Linux 条件用例 | `Integration` ([`packages/host/src/runtime/script-sandbox.bun.test.ts`](../../packages/host/src/runtime/script-sandbox.bun.test.ts)，`interpreters launch directly with JSON stdin, bounded output and timeout`) | `tested` |
 | `HOST-039` | 长运行模块输出 stderr | 读取日志 | 日志归属模块与版本，保留原故障文本 | 分块凭据脱敏；Linux 条件用例 | `Integration` ([`packages/host/src/runtime/script-sandbox.bun.test.ts`](../../packages/host/src/runtime/script-sandbox.bun.test.ts)，`long-running stderr is attributed and credentials split across chunks are redacted`) | `tested` |
 | `HOST-040` | stderr 行尚不完整 | 读取实时诊断 | 返回不完整行省略提示 | 待行完整后输出脱敏内容；Linux 条件用例 | `Integration` ([`packages/host/src/runtime/script-sandbox.bun.test.ts`](../../packages/host/src/runtime/script-sandbox.bun.test.ts)，`live stderr snapshots omit incomplete credentials until the line is complete`) | `tested` |
+| `HOST-041` | 宿主机 `PATH` 未安装可用 `git`（或本地运行时缓存为空） | 启动宿主 / CLI 并准备模块与源码仓库运行环境 | 自动下载并校验 SHA-256 的平台便携 Git 至 `<platform>/runtime/git/`，将其 `bin` 目录注入运行 `PATH`，使内核源码仓、模块构建与商店 Git 操作均可直接运行且无需 UI 降级 | 下载中断或校验和不匹配时清理临时目录并明确失败，不静默使用残缺文件；已缓存有效便携 Git 时离线复用不重复联网 | `Integration` `portable-git.bun.test.ts` 验证校验失败与清理。Linux x64 另用真实发行包验证无系统 Git 的启动、缓存复用和 CLI 安装 | `implemented` |
 
 ---
 
@@ -87,3 +88,4 @@
 | 日期 | 涉及 ID | 变更说明 |
 | :--- | :--- | :--- |
 | 2026-12-05 | `HOST-001` 至 `HOST-040` | 初版建立，静态核对当前工作树。 |
+| 2026-12-10 | `HOST-041` | 新增运行时自动下载校验便携 Git 至运行时目录并注入 `PATH` 的规划预期。 |

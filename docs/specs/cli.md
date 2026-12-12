@@ -32,7 +32,7 @@
 | `CLI-006` | 新数据库 | 启动运行时 | 创建默认工作区 | 再次启动保留用户编辑 | `Integration` ([`apps/cli/src/runtime.bun.test.ts`](../../apps/cli/src/runtime.bun.test.ts)，`fresh database gets default workspace without seed; repeated startup preserves user edits`) | `tested` |
 | `CLI-007` | 迁移无法初始化存储 | 启动运行时 | 报告启动失败 | 释放运行锁 | `Integration` ([`apps/cli/src/start-server.bun.test.ts`](../../apps/cli/src/start-server.bun.test.ts)，`releases the runtime lock when configured migrations cannot initialize storage`) | `tested` |
 | `CLI-008` | 目标端口已占用 | 启动服务 | 报告端口占用 | 已迁移数据库的运行锁释放 | `Integration` ([`apps/cli/src/start-server.bun.test.ts`](../../apps/cli/src/start-server.bun.test.ts)，`reports an occupied configured port and releases ownership of the migrated database`) | `tested` |
-| `CLI-009` | 编译版带 Setup，或通过 Bun 从源码启动（可复用当前 Bun，无需从 PATH 再找到它） | setup / --retry / --login-link | 继续原安装回执，激活前取得用户确认。服务就绪后在终端显示首登链接，桌面默认打开链接 | 缺资源给出修复指引；审批变化要求重新核对；--no-open 和无桌面环境只打印链接 | `Integration` [program.bun.test.ts](../../apps/cli/src/program.bun.test.ts)、[admin.bun.test.ts](../../apps/cli/src/admin.bun.test.ts)（`[CLI-009]`，资源与 Bun、回执与重试、确认时审批变化） | `tested` |
+| `CLI-009` | 在线发行已固定 Web 与 Store 的官方提交 | 首次启动或运行 `setup` | 一次确认或显式 `--yes` 后逐项拉取并校验固定 Git 提交，以同一运行时构建、审批、启用并保留官方上游；交互终端原地更新阶段进度，Git 提供计数时显示下载百分比，构建按安装依赖、生成制品、运行检查、保存制品和准备审批的实际阶段更新进度条，结束时标记结果；重定向输出时每阶段只记录一行；就绪后打印 `/onboarding` 首登链接，桌面按配置打开 | `--login-link` 仅对未设密码的已安装 Web 补发；缺材料或端口冲突给出诊断；`--no-open` 只打印链接 | `[CLI-009]` [admin.bun.test.ts](../../apps/cli/src/admin.bun.test.ts) 恢复中断安装，[module-git-install.bun.test.ts](../../packages/kernel/src/modules/module-git-install.bun.test.ts) 验证 Git 基线与后续升级，[initial-installation.browser-test.ts](../../../chrona-module-web/integration/initial-installation.browser-test.ts) 首登链接过期与补发 | `tested` |
 | `CLI-010` | 单独指定数据目录和数据库 URL | backup 或 restore | 以独立的数据目录处理配套归档 | 数据目录不随数据库 URL 隐式改变 | `Integration` ([`apps/cli/src/backup.bun.test.ts`](../../apps/cli/src/backup.bun.test.ts)，`CLI backup/restore selects CHRONA_DATA_DIR independently of DATABASE_URL`) | `tested` |
 | `CLI-011` | 运行服务持锁 | admin 只读查询或写入 | 查询可用，停服管理写入被拒绝 | 审批审计来源为 cli | `Integration` ([`apps/cli/src/admin.bun.test.ts`](../../apps/cli/src/admin.bun.test.ts)，`admin reads while runtime locked but refuses writes; approval audit source is cli`) | `tested` |
 | `CLI-012` | 有已批准版本 | admin rollback、disable | 选中指定版本并支持暂停应用 | 非批准版本的拒绝见 CLI-014 | `Integration` ([`apps/cli/src/admin.bun.test.ts`](../../apps/cli/src/admin.bun.test.ts)，`admin rollback accepts an approved material hash and disable pauses the application`) | `tested` |
@@ -52,6 +52,7 @@
 | `CLI-026` | 应用更新已拒绝或出现后续候选 | doctor | 显示被拒绝的更新，后续候选清除该错误 | 查询不写入数据 | `Integration` ([`apps/cli/src/doctor.bun.test.ts`](../../apps/cli/src/doctor.bun.test.ts)，`reports rejected updates and clears the error for the next candidate without writing data`) | `tested` |
 | `CLI-027` | 仍有退役隔离配置 | doctor | 非零退出并给出移除指引 | 不静默启用其他运行模式 | `Integration` ([`apps/cli/src/doctor.bun.test.ts`](../../apps/cli/src/doctor.bun.test.ts)，`exits nonzero with removal guidance for legacy isolation configuration`) | `tested` |
 | `CLI-028` | 服务正在运行 | SIGTERM 或 SIGINT | 停止 HTTP，等待运行时停止并记录完成，退出 0 | 超时或停止失败记录原因，退出 1 | `Integration` ([`apps/cli/src/shutdown.bun.test.ts`](../../apps/cli/src/shutdown.bun.test.ts)，`[CLI-028]`) | `tested` |
+| `CLI-033` | 当前用户的服务管理器可用 | `service install`, `start`, `stop`, `restart`, `status`, `logs`, `uninstall` | 管理对应系统的用户级 Chrona 服务；`setup --yes --service` 将初始化后的实例交给该服务 | `install --dry-run` 只输出配置；管理器不可用时给出明确错误；卸载保留数据与日志 | `[CLI-033]` `program.bun.test.ts` dry-run；Linux systemd 实测接管、启停、重启、状态、日志和卸载；macOS 与 Windows 原生验收待执行 | `implemented` |
 | `CLI-029` | 发行包 start 未传 bind flags | 使用环境或 JSON 的 bind 和数据库配置启动 | 继承已配置的 host、port、数据库 URL | 显式 bind flags 优先，环境配置优先于 JSON；实际启停条件用例依赖 POSIX | `Integration` ([`apps/cli/src/start-server.bun.test.ts`](../../apps/cli/src/start-server.bun.test.ts)，`[CLI-029]`) | `tested` |
 | `CLI-030` | 需要本地管理 | 解析 admin 子命令 | 登记 modules、catalog、install、diagnostics、approvals、rollback、disable、enable、remove、approve、reject、secret-set、secret-remove | 仅登记的子命令可用 | `Unit` ([`apps/cli/src/admin.bun.test.ts`](../../apps/cli/src/admin.bun.test.ts)，`admin commands are registered`) | `tested` |
 | `CLI-031` | 空内核运行中 | 启动第二服务、停止后重启 | 第二服务拒绝；两种关闭信号均允许随后重启 | 条件用例不在 Windows 运行 | `Integration` ([`apps/cli/src/start-server.bun.test.ts`](../../apps/cli/src/start-server.bun.test.ts)，`starts an empty kernel, rejects a second process and restarts after both shutdown signals`) | `tested` |
@@ -63,7 +64,7 @@
 
 - 只读管理允许服务持锁期间查询，应用生命周期写入持运行锁；见 `CLI-011`。
 - Setup 和管理安装按固定回执继续，参见 `CLI-009`、`CLI-015`、`CLI-017`。
-- **主要待补证据**：无 bind flags 的打包启动配置优先级已补测 `CLI-029`；Windows 实际信号启停尚待目标平台验证（Setup 资源检查、重试及审批复核已补 `CLI-009`，跨模块向导细则见 `chrona-module-setup` 与 [发行规范](release.md)）。
+- **主要待补证据**：无 bind flags 的打包启动配置优先级已补测 `CLI-029`；Windows 实际信号启停尚待目标平台验证，跨模块向导见 [Web 行为规范](../../../chrona-module-web/docs/behavior-spec.md) 与 [发行规范](release.md)。
 - **关联全局不变量**：[系统不变量](invariants.md)。
 
 ---

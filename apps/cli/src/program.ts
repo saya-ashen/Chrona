@@ -2,7 +2,7 @@ import { Command } from "commander";
 import { join, resolve } from "node:path";
 import { backupSqliteDatabase, restoreSqliteDatabase } from "@chrona/db/sqlite-backup";
 import cliPackage from "../package.json" with { type: "json" };
-import { getChronaDataDir, type ChronaStartOptions } from "./start-server.js";
+import { getChronaDataDir, serviceLockError, type ChronaStartOptions } from "./start-server.js";
 import { inspectExternalApps, inspectLocalChrona, repairStaleRuntimeLock } from "./doctor.js";
 
 export type StartCommandOptions = ChronaStartOptions;
@@ -13,27 +13,47 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
   program.command("start").description("Start the Chrona app server")
     .option("--host <host>", "Host to bind")
     .option("--port <port>", "Port to bind")
+    .option("--data-dir <path>", "Data directory")
+    .option("--public-url <origin>", "Public HTTP or HTTPS origin")
     .option("--no-open", "Do not open Chrona in the default browser")
     .action(async (input: StartCommandOptions) => {
       if (!options.startServer) throw new Error("chrona start is only available in packaged Chrona binaries.");
       await options.startServer(input);
     });
-  program.command("setup").description("Install and configure applications from a bundled Setup")
+  program.command("setup").description("Install Web and App Store and start browser onboarding")
     .option("--host <host>", "Host to bind")
     .option("--port <port>", "Port to bind")
+    .option("--data-dir <path>", "Data directory")
+    .option("--public-url <origin>", "Public HTTP or HTTPS origin")
+    .option("--yes", "Confirm installation of Web and App Store")
     .option("--no-open", "Do not open Chrona in the default browser")
+    .option("--service", "Install and start the user service")
     .option("--retry", "Retry a failed Setup installation after fixing its cause")
     .option("--login-link", "Reissue a one-time link for an already installed Web application")
-    .action(async ({ retry, loginLink, host, port, open }: StartCommandOptions & { retry?: boolean; loginLink?: boolean }) => {
+    .action(async (input: StartCommandOptions) => {
       if (!options.startServer) throw new Error("chrona setup is only available in packaged Chrona binaries.");
-      const result = await (await import("./setup")).runSetup({ retry, loginLink, host, port });
-      if (result) await options.startServer({ host, port, open, explicitSetup: true, setupUrl: typeof result === "string" ? result : undefined });
+      if (input.service && input.loginLink) throw new Error("Run --login-link with the user service stopped.");
+      await options.startServer({ ...input, setup: true });
     });
+  const service = program.command("service").description("Manage the Chrona user service");
+  service.command("install").description("Install a user service that starts at login")
+    .option("--host <host>", "Host to bind").option("--port <port>", "Port to bind")
+    .option("--public-url <origin>", "Public HTTP or HTTPS origin").option("--data-dir <path>", "Data directory")
+    .option("--name <name>", "Service name", "chrona").option("--start", "Start after installing")
+    .option("--dry-run", "Print the configuration without changing the host")
+    .action(async input => { await (await import("./service")).installService(input); });
+  for (const operation of ["uninstall", "start", "stop", "restart", "status", "logs"] as const) {
+    service.command(operation).option("--name <name>", "Service name", "chrona")
+      .action(async ({ name }: { name: string }) => { await (await import("./service")).runService(operation, name); });
+  }
   program.command("backup").description("Back up SQLite, platform, sessions and secrets while the server is stopped")
     .argument("<output>", "Backup database path")
     .action((output: string) => {
       const databaseUrl = process.env.DATABASE_URL ?? `file:${join(getChronaDataDir(), "chrona.db")}`;
-      const result = backupSqliteDatabase(databaseUrl, resolve(output), getChronaDataDir());
+      const result = (() => {
+        try { return backupSqliteDatabase(databaseUrl, resolve(output), getChronaDataDir()); }
+        catch (error) { throw serviceLockError(error, "chrona backup"); }
+      })();
       console.log(`Chrona backup created: ${result.backupPath} + ${result.backupPath}.tar`);
       if (result.omitted.length) console.error(`Left out ${result.omitted.length} links or special files:\n${result.omitted.slice(0, 20).join("\n")}${result.omitted.length > 20 ? "\n…" : ""}`);
     });

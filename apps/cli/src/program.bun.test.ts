@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createProgram, type StartCommandOptions } from "./program";
@@ -9,7 +9,7 @@ import { cliTestEnv } from "./cli-process.fixture";
 test("Chrona retains its local commands and explicit start options", async () => {
   const starts: StartCommandOptions[] = [];
   const program = createProgram({ startServer: async options => { starts.push(options); } });
-  expect(program.commands.map(command => command.name())).toEqual(["start", "setup", "backup", "restore", "doctor", "admin"]);
+  expect(program.commands.map(command => command.name())).toEqual(["start", "setup", "service", "backup", "restore", "doctor", "admin"]);
   await program.parseAsync(["start", "--host", "0.0.0.0", "--port", "4310", "--no-open"], { from: "user" });
   expect(starts).toEqual([{ host: "0.0.0.0", port: "4310", open: false }]);
 });
@@ -47,24 +47,26 @@ test.each(["start", "setup"])("[CLI-003] unpackaged %s exits with packaged-binar
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("[CLI-009] Setup reports missing resources and loads the entry when the running Bun is absent from PATH", () => {
-  const root = mkdtempSync(join(tmpdir(), "chrona-cli-setup-resources-"));
-  const env: NodeJS.ProcessEnv = { ...cliTestEnv(root), PATH: root, CHRONA_RESOURCE_DIR: root };
-  const run = (...args: string[]) => spawnSync(process.execPath, ["--no-env-file", resolve(import.meta.dir, "bun-entry.ts"), "setup", ...args], {
-    cwd: root, env, encoding: "utf8", timeout: 10_000,
-  });
+test("[CLI-009] Setup passes deployment options to one server startup", async () => {
+  const calls: StartCommandOptions[] = [];
+  const program = createProgram({ startServer: async options => { calls.push(options); } });
+  await program.parseAsync(["setup", "--yes", "--no-open", "--host", "0.0.0.0", "--port", "4310", "--public-url", "https://chrona.example", "--service"], { from: "user" });
+  expect(calls).toEqual([{ yes: true, open: false, host: "0.0.0.0", port: "4310", publicUrl: "https://chrona.example", service: true, setup: true }]);
+});
+
+test("[CLI-033] service dry run prints user service configuration without initializing Chrona", () => {
+  const root = mkdtempSync(join(tmpdir(), "chrona-cli-service-"));
+  const env: NodeJS.ProcessEnv = { ...cliTestEnv(root), API_KEY: "test-owner-sentinel" };
   try {
-    mkdirSync(join(root, "prisma", "migrations"), { recursive: true });
-    const missing = run();
-    expect(missing.status).toBe(1);
-    expect(missing.stderr).toContain("当前发行包没有内附 Setup");
-    mkdirSync(join(root, "setup"));
-    writeFileSync(join(root, "setup", "setup.mjs"), `throw new Error("Setup reached the packaged entry");\n`);
-    for (const option of ["--retry", "--login-link"]) {
-      const result = run(option);
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain("Setup reached the packaged entry");
-      expect(existsSync(env.CHRONA_DATA_DIR!)).toBe(false);
+    const result = spawnSync(process.execPath, [resolve(import.meta.dir, "bun-entry.ts"), "service", "install", "--dry-run", "--data-dir", root],
+      { cwd: root, env, encoding: "utf8", timeout: 10_000 });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain(env.API_KEY!);
+    expect(existsSync(env.CHRONA_CONFIG_DIR!)).toBe(false);
+    if (process.platform === "linux") {
+      expect(result.stdout).toContain('"start" "--no-open"');
+      expect(result.stdout).toContain("TimeoutStopSec=35");
+      expect(result.stdout).toContain("KillSignal=SIGTERM");
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

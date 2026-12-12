@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { inspectSqliteRuntimeLock } from "@chrona/db/sqlite-runtime-lock";
+import { seedTestModuleRelease } from "../../../packages/kernel/src/__testing__/module-release-test-fixture";
 import { cliMigrationsDir, cliTestEnv, spawnCli } from "./cli-process.fixture";
 import { chronaLocalUrl, findResourceDir, getChronaDataDir, resolveMigrationsDir, startChronaServer } from "./start-server";
 
@@ -20,28 +21,31 @@ afterEach(() => {
 it.skipIf(process.platform === "win32")("[CLI-004] bare Chrona offers Setup in an interactive terminal", async () => {
   const root = mkdtempSync(join(tmpdir(), "chrona-start-offer-"));
   const resources = join(root, "resources");
-  mkdirSync(join(resources, "setup"), { recursive: true });
+  mkdirSync(join(resources, "modules", "web"), { recursive: true });
   mkdirSync(join(resources, "prisma"));
   symlinkSync(cliMigrationsDir, join(resources, "prisma", "migrations"), "dir");
   symlinkSync(resolve(import.meta.dir, "../../../packages/app-sdk"), join(resources, "module-sdk"), "dir");
-  writeFileSync(join(resources, "setup", "setup.mjs"), 'export async function setup() { console.log("Interactive Setup entered"); return false; }');
+  writeFileSync(join(resources, "modules", "web", "module.json"), JSON.stringify({ name: "web", entry: "index.ts", keepAlive: true, effects: [], tests: [] }));
+  writeFileSync(join(resources, "modules", "web", "index.ts"), "export {};\n");
+  await seedTestModuleRelease(join(resources, "modules"), "web");
   const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
   const port = reservation.port!;
   reservation.stop(true);
-  const prompt = "尚未完成首次初始化，是否立即运行安装向导？[Y/n]";
+  const prompt = "将安装 Web 与应用商店以启动浏览器向导 [Y/n]";
   const decoder = new TextDecoder();
   let output = "", answered = false;
   const child = Bun.spawn([process.execPath, "--no-env-file", resolve(import.meta.dir, "bun-entry.ts")], {
-    cwd: root, env: { ...cliTestEnv(root), CHRONA_RESOURCE_DIR: resources, PORT: String(port) }, timeout: 8_000, killSignal: "SIGKILL",
+    cwd: root, env: { ...cliTestEnv(root), CHRONA_RESOURCE_DIR: resources, CHRONA_MODULE_RESOURCES: join(resources, "modules"), PORT: String(port) }, timeout: 8_000, killSignal: "SIGKILL",
     terminal: { cols: 160, data(terminal, bytes) {
       output += decoder.decode(bytes, { stream: true });
-      if (!answered && output.includes(prompt)) { answered = true; terminal.write("\r"); }
+      if (!answered && output.includes(prompt)) { answered = true; terminal.write("n\r"); }
     } },
   });
   try {
     expect(await child.exited, output).toBe(0);
     expect(output).toContain(prompt);
-    expect(output).toContain("Interactive Setup entered");
+    expect(output.split(prompt)).toHaveLength(2);
+    expect(output).not.toContain("#setup=");
   } finally { child.terminal?.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

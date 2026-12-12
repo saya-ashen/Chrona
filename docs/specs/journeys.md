@@ -24,15 +24,16 @@
 | `JOURNEY-008` | 网页入口无法使用时从命令行恢复 | `CLI` / `DB` / `KERNEL` / listener 应用 | 诊断本地服务，选择已批准版本，重启后恢复可用入口 | 运行锁占用拒绝写入；畸形锁、未批或缺失版本明确拒绝 | `Browser` [initial-installation.browser-test.ts](../../../chrona-module-web/integration/initial-installation.browser-test.ts)；`Integration` `apps/cli/src/admin.bun.test.ts`（`[JOURNEY-008]`） | `tested` |
 | `JOURNEY-009` | 简单问题直接回答 | `CHAT` / `KERNEL` / Provider | 在原会话直接作答。操作前后核对 Files、Timers 和后台任务各新增 0，Modules 不变 | 信息不足只问关键条件。Provider 失败时会话显示受阻，仍满足零副作用断言 | `Browser` [chat-research-revision.browser-test.ts](../../../chrona-module-web/integration/chat-research-revision.browser-test.ts)（`[JOURNEY-009]`） | `tested` |
 | `JOURNEY-010` | 回到原会话修订已交付成果 | `CHAT` / `KERNEL` / `FILES` | 在原会话用自然语言修订同一成果，通过预览核对新版本及历史 | 指代不明先澄清。冲突或未知结果保留原版及原回执 | `Browser` [chat-research-revision.browser-test.ts](../../../chrona-module-web/integration/chat-research-revision.browser-test.ts)（`[JOURNEY-010]`、`[JOURNEY-001]`） | `tested` |
-| `JOURNEY-011` | 零状态首次开箱引导与首登初始化 | `CLI` / `SETUP` / `WEB` / `CHAT` / Provider | 从空实例完成 `chrona setup`、一次性首登设密与 Provider 就绪引导 | 链接过期可停服补发；重用链接或已设密重置请求拒绝 | `Browser` [initial-installation.browser-test.ts](../../../chrona-module-web/integration/initial-installation.browser-test.ts)（`[SETUP-011]`）；`Integration` `apps/cli/src/admin.bun.test.ts`（`[CLI-009]`） | `tested` |
+| `JOURNEY-011` | 零状态首次开箱引导与首登初始化 | `CLI` / `STORE` / `WEB` / `CHAT` / Provider | 从空实例完成 `chrona setup`、一次性首登设密与 Provider 就绪引导 | 链接过期可停服补发；重用链接或已设密重置请求拒绝 | `Browser` [initial-installation.browser-test.ts](../../../chrona-module-web/integration/initial-installation.browser-test.ts)（`[CLI-009]`、`[WEB-066]`）；`Integration` `apps/cli/src/admin.bun.test.ts`（`[CLI-009]`） | `tested` |
 | `JOURNEY-012` | 对话驱动扩展或修改应用能力 | `CHAT` / `AUTHOR` / `KERNEL` / `WEB` | 对话中暂存 Author 候选并经沙箱检查。Web 审批卡批准后，立即从工作台导航打开新页面 | 用户仅要求查一次时不创建应用。拒绝审批保留原活动版本及数据 | `Browser` [chat-author-extension.browser-test.ts](../../../chrona-module-web/integration/chat-author-extension.browser-test.ts)（`[JOURNEY-012]`） | `tested` |
 | `JOURNEY-013` | 遵守打扰预算、安静时段与日报汇总 | `MIND` / `NOTIFY` / 通知通道 / `WEB` | 每日主动上限、安静时段折叠、次日摘要汇总与无用反馈降级按用户时区生效 | 超额通知转入摘要不丢失；跨夏令时与重启不提前重置计数 | `Browser` [recurring-watch-digest.browser-test.ts](../../../chrona-module-web/integration/recurring-watch-digest.browser-test.ts)（`[JOURNEY-013]`、`[JOURNEY-002]`）；`Integration` `../chrona-module-notify/integration/notify-delivery.bun.test.ts`、`../chrona-module-notify/nonconsumer.bun.test.ts`（`[NOTIFY-008]`、`[NOTIFY-013]`） | `tested` |
-| `JOURNEY-014` | 长期偏好引用、纠正与观察授权撤回 | `CHAT` / `MIND` / `KERNEL` / `WEB` | 记住并按需注入用户偏好，纠正或撤回观察范围后立即停止使用旧内容 | 局部纠正优先；撤回/遗忘后旧快照、详情与启动前 Hook 均不再暴露原内容 | `Integration` `../chrona-module-mind/integration/mind-runtime.bun.test.ts`（`[MIND-004]`、`[MIND-025]`）、`../chrona-module-chat/observation-scope.bun.test.ts`；`Browser` [mind-consent.browser-test.ts](../../../chrona-module-web/integration/mind-consent.browser-test.ts)。`Integration` [mind-compaction-privacy-race.bun.test.ts](../../../chrona-module-mind/integration/mind-compaction-privacy-race.bun.test.ts)（`[JOURNEY-014]`，Provider 启动钩子的撤回竞态） | `tested` |
+| `JOURNEY-014` | 长期偏好查询、纠正与观察授权撤回 | `CHAT` / `MIND` / `KERNEL` / `WEB` | 在授权范围内保存、查询和纠正偏好。撤回观察范围或遗忘后停止使用旧内容 | 局部纠正优先。撤回或遗忘后，旧快照和详情均不再暴露原内容 | `Unit` `../chrona-module-mind/core-context.bun.test.ts`；`Integration` `../chrona-module-chat/observation-scope.bun.test.ts`；`Browser` [mind-consent.browser-test.ts](../../../chrona-module-web/integration/mind-consent.browser-test.ts) | `tested` |
 | `JOURNEY-015` | 外部消息通道交代事项、审批与网页协同 | `QQ` / `CHAT` / `NOTIFY` / `WEB` | 从外部私聊交代工作或处理单次审批，与网页工作台共享同一会话与事项进展 | 非绑定用户拒绝；被动窗口过期转 Notify outbox，丢回执不重复发送 | `Integration` `../chrona-module-qq/integration/qq-loopback.bun.test.ts`（`[QQ-007]`、`[QQ-014]`、`[QQ-017]`）、`../chrona-module-qq/integration/builtin-qq-bot.bun.test.ts`。`Integration` [qq-web-dual-approval.bun.test.ts](../../../chrona-module-qq/integration/qq-web-dual-approval.bun.test.ts)（`[JOURNEY-015]`，Web Today 与受控 QQ 通道） | `tested` |
 | `JOURNEY-016` | 持续目标自治推进、独立验收与工作台协同 | `CHAT` / `MIND` / `AUTHOR` / `NOTIFY` / `WEB` | 跨周期目标经双盲准入、受审工具与 Author 候选推进。用户处理单次审批和核对后，独立验收实读产物再结案 | 丢回执持原请求核对。激活不自动结案，「仍未解决」重开原 ID | `Browser` [mind-workbench.browser-test.ts](../../../chrona-module-web/integration/mind-workbench.browser-test.ts)（`[JOURNEY-016]`、`[MIND-041]`、`[MIND-042]`）；后台准入、工具授权和 Author 实际提交见 Mind 第 1 层 `MIND-035`–`MIND-038` | `tested` |
 | `JOURNEY-017` | 不可信外部内容隔离预览与跨协议受控写操作 | `MAIL` / `MCP` / `VIEWER` / `MERMAID` / `KERNEL` / `WEB` | 邮件与外部入口内容在沙箱/CSP 内只读预览，无外联泄露。草稿变更与调用遵守精确合同和写入授权 | 授权缺失或合同过期拒绝写入。未知写入仅按原 `key` 对账，转录与日志无凭据值 | `Browser` [external-isolation-gated-write.browser-test.ts](../../../chrona-module-web/integration/external-isolation-gated-write.browser-test.ts)（`[JOURNEY-017]`） | `tested` |
 
 | `JOURNEY-018` | 用 Git 管理应用开发、官方更新与回滚 | `AUTHOR` / `KERNEL` / `HOST` / `STORE` | 在应用仓库中保留本地历史，按 Git 提交安装、更新及回滚 | 上游冲突保留本地工作，构建失败保留当前活动版本 | `Integration` 与 `Browser` 已覆盖主要路径，见本条验收证据 | `implemented` |
+| `JOURNEY-019` | 统一应用中心管理全量应用、私有/自定义远程更新与一键发布到 GitHub | `HOST` / `KERNEL` / `WEB` / `STORE` / `AUTHOR` | 在 `/apps` 统一视图查看所有已安装应用的运行态与 Git 来源（官方 / GitHub 私有 / GitHub 公开 / 自定义远程 / 仅本地），支持从 Git URL 安装、经 Chrona `secrets` 凭据拉取私有/自定义仓库更新并审批激活，以及将本地应用一键建仓（默认 Private）推送到 GitHub | 宿主机缺 `git` 时运行时自动备齐便携 `git`；未配置 GitHub 凭据时明确提示授权，凭据不写入 `.git/config`、日志或 prompt；自定义远程更新仍须经 Chrona 审批；推送仅含源码仓，不泄露运行数据与凭据 | `Browser` `chrona-module-store/integration/store.browser-test.ts` | `implemented` |
 
 ---
 
@@ -147,8 +148,8 @@
   1. **When**：owner 运行 `chrona setup` 选择安装网页聊天（或仅 Web）并确认待激活候选。**Then**：内核按精确材料摘要安装并启用所选应用，终端输出 15 分钟有效的一次性首登链接。
   2. **When**：owner 启动服务并在浏览器打开首登链接设置登录密码。**Then**：链接一次性兑换为浏览器会话，密码哈希私有保存，若安装了 Chat 则引导进入 Provider 配置页。
 - **异常 / 边界表现**：链接过期且尚未设密时，停服运行 `chrona setup --login-link` 可补发新链接；已使用的链接重放或已设密后尝试借首登流程重置密码均明确拒绝；确认前候选变更则中止激活。
-- **关联细粒度规范**：`INV-001`、`INV-002`、`CLI-009`、`SETUP-002`、`SETUP-008`、`SETUP-010`、`SETUP-011`、`WEB-002`、`WEB-003`。
-- **验收证据**：`Browser` [initial-installation.browser-test.ts](../../../chrona-module-web/integration/initial-installation.browser-test.ts)（`[SETUP-011]`，覆盖首登消费、停服补发、过期/重用拒绝与拒绝重置已有密码）；`Integration` `apps/cli/src/admin.bun.test.ts`（`[CLI-009]`）。
+- **关联细粒度规范**：`INV-001`、`INV-002`、`CLI-009`、`WEB-066`、`STORE-017`、`WEB-002`、`WEB-003`。
+- **验收证据**：`Browser` [initial-installation.browser-test.ts](../../../chrona-module-web/integration/initial-installation.browser-test.ts)（`[CLI-009]`、`[WEB-066]`，覆盖首登消费、停服补发、过期/重用拒绝与拒绝重置已有密码）；`Integration` `apps/cli/src/admin.bun.test.ts`（`[CLI-009]`）。
 
 ### `JOURNEY-012` 对话驱动扩展或修改应用能力
 
@@ -171,16 +172,16 @@
 - **关联细粒度规范**：`INV-010`、`INV-020`、`FOUND-020`、`NOTIFY-005`、`NOTIFY-006`、`NOTIFY-008`、`NOTIFY-013`、`MIND-034`、`MIND-035`、`MIND-040`。
 - **验收证据**：S7 `Browser` [recurring-watch-digest.browser-test.ts](../../../chrona-module-web/integration/recurring-watch-digest.browser-test.ts)（`[JOURNEY-013]`、`[JOURNEY-002]`）。受控时钟验证本地日五条即时上限、静默、重启后计数保留，以及超额与静默结果汇入一条摘要。Today 可打开通知指向的原会话，摘要不含已撤回结果。`Integration` `../chrona-module-notify/integration/notify-delivery.bun.test.ts`、`../chrona-module-notify/nonconsumer.bun.test.ts`（`[NOTIFY-008]`、`[NOTIFY-013]`）补充通道边界。跨日待发共享次日配额缺口跟踪于 `NOTIFY-007`。
 
-### `JOURNEY-014` 长期偏好引用、纠正与观察授权撤回
+### `JOURNEY-014` 长期偏好查询、纠正与观察授权撤回
 
 - **前置条件 (Given)**：Chat 与 Mind 已激活，owner 对指定会话或范围开启观察，并表达或保存了个人偏好。
 - **主流程步骤**：
-  1. **When**：后续新建或继续相关 Chat 回合。**Then**：内核通过 `before-agent-start` 从 Mind 注入至多 3 条有依据的相关偏好/背景，协助按偏好推进。
-  2. **When**：用户在对话或 Mind 工作台纠正偏好、设为私密/排除观察范围或执行“遗忘”。**Then**：局部最新纠正优先于旧理解。设为私密时递增 Chat 的 `scopeRevision`，遗忘时递增 Mind 的 `visibilityRevision`。旧记忆停止注入后续回合，工作台详情清除撤回内容。
-- **异常 / 边界表现**：Mind 读取慢或不可用时原 Chat Run 正常继续，不阻塞对话；撤回后重放旧事件或再次开启范围不会复活此前已撤回的历史内容。
-- **关联细粒度规范**：`INV-001`、`INV-003`、`KERNEL-065`、`CHAT-045`、`CHAT-046`、`MIND-002`、`MIND-004`、`MIND-025`、`MIND-035`、`MIND-039`、`MIND-041`。
-- **验收证据**：`Integration` `../chrona-module-mind/integration/mind-runtime.bun.test.ts`（`[MIND-004]`、`[MIND-025]`）、`../chrona-module-chat/observation-scope.bun.test.ts`。补充 `Browser` [mind-consent.browser-test.ts](../../../chrona-module-web/integration/mind-consent.browser-test.ts)（E05，撤回原会话、清除已展示内容并保留未撤回会话的后续结算）。
-- **竞态证据**：S10 `Integration` [mind-compaction-privacy-race.bun.test.ts](../../../chrona-module-mind/integration/mind-compaction-privacy-race.bun.test.ts)（`[JOURNEY-014]`）。真实 Chat 保留长历史，受控 Provider 使用摘要夹具并检查基线只选入三条有依据偏好。挂起 Mind 的 `before-agent-start` 响应，再通过 Chat 将原会话设为私密。内核复核 `scopeRevision`，拦住当前启动中的旧注入。另测 `mind.forget` 后的 Run、上下文快照和详情均无撤回正文，未撤回会话仍可用。
+  1. **When**：查询相关偏好。**Then**：Mind 按当前授权范围返回有依据的相关偏好。
+  2. **When**：用户在对话或 Mind 工作台纠正偏好、设为私密/排除观察范围或执行“遗忘”。**Then**：局部最新纠正优先于旧理解。设为私密时递增 Chat 的 `scopeRevision`，遗忘时递增 Mind 的 `visibilityRevision`。后续查询及工作台详情均不再返回撤回内容。
+- **异常 / 边界表现**：Mind 读取慢或不可用时，Chat 仍可继续会话。撤回后重放旧事件或再次开启范围不会复活此前已撤回的历史内容。
+- **关联细粒度规范**：`INV-001`、`INV-003`、`CHAT-040`、`CHAT-044`、`CHAT-045`、`CHAT-046`、`MIND-002`、`MIND-025`、`MIND-035`、`MIND-039`、`MIND-041`。
+- **验收证据**：`Unit` `../chrona-module-mind/core-context.bun.test.ts`（偏好查询、纠正和遗忘）；`Integration` `../chrona-module-chat/observation-scope.bun.test.ts`。补充 `Browser` [mind-consent.browser-test.ts](../../../chrona-module-web/integration/mind-consent.browser-test.ts)（E05，撤回原会话、清除已展示内容并保留未撤回会话的后续结算）。
+- **历史竞态记录**：原 S10 `Integration` `mind-compaction-privacy-race.bun.test.ts`（`[JOURNEY-014]`）描述了真实 Chat 长历史、受控 Provider 摘要夹具及基线三条有依据偏好。挂起 Mind 的 `before-agent-start` 响应后将原会话设为私密，内核复核 `scopeRevision` 并拦住旧注入。另核对 `mind.forget` 后的 Run、上下文快照和详情无撤回正文，未撤回会话仍可用。
 
 ### `JOURNEY-015` 外部消息通道交代事项、审批与网页协同
 
@@ -226,9 +227,21 @@
 - **关联细粒度规范**：`KERNEL-194`、`KERNEL-195`、`KERNEL-196`、`KERNEL-197`、`KERNEL-198`。
 - **验收证据**：`Integration` [module-git-install.bun.test.ts](../../packages/kernel/src/modules/module-git-install.bun.test.ts) 覆盖指定提交、旧材料接入、本地分支与工作区保留、实际合并冲突及解决后安装、启动失败和清理旧产物后回滚。`Browser` [store.browser-test.ts](../../../chrona-module-store/integration/store.browser-test.ts) 使用受控上游验证官方安装、快进、无预置来源记录的商店自更新、重启后沿用原请求键，以及本地分叉拦截。Author 在隔离内核中通过真实 SDK 验证了外部 checkout 与 bare repo 导入。跨平台安装仍待验收。
 
+### `JOURNEY-019` 统一应用中心管理全量应用、私有/自定义远程更新与一键发布到 GitHub
+
+- **状态** `implemented`
+- **前置条件 (Given)**：owner 已登录 Web 工作台，`chrona-module-web` 与 `chrona-module-store` 已启用；宿主机若未预装系统 `git`，Chrona 启动时已自动备齐便携 `git`；涉及私有仓库或发布到 GitHub 时，owner 已通过 Chrona 声明式设置配置由 `secrets` 托管的 GitHub 凭据。
+- **主流程步骤**：
+  1. **When**：owner 打开 `/apps`，在「我的应用」与「发现」（`apps.tab` 槽位）之间切换。**Then**：所有已安装应用（官方与自建）使用统一卡片展示运行/打开入口、来源徽标（`官方` / `GitHub · 私有` / `GitHub · 公开` / `自定义远程` / `仅本地`）与 Git 同步状态；「发现」页展示官方目录并提供「从 Git URL 安装」入口，无重复入口与双层标题。
+  2. **When**：owner 点击「检查更新」并对有上游更新的应用申请更新。**Then**：通过受控临时认证拉取远端引用，提供提交说明和差异。Chrona 对精确 commit 执行准入、构建检查与持有人审批，再激活新版本。
+  3. **When**：owner 预览干净工作区的已批准提交并确认上传或推送。**Then**：本地应用可创建 GitHub 仓库（默认私有）并绑定 `origin`，已有 GitHub 仓库的应用可快进推送。其他设备可凭相应访问权限通过该 Git URL 安装。
+- **异常 / 边界表现**：未配置 GitHub 凭据时明确提示先在设置中授权，不静默回退到宿主机 `.gitconfig` 或触发交互式密码提示；凭据仅在单次命令内存/临时注入，绝不写入 `.git/config`、日志、错误提示或 prompt；上游分叉或存在未提交改动时保留本地工作并引导对比/合并；推送范围严格限定为应用源码仓，不包含 `platform/data` 与 `secrets`；三档视口、深浅色与中英文均无横向溢出。
+- **关联细粒度规范**：`INV-001`、`INV-002`、`INV-004`、`INV-022`、`HOST-041`、`KERNEL-194`、`KERNEL-195`、`WEB-041`、`WEB-063`、`WEB-064`、`WEB-065`、`STORE-014`、`STORE-015`、`STORE-016`。
+- **验收证据**：`HOST-041` CLI 测试及 Linux x64 真实便携 Git 验证。Store 浏览器旅程使用模拟 GitHub API 和真实 Git 仓库，覆盖公开仓库安装、审批更新和快进推送，创建私有仓库及另一个隔离 Chrona 实例的安装，以及深浅色、中英文和三档视口。
+
 ## 场景测试分批实施路线（Agent 执行蓝图）
 
 - **阶段 A（主仓底座全链路，仅 `Chrona`）**。落地 S1 `KERNEL-181` 五角色编排与中断对账、S2 `REL-011` 存量升级与 CLI 救援、S3 `KERNEL-182` 长流、受监督子进程与热切换/排空竞态。
 - **阶段 B（Mind 核心状态机，联动 Chat 与 Notify）**。优先修复 `MIND-030`、`MIND-031`。用真实 Kernel 和 SDK 子进程实现第 1 层 M1–M6（`MIND-035`–`MIND-040`），在相应断言通过后将覆盖的 Mind `implemented` 条目标为 `tested`。
 - **阶段 C（Web 浏览器端到端）**。Mind 第 2 层 `MIND-041`–`MIND-042`、`JOURNEY-016` 与 S4–S7 已接入 Playwright，证据见各条目。`WEB-061` 记录归档 `memory-local` 浏览器套件切换至 Mind 工作台。
-- **阶段 D（真实模型语义与跨协议边界）**。S8–S10 的证据见 `JOURNEY-015`、`JOURNEY-017`、`JOURNEY-014`。Mind 第 3 层 `MIND-043`–`MIND-045` 已有离线评测回放，真实模型验收待运行。
+- **阶段 D（真实模型语义与跨协议边界）**。S8、S9 的证据见 `JOURNEY-015`、`JOURNEY-017`。原 S10 的启动钩子验证见 `JOURNEY-014` 历史竞态记录。Mind 第 3 层 `MIND-043`–`MIND-045` 已有离线评测回放，真实模型验收待运行。

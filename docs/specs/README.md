@@ -92,7 +92,8 @@ Chrona/docs/specs/
 | `QQ` | `chrona-module-qq` | 活跃 |
 | `REMIND` | `chrona-module-remind` | 活跃 |
 | `REMOTE` | `chrona-module-remote` | 活跃 |
-| `SETUP` | `chrona-module-setup` | 活跃 |
+| `SETUP` | `chrona-module-setup` | 已退役，保留历史编号 |
+| `STORE` | `chrona-module-store` | 活跃 |
 | `DIRECT` | `chrona-module-direct` | 活跃 |
 | `WEB` | `chrona-module-web` | 活跃 |
 | `PKIT` | `chrona-provider-kit` | 活跃 |

@@ -6,11 +6,11 @@ Chrona 提供通用 kernel、宿主 runtime、CLI 和 SDK，供独立维护的�
 
 kernel 负责应用生命周期、工具路由、真实调用方、审批、凭据、唯一 Run 队列、预算、取消及持久 timer。宿主提供本地进程执行与传输。CLI 启动 runtime、提供回环 HTTP kernel agent bridge，以及管理、诊断和备份命令。SDK 定义应用传输与构建合同。
 
-具体应用源码、页面、Provider 适配器、依赖包和发行制品由各自仓库维护，应用自行构建、发布并说明安装方式。内核归档默认不带应用。用户发行组合可以内附独立 Setup 向导；全新 kernel 仍可直接启动并创建数据库和默认 workspace。
+具体应用源码、页面、Provider 适配器、依赖包和发行制品由各自仓库维护，应用自行构建、发布并说明安装方式。内核归档不带应用。用户发行包由 CLI 联网安装 Web 和 Store，再进入浏览器引导。开发构建仍可直接启动空 kernel 并创建数据库和默认 workspace。
 
 ## 运行发行版
 
-解压带 Setup 的完整发行包后，在交互式终端运行 `./chrona` 或 `./chrona setup`（Windows 为 `.\chrona.exe`）。完整发行包内附 Bun，安装应用依赖时可联网。选择网页聊天后默认推荐直连模型，也可选其他 Provider 或稍后配置。批准激活后，Chrona 就绪时会打印首登链接，桌面默认打开浏览器；可用 `--no-open` 只打印链接。设密码后进入模型设置。15 分钟内可使用该链接。需要新链接时，先在安装终端按 `Ctrl+C` 停止 Chrona，再运行 `chrona setup --login-link`。安装失败后可在解决故障后运行 `chrona setup --retry`。
+解压发行包后运行 `./chrona` 或 `./chrona setup`（Windows 为 `.\chrona.exe setup`）。确认一次后联网拉取并安装固定 Git 提交的 Web 和应用商店，随后在浏览器设密码、选择模型提供方、逐项审批并配置模型。首登链接有效期为 15 分钟，停服后运行 `chrona setup --login-link` 可补发。服务器可用 `chrona setup --yes --no-open` 跳过终端确认及自动打开浏览器，加 `--service` 交给用户服务。使用反向代理时，通过 `--public-url` 指定外部 HTTPS 来源。
 
 从 [GitHub Releases](https://github.com/saya-ashen/Chrona/releases) 下载对应平台的归档，用 `SHA256SUMS` 核对下载文件，然后解压并保留同目录下的发行资源。
 
@@ -62,7 +62,7 @@ bun run build
 bun run build:smoke
 ```
 
-构建将 CLI/kernel、数据库迁移、SDK、runtime 声明和本机进程监管器打包至 `dist/releases/`。发行方可在构建时设置 `CHRONA_RELEASE_SETUP_DIR`，指向同时包含 `setup.mjs` 和固定版本 `catalog.json` 的目录。构建完整包时，同时将 `CHRONA_RELEASE_SETUP_MODULES_DIR` 指向要内附的应用材料目录。发行 smoke 检查打包 CLI，并用临时数据启动空 kernel，不需要应用、浏览器或模型。
+构建将 CLI/kernel、数据库迁移、SDK、runtime 声明和本机进程监管器打包至 `dist/releases/`。构建联网发行包时，通过 `CHRONA_SETUP_WEB_COMMIT` 和 `CHRONA_SETUP_STORE_COMMIT` 固定官方 Web 和 Store 提交。发行 smoke 检查打包 CLI，并用临时数据启动空 kernel，不需要应用、浏览器或模型。
 
 应用在各自仓库构建和发行。根目录安装、lint、typecheck 和验证命令只处理本源码树，不恢复应用副本。
 
