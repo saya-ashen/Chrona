@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { Database } from "bun:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -122,11 +122,15 @@ async function assertRuntimeStarts(binaryPath: string) {
       if (!database.query("SELECT checksum FROM _chrona_migrations").get()) throw new Error("Runtime did not apply database migrations");
     } finally { database.close(); }
   } catch (error) {
+    const entries = await Promise.all([dataDir, configDir].map(async dir => {
+      try { return `${dir}: [${(await readdir(dir)).join(", ")}]`; }
+      catch { return `${dir}: (missing)`; }
+    }));
     proc.kill();
     await proc.exited;
     const [stdout, stderr] = await output;
     throw new Error(
-      `Runtime smoke failed: ${error instanceof Error ? error.message : String(error)}\nstdout:\n${stdout}\nstderr:\n${stderr}`.replaceAll(env.API_KEY!, "[REDACTED]"),
+      `Runtime smoke failed: ${error instanceof Error ? error.message : String(error)}\nfiles:\n${entries.join("\n")}\nstdout:\n${stdout}\nstderr:\n${stderr}`.replaceAll(env.API_KEY!, "[REDACTED]"),
       { cause: error },
     );
   } finally {
