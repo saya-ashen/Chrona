@@ -1,25 +1,32 @@
-export async function startChrona(offerSetup?: () => Promise<boolean>) {
+import type { prepareChronaRuntime } from "./runtime";
+import { chronaLocalUrl, getChronaDataDir, type ChronaStartOptions } from "./start-server";
+
+export async function startChrona(options: ChronaStartOptions = {}, confirm?: () => Promise<boolean>) {
   const [{ prepareChronaRuntime }, { readEnv, resolvePort, assertSafeBind }, { createLogger }, { redactSensitiveText }] = await Promise.all([
     import("./runtime"), import("@server/config/env"), import("@server/logger"), import("@chrona/logging/redaction"),
   ]);
   const env = readEnv(), log = createLogger("apps.cli");
   await assertSafeBind(env);
+  if (options.setup || options.implicitSetup && confirm) console.log("正在准备 Git 和本地运行环境…");
   const runtime = await prepareChronaRuntime({ databaseUrl: env.DATABASE_URL, port: resolvePort(env),
     log: message => log.info("database migration", { message }),
     onError: error => log.error("steward tick failed", { code: "STEWARD_TICK_FAILED",
       message: redactSensitiveText(error instanceof Error ? error.message : String(error)) }),
   });
-  let http: { stop(): void };
+  let http: { stop(): void }, setupUrl: string | false | undefined;
   try {
-    if (offerSetup) {
-      const workspace = runtime.steward.service.forWorkspace("ws_default");
-      const hasWeb = (await workspace.modules.directory({ name: "web", limit: 1 })).some(module => module.status === "active");
-      const pending = await runtime.steward.ports.db.moduleInstallationHead.findFirst({ where: { workspaceId: "ws_default",
-        installation: { requestKey: { startsWith: "setup:" }, status: { in: ["pending", "building", "pending_approval"] } } } });
-      if ((!hasWeb || pending) && await offerSetup()) {
-        await runtime.stop();
-        return "setup" as const;
-      }
+    setupUrl = await prepareBrowserSetup(runtime, chronaLocalUrl(env.HOST, resolvePort(env)), options, confirm);
+    if (setupUrl === false) {
+      await runtime.stop();
+      return false;
+    }
+    if (options.service) {
+      const probe = Bun.serve({ hostname: env.HOST, port: resolvePort(env), fetch: () => new Response(null, { status: 503 }) });
+      await runtime.stop().finally(() => probe.stop(true));
+      const { installService } = await import("./service");
+      await installService({ host: env.HOST, port: String(resolvePort(env)), dataDir: getChronaDataDir(),
+        publicUrl: runtime.steward.ports.publicUrl ?? undefined, start: true });
+      return setupUrl;
     }
     const { startBunHttp } = await import("@server/index.bun");
     http = await startBunHttp(runtime.steward, env);
@@ -46,6 +53,14 @@ export async function startChrona(offerSetup?: () => Promise<boolean>) {
   }
   process.on("SIGTERM", () => { void shutdown("SIGTERM"); });
   process.on("SIGINT", () => { void shutdown("SIGINT"); });
+  return setupUrl || undefined;
+}
+
+async function prepareBrowserSetup(runtime: Awaited<ReturnType<typeof prepareChronaRuntime>>, localUrl: string,
+  options: ChronaStartOptions, confirm?: () => Promise<boolean>) {
+  if (!(options.setup || options.implicitSetup && confirm)) return;
+  const { runSetup } = await import("./setup");
+  return runSetup(runtime, runtime.steward.ports.publicUrl ?? localUrl, options, confirm);
 }
 
 if (import.meta.main) await startChrona();

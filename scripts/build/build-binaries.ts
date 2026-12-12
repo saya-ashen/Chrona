@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
+import { setupPinsFromEnv } from "../../apps/cli/src/setup-pins";
 
 import { $ } from "bun";
-import { chmod, cp, mkdir, rm, stat } from "node:fs/promises";
+import { chmod, cp, mkdir, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
 import { buildArtifacts, buildTargets, currentBuildTarget, parseBuildTarget, type BuildTargetName, type ReleaseResource } from "./manifest";
@@ -91,18 +92,12 @@ export async function prepareReleaseResources(releaseDir: string) {
   for (const resource of buildArtifacts.resources) await copyResource(resource, releaseDir);
   const resourcesRoot = resolve(releaseDir, buildArtifacts.resourcesRoot);
   await prepareReleaseProcessHelper(resourcesRoot);
-  const setup = process.env.CHRONA_RELEASE_SETUP_DIR?.trim();
-  const modules = process.env.CHRONA_RELEASE_SETUP_MODULES_DIR?.trim();
-  if (modules && !setup) throw new Error("CHRONA_RELEASE_SETUP_MODULES_DIR requires CHRONA_RELEASE_SETUP_DIR");
-  if (setup) {
-    await rm(resolve(resourcesRoot, "setup/bin"), { recursive: true, force: true });
-    for (const name of ["setup.mjs", "catalog.json"]) {
-      await copyResource({ from: resolve(setup, name), to: `${buildArtifacts.resourcesRoot}/setup/${name}`, required: true }, releaseDir);
-    }
-  }
-  if (modules) {
-    await copyResource({ from: resolve(modules), to: `${buildArtifacts.resourcesRoot}/setup/modules`, required: true }, releaseDir);
-  }
+  await rm(resolve(resourcesRoot, "setup"), { recursive: true, force: true });
+  await rm(resolve(resourcesRoot, "modules"), { recursive: true, force: true });
+  const configured = setupPinsFromEnv();
+  const setupPinsPath = resolve(resourcesRoot, "setup-pins.json");
+  if (configured) await writeFile(setupPinsPath, JSON.stringify(configured) + "\n");
+  else await rm(setupPinsPath, { force: true });
 }
 
 export async function buildBinary(target: BuildTargetName) {

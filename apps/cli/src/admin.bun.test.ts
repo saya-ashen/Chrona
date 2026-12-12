@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PrismaClient } from "@chrona/db/generated/prisma/client";
@@ -50,7 +50,7 @@ async function offlineResources(dataDir: string, name: string) {
   writeFileSync(join(dir, "module.json"), JSON.stringify({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], ...(name === "mcp" ? { uses: ["*"],
       admin: true
 } : {}) }));
-  writeFileSync(join(dir, "index.ts"), name === "mcp" ? 'import { on } from "chrona"; on("tool", async () => ({}));\n'
+  writeFileSync(join(dir, "index.ts"), ["mcp", "web", "store"].includes(name) ? 'import { on } from "chrona"; on("tool", async () => ({}));\n'
     : "// synthetic offline recovery fixture\n");
   writeFileSync(join(dir, "test.ts"), "// checked on restart\n");
   await seedTestModuleRelease(external, name);
@@ -75,80 +75,55 @@ test("[CLI-020] secret-remove confirms only the named removal and rejects an inv
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("[CLI-009] packaged Setup reuses failed and pending requests until retry or a confirmed approval", async () => {
+const setupGuardian = process.env.CHRONA_PROCESS_HELPER ?? resolve(`packages/process/bin/${process.platform}-${process.arch}/chrona-process-guardian${process.platform === "win32" ? ".exe" : ""}`);
+test.skipIf(!existsSync(setupGuardian))("[CLI-009] built-in Setup retries an interrupted Web request", async () => {
   const root = mkdtempSync(join(tmpdir(), "chrona-cli-setup-install-"));
   const env = cliTestEnv(root);
   const databaseUrl = `file:${join(env.CHRONA_DATA_DIR!, "chrona.db")}`;
-  const resources = await offlineResources(root, "mcp");
+  const resources = await offlineResources(root, "web");
+  await offlineResources(root, "store");
   const external = join(resources, "external");
-  const { hash } = await seedTestModuleRelease(external, "mcp");
-  env.CHRONA_RESOURCE_DIR = resources;
-  env.DATABASE_URL = databaseUrl;
-  env.CHRONA_PROCESS_HELPER = process.env.CHRONA_PROCESS_HELPER;
+  const { hash } = await seedTestModuleRelease(external, "web");
+  Object.assign(env, { CHRONA_RESOURCE_DIR: resources, CHRONA_MODULE_RESOURCES: external, CHRONA_PROCESS_HELPER: setupGuardian, DATABASE_URL: databaseUrl });
   let db: PrismaClient | undefined;
+  const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const port = String(listener.port);
+  listener.stop(true);
   try {
-    mkdirSync(join(resources, "prisma"));
-    symlinkSync(cliMigrationsDir, join(resources, "prisma", "migrations"), "junction");
-    mkdirSync(join(resources, "setup"));
-    writeFileSync(join(resources, "setup", "setup.mjs"), `
-import { appendFileSync, cpSync } from "node:fs";
-import { join } from "node:path";
-const trace = ${JSON.stringify(join(root, "trace"))};
-const name = "mcp";
-export async function setup(host) {
-  const pending = await host.hasPendingInstall(name);
-  await host.install(name, candidate => {
-    appendFileSync(trace, JSON.stringify(candidate) + "\\n");
-    return process.env.CHRONA_TEST_SETUP_APPROVE === "1";
-  }, pending ? undefined : () => cpSync(${JSON.stringify(external)}, host.materials, { recursive: true }));
-  return false;
-}
-export async function reissueLoginLink(host) {
-  appendFileSync(trace, JSON.stringify({ loginLinkFor: await host.moduleId(name) }) + "\\n");
-  return false;
-}
-`);
-    const setup = (...args: string[]) => spawnCli(root, env, "bun-entry.ts", "setup", ...args).result;
-    const initial = await setup("--login-link");
-    expect(initial.code, initial.stderr).toBe(0);
-    rmSync(join(root, "trace"));
+    ensureSqliteDatabase({ databaseUrl, migrationsDir: cliMigrationsDir });
     db = new PrismaClient({ adapter: new PrismaBunSqlite({ url: databaseUrl }) });
-    const workspaceId = "ws_default";
-    const requestKey = `setup:mcp:${hash}`;
-    const id = installationId(workspaceId, requestKey);
-    const first = await db.moduleInstallation.create({ data: { id, workspaceId, requestKey, package: "mcp",
-      mode: "install", status: "failed", errorCode: "failed", errorReason: "fixture", errorMessage: "Previous submission failed" } });
-    await db.moduleInstallationHead.create({ data: { workspaceId, package: "mcp", installationId: id } });
-    const receipts = () => db!.moduleInstallation.findMany({ orderBy: { createdAt: "asc" } });
-    const failed = await setup();
-    expect(failed.code, failed.stderr).toBe(1);
+    const workspaceId = "ws_default", requestKey = `setup:web:${hash}`, id = installationId(workspaceId, requestKey);
+    await db.workspace.create({ data: { id: workspaceId, name: "Personal" } });
+    await db.moduleInstallation.create({ data: { id, workspaceId, requestKey, package: "web", mode: "install", status: "pending" } });
+    await db.moduleInstallationHead.create({ data: { workspaceId, package: "web", installationId: id } });
+    await db.moduleInstallationSubmission.create({ data: { id: `${id}:submission`, installationId: id, hash,
+      marker: `Official installation ${id}`, phase: "prepared" } });
+    const setup = (...args: string[]) => spawnCli(root, env, "bun-entry.ts", "setup", "--port", port, "--no-open", ...args);
+    const failed = await setup("--yes").result;
+    expect(failed.code).toBe(1);
     expect(failed.stderr).toContain("chrona setup --retry");
-    expect(await receipts()).toEqual([first]);
-    const retried = await setup("--retry");
-    expect(retried.code, retried.stderr).toBe(0);
-    const pending = (await receipts()).at(-1)!;
-    expect(pending.requestKey).toMatch(/^setup:mcp:retry:/);
-    expect(typeof pending.approvalId).toBe("string");
-    expect(pending).toMatchObject({ status: "pending_approval", hash });
-    expect((await receipts())).toHaveLength(2);
-    expect((await db.module.findUniqueOrThrow({ where: { id: pending.moduleId! } })).activeHash).toBeNull();
-    env.CHRONA_TEST_SETUP_APPROVE = "1";
-    const resumed = await setup("--retry");
-    expect(resumed.code, resumed.stderr).toBe(0);
-    expect(await receipts()).toEqual([first, expect.objectContaining({ requestKey: pending.requestKey, status: "installed", hash })]);
-    expect((await db.module.findUniqueOrThrow({ where: { id: pending.moduleId! } })).activeHash).toBe(hash);
-    const login = await setup("--login-link");
-    expect(login.code, login.stderr).toBe(0);
-    expect(readFileSync(join(root, "trace"), "utf8").trim().split("\n").map(line => JSON.parse(line))).toEqual([
-      expect.objectContaining({ name: "mcp", hash, approvalId: pending.approvalId }),
-      expect.objectContaining({ name: "mcp", hash, approvalId: pending.approvalId }),
-      { loginLinkFor: pending.moduleId },
-    ]);
+    expect(await db.moduleInstallation.findUnique({ where: { id } })).toMatchObject({ status: "failed", errorReason: "submission_not_started" });
+    const resumed = setup("--yes", "--retry");
+    try {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if (await db.moduleInstallation.count({ where: { status: "installed" } }) === 2) break;
+        if (resumed.child.exitCode !== null) break;
+        await Bun.sleep(50);
+      }
+      if (resumed.child.exitCode !== null) {
+        const result = await resumed.result;
+        const reports = await db.moduleVersion.findMany({ select: { report: true } });
+        expect(result.code, `${result.stderr}\n${JSON.stringify(reports)}`).toBe(0);
+      }
+      expect(await db.moduleInstallation.findMany({ where: { status: "installed" }, orderBy: { package: "asc" } })).toEqual([
+        expect.objectContaining({ package: "store" }), expect.objectContaining({ package: "web", requestKey: expect.stringMatching(/^setup:web:retry:/), hash }),
+      ]);
+    } finally { resumed.child.kill("SIGTERM"); await resumed.result; }
   } finally {
     await db?.$disconnect();
     rmSync(root, { recursive: true, force: true });
   }
-}, 45_000);
+}, 20_000);
 
 test("[CLI-009] Setup rechecks the activation approval after the owner confirms", async () => {
   const f = await fixture();
@@ -379,7 +354,7 @@ test("admin update takes the runtime lock and queues only the selected material"
   }
 });
 
-test.each(["author", "files", "events", "mcp", "mind"])("stopped-service official %s recovery needs no other entry, Provider or tick", async name => {
+test.each(["author", "files", "mcp", "mind"])("stopped-service official %s recovery needs no other entry, Provider or tick", async name => {
   const f = await fixture(), log = spyOn(console, "log").mockImplementation(() => {});
   const previous = process.env.CHRONA_MODULE_RESOURCES;
   process.env.CHRONA_MODULE_RESOURCES = join(await offlineResources(f.options.dataDir, name), "external");

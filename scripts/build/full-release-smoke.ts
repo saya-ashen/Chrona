@@ -1,7 +1,8 @@
+import { Database } from "bun:sqlite";
 import { strict as assert } from "node:assert";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { requireSupervisedStop, spawnSupervised } from "../../packages/process/src/index";
 import { releaseSmokeEnvironment } from "./release-smoke";
 import { verifyReleaseIdentity } from "./release-identity";
@@ -13,26 +14,13 @@ const windows = process.platform === "win32";
 const macos = process.platform === "darwin";
 
 function startSetup(binary: string, cwd: string, env: NodeJS.ProcessEnv, origin: URL) {
-  const prompts = [
-    ["选择 [1]", ""], ["Provider [1]", ""],
-    ["n 暂停：", "y"], ["n 暂停：", "y"],
-  ];
   const decoder = new TextDecoder();
-  let output = "", consumed = 0;
+  let output = "";
   const link = Promise.withResolvers<URL>();
-  const server = Bun.spawn([binary, "setup", "--no-open", "--host", origin.hostname, "--port", origin.port], {
+  const server = Bun.spawn([binary, "setup", "--yes", "--no-open", "--host", origin.hostname, "--port", origin.port], {
     cwd, env,
-    terminal: { cols: 200, rows: 30, data(terminal, bytes) {
+    terminal: { cols: 200, rows: 30, data(_terminal, bytes) {
       output += decoder.decode(bytes, { stream: true }).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ""); // eslint-disable-line no-control-regex
-      const prompt = prompts.at(0);
-      if (prompt) {
-        const index = output.indexOf(prompt[0]!, consumed);
-        if (index !== -1) {
-          prompts.shift();
-          consumed = index + prompt[0]!.length;
-          terminal.write(`${prompt[1]}\r`);
-        }
-      }
       const line = output.split(/\r?\n/).slice(0, -1).find(value => value.startsWith(origin.origin + "/") && value.includes("#setup="));
       if (line) link.resolve(new URL(line));
     } },
@@ -77,7 +65,7 @@ async function checkWebRuntime(origin: string) {
 }
 
 async function firstLogin(link: URL) {
-  assert.equal(link.searchParams.get("provider"), "direct");
+  assert.equal(link.pathname, "/onboarding");
   const token = new URLSearchParams(link.hash.slice(1)).get("setup");
   assert(token);
   const grant = await api(link.origin)("auth/setup-link", { token });
@@ -90,6 +78,35 @@ async function firstLogin(link: URL) {
   const status = await call("auth/status");
   assert.equal((await status.json() as { authenticated: boolean }).authenticated, true);
   return call;
+}
+
+async function installOnboardingApps(call: ReturnType<typeof api>) {
+  const { items } = (await (await call("onboarding/catalog")).json()) as {
+    items: { name: string; commit: string }[];
+  };
+  const selected = ["chat", "direct"].map(name => {
+    const item = items.find(entry => entry.name === name);
+    assert(item, `Missing official catalog entry ${name}`);
+    return item;
+  });
+  await call("onboarding", { status: "incomplete", step: "review", selected: ["direct"], preferred: "direct" });
+  await Promise.all(selected.map(({ name, commit }) => call("onboarding/install", { name, commit })));
+  const granted = new Set<string>(), deadline = Date.now() + 60_000;
+  while (Date.now() < deadline && granted.size < selected.length) {
+    const apps = await (await call("onboarding/catalog")).json() as {
+      items: { name: string; approvalId?: string; status: string; submission?: { error?: string } }[];
+    };
+    const approvals = await (await call("approvals")).json() as { id: string; action: string }[];
+    for (const { name } of selected) {
+      if (granted.has(name)) continue;
+      const app = apps.items.find(item => item.name === name);
+      const approval = approvals.find(item => item.id === app?.approvalId && item.action === "activate_module");
+      if (approval) { await call(`approvals/${approval.id}/resolve`, { decision: "approve" }); granted.add(name); }
+      else if (app?.status === "rejected") throw new Error(`${name}: ${app.submission?.error ?? "installation rejected"}`);
+    }
+    if (granted.size < selected.length) await Bun.sleep(250);
+  }
+  assert.equal(granted.size, selected.length, "Both applications must require approval");
 }
 
 async function waitForChatPage(call: ReturnType<typeof api>) {
@@ -114,6 +131,9 @@ async function chat(call: ReturnType<typeof api>, baseUrl: string) {
   await call("secrets/direct_model_api", { value: { apiKey: key } });
   await call(settings, { action: "write", values: { model: "fixture-model", baseUrl } });
   assert.equal((await (await call(settings, { action: "test-connection" })).json() as { ok: boolean }).ok, true);
+  const chatModule = modules.find(module => module.name === "chat")!;
+  await call(`modules/${chatModule.id}/settings`, { action: "write", values: { defaultProvider: "direct" } });
+  await call("onboarding", { status: "complete", step: "configure", selected: ["direct"], preferred: "direct" });
   async function tool<T>(name: string, args: object): Promise<T> {
     const result = await (await call("call", { target: `chat.${name}`, args, page })).json() as { json: string };
     return JSON.parse(result.json);
@@ -145,6 +165,34 @@ async function checkPackagedGuardian(release: string, binary: string, cwd: strin
   console.log(`Packaged guardian provided ${scope} stop evidence`);
 }
 
+async function assertOfficialBootstrap(database: string, release: string) {
+  const pins = await Bun.file(join(release, "resources", "setup-pins.json")).json() as Record<string, string>;
+  const db = new Database(database, { readonly: true });
+  try {
+    const rows = db.query<{ name: string; source: string; report: string }, []>(`SELECT m.name, v.source, v.report FROM Module m
+      JOIN ModuleVersion v ON v.moduleId = m.id AND v.hash = m.activeHash ORDER BY m.name`).all();
+    assert.deepEqual(rows.map(row => row.name), ["store", "web"]);
+    for (const { name, source, report } of rows) {
+      assert.equal(source, "git");
+      const { git } = JSON.parse(report);
+      assert.equal(git.commit, pins[name]);
+      assert.equal(git.upstream.url, `https://github.com/chrona-core/chrona-module-${name}`);
+    }
+  } finally { db.close(); }
+}
+
+async function fullSmokeEnvironment(root: string) {
+  const env = releaseSmokeEnvironment(join(root, "data"), join(root, "config"));
+  const system = process.env.SystemRoot ?? "C:\\Windows";
+  env.PATH = windows ? [join(system, "System32"), join(system, "System32", "WindowsPowerShell", "v1.0")].join(";") : "/usr/bin:/bin";
+  const git = Bun.which("git");
+  if (git && !Bun.which("git", { PATH: env.PATH })) env.PATH += delimiter + dirname(await realpath(git));
+  assert.equal(Bun.which("bun", { PATH: env.PATH }), null);
+  if (process.env.BUN_INSTALL_CACHE_DIR) env.BUN_INSTALL_CACHE_DIR = resolve(process.env.BUN_INSTALL_CACHE_DIR);
+  env.CHRONA_STEWARD_TICK_SECONDS = "1";
+  return env;
+}
+
 async function main() {
   const [releasePath] = process.argv.slice(2);
   assert(releasePath, "Pass the extracted release directory");
@@ -160,11 +208,7 @@ async function main() {
     return Response.json({ choices: [{ message: { content } }], usage: { prompt_tokens: 10, completion_tokens: 8 } });
   } });
   try {
-    const env = releaseSmokeEnvironment(join(root, "data"), join(root, "config"));
-    const system = process.env.SystemRoot ?? "C:\\Windows";
-    env.PATH = windows ? [join(system, "System32"), join(system, "System32", "WindowsPowerShell", "v1.0")].join(";") : "/usr/bin:/bin";
-    assert.equal(Bun.which("bun", { PATH: env.PATH }), null);
-    env.CHRONA_STEWARD_TICK_SECONDS = "1";
+    const env = await fullSmokeEnvironment(root);
     if (windows || macos) await checkPackagedGuardian(release, binary, root, env);
     const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
     const origin = new URL(reservation.url.href);
@@ -177,7 +221,9 @@ async function main() {
         console.log("Web served its browser runtime and chunks");
       }
       const call = await firstLogin(link);
-      console.log("Setup approved the bundled apps and first login succeeded");
+      await assertOfficialBootstrap(join(root, "data", "chrona.db"), release);
+      await installOnboardingApps(call);
+      console.log("First login and separate Git app approvals succeeded");
       await chat(call, new URL("/v1", model.url).href);
       console.log("Chat received the model reply");
     }
@@ -189,7 +235,7 @@ async function main() {
     model.stop(true);
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
-  const behavior = windows ? "REL-013" : macos ? "REL-015" : "REL-014";
+  const behavior = windows ? "REL-013" : macos ? "REL-015" : "REL-012";
   console.log(`[${behavior}] Setup, first login and Direct Chat passed on ${process.platform} without Bun on PATH`);
 }
 

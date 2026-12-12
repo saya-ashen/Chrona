@@ -21,7 +21,7 @@ test.skipIf(process.platform !== "linux").each(architectures)("[REL-014] package
     const output = "-输出 文件";
     const release = `chrona-macos-${linux}-vm-full`;
     const archive = `${output}/${release}.tar.gz`;
-    const payload = `${input}/chrona-linux-${linux}-full.tar.gz`;
+    const payload = `${input}/chrona-linux-${linux}.tar.gz`;
     const guest = `chrona-linux-${linux}`;
     const bin = join(root, "bin");
     const hostHome = join(root, "Mac 用户");

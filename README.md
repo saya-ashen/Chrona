@@ -14,9 +14,9 @@ Download the archive for your platform, verify it against `SHA256SUMS`, and keep
 
 ### Full release
 
-On macOS, choose `chrona-darwin-arm64-full.tar.gz` for Apple Silicon or `chrona-darwin-x64-full.tar.gz` for Intel. Both run directly on the Mac.
+On macOS, choose `chrona-darwin-arm64.tar.gz` for Apple Silicon or `chrona-darwin-x64.tar.gz` for Intel. Both run directly on the Mac.
 
-On macOS and Linux, run `./chrona setup` from the extracted directory in an interactive terminal. On Windows, run `.\chrona.exe setup`. The packaged binary uses its embedded Bun to install dependencies, which may use the network. Setup recommends the direct model API for web chat, with other Providers and deferred configuration also available. After approval, Chrona prints the one-time link when the server is ready and opens it on desktop systems unless you pass `--no-open`. To reissue the link after its 15-minute expiry, stop Chrona and run `chrona setup --login-link`. After addressing an installation failure, run `chrona setup --retry`.
+Run `./chrona` or `./chrona setup` after unpacking the release. On Windows, run `.\chrona.exe setup`. Chrona asks once before downloading and installing pinned Git versions of Web and App Store. First setup requires network access. The browser wizard then lets you set a password, choose providers, review each app's permissions, and configure a model. The one-time link expires after 15 minutes. Stop Chrona and run `chrona setup --login-link` to reissue it. Use `chrona setup --yes --no-open` for unattended CLI setup or add `--service` to hand the instance over to a user service. If you use a reverse proxy, set `--public-url` to its HTTPS origin.
 
 The optional macOS VM packages are `chrona-macos-arm64-vm-full.tar.gz` and `chrona-macos-x64-vm-full.tar.gz`. With VZ-capable macOS 13.5+ and native Lima 2.x, run `./chrona-vm setup` from the extracted directory. The VM forwards Web to `http://127.0.0.1:43120` and keeps Chrona data in the guest. [macOS VM instructions](scripts/build/macos-vm/README.md)
 
@@ -72,7 +72,7 @@ bun run build:smoke
 
 Builds package the CLI/kernel, database migrations, SDK, runtime declarations and native process guardian under `dist/releases/`. Release smoke checks the packaged CLI and starts an empty kernel against temporary data. It requires no application, browser or model.
 
-The **macOS Native Release Smoke** workflow builds both native archives without creating a GitHub Release when run manually. It uses the same checks as the tag release. Set `CHRONA_DARWIN_ARM64_SETUP_URL` and `CHRONA_DARWIN_ARM64_SETUP_SHA256` for Apple Silicon, and `CHRONA_DARWIN_X64_SETUP_URL` and `CHRONA_DARWIN_X64_SETUP_SHA256` for Intel. Each URL must serve a fixed HTTPS archive containing `setup.mjs`, `catalog.json` with Direct first in the Provider list, and the complete `modules/{web,chat,direct,store}/` release materials. The workflow verifies the SHA-256 and material records, exercises first login and a loopback model reply, and uploads both verified archives as workflow artifacts. [macOS Native Release Smoke](.github/workflows/macos-release-smoke.yml)
+For a user release, set `CHRONA_SETUP_WEB_COMMIT` and `CHRONA_SETUP_STORE_COMMIT` to full Git commit IDs from the official Web and Store repositories before building. The package records those two pins; each installed app retains its official Git history for updates. The **macOS Native Release Smoke** workflow also verifies first login and a loopback model reply. [Release inputs](docs/zh/module-git-release.md)
 
 Applications must be built and released in their own repositories. Root install, lint, typecheck and verification commands operate on this source tree and do not restore application copies.
 
