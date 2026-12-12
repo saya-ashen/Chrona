@@ -1,7 +1,6 @@
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { version } from "../../package.json";
-import { exports as sdkExports } from "../../packages/app-sdk/package.json";
+import { version, exports as sdkExports } from "../../packages/app-sdk/package.json";
 
 const root = join(import.meta.dir, "../..");
 export function packSdk(output = join(root, "dist")): number {
