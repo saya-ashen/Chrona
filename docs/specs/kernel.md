@@ -215,6 +215,7 @@ Git 提交与 §2.4a–2.4b 的材料提交共用准入、回执、审批、激�
 | ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `KERNEL-194` | 用户创建或安装应用 | 打开应用的源码工作区 | 每个应用拥有可继续使用的 Git 仓库。Agent 可直接在仓库内编辑、提交及切换分支，也可自行选目录开发后把成果导入仓库并提交。官方安装保留官方提交历史及上游关联 | 切分支、编辑未提交文件或导入源码均不改变活动版本 | `Integration` `module-git-install.bun.test.ts`，另有 Author 隔离 SDK 验收 | `implemented` |
+| `KERNEL-204` | 首次 Git 安装被拒且无活动版本 | 重新准入并要求审批同一提交 | [生成独立尝试，保留原固定回执](../../../chrona-design/architecture.md) | 已有待批或已生效版本不能重提，旧审批不可用 | `Integration` `module-git-install.bun.test.ts` | `implemented` |
 | `KERNEL-195` | 调用方获准安装或更新，应用仓库中有目标提交 | 提交应用身份与完整 Git commit hash | 从指定提交提取干净源码和构建输入，准备当前环境所需的运行文件，执行检查和所需审批后激活。提交者可通过 `intent.requireApproval: true` 要求持有人审批，即使权限和数据格式未变。运行目录使用该次安装的文件，可包括解释型入口、bundle 和二进制。构建命令通过 `CHRONA_BUILD_SOURCE_COMMIT` 读取该候选的完整 Git 提交 | 缺失提交、构建或检查失败、审批未通过时不切换活动版本。分支移动及未提交改动不改变候选。丢回复用原请求键查询原回执 | `Integration` `module-git-install.bun.test.ts` 验证工作树变更、固定候选、审批及回执恢复 | `implemented` |
 | `KERNEL-196` | 应用提交成功激活 | 查看安装历史或取回旧版源码 | 安装历史记录实际激活的 Git commit，源码和构建输入通过应用 Git 仓库取回。安装历史中仍可选的提交在切分支及 Git 清理后仍可取得。Git 接替独立的源码快照存档 | 提交确实不可取时明确报告缺失，保留当前运行版本 | `Integration` `module-git-install.bun.test.ts` 验证切分支和 Git 清理后的历史读取 | `implemented` |
 | `KERNEL-197` | 用户选择历史安装提交回滚，或在另一台受支持机器安装同一提交 | 按目标 commit 安装 | 可复用当前机器上仍可用的运行产物，也可在目标环境按提交重新构建。构建后遵照当前环境的检查及激活规则，无需永久保存旧产物或重现原构建的字节 | 构建、检查或审批失败时保留当前活动版本及数据。涉及数据 schema 变化时遵循既有迁移与回滚审批 | `Integration` `module-git-install.bun.test.ts` 验证清理旧产物后重建。跨机器验收待补 | `implemented` |

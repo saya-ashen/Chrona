@@ -122,6 +122,8 @@ async function verifiedGitRuntime(context: ModuleContext, version: ModuleVersion
 
 export async function publishGitRuntime(context: ModuleContext, version: ModuleVersion, staging: string, files: ModuleFile[]) {
   const digest = moduleMaterialDigest(files);
+  const previous = moduleVersionGit(version)?.runtimeDigest;
+  if (previous && digest !== previous) throw new StewardError("conflict", "Rebuilt Git runtime differs from its verified material");
   const destination = join(context.store, version.hash);
   if (!lstatSync(destination, { throwIfNoEntry: false })) {
     await lockModuleFiles(staging, files);

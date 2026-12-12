@@ -20,7 +20,7 @@ export const moduleSourceCommitSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0
 const materialDigest = z.string().regex(/^[a-f0-9]{64}$/);
 const candidateItem = z.object({ name, dir: relativeDir, intent: candidateIntentSchema }).strict();
 const materialItem = candidateItem.extend({ materialDigest: materialDigest.optional() });
-const gitItem = candidateItem.extend({ commit: moduleSourceCommitSchema });
+const gitItem = candidateItem.extend({ commit: moduleSourceCommitSchema, retryReceiptId: id.optional() });
 export const candidateSubmitInputSchema = z.object({ admissionId: id, requestKey,
   item: z.union([materialItem, gitItem]) }).strict();
 export const fixedCandidateSubmitInputSchema = z.object({ requestKey, target: candidateTargetSchema,
