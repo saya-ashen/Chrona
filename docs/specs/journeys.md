@@ -143,10 +143,10 @@
 
 ### `JOURNEY-011` 零状态首次开箱引导与首登初始化
 
-- **前置条件 (Given)**：全新本地实例尚无已安装应用或浏览器密码，发行包内附 `setup` 与固定材料目录。
+- **前置条件 (Given)**：全新本地实例尚无已安装应用或浏览器密码，联网发行包内含 Web 与 Store 的固定 Git 提交标识。
 - **主流程步骤**：
-  1. **When**：owner 运行 `chrona setup` 选择安装网页聊天（或仅 Web）并确认待激活候选。**Then**：内核按精确材料摘要安装并启用所选应用，终端输出 15 分钟有效的一次性首登链接。
-  2. **When**：owner 启动服务并在浏览器打开首登链接设置登录密码。**Then**：链接一次性兑换为浏览器会话，密码哈希私有保存，若安装了 Chat 则引导进入 Provider 配置页。
+  1. **When**：owner 运行 `chrona setup` 并确认安装。**Then**：CLI 下载、校验并启用 Web 和 Store，终端输出 15 分钟有效的一次性首登链接。
+  2. **When**：owner 在浏览器打开首登链接设置登录密码。**Then**：链接一次性兑换为浏览器会话，密码哈希私有保存。向导允许稍后设置，或选择模型提供方，逐项审批 Chat 和所选应用，配置模型后进入对话。
 - **异常 / 边界表现**：链接过期且尚未设密时，停服运行 `chrona setup --login-link` 可补发新链接；已使用的链接重放或已设密后尝试借首登流程重置密码均明确拒绝；确认前候选变更则中止激活。
 - **关联细粒度规范**：`INV-001`、`INV-002`、`CLI-009`、`WEB-066`、`STORE-017`、`WEB-002`、`WEB-003`。
 - **验收证据**：`Browser` [initial-installation.browser-test.ts](../../../chrona-module-web/integration/initial-installation.browser-test.ts)（`[CLI-009]`、`[WEB-066]`，覆盖首登消费、停服补发、过期/重用拒绝与拒绝重置已有密码）；`Integration` `apps/cli/src/admin.bun.test.ts`（`[CLI-009]`）。

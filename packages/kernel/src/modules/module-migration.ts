@@ -116,6 +116,19 @@ export async function migrateData(context: ModuleContext, prepared: PreparedMigr
     if (!attemptState.keepForRecovery) await rm(attempt, { recursive: true, force: true });
   }
 }
+// Recovery can see a committed approval before its original caller starts migration.
+const activating = new WeakMap<ModuleContext["db"], Map<string, { moduleId: string; promise: Promise<void> }>>();
+export async function shareActivation(context: ModuleContext, moduleId: string, key: string, apply: () => Promise<void>) {
+  let pending = activating.get(context.db);
+  if (!pending) { pending = new Map(); activating.set(context.db, pending); }
+  const running = pending.get(key);
+  if (running) return running.promise;
+  const attempt = { moduleId, promise: apply() };
+  pending.set(key, attempt);
+  try { await attempt.promise; } finally {
+    if (pending.get(key) === attempt) pending.delete(key);
+  }
+}
 export async function recoverMigrations(context: ModuleContext, now = context.ports.now()) {
   const { db, workspaceId, platform } = context;
   for (const module of await db.module.findMany({ where: { workspaceId, status: "migrating" } })) {
@@ -136,6 +149,9 @@ export async function recoverMigrations(context: ModuleContext, now = context.po
       restoreSwap(live, recoverySource, join(attempt, "discarded-live"));
       return true;
     });
-    if (recovered) await rm(attempt, { recursive: true, force: true });
+    if (!recovered) continue;
+    const pending = activating.get(db);
+    for (const [key, running] of pending ?? []) if (running.moduleId === module.id) pending?.delete(key);
+    await rm(attempt, { recursive: true, force: true });
   }
 }

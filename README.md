@@ -6,7 +6,7 @@ Chrona provides a general kernel, host runtime, CLI and SDK for independently ma
 
 The kernel owns application lifecycle, tool routing, caller identity, approvals, credentials, a single Run queue, budgets, cancellation and durable timers. The host supplies local process execution and transport. The CLI starts the runtime, exposes the loopback HTTP kernel agent bridge and provides administration, diagnostics and backup commands. The SDK defines application transport and build contracts.
 
-Application source, pages, Provider adapters, dependency bundles and release artifacts belong to their own repositories. Applications manage their own builds, releases and installation instructions. Kernel-only archives ship without applications. A user distribution may include the separately maintained Setup wizard. A fresh kernel can still start directly and create its database and default workspace.
+Application source, pages, Provider adapters, dependency bundles and release artifacts belong to their own repositories. Applications manage their own builds, releases and installation instructions. Kernel-only archives ship without applications. The CLI installs Web and Store from pinned Git commits and opens the browser wizard. A fresh kernel can still start directly and create its database and default workspace.
 
 ## Run a release binary
 
@@ -20,7 +20,11 @@ Run `./chrona` or `./chrona setup` after unpacking the release. On Windows, run 
 
 The optional macOS VM packages are `chrona-macos-arm64-vm-full.tar.gz` and `chrona-macos-x64-vm-full.tar.gz`. With VZ-capable macOS 13.5+ and native Lima 2.x, run `./chrona-vm setup` from the extracted directory. The VM forwards Web to `http://127.0.0.1:43120` and keeps Chrona data in the guest. [macOS VM instructions](scripts/build/macos-vm/README.md)
 
-### Empty kernel
+Applications run local code with your operating system account’s permissions. App approvals are not an OS sandbox. Only install trusted code, including when using `--yes`.
+
+### Empty kernel (optional)
+
+Skip this section if you used the browser wizard. These steps are for manual app management.
 
 For the rebuilt kernel, choose a fresh data directory. From the extracted directory on Linux or macOS:
 

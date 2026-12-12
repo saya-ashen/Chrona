@@ -220,7 +220,7 @@ Chrona 接入工具桥、会话关联和运行控制，明确显示必要覆盖�
 | 其他 Manifest | 保留 `name / description / entry / tests / packages / secrets / model / effects / keepAlive / activated / listen / content / data / params` | 保留能力，不为改名将 `effects` 换成 `network` |
 | SDK 事件 | `tool / call_result / activated / timer` | 新增公开 `timer`，不恢复旧 schedule 合同 |
 | SDK 方法 | `call / callStatus / serve / exec / paths / secret / token` | 保留能力，更新调用与身份类型 |
-| `emit` | 不作为绑定可选 Events 应用的内核 SDK 便捷接口；通过普通应用调用使用 Events | 如有导出则移除；各语言 SDK 尚待逐项盘点 |
+
 
 原 Agent 应用接口按第 9 节迁往内核通用接口与 Provider 模块。项目、工作区、工作结果和业务编排继续归相应应用，不增加内核 `work-*` 业务接口组；底层执行及位置能力的精确合同须另行验证，不以旧同名重载作为冻结依据。
 

@@ -2,7 +2,7 @@
 
 本文档定义 Chrona 及其独立应用模块的 **预期表现表（Behavioral Specification / Expected Behavior Matrix）** 编写规范、编号规则、模板结构与开发测试联动流程。
 
-预期表现表是**外部可观测行为的唯一事实来源（Single Source of Truth）**：开发以它明确边界与交付标准，测试以它作为验收基准。
+已迁入 [chrona-design](../../../chrona-design/README.md) 的跨仓行为以设计仓正文为准。本表保留对应行为编号、验证用例和实施状态。尚未迁入的行为仍以所属规范正文为准。
 
 ---
 
@@ -23,6 +23,8 @@
 | **独立应用层** | `chrona-module-<name>/docs/behavior-spec.md` | 各独立应用自身的工具、页面、状态流转、异常边界与验收用例映射 |
 
 ---
+
+跨仓实施顺序见[全工作区架构审计执行方案](../../../chrona-design/plans/architecture-audit-execution.md)。Provider 插件、页面与 Files 等应用级验收由各独立仓维护。
 
 ## 2. 目录与模板
 
@@ -100,12 +102,12 @@ Chrona/docs/specs/
 
 ### 3.3 暂停与归档模块前缀（保留编号防重用）
 
-以下模块按 [测试补全计划](../test-completion-plan.md) 处于暂停/归档状态，移出本轮常规补测与发行验收范围；保留前缀登记以防新模块重用冲突：
+以下模块按[退役契约](../../../chrona-design/architecture.md#页面与模块退役)移出常规补测与发行验收范围。前缀登记保留供查询历史。
 
 | 前缀 | 对应仓库 | 归档说明 |
 | :--- | :--- | :--- |
-| `MEM` | `chrona-module-memory-local` | 暂时废弃/归档；保留既有 `MEM-001..011` 规范与测试记录，不作为主线必需依赖 |
-| `EVENTS` | `chrona-module-events` | 暂时废弃/归档；Chat 与 Mind 的观察及撤回改走 Chat 自身观察接口，不再新建活跃行为表 |
+| `MEM` | [归档参考](../../../archive/chrona-module-memory-local/docs/behavior-spec.md) | 保留历史编号 |
+| `EVENTS` | 已退役 | 保留历史编号 |
 
 > 新增模块时，先在本表登记唯一前缀，再创建该模块的 `docs/behavior-spec.md`。
 

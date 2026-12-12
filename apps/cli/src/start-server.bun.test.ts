@@ -44,6 +44,7 @@ it.skipIf(process.platform === "win32")("[CLI-004] bare Chrona offers Setup in a
   try {
     expect(await child.exited, output).toBe(0);
     expect(output).toContain(prompt);
+    expect(output.split(prompt)[0]).toContain("应用会以当前系统用户的权限运行本地代码。应用审批不提供系统级沙箱隔离。");
     expect(output.split(prompt)).toHaveLength(2);
     expect(output).not.toContain("#setup=");
   } finally { child.terminal?.close(); rmSync(root, { recursive: true, force: true }); }
