@@ -109,7 +109,7 @@ export async function moduleOutputMismatches(db: Db, workspaceId: string, module
     createdAt: "desc" }, { id: "desc" }], take: 5, select: { details: true } });
   return rows.flatMap(row => { const result = moduleOutputContractFailureSchema.safeParse(row.details); return result.success ? [result.data] : []; });
 }
-type FailureInput = { workspaceId: string; moduleId: string; activationId?: string | null; hash: string; now: Date; retry: boolean;
+type FailureInput = { workspaceId: string; moduleId: string; activationId?: string | null; hash: string; now: Date; retry: boolean; failureRunId?: string;
   evidence: ModuleFailureEvidence };
 async function beginFailure(db: Db, input: FailureInput) {
   const { workspaceId, moduleId, hash, now, evidence } = input;
@@ -117,16 +117,20 @@ async function beginFailure(db: Db, input: FailureInput) {
   const activationId = input.activationId ?? null;
   const previous = (await moduleIncidents(db, workspaceId, moduleId)).find(item => item.hash === hash &&
     item.activationId === activationId && item.attribution !== "legacy-unattributed");
-  const execution = evidence.runId ? await recordModuleExecution(db, { workspaceId, moduleId, hash, activationId, resultId: evidence.runId,
+  // All deliveries lost on one channel share a policy result, even if their transactions finish out of order.
+  const resultId = input.failureRunId ?? evidence.runId;
+  const execution = resultId ? await recordModuleExecution(db, { workspaceId, moduleId, hash, activationId, resultId,
     outcome: "failure", now }) : null;
-  if (execution?.duplicate) return null;
-  return { previous, activationId, attribution: activationId ? "activation" as const : "unattributed" as const, status: input.retry &&
-    !execution?.shouldPause ? "retrying" as const : "unresolved" as const };
+  if (execution?.duplicate && !input.failureRunId) return null;
+  return { previous, activationId, execution };
+}
+function failureStatus(retry: boolean, execution: Awaited<ReturnType<typeof recordModuleExecution>>) {
+  return retry && !execution?.shouldPause ? "retrying" : "unresolved";
 }
 export async function recordModuleFailure(db: Db, input: FailureInput) {
   const state = await beginFailure(db, input);
   if (!state) return null;
-  const { workspaceId, moduleId, hash, now, evidence } = input, { previous, activationId, attribution, status } = state;
+  const { workspaceId, moduleId, hash, now, evidence } = input, { previous, activationId, execution } = state;
   const at = now.toISOString(), reason = diagnosticText(evidence.reason, 1000);
   const safeEvidence = { ...evidence, reason, stderr: diagnosticText(evidence.stderr, 4000, true) };
   const old = previous && previous.status !== "recovered" ? previous : {
@@ -134,8 +138,10 @@ export async function recordModuleFailure(db: Db, input: FailureInput) {
     pendingTriggers: [], firstEvidence: safeEvidence, attempts: [],
   };
   const incident: ModuleIncident = {
-    id: old.id, hash, activationId, revision: (old.revision ?? 0) + 1, attribution, firstAt: old.firstAt, lastAt: at, failures: old.failures + 1,
-    status, deliveryUnknown: old.deliveryUnknown || evidence.delivery === "lost",
+    id: old.id, hash, activationId, revision: (old.revision ?? 0) + 1, attribution: activationId ? "activation" : "unattributed",
+    firstAt: old.firstAt, lastAt: at, failures: old.failures + (execution?.duplicate ? 0 : 1),
+    status: failureStatus(input.retry, execution),
+    deliveryUnknown: old.deliveryUnknown || evidence.delivery === "lost",
     pendingTriggers: [...new Set([...old.pendingTriggers, evidence.triggerId])].slice(0,
       49).concat(old.pendingTriggers.length >= 49 ? ["manual-verification-required"] : []),
     firstEvidence: old.firstEvidence, evidence: safeEvidence,
