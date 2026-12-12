@@ -11,7 +11,7 @@ import { activateIn, startMigration } from "./module-generation";
 import { withMaterialPublication } from "./module-artifacts";
 import { moduleGitHash } from "./module-git";
 import { ensureVersionMaterial } from "./module-source";
-import { migrateData } from "./module-migration";
+import { migrateData, shareActivation } from "./module-migration";
 import { assertCandidateVersionIn, setCandidateSetStateIn } from "./module-candidate-records";
 import { removeApproved } from "./module-remove";
 import { moduleRemovePayloadSchema } from "./module-remove-payload";
@@ -73,6 +73,12 @@ function approvalVersions(payload: ApprovedAction["payload"]) {
   return (single?.kind === "activate_module" && single.moduleId && single.hash ? [{ moduleId: single.moduleId, hash: single.hash }] : []);
 }
 export async function onApproved(context: ModuleContext, action: ApprovedAction) {
+  const target = approvalVersions(action.payload).at(0);
+  if (!target) return finishApproval(context, action);
+  const key = JSON.stringify([action.workspaceId, action.approvalId, action.payload]);
+  return shareActivation(context, target.moduleId, key, () => finishApproval(context, action));
+}
+async function finishApproval(context: ModuleContext, action: ApprovedAction) {
   const restore = parseRestore((action.payload as Prisma.JsonObject | null)?.restore);
   if (restore) await withMaterialPublication(context.platform, () => applyApproved(context, action));
   else await applyApproved(context, action);

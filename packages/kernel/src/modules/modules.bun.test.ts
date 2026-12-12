@@ -456,6 +456,16 @@ test.each(["empty", "missing", "same schema"])('rollback switches directly with 
   expect((await moduleEvolutionOutcomes(f.db, f.workspace.id, f.moduleId))[0]).toMatchObject({ candidateHash: hash });
 });
 
+test("[KERNEL-096] concurrent approval and recovery share one migration", async () => {
+  const f = await dataFixture();
+  await f.schema(2, "migrate.ts");
+  const next = await f.propose();
+  const id = next.approvalId!;
+  const results = await Promise.allSettled([f.approve(id), f.service.approvals.resolve(id, { decision: "approve" }, "recovery")]);
+  expect(results.map(result => result.status === "fulfilled" ? result.status : String(result.reason))).toEqual(["fulfilled", "fulfilled"]);
+  expect(await f.db.moduleMigration.count({ where: { moduleId: f.first.moduleId!, hash: next.hash } })).toBe(1);
+});
+
 test("activation snapshots and migrates current data, then the next routed tool reads schema 2", async () => {
   const f = await dataFixture();
   await f.schema(2, "migrate.ts");
