@@ -4,7 +4,7 @@ Chrona injects `chrona`, `chrona/testing`, `chrona/preview`, `chrona/process` an
 
 Do not add `chrona` or `@chrona/web-ui` to an application's `package.json` or `bun.lock`; declare only external third-party npm packages there. When creating or checking out an application workspace through `chrona-module-author`, local workspace shims under `.chrona/`, `bunfig.toml` and `tsconfig.json` wire the host SDK, generated `ChronaCalls` declarations and Web page builder automatically while staying excluded from submitted source materials.
 
-Provider builds also use versioned Chrona libraries. `bun run pack:sdk` packages `@chrona-org/sdk` for tools that run outside the host. `bun run pack:provider-inputs` packages the contracts, the Provider domain API, logging redaction and the process guardian sources from Chrona. Provider Kit and its consumers lock exact package versions and can build against the same tarballs from an isolated npm-compatible registry. The running application still receives `chrona` from the host.
+Provider builds use `@chrona-org/provider-kit`, which ships its required Chrona contracts, logging, domain and process sources. `bun run pack:provider-inputs` prepares these private inputs for the kit release. `bun run pack:sdk` packages the independently versioned `@chrona-org/sdk` for tools outside the host. Applications still receive `chrona` from the host.
 
 `chrona` exports `{ chrona, on, onDisconnect, ModelError, applicationCall, readItems }`. Use `chrona.call` for typed kernel contracts and explicit `{ moduleId, tool }` targets, `applicationCall` when resolving symbolic `<module>.<tool>` targets against `chrona.dependencies`, and `readItems` when paging whole directory cursors.
 
