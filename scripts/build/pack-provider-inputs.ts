@@ -47,4 +47,7 @@ export function packProviderInputs(output = join(root, "dist")) {
   }
 }
 
-if (import.meta.main) process.exitCode = packProviderInputs(process.argv[2] && resolve(process.argv[2]));
+if (import.meta.main) {
+  if (process.argv.length > 2) throw new Error("Usage: bun run pack:provider-inputs (writes to dist/)");
+  process.exitCode = packProviderInputs();
+}
