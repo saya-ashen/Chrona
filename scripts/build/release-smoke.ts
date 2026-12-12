@@ -11,7 +11,7 @@ import { assertElfInterpreterFile } from "./portable-elf";
 import { verifyReleaseIdentity } from "./release-identity";
 
 const ROOT = resolve(import.meta.dirname, "../..");
-const RUNTIME_TIMEOUT_MS = 60_000;
+const RUNTIME_TIMEOUT_MS = process.platform === "win32" ? 120_000 : 60_000;
 
 async function pathExists(path: string) {
   try {
