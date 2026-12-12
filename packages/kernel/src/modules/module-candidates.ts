@@ -9,7 +9,9 @@ import { candidateAdmissionInputSchema, candidateCheckInputSchema, candidateRece
   type CandidateSourceInput, type CandidateSourceOutput } from "../../../contracts/src/steward/module-candidates";
 import type { Caller } from "./module-call-types";
 import { CallError } from "./module-call-error";
+import { audit } from "../audit";
 import { assertExternalModule } from "./module-identity";
+import { assertInitialInstallRetry } from "./module-proposal";
 import { currentCallerManifest } from "./module-owner";
 import type { StewardPorts } from "../ports";
 import { parseInput, StewardError } from "../errors";
@@ -208,6 +210,41 @@ export async function submitCandidates(
   });
 }
 
+type Frozen = Awaited<ReturnType<typeof freezeItem>>;
+
+async function queueCandidate(db: CandidateDb, workspaceId: string, item: Frozen, report: BuildReport, createdAt: Date) {
+  const { moduleId, hash, sourceCommit } = item;
+  const retry = "retryReceiptId" in item.item ? item.item.retryReceiptId : undefined;
+  const data = { id: item.versionId, moduleId, hash, source: sourceCommit ? "git" : "candidate",
+    manifest: json(item.manifest), intent: json(item.item.intent), report: json(report), status: "building", createdAt };
+  if (retry) {
+    const version = await rejectedInstall(db, item, retry);
+    const runtimeDigest = moduleVersionGit(version)?.runtimeDigest;
+    if (runtimeDigest && report.git) report.git.runtimeDigest = runtimeDigest;
+    await audit(db, { workspaceId, actor: "chrona", kind: "module_install_retried", subjectId: moduleId,
+      details: { receiptId: retry, versionId: version.id, nextVersionId: item.versionId, hash,
+        errors: (version.report as BuildReport).errors ?? [] } });
+    // A new version ID keeps the original receipt terminal even when this hash becomes active.
+    await db.moduleVersion.update({ where: { id: version.id, status: "rejected" }, data: { ...data, report: json(report) } });
+    return;
+  }
+  if (item.target.moduleId === null) await db.module.create({ data: { id: moduleId, workspaceId, name: item.item.name } });
+  else await assertNewCandidate(db, workspaceId, moduleId, hash);
+  await db.moduleVersion.create({ data });
+}
+
+async function rejectedInstall(db: CandidateDb, item: Frozen, retry: string) {
+  const { moduleId, hash } = item;
+  const version = await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } } });
+  const binding = version && await db.candidateMember.findUnique({ where: { versionId: version.id }, include: { receipt: true } });
+  if (version?.status !== "rejected" || version.source !== "git" || !item.item.intent.requireApproval ||
+    item.target.expectedActiveHash !== null || binding?.receipt.state !== "rejected" || binding.receiptId !== retry) {
+    throw new StewardError("conflict", "The rejected installation changed or cannot be retried");
+  }
+  await assertInitialInstallRetry(db, await db.module.findUniqueOrThrow({ where: { id: moduleId } }));
+  return version;
+}
+
 async function assertNewCandidate(db: CandidateDb, workspaceId: string, moduleId: string, hash: string) {
   const version = await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } }, select: { id: true } });
   const archived = version ? [] : await db.$queryRaw<[{ id: string }] | []>(Prisma.sql`
@@ -225,8 +262,7 @@ async function publishCandidate(context: ModuleContext, caller: Caller, input: C
   const upstream = commit ? await releaseUpstream(context, frozen.item.name, commit) ??
     (frozen.target.moduleId ? await recordedUpstream(context, frozen.target.moduleId) : undefined) : undefined;
   const git = commit ? { commit, ...(upstream ? { upstream } : {}) } : undefined;
-  const source = git ? "git" : "candidate";
-  const report = { tests: [], ...(git ? { git } : {}) };
+  const report: BuildReport = { tests: [], ...(git ? { git } : {}) };
   const sourceMetadata = git ? { sourceCommit: git.commit } : {};
   return ports.db.$transaction(async tx => {
     const previous = await replay(context, tx, caller, input);
@@ -250,13 +286,7 @@ async function publishCandidate(context: ModuleContext, caller: Caller, input: C
         ...sourceMetadata },
         state: "submitted", approvalId: null,
     };
-    {
-      const item = frozen;
-      if (item.target.moduleId) await assertNewCandidate(tx, workspaceId, item.moduleId, item.hash);
-      if (item.target.moduleId === null) await tx.module.create({ data: { id: item.moduleId, workspaceId, name: item.item.name } });
-      await tx.moduleVersion.create({ data: { id: item.versionId, moduleId: item.moduleId, hash: item.hash, source,
-        manifest: json(item.manifest), intent: json(item.item.intent), report: json(report), status: "building", createdAt: ports.now() } });
-    }
+    await queueCandidate(tx, workspaceId, frozen, report, ports.now());
     await tx.candidateReceipt.create({ data: { id: receiptId, admissionId: input.admissionId, requestKey: input.requestKey,
       requestDigest: candidateDigest(input), state: set.state, approvalId: null, createdAt: ports.now(), members: json([set.member]),
       memberBindings: { create: { versionId: set.member.versionId } } } });

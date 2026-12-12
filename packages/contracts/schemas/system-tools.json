@@ -8659,6 +8659,11 @@
                     "commit": {
                       "type": "string",
                       "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+                    },
+                    "retryReceiptId": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
                     }
                   },
                   "required": [
@@ -8827,6 +8832,11 @@
                     "commit": {
                       "type": "string",
                       "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+                    },
+                    "retryReceiptId": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
                     }
                   },
                   "required": [

@@ -225,6 +225,38 @@ test("[KERNEL-194] [KERNEL-195] [JOURNEY-018] an admitted full commit survives d
   expect(await readFile(join(dir, "untracked.txt"), "utf8")).toBe("keep local work");
 }, 30_000);
 
+test("[KERNEL-204] retry a rejected first Git install without reusing the old approval or receipt", async () => {
+  const f = await fixture(), dir = join(f.content, "retry");
+  await writeApp(dir, "retry");
+  initRepo(dir);
+  const commit = commitAll(dir, "Initial install");
+  const submit = (target: Target, key: string, retryReceiptId?: string, review = true) => f.authorCall("modules.submit", {
+    target, item: { name, dir: "retry", commit, retryReceiptId, intent: review ? { ...intent, requireApproval: true } : intent },
+  }, key);
+  await submit(fresh, "original");
+  await f.modules.buildPending();
+  const original = await f.receipt("original");
+  await f.resolve(original.approvalId!, "deny");
+  await f.modules.buildPending();
+  const rejected = await f.receipt("original");
+  expect(rejected.state).toBe("rejected");
+  const target = { ...fresh, moduleId: original.member.moduleId };
+  await expect(submit(target, "no-review", rejected.receiptId, false)).rejects.toMatchObject({ code: "conflict" });
+  await expect(submit(target, "wrong", "another-receipt")).rejects.toMatchObject({ code: "conflict" });
+  await expect(submit(target, "implicit")).rejects.toMatchObject({ code: "conflict" });
+  await submit(target, "retry", rejected.receiptId);
+  await submit(target, "retry", rejected.receiptId);
+  await expect(submit(target, "parallel", rejected.receiptId)).rejects.toMatchObject({ code: "conflict" });
+  await f.modules.buildPending();
+  const next = await f.receipt("retry");
+  expect(next.state).toBe("pending_approval");
+  expect(next.approvalId).not.toBe(original.approvalId);
+  expect(next.member.versionId).not.toBe(original.member.versionId);
+  await f.resolve(next.approvalId!, "approve");
+  expect(await f.state(next.member)).toEqual({ marker: "retry", saved: "" });
+  expect(await f.receipt("original")).toEqual(rejected);
+});
+
 test("[KERNEL-195] full SHA-256 commit IDs work and a 40-character prefix cannot publish a candidate", async () => {
   const f = await fixture(), dir = join(f.content, "sha256");
   await writeApp(dir, "SHA-256 application");
