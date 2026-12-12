@@ -59,7 +59,13 @@ export function releaseSmokeEnvironment(
   inheritedEnvironment: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = Object.fromEntries(
-    ["PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TMP", "TEMP", "TMPDIR"]
+    [
+      "PATH", "SystemRoot", "SystemDrive", "WINDIR", "COMSPEC", "PATHEXT",
+      "TMP", "TEMP", "TMPDIR",
+      "ProgramData", "ALLUSERSPROFILE", "ProgramFiles", "ProgramFiles(x86)", "CommonProgramFiles",
+      "OS", "COMPUTERNAME", "USERNAME", "USERDOMAIN",
+    ]
+      .filter(name => inheritedEnvironment[name] !== undefined)
       .map(name => [name, inheritedEnvironment[name]]),
   );
   const homeDir = join(dirname(configDir), "home");
@@ -67,6 +73,8 @@ export function releaseSmokeEnvironment(
     ...env,
     HOME: homeDir,
     USERPROFILE: homeDir,
+    APPDATA: join(homeDir, "AppData", "Roaming"),
+    LOCALAPPDATA: join(homeDir, "AppData", "Local"),
     CHRONA_DATA_DIR: dataDir,
     CHRONA_CONFIG_DIR: configDir,
     CHRONA_CONFIG_FILE: join(configDir, "config.json"),
