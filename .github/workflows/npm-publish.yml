@@ -36,6 +36,6 @@ jobs:
       - run: bun install --frozen-lockfile --ignore-scripts
       - run: bun test ./scripts/build/pack-sdk.bun.test.ts
       - run: bun run pack:sdk
-      - run: npm publish "$archive" --tag "$dist_tag" --ignore-scripts --access public --dry-run
+      - run: npm pack "$archive" --ignore-scripts --dry-run
       - if: github.event_name == 'push' && github.ref_type == 'tag'
         run: npm publish "$archive" --tag "$dist_tag" --ignore-scripts --access public
