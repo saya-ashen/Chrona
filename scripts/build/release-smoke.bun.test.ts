@@ -23,8 +23,8 @@ test("release smoke isolates configuration, database and inherited application c
   expect(env.API_KEY).not.toBe("inherited-test-key");
   expect(env.DATABASE_URL).toBe("file:/tmp/smoke/data/chrona.db");
   expect(env.PATH).toBe("/usr/bin");
-  expect(env.HOME).toBe("/tmp/smoke/config");
-  expect(env.USERPROFILE).toBe("/tmp/smoke/config");
+  expect(env.HOME).toBe("/tmp/smoke/home");
+  expect(env.USERPROFILE).toBe("/tmp/smoke/home");
   for (const name of ["CHRONA_RESOURCE_DIR", "CHRONA_PACKAGE_DIR", "CHRONA_MIGRATIONS_DIR", "CHRONA_PROCESS_HELPER", "CHRONA_SDK", "MODEL_API_KEY"]) {
     expect(env[name]).toBeUndefined();
   }

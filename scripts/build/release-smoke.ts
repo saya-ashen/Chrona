@@ -62,10 +62,11 @@ export function releaseSmokeEnvironment(
     ["PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TMP", "TEMP", "TMPDIR"]
       .map(name => [name, inheritedEnvironment[name]]),
   );
+  const homeDir = join(dirname(configDir), "home");
   return {
     ...env,
-    HOME: configDir,
-    USERPROFILE: configDir,
+    HOME: homeDir,
+    USERPROFILE: homeDir,
     CHRONA_DATA_DIR: dataDir,
     CHRONA_CONFIG_DIR: configDir,
     CHRONA_CONFIG_FILE: join(configDir, "config.json"),
