@@ -6561,6 +6561,20 @@
                       "$ref": "#/$defs/__schema0"
                     }
                   },
+                  "visibility": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "kernel",
+                        "owner",
+                        "modules"
+                      ]
+                    }
+                  },
+                  "agentCallable": {
+                    "type": "boolean"
+                  },
                   "outputSchema": {
                     "anyOf": [
                       {

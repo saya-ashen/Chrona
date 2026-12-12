@@ -62,6 +62,7 @@ test("references expose the current public contracts without runtime execution",
   const index = (await f.call("modules.tools") as { items: unknown[] }).items;
   expect(index).toEqual(expect.arrayContaining([expect.objectContaining({ target: "modules.health", description: expect.any(String) })]));
   expect(JSON.stringify(index)).not.toContain("inputSchema");
+  expect(JSON.stringify(index)).not.toContain("visibility");
   const detailed = await f.call("modules.tools", { query: "modules.health", detail: true });
   expect(detailed).toMatchObject({ items: [{ target: "modules.health", inputSchema: expect.any(Object) }] });
   for (const reference of index) expect(reference).not.toHaveProperty("contractHash");
@@ -76,6 +77,9 @@ test("references expose the current public contracts without runtime execution",
     await expect(f.call("modules.tools", { target })).rejects.toMatchObject({ code: "not_found" });
   }
   const app = await active(f);
+  expect(await f.call("modules.tools", { query: "target.read", detail: true })).toMatchObject({
+    items: [{ moduleId: app.id, visibility: ["modules", "owner"], agentCallable: true }],
+  });
   expect(await f.call("modules.tools", { target: { moduleId: app.id, tool: "read" } })).toMatchObject({
     source: { hash: app.activeHash }, admission: { readOnly: true },
   });

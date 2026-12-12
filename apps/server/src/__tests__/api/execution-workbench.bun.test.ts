@@ -184,7 +184,8 @@ test("HTTP Agent Runs retain auth, actual SDK caller identity, private fences, q
   }
   await run.input.events!.progress({ phase: "reading", tool: "read" });
   await run.input.events!.raw!({ type: "assistant_message", text: "No check command was run." });
-  const before = await command("read", { ...target(view), limit: 1 });
+  const before = await until(() => command("read", { ...target(view), limit: 1 }), result => result.items.length === 1, "initial progress commit");
+  expect(before.items[0]).toMatchObject({ kind: "progress", payload: { value: { phase: "reading", tool: "read" } } });
   expect(before.nextCursor).toBeString();
   await run.input.events!.progress({ phase: "writing", tool: "write" });
   expect((await command("read", { ...target(view), view: "native" })).items).toContainEqual(expect.objectContaining({ kind: "raw", payload: expect.objectContaining({ value: { type: "assistant_message", text: "No check command was run." } }) }));

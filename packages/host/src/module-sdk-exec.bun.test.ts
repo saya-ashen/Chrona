@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildProcessHelper } from "../../process/scripts/build-helper";
 import { createLoopbackChannel } from "../../app-sdk/transport";
+import * as sdkProcess from "../../app-sdk/process";
+import * as hostProcess from "../../process/src/index";
 
 const linux = process.platform === "linux";
 let buildDir: string, helperPath: string;
@@ -58,8 +60,11 @@ async function fixture(config: { action?: string; code?: string; options?: Recor
   };
 }
 
-test("SDK-private process resource matches the authoritative process API", async () => {
-  expect(await readFile(join(import.meta.dirname, "../../app-sdk/process.ts"), "utf8")).toBe(await readFile(join(import.meta.dirname, "../../process/src/index.ts"), "utf8"));
+test("the host process API reuses the SDK supervision exports", () => {
+  expect(Object.keys(hostProcess).sort()).toEqual(Object.keys(sdkProcess).sort());
+  expect(hostProcess.requireSupervisedStop).toBe(sdkProcess.requireSupervisedStop);
+  expect(hostProcess.readStopReceipt).toBe(sdkProcess.readStopReceipt);
+  expect(hostProcess.processCapability({ helperPath })).toEqual(sdkProcess.processCapability({ helperPath }));
 });
 
 describe.skipIf(!linux)("SDK exec descendant supervision in a copied standalone SDK", () => {
