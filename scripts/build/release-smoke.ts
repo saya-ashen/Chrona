@@ -11,7 +11,7 @@ import { assertElfInterpreterFile } from "./portable-elf";
 import { verifyReleaseIdentity } from "./release-identity";
 
 const ROOT = resolve(import.meta.dirname, "../..");
-const RUNTIME_TIMEOUT_MS = process.platform === "win32" ? 120_000 : 60_000;
+const RUNTIME_TIMEOUT_MS = 60_000;
 
 async function pathExists(path: string) {
   try {
@@ -76,10 +76,13 @@ export function releaseSmokeEnvironment(
   };
 }
 
-async function waitForJson(url: string, label: string) {
+async function waitForJson(url: string, label: string, proc?: { exitCode: number | null }) {
   const deadline = Date.now() + RUNTIME_TIMEOUT_MS;
   let lastError = "not requested";
   while (Date.now() < deadline) {
+    if (proc && proc.exitCode !== null) {
+      throw new Error(`${label} not ready: process exited early with code ${proc.exitCode} (last fetch error: ${lastError})`);
+    }
     try {
       const response = await fetch(url);
       if (response.ok) return await response.json();
@@ -89,7 +92,7 @@ async function waitForJson(url: string, label: string) {
     }
     await Bun.sleep(250);
   }
-  throw new Error(`${label} not ready: ${lastError}`);
+  throw new Error(`${label} not ready (exitCode=${proc?.exitCode ?? "running"}): ${lastError}`);
 }
 
 async function assertRuntimeStarts(binaryPath: string) {
@@ -108,7 +111,7 @@ async function assertRuntimeStarts(binaryPath: string) {
   });
   const output = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
   try {
-    await waitForJson(`http://127.0.0.1:${port}/health`, "kernel health endpoint");
+    await waitForJson(`http://127.0.0.1:${port}/health`, "kernel health endpoint", proc);
     const databasePath = join(dataDir, "chrona.db");
     await assertExists(databasePath, "Runtime SQLite database");
     const database = new Database(databasePath, { readonly: true });
