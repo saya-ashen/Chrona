@@ -17,6 +17,7 @@ export function packSdk(output = join(root, "dist")): number {
     copyFileSync(join(root, "LICENSE"), join(staging, "LICENSE"));
     writeFileSync(join(staging, "package.json"), JSON.stringify({
       name: "@chrona-org/sdk",
+      repository: { type: "git", url: "git+https://github.com/saya-ashen/Chrona.git", directory: "packages/app-sdk" },
       version,
       description: "Application SDK for Chrona (Bun)",
       license: "MIT",
