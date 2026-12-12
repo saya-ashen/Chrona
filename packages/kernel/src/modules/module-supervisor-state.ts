@@ -66,7 +66,7 @@ export type Instance = {
   process?: Process; channel?: Awaited<ReturnType<typeof createModuleChannel>>;
   idle?: ReturnType<typeof setTimeout>; retiring: boolean; closing: boolean; busy: boolean; activeEvents: number; connected?: boolean;
   exit?: { code: number | null; signal: string | null };
-  failureEvidence?: ModuleFailureEvidence; failureRecorded?: boolean;
+  failureEvidence?: ModuleFailureEvidence; failureRunId?: string;
   privateTransport?: boolean;
   stopUnknown?: Error; closePromise?: Promise<void>; retirement?: Promise<void>;
 };

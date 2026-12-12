@@ -354,6 +354,29 @@ test.each(["before", "between"] as const)("output mismatches %s execution failur
   expect(await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).toMatchObject({ status: "paused" });
 });
 
+test.each([true, false])("[KERNEL-126] concurrent failures consume one restart attempt (retainHistory %s)", async retainHistory => {
+  let calls = 0;
+  const gate = Promise.withResolvers<void>();
+  const f = await fixture({ keepAlive: true, handler: async () => {
+    if (++calls === 3) throw new Error("bad event");
+    await gate.promise;
+    return {};
+  } });
+  await f.supervisor.start();
+  const deliver = () => f.supervisor.deliver(f.module.id, f.hash, event, { retainHistory });
+  const results = await Promise.allSettled([deliver(), deliver(), deliver()]);
+  gate.resolve();
+  expect(results.map(result => result.status === "rejected" && result.reason.stage).sort()).toEqual(["handler", "lost", "lost"]);
+  expect(await f.db.moduleRun.count({ where: { error: { not: null } } })).toBe(retainHistory ? 3 : 1);
+  expect(await moduleIncidents(f.db, f.module.workspaceId, f.module.id)).toMatchObject([
+    { failures: 1, deliveryUnknown: true, status: "retrying" },
+  ]);
+  expect(await moduleFailurePolicy(f.db, { workspaceId: f.module.workspaceId, moduleId: f.module.id, hash: f.hash,
+    activationId: f.activation.activationId })).toMatchObject({ consecutiveFailures: 1 });
+  f.advance(1000);
+  await until(() => f.processes.length === 2 && f.supervisor.status(f.module.id, f.hash, true).state === "running");
+  expect(calls).toBe(3);
+});
 test("one real exit seen by both the socket and process observers counts once", async () => {
   const f = await fixture({ keepAlive: true });
   await f.supervisor.start();
