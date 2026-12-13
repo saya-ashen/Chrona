@@ -39,7 +39,8 @@ test("generated legal wire frames survive byte splits and joins with no loss, du
           start = end;
         }
         await Promise.race([complete.promise, channel.closedWithError.then(error => { throw error; })]);
-        expect(received).toEqual([...messages, marker]);
+        // JSON encodes -0 as 0; compare with the values on the wire.
+        expect(received).toEqual(JSON.parse(JSON.stringify([...messages, marker])));
       } finally { socket.destroy(); await channel.close(); }
     },
   ), { numRuns: 25 });
