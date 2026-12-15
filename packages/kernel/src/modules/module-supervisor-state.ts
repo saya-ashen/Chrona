@@ -40,26 +40,52 @@ function withRunDeadline(event: ModuleEvent, deadline: number): ModuleEvent {
   if (trigger.kind !== "tool" || !trigger.call?.executionRunId) return event;
   return { ...event, trigger: { ...trigger, call: { ...trigger.call, deadlineAt: new Date(deadline).toISOString() } } };
 }
+function unsent(error: unknown) { return Object.assign(staged(error, "unavailable"), { deliveryRejected: true }); }
+function notSentTimeout(error: unknown) { return error instanceof ModuleEventTimeout && (error as { written?: boolean }).written === false; }
+function fencedDispatch(ports: StewardPorts, deadline: number | undefined, beforeDelivery: DeliveryOptions["beforeDelivery"],
+  dispatch: DeliveryOptions["dispatch"]) {
+  if (deadline === undefined) return dispatch;
+  return async (send: () => void) => {
+    try { await beforeDelivery?.(); }
+    catch (error) { throw unsent(error); }
+    if (deadline <= ports.now().getTime()) throw unsent(new ModuleEventTimeout());
+    const boundedSend = () => {
+      if (deadline <= ports.now().getTime()) throw unsent(new ModuleEventTimeout());
+      send();
+    };
+    if (dispatch) await dispatch(boundedSend);
+    else boundedSend();
+  };
+}
 export async function sendModuleEvent(ports: StewardPorts, instance: Instance, event: ModuleEvent, timeoutMs: number,
   { deadline, beforeDelivery, dispatch, scope }: Pick<DeliveryOptions, "deadline" | "beforeDelivery" | "dispatch"> & { scope?: CallScope }) {
   const remaining = deadline === undefined ? timeoutMs : Math.min(timeoutMs, deadline - ports.now().getTime());
-  if (remaining <= 0) throw staged(new ModuleEventTimeout(), "unavailable");
-  const fenced = deadline === undefined ? dispatch : async (send: () => void) => {
-    try { await beforeDelivery?.(); }
-    catch (error) { throw Object.assign(staged(error, "unavailable"), { deliveryRejected: true }); }
-    if (deadline <= ports.now().getTime()) throw new ModuleEventTimeout();
-    if (dispatch) await dispatch(send);
-    else send();
-  };
+  if (remaining <= 0) throw unsent(new ModuleEventTimeout());
+  const fenced = fencedDispatch(ports, deadline, beforeDelivery, dispatch);
   let reply: Reply;
   if (scope) scope = { ...scope, beforeDelivery, deadline: deadline === undefined ? undefined : ports.now().getTime() + remaining };
   if (deadline !== undefined) event = withRunDeadline(event, scope?.deadline ?? deadline);
   try { reply = await instance.channel!.send(event, remaining, fenced, scope); }
-  catch (error) { throw staged(error, (error as { written?: boolean }).written === false ? "unavailable" : "lost"); }
+  catch (error) {
+    if (notSentTimeout(error)) throw unsent(error);
+    throw staged(error, (error as { written?: boolean }).written === false ? "unavailable" : "lost");
+  }
   if ("error" in reply) throw staged(Object.assign(new Error(reply.error), { code: reply.errorCode, reason: reply.errorReason }), "handler");
   return reply;
 }
 export type Delivery = { promise: Promise<Reply>; waits: Set<Delivery>; runId?: string };
+const waitReferences = new WeakMap<Delivery, Map<Delivery, number>>();
+function retainWait(from: Delivery, to: Delivery) {
+  const references = waitReferences.get(from) ?? new Map<Delivery, number>();
+  references.set(to, (references.get(to) ?? 0) + 1);
+  waitReferences.set(from, references);
+  from.waits.add(to);
+}
+function releaseWait(from: Delivery, to: Delivery) {
+  const references = waitReferences.get(from), count = references?.get(to) ?? 0;
+  if (count <= 1) { references?.delete(to); from.waits.delete(to); }
+  else references!.set(to, count - 1);
+}
 export type Instance = {
   moduleId: string; hash: string; activationId: string | null; manifest: ModuleManifest; scope: CallScope;
   barrier?: Delivery; deliveries: Map<Promise<Reply>, Delivery>; start?: Promise<void>; httpReady?: ReturnType<typeof moduleHttpReady>;
@@ -78,19 +104,20 @@ export function trackDelivery(instance: Instance, event: ModuleEvent, runs: Map<
   if (parent && prior.some(delivery => waitsFor(delivery, parent))) {
     throw staged(new CallError("cycle", "Call would wait on its own lifecycle barrier"), "unavailable");
   }
-  const delivery: Delivery = { promise: undefined!, waits: new Set(prior) };
+  const delivery: Delivery = { promise: undefined!, waits: new Set() };
+  for (const item of prior) retainWait(delivery, item);
   const result = Promise.allSettled(prior.map(item => item.promise)).then(() => {
-    delivery.waits.clear();
+    for (const item of prior) releaseWait(delivery, item);
     if (instance.closing) throw staged(new Error("Module is closing"), "unavailable");
     return work(delivery);
   });
   delivery.promise = result;
-  parent?.waits.add(delivery);
+  if (parent) retainWait(parent, delivery);
   instance.deliveries.set(result, delivery);
   if (event.trigger.kind !== "tool") instance.barrier = delivery;
   return result.finally(() => {
     instance.deliveries.delete(result);
-    parent?.waits.delete(delivery);
+    if (parent) releaseWait(parent, delivery);
     if (delivery.runId) runs.delete(delivery.runId);
     if (instance.barrier === delivery) delete instance.barrier;
   });
@@ -100,6 +127,15 @@ function waitsFor(from: Delivery, target: Delivery, seen = new Set<Delivery>()):
   if (seen.has(from)) return false;
   seen.add(from);
   return [...from.waits].some(next => waitsFor(next, target, seen));
+}
+export function deliveryWaitsFor(from: Delivery, target: Delivery) { return waitsFor(from, target); }
+export function linkRetirementWait(parent: Delivery | undefined, retiring: Delivery[]) {
+  if (!parent) return () => {};
+  if (retiring.some(delivery => waitsFor(delivery, parent))) {
+    throw staged(new CallError("cycle", "Call would wait on a retiring module event that is waiting on this caller"), "unavailable");
+  }
+  for (const delivery of retiring) retainWait(parent, delivery);
+  return () => { for (const delivery of retiring) releaseWait(parent, delivery); };
 }
 export function triggerKey({ trigger }: ModuleEvent) {
   switch (trigger.kind) {

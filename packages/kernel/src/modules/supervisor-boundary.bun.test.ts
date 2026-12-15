@@ -59,7 +59,7 @@ test.each(["paused-entry"])("installed paused %s cannot launch through events, H
   await f.supervisor.reconcile();
   await until(async () => {
     const record = await readFile(join(f.dataDir, "platform/activated.json"), "utf8").then(JSON.parse).catch(() => ({}));
-    return ordinary.row.id in record;
+    return typeof record[ordinary.row.id] === "string";
   });
   await f.supervisor.reconcile();
   f.peer.processes[0]!.httpReady("http://127.0.0.1:32123");

@@ -14,7 +14,7 @@ import { ensureVersionMaterial } from "./module-source";
 import { assertModuleOperation } from "./module-identity";
 import { recordEventResult, validateTrigger, trackDelivery, eventLimits, sendModuleEvent, activationChanged, availableInstance, evidence,
   failureDetail, deliveryFailure, handlerFailureData, isClosing,
-  instanceStatus, isHandlerRejection, keyOf, moduleEffects, restartDelay, staged, triggerKey, type CallScope, type Delivery,
+  instanceStatus, isHandlerRejection, keyOf, linkRetirementWait, moduleEffects, restartDelay, staged, triggerKey, type CallScope, type Delivery,
   moduleSupervisors, type DeliveryOptions, type DeliveryStage, type Instance, type Options, type Process, type Reply, type Timers } from "./module-supervisor-state";
 export { registerModuleEffects, type CallScope, type DeliveryStage } from "./module-supervisor-state";
 
@@ -32,6 +32,7 @@ class ModuleSupervisor {
   private readonly instances = new Map<string, Instance>();
   private readonly current = new Map<string, string>();
   private readonly backoffFailures = new Map<string, number>();
+  private readonly recoveryFailures = new Map<string, Instance>();
   private readonly restarts = new Map<string, ReturnType<typeof setTimeout>>();
   private stopped = false;
   private started = false;
@@ -70,24 +71,52 @@ class ModuleSupervisor {
     if (restart) this.timers.clearTimeout(restart);
     this.restarts.delete(instance.moduleId);
   }
-  private retire(instance: Instance) {
-    if (instance.retirement) return;
-    instance.retiring = true;
-    // A web page approving its own module's version waits on that call: answer it, then give the reply time to reach the browser.
-    const answered = async () => { if (await instance.channel?.drained()) await new Promise(resolve => this.timers.setTimeout(resolve, RETIRE_GRACE_MS)); };
-    instance.retirement = Promise.allSettled([...instance.deliveries.keys()])
-      .then(answered).finally(() => this.close(instance)).then(() => this.ensureActive(instance.moduleId));
-    void instance.retirement.catch(error => this.failure(instance, String(error))).catch(error => { console.error(JSON.stringify({
-      component: "module-supervisor", event: "operation.failed", error: String(error) }));  });
+  private assertNoRecovery(moduleId: string) {
+    const unknown = [...this.instances.values()].find(instance => instance.moduleId === moduleId && instance.stopUnknown);
+    if (unknown) throw staged(new Error(unknown.stopUnknown!.message, { cause: unknown.stopUnknown }), "unavailable");
+    if (this.restarts.has(moduleId) || this.recoveryFailures.has(moduleId)) {
+      throw staged(new Error("模块正在等待恢复，请稍后查看诊断状态"), "unavailable");
+    }
   }
-  private assertOwnershipAvailable(moduleId: string, key: string) {
-    for (const instance of this.instances.values()) {
-      if (instance.moduleId !== moduleId) continue;
-      if (instance.stopUnknown) throw new Error(instance.stopUnknown.message, { cause: instance.stopUnknown });
-      if (keyOf(moduleId, instance.hash, instance.activationId) !== key || instance.closing || instance.retiring) {
-        this.retire(instance);
-        throw new Error("Module process retirement has not confirmed descendant stop");
+  private retire(instance: Instance): Promise<void> {
+    if (instance.retirement) return instance.retirement;
+    instance.retiring = true;
+    // A web page approving its own module version waits for that call to finish.
+    // Then let the reply reach the browser before closing its process.
+    const answered = async () => {
+      if (await instance.channel?.drained()) await new Promise(resolve => this.timers.setTimeout(resolve, RETIRE_GRACE_MS));
+    };
+    instance.retirement = Promise.allSettled([...instance.deliveries.keys()])
+      .then(answered).finally(() => this.close(instance));
+    void instance.retirement
+      .then(() => this.ensureActive(instance.moduleId))
+      .catch(error => this.failure(instance, String(error)))
+      .catch(error => console.error(JSON.stringify({ component: "module-supervisor", event: "operation.failed", error: String(error) })));
+    return instance.retirement;
+  }
+  private async assertOwnershipAvailable(moduleId: string, key: string, deadline: number, callerRunId?: string) {
+    for (;;) {
+      const moduleOwners = [...this.instances.values()].filter(instance => instance.moduleId === moduleId);
+      const unknown = moduleOwners.find(instance => instance.stopUnknown);
+      if (unknown) throw new Error(unknown.stopUnknown!.message, { cause: unknown.stopUnknown });
+      const owners = moduleOwners.filter(instance => keyOf(moduleId, instance.hash, instance.activationId) !== key || instance.closing || instance.retiring);
+      if (!owners.length) return;
+      this.assertNoRecovery(moduleId);
+      const parent = callerRunId ? this.deliveryRuns.get(callerRunId) : undefined;
+      const retiringDeliveries = owners.flatMap(owner => [...owner.deliveries.values()]);
+      const remaining = deadline - this.ports.now().getTime();
+      if (remaining <= 0) throw new ModuleEventTimeout();
+      const unlinkWaits = linkRetirementWait(parent, retiringDeliveries);
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([Promise.all(owners.map(instance => this.retire(instance))), new Promise<never>((_, reject) => {
+          timeout = this.timers.setTimeout(() => reject(new ModuleEventTimeout()), remaining);
+        })]);
+      } finally {
+        if (timeout) this.timers.clearTimeout(timeout);
+        unlinkWaits();
       }
+      this.assertNoRecovery(moduleId);
     }
   }
   private async currentFailure(instance: { moduleId: string; hash: string; activationId?: string | null; scope: Pick<CallScope, "workspaceId"> }) {
@@ -174,14 +203,42 @@ class ModuleSupervisor {
     }, restartDelay(this.backoffMs, policy?.consecutiveFailures ?? 0, localFailures));
     this.restarts.set(instance.moduleId, timer);
   }
+  private clearRecovery(instance: Instance) {
+    if (this.recoveryFailures.get(instance.moduleId) === instance) this.recoveryFailures.delete(instance.moduleId);
+  }
+  private async isReplacement(instance: Instance, module: { status: string; activeHash: string | null }) {
+    if (module.status !== "active" || !module.activeHash) return false;
+    const current = await currentModuleEvolution(this.ports.db, instance.scope.workspaceId, instance.moduleId, module.activeHash);
+    return activationChanged(instance, module.activeHash, current?.activationId ?? null);
+  }
+  private deferRecovery(instance: Instance, error: unknown) {
+    if (instance.stopUnknown || this.stopped || this.restarts.has(instance.moduleId)) return;
+    if (!this.recoveryFailures.has(instance.moduleId)) this.recoveryFailures.set(instance.moduleId, instance);
+    console.error(JSON.stringify({ component: "module-supervisor", event: "recovery.retry_deferred", moduleId: instance.moduleId,
+      hash: instance.hash, error: diagnosticText(String(error), 1000) }));
+    const timer = this.timers.setTimeout(() => {
+      this.restarts.delete(instance.moduleId);
+      void this.restartCurrent(instance).catch(nextError => this.deferRecovery(instance, nextError));
+    }, this.backoffMs);
+    this.restarts.set(instance.moduleId, timer);
+  }
   private async restartCurrent(instance: Instance) {
     if (instance.stopUnknown) return;
-    const module = await this.ports.db.module.findUnique({ where: { id: instance.moduleId } });
-    const current = module?.activeHash ? await currentModuleEvolution(this.ports.db, instance.scope.workspaceId, instance.moduleId, module.activeHash) : null;
-    if (module?.status === "active" && module.activeHash && activationChanged(instance, module.activeHash, current?.activationId ?? null)) {
-      this.backoffFailures.delete(keyOf(instance.moduleId, instance.hash, instance.activationId));
-      await this.ensureActive(instance.moduleId);
-    } else if (module?.status === "active") await this.restart(instance);
+    try {
+      const module = await this.ports.db.module.findUnique({ where: { id: instance.moduleId } });
+      if (!module) { this.clearRecovery(instance); return; }
+      if (await this.isReplacement(instance, module)) {
+        this.backoffFailures.delete(keyOf(instance.moduleId, instance.hash, instance.activationId));
+        this.clearRecovery(instance);
+        await this.ensureActive(instance.moduleId);
+        return;
+      }
+      if (module.status === "active") await this.restart(instance);
+      this.clearRecovery(instance);
+    } catch (error) {
+      if (this.restarts.has(instance.moduleId)) this.clearRecovery(instance);
+      else this.deferRecovery(instance, error);
+    }
   }
   private async unexpectedExit(instance: Instance, reason = "Module process exited") {
     if (instance.closing || instance.busy) return;
@@ -266,6 +323,7 @@ class ModuleSupervisor {
       if (!sandbox?.available || !sandbox.startModule) throw new Error("Module sandbox unavailable");
       await this.spawn(instance, sandbox);
     } catch (error) {
+      if (!this.stopped && !instance.retiring) this.recoveryFailures.set(instance.moduleId, instance);
       instance.failureEvidence = evidence(instance, String(error));
       await this.close(instance);
       throw error;
@@ -279,33 +337,70 @@ class ModuleSupervisor {
     if (module.status !== "active" || module.activeHash !== hash) throw new Error("Module version is not active");
     return module;
   }
-  private async get(moduleId: string, hash: string) {
+  private async deliveryBudget(moduleId: string, hash: string, requested?: number, parentDeadline?: number) {
+    const module = await this.getActiveModule(moduleId, hash);
+    const version = await this.ports.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId, hash } } });
+    const manifest = moduleManifestSchema.parse(version.manifest);
+    const { timeoutMs } = await eventLimits(this.ports, manifest, module.workspaceId, requested);
+    const deadline = Math.min(parentDeadline ?? Infinity, this.ports.now().getTime() + timeoutMs);
+    return { deadline };
+  }
+  private async get(moduleId: string, hash: string, deadline = this.ports.now().getTime() + RUN_LIMITS.jobTimeoutMs,
+    callerRunId?: string): Promise<Instance> {
+    this.assertNoRecovery(moduleId);
     const module = await this.getActiveModule(moduleId, hash);
     const evolution = await currentModuleEvolution(this.ports.db, module.workspaceId, moduleId, hash);
     const activationId = evolution?.activationId ?? null;
     const key = keyOf(moduleId, hash, activationId);
-    this.assertOwnershipAvailable(moduleId, key);
+    await this.assertOwnershipAvailable(moduleId, key, deadline, callerRunId);
+    if (deadline <= this.ports.now().getTime()) throw staged(new ModuleEventTimeout(), "unavailable");
+    this.assertNoRecovery(moduleId);
+    const current = await this.getActiveModule(moduleId, hash);
+    const currentEvolution = await currentModuleEvolution(this.ports.db, current.workspaceId, moduleId, hash);
+    if (current.activationId !== module.activationId || (currentEvolution?.activationId ?? null) !== activationId) {
+      return this.get(moduleId, hash, deadline, callerRunId);
+    }
     this.current.set(moduleId, key);
     const instance = this.instances.get(key);
-    if (instance && instance.scope.receiverActivationId !== module.activationId) {
+    if (instance && instance.scope.receiverActivationId !== current.activationId) {
       this.retire(instance);
-      throw new Error("Module activation retirement has not confirmed descendant stop");
+      await this.assertOwnershipAvailable(moduleId, key, deadline, callerRunId);
+      return this.get(moduleId, hash, deadline, callerRunId);
     }
-    return availableInstance(instance) ?? this.createInstance(module, hash, activationId, key);
+    return availableInstance(instance) ?? this.createInstance({ module: current, hash, activationId, key, deadline, callerRunId });
   }
-  private async createInstance(module: { id: string; workspaceId: string; activationId: string }, hash: string, activationId: string | null, key: string) {
+  private async createInstance({ module, hash, activationId, key, deadline, callerRunId }: {
+    module: { id: string; workspaceId: string; activationId: string }; hash: string; activationId: string | null; key: string;
+    deadline: number; callerRunId?: string;
+  }): Promise<Instance> {
     const moduleId = module.id;
     const version = await this.ports.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId, hash } } });
-    // Another caller may have finished the same asynchronous lookup.
-    if (this.isStopped()) throw new Error("Module supervisor stopped");
-    this.assertOwnershipAvailable(moduleId, key);
-    const existing = availableInstance(this.instances.get(key));
-    if (existing) return existing;
     const manifest = moduleManifestSchema.parse(version.manifest);
-    const instance: Instance = { moduleId, hash, activationId, manifest, scope: { workspaceId: module.workspaceId, moduleId, hash,
-      receiverActivationId: module.activationId, manifest }, deliveries: new Map(), retiring: false, closing: false, busy: false, activeEvents: 0 };
-    this.instances.set(key, instance);
-    return instance;
+    for (;;) {
+      if (this.isStopped()) throw new Error("Module supervisor stopped");
+      this.assertNoRecovery(moduleId);
+      const current = await this.getActiveModule(moduleId, hash);
+      const currentEvolution = await currentModuleEvolution(this.ports.db, current.workspaceId, moduleId, hash);
+      if (current.activationId !== module.activationId || (currentEvolution?.activationId ?? null) !== activationId) {
+        return this.get(moduleId, hash, deadline, callerRunId);
+      }
+      if (deadline <= this.ports.now().getTime()) throw staged(new ModuleEventTimeout(), "unavailable");
+      this.assertNoRecovery(moduleId);
+      const moduleOwners = [...this.instances.values()].filter(instance => instance.moduleId === moduleId);
+      const unknown = moduleOwners.find(instance => instance.stopUnknown);
+      if (unknown) throw new Error(unknown.stopUnknown!.message, { cause: unknown.stopUnknown });
+      const conflicting = moduleOwners.some(instance => keyOf(moduleId, instance.hash, instance.activationId) !== key || instance.closing || instance.retiring);
+      if (conflicting) {
+        await this.assertOwnershipAvailable(moduleId, key, deadline, callerRunId);
+        continue;
+      }
+      const existing = this.instances.get(key);
+      if (existing) return existing;
+      const instance: Instance = { moduleId, hash, activationId, manifest, scope: { workspaceId: module.workspaceId, moduleId, hash,
+        receiverActivationId: module.activationId, manifest }, deliveries: new Map(), retiring: false, closing: false, busy: false, activeEvents: 0 };
+      this.instances.set(key, instance);
+      return instance;
+    }
   }
   private async finishBusy(instance: Instance) {
     instance.busy = false;
@@ -314,11 +409,10 @@ class ModuleSupervisor {
   }
   private async ensureActive(moduleId: string) {
     const module = await this.ports.db.module.findUnique({ where: { id: moduleId } });
-    if (this.stopped || this.restarts.has(moduleId) || module?.status !== "active" || !module.activeHash) return;
+    if (this.stopped || this.restarts.has(moduleId) || this.recoveryFailures.has(moduleId) || module?.status !== "active" || !module.activeHash) return;
     const version = await this.ports.db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash: module.activeHash } } });
     if (!moduleManifestSchema.safeParse(version?.manifest).data?.keepAlive) return;
-    // Reconciliation defers replacement while the previous owner drains. Direct
-    // deliveries still reject until its descendant-stop proof releases ownership.
+    // Reconciliation defers replacement while the previous owner drains. Direct deliveries wait for confirmed descendant stop.
     const owners = [...this.instances.values()].filter(instance => instance.moduleId === moduleId);
     const unknown = owners.find(instance => instance.stopUnknown);
     if (unknown) throw new Error(unknown.stopUnknown!.message, { cause: unknown.stopUnknown });
@@ -440,31 +534,43 @@ class ModuleSupervisor {
   }
   /** Tool calls can overlap; lifecycle events wait for all previously admitted deliveries. */
   async deliver(moduleId: string, hash: string, event: ModuleEvent, options: DeliveryOptions = {}): Promise<Reply> {
-    // A new request must not bypass recovery backoff or count as another failed execution.
-    if (this.restarts.has(moduleId)) throw staged(new Error("模块正在等待恢复，请稍后查看诊断状态"), "unavailable");
-    const instance = await this.get(moduleId, hash).catch(error => {
+    this.assertNoRecovery(moduleId);
+    const budget = await this.deliveryBudget(moduleId, hash, options.timeoutMs, options.deadline).catch(error => {
+      throw staged(options.private ? new Error("Private operation unavailable") : error, "unavailable");
+    });
+    const deadline = budget.deadline;
+    const instance = await this.get(moduleId, hash, deadline, options.callerRunId).catch(error => {
       throw staged(options.private ? new Error("Private operation unavailable") : error, "unavailable"); });
+    if (deadline <= this.ports.now().getTime()) throw staged(new ModuleEventTimeout(), "unavailable");
     // A long-lived provider can print a previously received token on a later exit.
     // Once it has handled private transport, suppress its process output for its lifetime.
     if (options.private) instance.privateTransport = true;
     if (instance.idle) this.timers.clearTimeout(instance.idle);
     if (options.activationId !== undefined &&
       options.activationId !== instance.activationId) throw staged(new Error("Module activation changed before event delivery"), "unavailable");
-    return trackDelivery(instance, event, this.deliveryRuns, options.callerRunId, delivery => this.deliverEvent(instance, event, options, delivery));
+    return trackDelivery(instance, event, this.deliveryRuns, options.callerRunId, delivery => this.deliverEvent(instance, event,
+      { ...options, deadline }, delivery));
   }
   /** Authenticated HTTP endpoint of the active module serving path; null when unavailable. */
   async listener(path: string) {
     const listener = await approvedModuleListener(this.ports.db, path);
     if (!listener || this.stopped || this.restarts.has(listener.moduleId)) return null;
     const { moduleId, hash, publicAccess } = listener;
+    let instance: Instance | undefined, failedStart: Instance | undefined;
     try {
-      const instance = await this.get(moduleId, hash);
+      instance = await this.get(moduleId, hash, this.ports.now().getTime() + RUN_LIMITS.jobTimeoutMs);
       if (instance.idle) this.timers.clearTimeout(instance.idle);
-      await (instance.start ??= this.startInstance(instance));
+      try { await (instance.start ??= this.startInstance(instance)); }
+      catch (error) { failedStart = instance; throw error; }
       const endpoint = await (instance.httpReady ??= moduleHttpReady(instance.channel!, this.timers));
       await this.assertCurrentActivation(instance);
       return { ...endpoint, publicAccess };
     } catch (error) {
+      if (failedStart) {
+        await this.failure(failedStart, String(error)).catch(failureError => console.error(JSON.stringify({ component: "module-supervisor",
+          event: "listener.start_failure.failed", moduleId, error: String(failureError) })));
+        await this.restartCurrent(failedStart).catch(restartError => this.deferRecovery(failedStart!, restartError));
+      }
       console.error(JSON.stringify({ component: "module-supervisor", event: "listener.failed", moduleId, hash, path, error: diagnosticText(String(error), 1000) }));
       return null;
     }
@@ -475,7 +581,7 @@ class ModuleSupervisor {
     const stopping = [...this.instances.values()].find(instance => instance.moduleId === moduleId && (instance.retiring || instance.closing));
     if (stopping) return { state: "stopping" as const, pid: stopping.process?.pid ?? null };
     if (!this.started || this.stopped) return { state: "unobserved" as const, pid: null };
-    if (this.restarts.has(moduleId)) return { state: "backoff" as const, pid: null };
+    if (this.restarts.has(moduleId) || this.recoveryFailures.has(moduleId)) return { state: "backoff" as const, pid: null };
     const currentKey = this.current.get(moduleId), instance = currentKey ? this.instances.get(currentKey) : undefined;
     return instanceStatus(instance, hash, keepAlive);
   }
@@ -521,6 +627,7 @@ class ModuleSupervisor {
     }));
     const failures = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
     if (failures.length) throw new AggregateError(failures, "Module shutdown could not confirm descendant stop");
+    this.recoveryFailures.clear();
     this.current.clear();
   }
 }
