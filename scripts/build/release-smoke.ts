@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { Database } from "bun:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -59,13 +59,22 @@ export function releaseSmokeEnvironment(
   inheritedEnvironment: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = Object.fromEntries(
-    ["PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TMP", "TEMP", "TMPDIR"]
+    [
+      "PATH", "SystemRoot", "SystemDrive", "WINDIR", "COMSPEC", "PATHEXT",
+      "TMP", "TEMP", "TMPDIR",
+      "ProgramData", "ALLUSERSPROFILE", "ProgramFiles", "ProgramFiles(x86)", "CommonProgramFiles",
+      "OS", "COMPUTERNAME", "USERNAME", "USERDOMAIN",
+    ]
+      .filter(name => inheritedEnvironment[name] !== undefined)
       .map(name => [name, inheritedEnvironment[name]]),
   );
+  const homeDir = join(dirname(configDir), "home");
   return {
     ...env,
-    HOME: configDir,
-    USERPROFILE: configDir,
+    HOME: homeDir,
+    USERPROFILE: homeDir,
+    APPDATA: join(homeDir, "AppData", "Roaming"),
+    LOCALAPPDATA: join(homeDir, "AppData", "Local"),
     CHRONA_DATA_DIR: dataDir,
     CHRONA_CONFIG_DIR: configDir,
     CHRONA_CONFIG_FILE: join(configDir, "config.json"),
@@ -76,10 +85,13 @@ export function releaseSmokeEnvironment(
   };
 }
 
-async function waitForJson(url: string, label: string) {
+async function waitForJson(url: string, label: string, proc?: { exitCode: number | null }) {
   const deadline = Date.now() + RUNTIME_TIMEOUT_MS;
   let lastError = "not requested";
   while (Date.now() < deadline) {
+    if (proc && proc.exitCode !== null) {
+      throw new Error(`${label} not ready: process exited early with code ${proc.exitCode} (last fetch error: ${lastError})`);
+    }
     try {
       const response = await fetch(url);
       if (response.ok) return await response.json();
@@ -89,7 +101,7 @@ async function waitForJson(url: string, label: string) {
     }
     await Bun.sleep(250);
   }
-  throw new Error(`${label} not ready: ${lastError}`);
+  throw new Error(`${label} not ready (exitCode=${proc?.exitCode ?? "running"}): ${lastError}`);
 }
 
 async function assertRuntimeStarts(binaryPath: string) {
@@ -99,6 +111,8 @@ async function assertRuntimeStarts(binaryPath: string) {
   const configDir = join(tempRoot, "config");
 
   const env = releaseSmokeEnvironment(dataDir, configDir);
+  if (env.APPDATA) await mkdir(env.APPDATA, { recursive: true });
+  if (env.LOCALAPPDATA) await mkdir(env.LOCALAPPDATA, { recursive: true });
   env.CHRONA_RESOURCE_DIR = join(dirname(binaryPath), buildArtifacts.resourcesRoot);
   const proc = Bun.spawn([binaryPath, "start", "--host", "127.0.0.1", "--port", String(port), "--no-open"], {
     cwd: tempRoot,
@@ -108,7 +122,7 @@ async function assertRuntimeStarts(binaryPath: string) {
   });
   const output = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
   try {
-    await waitForJson(`http://127.0.0.1:${port}/health`, "kernel health endpoint");
+    await waitForJson(`http://127.0.0.1:${port}/health`, "kernel health endpoint", proc);
     const databasePath = join(dataDir, "chrona.db");
     await assertExists(databasePath, "Runtime SQLite database");
     const database = new Database(databasePath, { readonly: true });
@@ -118,11 +132,15 @@ async function assertRuntimeStarts(binaryPath: string) {
       if (!database.query("SELECT checksum FROM _chrona_migrations").get()) throw new Error("Runtime did not apply database migrations");
     } finally { database.close(); }
   } catch (error) {
+    const entries = await Promise.all([dataDir, configDir].map(async dir => {
+      try { return `${dir}: [${(await readdir(dir)).join(", ")}]`; }
+      catch { return `${dir}: (missing)`; }
+    }));
     proc.kill();
     await proc.exited;
     const [stdout, stderr] = await output;
     throw new Error(
-      `Runtime smoke failed: ${error instanceof Error ? error.message : String(error)}\nstdout:\n${stdout}\nstderr:\n${stderr}`.replaceAll(env.API_KEY!, "[REDACTED]"),
+      `Runtime smoke failed: ${error instanceof Error ? error.message : String(error)}\nfiles:\n${entries.join("\n")}\nstdout:\n${stdout}\nstderr:\n${stderr}`.replaceAll(env.API_KEY!, "[REDACTED]"),
       { cause: error },
     );
   } finally {

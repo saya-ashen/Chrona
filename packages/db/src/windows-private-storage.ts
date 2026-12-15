@@ -114,7 +114,7 @@ const ACL_AUDIT_SCRIPT = [
 export function buildWindowsAclAuditCommand(path: string): WindowsAclCommand {
   return {
     command: "powershell.exe",
-    args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ACL_AUDIT_SCRIPT],
+    args: ["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-ExecutionPolicy", "Bypass", "-Command", ACL_AUDIT_SCRIPT],
     env: { [ACL_AUDIT_PATH_ENV]: path },
   };
 }
@@ -122,6 +122,7 @@ export function buildWindowsAclAuditCommand(path: string): WindowsAclCommand {
 function execute(command: string, args: string[], env?: Record<string, string>): { status: number | null; stdout: string; stderr: string; error?: Error } {
   const result = spawnSync(command, args, {
     encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
     ...(env ? { env: { ...process.env, ...env } } : {}),
   });
