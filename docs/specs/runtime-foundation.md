@@ -50,7 +50,7 @@
 | ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `FOUND-020` | 指定 IANA 时区（含半点/45 分偏移、夏令时切换日与闰日）及时间戳 | `localDayKey` | 精确按当地午夜切换 `YYYY-MM-DD` 日界，覆盖春秋夏令时跳变与闰年 2 月 29 日 | 非法 `Date(NaN)` 或无效时区标识符显式抛出 `RangeError`，不回退系统本地时区 | `Unit` ([`packages/domain/src/steward/local-day.bun.test.ts`](../../packages/domain/src/steward/local-day.bun.test.ts)，`day %s %s`、`invalid dates and timezone identifiers fail explicitly`) | `tested` |
-| `FOUND-021` | Provider 交互问题、运行时间窗与请求状态输入 | 执行领域校验与状态投影 | 允许的提示格式保留，时间推进仅可关闭已连接的运行窗口；请求投影以持久回执为第一优先级、到期为第二优先级 | 任何含凭据特征的控制/问题字段被拒绝，秘密文本与控制文本绝不混同 | `Unit` ([`packages/domain/src/steward/provider.bun.test.ts`](../../packages/domain/src/steward/provider.bun.test.ts)，`secret and control text never crosses`、`request projection gives receipt first priority and expiry second`) | `tested` |
+| `FOUND-021` | Provider 交互问题、运行时间窗与请求状态输入 | 执行领域校验与状态投影 | 多行输出保留换行、制表符和段首链接，去除 ANSI CSI 序列。允许的提示格式保留，时间推进仅可关闭已连接的运行窗口；请求投影以持久回执为第一优先级、到期为第二优先级 | 任何含凭据特征的控制/问题字段被拒绝，秘密文本与控制文本绝不混同 | `Unit` ([`packages/domain/src/steward/provider.bun.test.ts`](../../packages/domain/src/steward/provider.bun.test.ts)，`secret and control text never crosses`、`request projection gives receipt first priority and expiry second`) | `tested` |
 | `FOUND-022` | 模块声明与模块通道事件回复 | 校验领域合同 | 仅受路由应用调用可通过模块通道；`secrets` 声明只代表凭据接口，不隐式授予其他 `uses` | 拒绝已退役的入站触发器字段（外部来源均作为独立模块接入） | `Unit` ([`packages/domain/src/steward/modules.bun.test.ts`](../../packages/domain/src/steward/modules.bun.test.ts)，`rejects inbound triggers: outside sources are modules now`、`secrets stand for the secrets interfaces without inferring other uses`) | `tested` |
 
 ### 2.4 运行配置与跨平台数据目录解析（`packages/runtime-config`）
