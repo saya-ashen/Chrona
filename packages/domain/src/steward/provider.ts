@@ -4,7 +4,9 @@ import type { ProviderAnswer, ProviderQuestion, ProviderInteraction } from "@chr
 export function providerText(value: unknown, secrets: string[] = [], limit = 2000, multiline = false): string {
   let text = typeof value === "string" ? value : "";
   for (const secret of secrets.filter(Boolean).sort((a, b) => b.length - a.length)) text = text.replaceAll(secret, "[redacted]");
-  return text.replace(/\p{Cc}\[[0-?]*[ -/]*[@-~]/gu, "").replace(/\r\n?/g, "\n").replace(/[\p{Cc}\p{Cf}]/gu, char => multiline && (char === "\n" || char === "\t") ? char : " ")
+  // eslint-disable-next-line no-control-regex -- CSI starts with ESC [ or the single C1 control U+009B.
+  const plain = text.replace(/(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]/gu, "");
+  return plain.replace(/\r\n?/g, "\n").replace(/[\p{Cc}\p{Cf}]/gu, char => multiline && (char === "\n" || char === "\t") ? char : " ")
     .replace(/\b(?:sk-[\w-]{12,}|Bearer\s+[^\s,;]+)/gi, "[redacted]")
     .replace(/((?:password|api[_-]?key|access[_-]?token|secret)\s*[:=]\s*)[^\s,;]+/gi, "$1[redacted]").slice(0, limit);
 }

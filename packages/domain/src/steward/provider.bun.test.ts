@@ -15,6 +15,12 @@ test.each<[ProviderQuestion["method"], ProviderAnswer, boolean]>([
   ["editor", { decision: "submit", value: " ".repeat(8000) }, true],
   ["editor", { decision: "submit", value: "a".repeat(8001) }, false],
 ])("%s validates response %j", (method, answer, valid) => expect(validProviderAnswer(question(method), answer)).toBe(valid));
+test("[FOUND-021] multiline Provider output preserves Markdown after whitespace and strips terminal CSI", () => {
+  const link = "[Unindented report link](/project/report.txt)";
+  expect(providerText("\u001b[31mReport\u001b[0m\r\n\n" + link + "\n\t[OK]", [], 2000, true))
+    .toBe("Report\n\n" + link + "\n\t[OK]");
+  expect(providerText("\u009b32mReady\u009b0m\n[OK]")).toBe("Ready [OK]");
+});
 test("secret and control text never crosses", () => {
   const text = providerText("\u001b[31mhello\u202e known-token password=hunter2 Bearer a-secret", ["known-token"]);
   expect(text).not.toContain("hunter2"); expect(text).not.toContain("a-secret"); expect(text).not.toContain("known-token"); expect(text).not.toContain("\u202e");
