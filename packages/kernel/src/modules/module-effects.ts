@@ -20,6 +20,7 @@ type Reply = ReturnType<typeof moduleCallReplySchema.parse>;
 
 function originOf(scope: CallScope): CallOrigin {
   return { workspaceId: scope.workspaceId, caller: { kind: "module", module: scope.manifest.name, moduleId: scope.moduleId, hash: scope.hash }, chain: scope.chain ?? [], path: scope.path ?? [], deadline: scope.deadline, beforeDelivery: scope.beforeDelivery,
+    waitingModuleRunId: scope.waitingModuleRunId,
     run: { ...(scope.moduleRunId ? { moduleRunId: scope.moduleRunId } : {}), ...(scope.eventKey ? { eventKey: scope.eventKey } : {}) } };
 }
 const failed = (id: string, error: unknown): Reply => error instanceof CallError

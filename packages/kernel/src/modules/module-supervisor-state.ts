@@ -16,6 +16,7 @@ export function processUsesModule(ports: StewardPorts, hash: string) {
 export type Reply = ReturnType<typeof moduleEventReplySchema.parse>;
 /** `chain`/`path`: the routed call path of the event being handled (see module-calls). */
 export type CallScope = { workspaceId: string; moduleId: string; hash: string; receiverActivationId?: string; manifest: ModuleManifest;
+  waitingModuleRunId?: string;
   moduleRunId?: string; eventKey?: string; chain?: string[]; path?: string[]; deadline?: number; beforeDelivery?: () => Promise<void> };
 /** Where a failed delivery stopped: never reached the module, the module answered with an error, or lost after sending. */
 export type DeliveryStage = "unavailable" | "handler" | "lost";
@@ -73,21 +74,23 @@ export async function sendModuleEvent(ports: StewardPorts, instance: Instance, e
   if ("error" in reply) throw staged(Object.assign(new Error(reply.error), { code: reply.errorCode, reason: reply.errorReason }), "handler");
   return reply;
 }
-export type Delivery = { promise: Promise<Reply>; waits: Set<Delivery>; runId?: string };
-const waitReferences = new WeakMap<Delivery, Map<Delivery, number>>();
-function retainWait(from: Delivery, to: Delivery) {
+export type WaitNode = { waits: Set<WaitNode> };
+export type Delivery = WaitNode & { promise: Promise<Reply>; runId?: string };
+const waitReferences = new WeakMap<WaitNode, Map<WaitNode, number>>();
+function retainWait(from: WaitNode, to: WaitNode) {
   const references = waitReferences.get(from) ?? new Map<Delivery, number>();
   references.set(to, (references.get(to) ?? 0) + 1);
   waitReferences.set(from, references);
   from.waits.add(to);
 }
-function releaseWait(from: Delivery, to: Delivery) {
+function releaseWait(from: WaitNode, to: WaitNode) {
   const references = waitReferences.get(from), count = references?.get(to) ?? 0;
   if (count <= 1) { references?.delete(to); from.waits.delete(to); }
   else references!.set(to, count - 1);
 }
 export type Instance = {
   moduleId: string; hash: string; activationId: string | null; manifest: ModuleManifest; scope: CallScope;
+  independentCalls: Set<WaitNode>;
   barrier?: Delivery; deliveries: Map<Promise<Reply>, Delivery>; start?: Promise<void>; httpReady?: ReturnType<typeof moduleHttpReady>;
   process?: Process; channel?: Awaited<ReturnType<typeof createModuleChannel>>;
   idle?: ReturnType<typeof setTimeout>; retiring: boolean; closing: boolean; busy: boolean; activeEvents: number; connected?: boolean;
@@ -97,7 +100,7 @@ export type Instance = {
   stopUnknown?: Error; closePromise?: Promise<void>; retirement?: Promise<void>;
 };
 /** Lifecycle events drain prior calls; later tools wait for that lifecycle barrier. */
-export function trackDelivery(instance: Instance, event: ModuleEvent, runs: Map<string, Delivery>,
+export function trackDelivery(instance: Instance, event: ModuleEvent, runs: Map<string, WaitNode>,
   callerRunId: string | undefined, work: (delivery: Delivery) => Promise<Reply>): Promise<Reply> {
   const prior = event.trigger.kind === "tool" ? (instance.barrier ? [instance.barrier] : []) : [...instance.deliveries.values()];
   const parent = callerRunId ? runs.get(callerRunId) : undefined;
@@ -122,14 +125,14 @@ export function trackDelivery(instance: Instance, event: ModuleEvent, runs: Map<
     if (instance.barrier === delivery) delete instance.barrier;
   });
 }
-function waitsFor(from: Delivery, target: Delivery, seen = new Set<Delivery>()): boolean {
+function waitsFor(from: WaitNode, target: WaitNode, seen = new Set<WaitNode>()): boolean {
   if (from === target) return true;
   if (seen.has(from)) return false;
   seen.add(from);
   return [...from.waits].some(next => waitsFor(next, target, seen));
 }
 export function deliveryWaitsFor(from: Delivery, target: Delivery) { return waitsFor(from, target); }
-export function linkRetirementWait(parent: Delivery | undefined, retiring: Delivery[]) {
+export function linkRetirementWait(parent: WaitNode | undefined, retiring: WaitNode[]) {
   if (!parent) return () => {};
   if (retiring.some(delivery => waitsFor(delivery, parent))) {
     throw staged(new CallError("cycle", "Call would wait on a retiring module event that is waiting on this caller"), "unavailable");
@@ -169,11 +172,11 @@ export function deliveryFailure(error: unknown, privateTransport?: boolean) {
   const failure = error as { code?: string; stage?: DeliveryStage };
   return Object.assign(new Error("Private operation failed"), { code: failure.code, stage: failure.stage });
 }
-export function handlerFailureData(error: unknown, privateTransport?: boolean) {
+export function handlerFailureData(error: unknown, event: ModuleEvent, privateTransport?: boolean) {
   const failure = error as { deliveryRejected?: boolean };
   const reason = error instanceof Error ? error.message : String(error);
   return { exitCode: 1, error: privateTransport ? "Private operation failed" : diagnosticText(reason, 1000),
-    ...(failure.deliveryRejected ? { output: { delivery: "not_sent" } } : {}) };
+    ...(event.trigger.kind === "timer" && failure.deliveryRejected ? { output: { delivery: "not_sent" } } : {}) };
 }
 
 /** A retired or closing owner cannot serve a new delivery. */

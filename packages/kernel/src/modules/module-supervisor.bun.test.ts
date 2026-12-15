@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 
 import { moduleManifestSchema, type ModuleEvent } from "@chrona/contracts/steward";
+import { ModuleActivationAnnouncements } from "./module-supervisor-activation";
 import { createModuleSupervisor, moduleSupervisor } from "./module-supervisor";
 import { linkRetirementWait, trackDelivery, type Delivery, type Instance } from "./module-supervisor-state";
 import { registerSystemModules } from "../system/system-modules";
@@ -122,6 +123,33 @@ test.each(["stop", "exit", "timeout", "disable"])("HTTP readiness wait settles s
   const diagnostics = errors.mock.calls.map(([line]) => JSON.parse(String(line)));
   expect(diagnostics).toContainEqual(expect.objectContaining({ component: "module-supervisor", event: "listener.failed", moduleId: f.module.id, hash: f.hash, path: "/api/example", error: expect.any(String) }));
   if (action === "timeout") expect(diagnostics).toContainEqual(expect.objectContaining({ error: "Error: Module HTTP start timeout" }));
+});
+
+test("[KERNEL-206] replacement during failed startup releases only the retired process after exit", async () => {
+  const f = await fixture({ keepAlive: true });
+  const ready = Promise.withResolvers<void>();
+  const peer = testModuleProcess(async () => ({}), () => ready.promise, { deferExit: true });
+  f.ports.sandbox!.startModule = peer.startModule;
+  const starting = f.supervisor.reconcile();
+  try {
+    await until(() => peer.processes.length === 1);
+    f.advance(1_000_000);
+    await until(() => peer.processes[0]!.socket.destroyed);
+    const hash = await installTestModuleVersion(f.ports, f.module, f.manifest, "startup-v2");
+    f.ports.sandbox!.startModule = f.startModule;
+    await f.supervisor.reconcile();
+    expect(f.supervisor.status(f.module.id, hash, true).state).toBe("stopping");
+    expect(f.processes).toHaveLength(0);
+    peer.processes[0]!.resolveExit();
+    await starting;
+    await f.supervisor.reconcile();
+    await f.supervisor.deliver(f.module.id, hash, event);
+    expect(f.processes).toHaveLength(1);
+  } finally {
+    peer.processes[0]?.resolveExit();
+    ready.resolve();
+    await starting;
+  }
 });
 
 test("[KERNEL-206] a process exit after listener IPC readiness releases the gate after backoff", async () => {
@@ -874,6 +902,7 @@ test("[KERNEL-205] an unsent timeout leaves the healthy module process available
     await expect(pending).rejects.toMatchObject({ stage: "unavailable" });
     release();
     await dispatchDone;
+    expect((await f.db.moduleRun.findFirstOrThrow({ where: { moduleId: f.module.id } })).output).toBeNull();
     expect(handled).toBe(0);
     expect(f.processes).toHaveLength(1);
     expect(f.processes[0]!.socket.destroyed).toBe(false);
@@ -923,6 +952,63 @@ test("[KERNEL-205] an unconfirmed stop during an ownership wait blocks the repla
   await expect(f.supervisor.deliver(f.module.id, nextHash, event)).rejects.toMatchObject({ stage: "unavailable", message: unknown.message });
   expect(f.supervisor.status(f.module.id, nextHash, false)).toMatchObject({ state: "unknown", error: expect.stringContaining(unknown.message) });
   expect(f.processes).toHaveLength(1);
+});
+
+test.each(["before", "after"])("[KERNEL-016] independent IPC calls arriving %s retirement avoid a same-hash wait cycle", async timing => {
+  type Call = Parameters<Parameters<typeof testModuleProcess>[0]>[1];
+  const calls = new Map<string, Call>();
+  const holding = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const f = await fixture({ shared: true, uses: ["other.daily"], handler: async (_, call, input) => {
+    if (timing === "after" && input.identity.name === "example" && calls.has("example")) {
+      holding.resolve();
+      await release.promise;
+    } else calls.set(input.identity.name, call);
+    return { result: {} };
+  } });
+  const other = await f.db.module.create({ data: { workspaceId: f.module.workspaceId, name: "other" } });
+  const tools = f.manifest.tools.map(tool => ({ ...tool, visibility: ["modules", "owner"] }));
+  let held: Promise<unknown> | undefined;
+  for (const module of [f.module, other]) {
+    const uses = module === other ? ["example.daily"] : ["other.daily"];
+    const manifest = moduleManifestSchema.parse({ ...f.manifest, name: module.name, tools, uses });
+    const hash = await installTestModuleVersion(f.ports, module, manifest, module.name);
+    await f.supervisor.deliver(module.id, hash, event);
+    if (timing === "after" && module === f.module) {
+      held = f.supervisor.deliver(module.id, hash, event);
+      await holding.promise;
+    }
+  }
+  if (timing === "before") {
+    const deliver = f.supervisor.deliver.bind(f.supervisor);
+    const both = Promise.withResolvers<void>();
+    let arrived = 0;
+    f.supervisor.deliver = async (...args) => {
+      if (++arrived === 2) both.resolve();
+      await both.promise;
+      return deliver(...args);
+    };
+  }
+  for (const { id } of [f.module, other]) {
+    await f.db.module.update({ where: { id }, data: { activationId: crypto.randomUUID() } });
+  }
+  const invoke = (from: string, moduleId: string) => calls.get(from)!("call", {
+    target: { moduleId, tool: "daily" }, args: {}, mode: "sync", reply: false, timeoutMs: 3000,
+  });
+  const first = invoke("other", f.module.id);
+  if (held) {
+    try {
+      await until(() => f.supervisor.status(f.module.id, null, false).state === "stopping");
+      expect(await invoke("example", other.id)).toMatchObject({ error: { code: "unavailable", message: "Module is retiring" } });
+    } finally {
+      release.resolve();
+      await held;
+    }
+    expect(await first).toMatchObject({ result: { output: {} } });
+    return;
+  }
+  const second = invoke("example", other.id);
+  expect(await Promise.race([first, second])).toMatchObject({ error: { code: "cycle" } });
+  expect(await Promise.all([first, second])).toContainEqual(expect.objectContaining({ result: { output: {} } }));
 });
 
 test("[KERNEL-016] the retirement wait edge makes reentrant delivery fail cycle detection", () => {
@@ -1052,6 +1138,33 @@ test.each(["handler", "lost", "lost-without-diagnostics"] as const)("unconfirmed
     } finally { await restarted.stop(); }
     expect(JSON.stringify(logs.mock.calls)).not.toContain("fixture-value");
   } finally { logs.mockRestore(); }
+});
+
+test("[KERNEL-205] late activation check after an unsent timeout cannot suppress the next announcement", async () => {
+  let handled = 0;
+  const f = await fixture({ handler: async () => { handled++; return {}; } });
+  await f.db.moduleVersion.updateMany({ where: { moduleId: f.module.id }, data: { manifest: { ...f.manifest, activated: true } } });
+  const modules = await f.db.module.findMany();
+  const announcements = new ModuleActivationAnnouncements(f.ports, f.supervisor.deliver.bind(f.supervisor), () => false);
+  const lookup = f.db.module.findUniqueOrThrow.bind(f.db.module);
+  const gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+  Object.defineProperty(f.db.module, "findUniqueOrThrow", { configurable: true, value: async (args: Parameters<typeof lookup>[0]) => {
+    if (args.select?.activationId && f.processes.length) { entered.resolve(); await gate.promise; }
+    return lookup(args);
+  } });
+  const first = announcements.announce(modules);
+  try {
+    await entered.promise;
+    f.advance(1_000_000);
+    await first;
+    expect(handled).toBe(0);
+    gate.resolve();
+    await f.db.module.findMany();
+    await announcements.announce(modules);
+    expect(handled).toBe(1);
+    await announcements.announce(modules);
+    expect(handled).toBe(1);
+  } finally { gate.resolve(); }
 });
 
 test("activation failures proven unsent remain retryable without recording success", async () => {

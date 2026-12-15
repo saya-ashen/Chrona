@@ -14,7 +14,7 @@ import { ensureVersionMaterial } from "./module-source";
 import { assertModuleOperation } from "./module-identity";
 import { recordEventResult, validateTrigger, trackDelivery, eventLimits, sendModuleEvent, activationChanged, availableInstance, evidence,
   failureDetail, deliveryFailure, handlerFailureData, isClosing,
-  instanceStatus, isHandlerRejection, keyOf, linkRetirementWait, moduleEffects, restartDelay, staged, triggerKey, type CallScope, type Delivery,
+  instanceStatus, isHandlerRejection, keyOf, linkRetirementWait, moduleEffects, restartDelay, staged, triggerKey, type CallScope, type Delivery, type WaitNode,
   moduleSupervisors, type DeliveryOptions, type DeliveryStage, type Instance, type Options, type Process, type Reply, type Timers } from "./module-supervisor-state";
 export { registerModuleEffects, type CallScope, type DeliveryStage } from "./module-supervisor-state";
 
@@ -28,7 +28,7 @@ export function moduleSupervisor(ports: StewardPorts) {
 }
 
 class ModuleSupervisor {
-  private readonly deliveryRuns = new Map<string, Delivery>();
+  private readonly deliveryRuns = new Map<string, WaitNode>();
   private readonly instances = new Map<string, Instance>();
   private readonly current = new Map<string, string>();
   private readonly backoffFailures = new Map<string, number>();
@@ -103,7 +103,7 @@ class ModuleSupervisor {
       if (!owners.length) return;
       this.assertNoRecovery(moduleId);
       const parent = callerRunId ? this.deliveryRuns.get(callerRunId) : undefined;
-      const retiringDeliveries = owners.flatMap(owner => [...owner.deliveries.values()]);
+      const retiringDeliveries = owners.flatMap(owner => [...owner.deliveries.values(), ...owner.independentCalls]);
       const remaining = deadline - this.ports.now().getTime();
       if (remaining <= 0) throw new ModuleEventTimeout();
       const unlinkWaits = linkRetirementWait(parent, retiringDeliveries);
@@ -277,8 +277,24 @@ class ModuleSupervisor {
   }
   private async spawn(instance: Instance, sandbox: NonNullable<StewardPorts["sandbox"]>) {
     const { ports, timers } = this, codeDir = await this.codeDir(instance);
-    instance.channel = await createModuleChannel<CallScope>({ onCall: (call, scope) => moduleEffects().handleModuleCall(ports, scope ?? {
-      ...instance.scope }, call), timers });
+    instance.channel = await createModuleChannel<CallScope>({ timers, onCall: async (call, scope) => {
+      if (scope || call.method !== "call" || call.params.mode !== "sync") {
+        return moduleEffects().handleModuleCall(ports, scope ?? instance.scope, call);
+      }
+      // Retirement waiters already captured the calls that must drain.
+      if (instance.retiring || instance.closing) {
+        return { id: call.id, error: { code: "unavailable", message: "Module is retiring" } };
+      }
+      // Standalone IPC has no event run. Give it a transient wait identity only.
+      const waitingModuleRunId = randomUUID(), node: WaitNode = { waits: new Set() };
+      instance.independentCalls.add(node);
+      this.deliveryRuns.set(waitingModuleRunId, node);
+      try { return await moduleEffects().handleModuleCall(ports, { ...instance.scope, waitingModuleRunId }, call); }
+      finally {
+        this.deliveryRuns.delete(waitingModuleRunId);
+        instance.independentCalls.delete(node);
+      }
+    } });
     if (this.isStopped() || isClosing(instance)) throw new Error("Module supervisor stopped");
     const dataDir = join(ports.dataDir, "platform/data", instance.moduleId);
     await mkdir(dataDir, { recursive: true });
@@ -397,7 +413,8 @@ class ModuleSupervisor {
       const existing = this.instances.get(key);
       if (existing) return existing;
       const instance: Instance = { moduleId, hash, activationId, manifest, scope: { workspaceId: module.workspaceId, moduleId, hash,
-        receiverActivationId: module.activationId, manifest }, deliveries: new Map(), retiring: false, closing: false, busy: false, activeEvents: 0 };
+        receiverActivationId: module.activationId, manifest },
+        independentCalls: new Set(), deliveries: new Map(), retiring: false, closing: false, busy: false, activeEvents: 0 };
       this.instances.set(key, instance);
       return instance;
     }
@@ -425,7 +442,10 @@ class ModuleSupervisor {
     try { await (instance.start = this.startInstance(instance)); }
     catch (error) {
       // A replaced version closed while starting is not a module fault.
-      if (instance.retiring) return;
+      if (instance.retiring) {
+        this.clearRecovery(instance);
+        return;
+      }
       await this.failure(instance, String(error).slice(0, 2000)); await this.restartCurrent(instance);
     }
     finally { await this.finishBusy(instance); }
@@ -455,6 +475,7 @@ class ModuleSupervisor {
     catch (error) { throw staged(error, "unavailable"); }
     const { timeoutMs, params } = await eventLimits(this.ports, manifest, workspaceId, requested);
     const bindings = await this.bindings(workspaceId);
+    if (event.trigger.kind === "timer") options.deadline ??= this.ports.now().getTime() + timeoutMs;
     return sendModuleEvent(this.ports, instance, { ...event, params, bindings }, timeoutMs, options);
   }
   private async failedDelivery(instance: Instance, event: ModuleEvent, runId: string | undefined, error: unknown) {
@@ -528,7 +549,7 @@ class ModuleSupervisor {
       if (isHandlerRejection(error) || (error as { deliveryRejected?: boolean }).deliveryRejected) {
         // A validated application rejection (invalid input, conflict, permission, capacity)
         // completes this call; the SDK process remains healthy and can serve the next one.
-        if (retainHistory !== false) await this.ports.db.moduleRun.update({ where: { id: runId }, data: handlerFailureData(error, privateTransport) });
+        if (retainHistory !== false) await this.ports.db.moduleRun.update({ where: { id: runId }, data: handlerFailureData(error, event, privateTransport) });
       } else await this.failedDelivery(instance, event, retainHistory === false ? undefined : runId,
         privateTransport ? staged(new Error("Private operation failed"), (error as { stage?: DeliveryStage }).stage ?? "lost") : error);
   }
@@ -548,8 +569,10 @@ class ModuleSupervisor {
     if (instance.idle) this.timers.clearTimeout(instance.idle);
     if (options.activationId !== undefined &&
       options.activationId !== instance.activationId) throw staged(new Error("Module activation changed before event delivery"), "unavailable");
+    // Scheduled wakes have a separate startup budget. Their event clock starts on connection.
+    const deliveryDeadline = event.trigger.kind === "timer" && options.timeoutMs === undefined ? options.deadline : deadline;
     return trackDelivery(instance, event, this.deliveryRuns, options.callerRunId, delivery => this.deliverEvent(instance, event,
-      { ...options, deadline }, delivery));
+      { ...options, deadline: deliveryDeadline }, delivery));
   }
   /** Authenticated HTTP endpoint of the active module serving path; null when unavailable. */
   async listener(path: string) {

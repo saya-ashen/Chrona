@@ -33,9 +33,13 @@ export class ModuleActivationAnnouncements {
     const previous = this.announced![module.id];
     if (previous === signature) return;
     if (typeof previous === "object" && previous.activationId === module.activationId) return;
+    let recorded = false;
     const delivered = await this.deliverActivation(module.id, hash, async () => {
       const current = await this.ports.db.module.findUniqueOrThrow({ where: { id: module.id }, select: { activationId: true } });
       if (current.activationId !== module.activationId) throw new Error("Module activation changed before announcement dispatch");
+      // Admission persists once. Later send and nested call checks may outlive the attempt.
+      if (recorded) return;
+      recorded = true;
       this.announced![module.id] = { signature, activationId: module.activationId, status: "unconfirmed" };
       await this.saveAnnouncements(file);
     });
