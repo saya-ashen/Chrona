@@ -3,6 +3,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { Database } from "bun:sqlite";
+import { dependencyIssues, dependencyMessage, manifestFields } from "@chrona/contracts/steward";
 
 import { backupSqliteDatabase, restoreSqliteDatabase } from "../packages/db/src/sqlite-backup";
 import { inspectSqliteRuntimeLock } from "../packages/db/src/sqlite-runtime-lock";
@@ -153,7 +154,31 @@ function candidateMigrations(releaseDir: string): { name: string; checksum: stri
   })).sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function migrationCheck(db: Database, releaseDir: string): DeploymentCheck {
+function installedRequirements(row: { name: string; manifest: string }, upgrading: boolean) {
+  const manifest = JSON.parse(row.manifest);
+  if (upgrading && manifest.manifestVersion === undefined) return manifest.register ? { "kernel.lifecycle": "^1.1.0" } : undefined;
+  if (manifest.manifestVersion !== 1) throw new Error(`Unsupported installed manifest for ${row.name}`);
+  return manifestFields.requires.parse(manifest.requires);
+}
+
+export function assertKernelCompatibility(db: Database, release: string) {
+  const rows = db.query<{ name: string; manifest: string }, []>(
+    "SELECT m.name, v.manifest FROM Module m JOIN ModuleVersion v ON v.moduleId=m.id AND v.hash=m.activeHash WHERE m.status='active'"
+  ).all();
+  if (!rows.length) return;
+  const path = join(release, "resources/kernel-contracts.json");
+  const candidate = existsSync(path) && JSON.parse(readFileSync(path, "utf8"));
+  if (candidate?.manifestVersion !== 1 || !candidate.provides) throw new Error("Candidate lacks Manifest 1 contract metadata");
+  const upgrading = !db.query("SELECT 1 FROM _chrona_migrations WHERE name='0004_manifest_v1'").get() &&
+    existsSync(join(release, "resources/prisma/migrations/0004_manifest_v1/migration.sql"));
+  for (const row of rows) {
+    const requires = installedRequirements(row, upgrading);
+    const issue = dependencyIssues([{ name: row.name, requires }], candidate.provides).find(i => i.contract.startsWith("kernel."));
+    if (issue) throw new Error(dependencyMessage(issue));
+  }
+}
+
+export function migrationCheck(db: Database, releaseDir: string): DeploymentCheck {
   const present = tables(db);
   if (!present.has("_chrona_migrations")) return { key: "migrationCompatibility", status: "error", message: "Database has no tracked Chrona migration baseline; deployment refuses an untracked database." };
   const applied = db.query<{ name: string; checksum: string }, []>('SELECT name, checksum FROM "_chrona_migrations" ORDER BY name').all();
@@ -241,6 +266,7 @@ export async function runPreflight(args: string[]): Promise<DeploymentReport> {
     checks.push({ key: "databaseOwner", status: "ok", message: prior ? "Database runtime lock is released." : `Database ${resolvedDatabasePath} is owned by PID ${pid}.` });
     if (prior) checks.push({ key: "serviceStopped", status: "ok", message: "The service is inactive and its control group is empty." });
     checks.push(migrationCheck(db, releaseDir));
+    assertKernelCompatibility(db, releaseDir);
     const bootTime = /^btime (\d+)$/m.exec(readFileSync("/proc/stat", "utf8"))?.[1];
     const state = summarizeDataState(db, bootTime ? Number(bootTime) : null, service ? (prior ? "stopped" : "online") : null);
     const requiresStoppedCheck = state.historicalUnknownInvocations.some(row => row.evidence === "needs_stopped_check");

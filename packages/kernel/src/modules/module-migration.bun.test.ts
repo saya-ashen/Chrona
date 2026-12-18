@@ -28,7 +28,7 @@ test("a leftover data-old from a committed migration never replaces current data
   } } };
   const context = moduleContext(ports, workspace.id);
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", activeHash: "old", dataSchema: 1, status: "active" } });
-  const manifest = moduleManifestSchema.parse({ name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, data: { schema: 2, migrate: "migrate.ts" } });
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, data: { schema: 2, migrate: "migrate.ts" } });
   const version = await db.moduleVersion.create({ data: { moduleId: module.id, hash: await storeTestModuleMaterial(context.platform, manifest), source: "user", manifest, intent: {}, report: {}, status: "pending_review" } });
   const live = join(context.platform, "data", module.id), old = join(context.platform, "data-old", module.id);
   await mkdir(live, { recursive: true });
@@ -64,8 +64,10 @@ test.each([false, true])("paused app migration preserves state and data (failure
   } } };
   const context = moduleContext(ports, workspace.id);
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", activeHash: "old", dataSchema: 1, status: "paused" } });
-  const manifest = moduleManifestSchema.parse({ name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, data: { schema: 2, migrate: "migrate.ts" } });
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, data: { schema: 2, migrate: "migrate.ts" } });
   const version = await db.moduleVersion.create({ data: { moduleId: module.id, hash: await storeTestModuleMaterial(context.platform, manifest), source: "user", manifest, intent: {}, report: {}, status: "pending_review" } });
+  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "old", manifest: { ...manifest, data: { schema: 1 } },
+    source: "user", intent: {}, report: {}, status: "approved" } });
   const timer = await db.timer.create({ data: { workspaceId: workspace.id, moduleId: module.id, timerId: "retained legacy timer", rule: { kind: "every", minutes: 60 }, status: "cancelled", nextAt: null } });
   const data = join(context.platform, "data", module.id);
   await mkdir(data, { recursive: true }); await writeFile(join(data, "value.txt"), "original");
@@ -90,7 +92,7 @@ test.each([false, true])("migration completion shares the activation transaction
   } } };
   const context = moduleContext(ports, workspace.id);
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", activeHash: "old", dataSchema: 1, status: "active" } });
-  const manifest = moduleManifestSchema.parse({ name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, data: { schema: 2, migrate: "migrate.ts" } });
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, data: { schema: 2, migrate: "migrate.ts" } });
   const version = await db.moduleVersion.create({ data: { moduleId: module.id, hash: await storeTestModuleMaterial(context.platform, manifest), source: "user", manifest, intent: {}, report: {}, status: "approved" } });
   const approval = await db.approval.create({ data: { workspaceId: workspace.id, action: "activate_module", status: "approved", title: "restore", detail: "restore", preview: "restore", payload: {}, resolvedAt: ports.now() } });
   const receipt = { operationId: "migration-rollback", moduleId: module.id, status: "pending_approval", approvalId: approval.id };

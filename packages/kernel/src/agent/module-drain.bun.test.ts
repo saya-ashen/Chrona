@@ -18,7 +18,7 @@ async function fixture() {
   const ports: StewardPorts = { db, dataDir, now: () => new Date("2026-11-17T00:00:00Z"), publicUrl: null };
   const caller = await db.module.create({ data: { workspaceId, name: "caller", activeHash: "caller-v1" } });
   const provider = await db.module.create({ data: { workspaceId, name: "provider", activeHash: "provider-v1" } });
-  await db.moduleVersion.create({ data: { moduleId: caller.id, hash: caller.activeHash!, status: "approved", source: "user", intent: {}, report: {}, manifest: {} } });
+  await db.moduleVersion.create({ data: { moduleId: caller.id, hash: caller.activeHash!, status: "approved", source: "user", intent: {}, report: {}, manifest: { manifestVersion: 1, version: "1.0.0", name: caller.name, entry: "index.ts", keepAlive: true } } });
   const session = await db.agentContext.create({ data: { workspaceId, ownerId: "owner", moduleId: caller.id, hash: caller.activeHash! } });
   const runs = createRuns(ports, workspaceId);
   const queued = await runs.enqueue({ sessionId: session.id, lane: "background", trigger: "source", prompt: "Work" });

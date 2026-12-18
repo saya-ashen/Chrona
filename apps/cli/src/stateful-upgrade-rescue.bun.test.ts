@@ -54,13 +54,13 @@ async function fixture() {
   const workspaceId = "ws_default", ports = { db, dataDir, now: () => new Date(), publicUrl: null };
   await db.workspace.create({ data: { id: workspaceId, name: "Populated instance" } });
   const entry = await db.module.create({ data: { workspaceId, name: "rescue-entry", dataSchema: 1 } });
-  const manifest = moduleManifestSchema.parse({ name: entry.name, entry: "index.ts", keepAlive: true, listen: "/", data: { schema: 1 } });
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: entry.name, entry: "index.ts", keepAlive: true, listen: "/", data: { schema: 1 } });
   const original = await installTestModuleVersion(ports, entry, manifest, "original", entrySource);
   const folder = join(dataDir, "platform/data", entry.id);
   await mkdir(folder, { recursive: true });
   await writeFile(join(folder, "state"), "valuable application data");
   const control = await db.module.create({ data: { workspaceId, name: "rescue-state" } });
-  await installTestModuleVersion(ports, control, moduleManifestSchema.parse({ name: control.name, entry: "index.ts", keepAlive: true,
+  await installTestModuleVersion(ports, control, moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: control.name, entry: "index.ts", keepAlive: true,
     listen: "/api/rescue-state", uses: stateUses, admin: true }), "state", stateSource);
   await installScenarioProvider(ports, workspaceId, resumableScenarioTurn);
   const platform = join(dataDir, "platform");

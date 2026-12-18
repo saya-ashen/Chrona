@@ -9,7 +9,7 @@ async function fixture() {
     await f.ports.db.run.update({ where: { id: f.input.runId }, data: { status: "cancelled", stopStatus: "confirmed" } });
     async function caller(name: string) {
       const module = await f.ports.db.module.create({ data: { workspaceId: f.workspaceId, name, activeHash: "caller-v1", status: "active" } });
-      const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "noop", description: "Caller identity fixture", parameters: { type: "object", properties: {} }, output: {} }], uses: ["agent.run", "agent.read", "agent.write", "agent.stop", "agent.native"] });
+      const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "noop", description: "Caller identity fixture", parameters: { type: "object", properties: {} }, output: {} }], uses: ["agent.run", "agent.read", "agent.write", "agent.stop", "agent.native"] });
       await f.ports.db.moduleVersion.create({ data: { moduleId: module.id, hash: module.activeHash!, manifest, source: "user", status: "approved", intent: {}, report: {} } });
       return { ...kernelOrigin(f.workspaceId), caller: { kind: "module" as const, module: name, moduleId: module.id, hash: module.activeHash! } };
     }
@@ -30,7 +30,7 @@ test("Agent authenticates current approved module identities before any Run effe
     await f.ports.db.moduleVersion.create({ data: { moduleId: identity.moduleId, hash: "old-approved", manifest: version.manifest!, source: "user", status: "approved", intent: {}, report: {} } });
     const foreignWorkspace = await f.ports.db.workspace.create({ data: { name: "foreign-agent-caller" } });
     const foreign = await f.ports.db.module.create({ data: { workspaceId: foreignWorkspace.id, name: "foreign-agent", activeHash: "v1", status: "active" } });
-    await f.ports.db.moduleVersion.create({ data: { moduleId: foreign.id, hash: "v1", manifest: moduleManifestSchema.parse({ name: foreign.name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "noop", description: "Foreign caller fixture", parameters: { type: "object", properties: {} }, output: {} }], uses: ["agent.run"] }), source: "user", status: "approved", intent: {}, report: {} } });
+    await f.ports.db.moduleVersion.create({ data: { moduleId: foreign.id, hash: "v1", manifest: moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: foreign.name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "noop", description: "Foreign caller fixture", parameters: { type: "object", properties: {} }, output: {} }], uses: ["agent.run"] }), source: "user", status: "approved", intent: {}, report: {} } });
     const invalid: CallOrigin[] = [kernelOrigin(f.workspaceId),
       { ...kernelOrigin(f.workspaceId), caller: { kind: "owner", via: null } },
       { ...current, caller: { ...current.caller, hash: "old-approved" } },

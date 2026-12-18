@@ -32,7 +32,7 @@ function git(cwd: string, args: string[], input?: string) {
 
 async function writeApp(dir: string, marker: string) {
   await mkdir(dir, { recursive: true });
-  const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tools: [{
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tools: [{
     name: "state", description: "Read or write the saved fixture state", visibility: ["owner"],
     parameters: { type: "object", properties: { save: { type: "string" } } },
     output: { type: "object", required: ["marker", "saved"], additionalProperties: false,
@@ -81,7 +81,7 @@ async function fixture() {
   // Bootstrap the already-approved caller. The target app uses only governed lifecycle operations.
   const hash = "a".repeat(64);
   const author = await db.module.create({ data: { workspaceId: workspace.id, name: "git-author", activeHash: hash } });
-  const manifest = moduleManifestSchema.parse({ name: author.name, entry: "index.ts", admin: true, uses: ["modules.*"], tools: [{
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: author.name, entry: "index.ts", admin: true, uses: ["modules.*"], tools: [{
     name: "author", description: "Fixture submitter", parameters: { type: "object", properties: {} }, output: {},
   }] });
   await db.moduleVersion.create({ data: { moduleId: author.id, hash, manifest, intent: {}, report: {}, source: "user", status: "approved" } });
@@ -290,6 +290,16 @@ test("[KERNEL-194] [KERNEL-195] competing first submissions leave just the admit
   expect(await readdir(join(f.dataDir, "platform", "repos"))).toEqual([result!.value.member.moduleId]);
 }, 30_000);
 
+test("[KERNEL-209] direct submission refuses missing dependencies without creating a receipt", async () => {
+  const f = await fixture(), dir = join(f.content, "blocked");
+  await writeApp(dir, "blocked");
+  const file = join(dir, "module.json");
+  await writeFile(file, JSON.stringify({ ...await Bun.file(file).json(), requires: { "missing.api": "^1" } }));
+  initRepo(dir);
+  await expect(f.submit({ target: fresh }, "blocked", "blocked", commitAll(dir, "Missing provider"))).rejects.toMatchObject({ code: "conflict" });
+  await expect(f.receipt("blocked")).rejects.toMatchObject({ code: "not_found" });
+});
+
 test("[KERNEL-195] [JOURNEY-018] a commit that fails startup leaves the installed application and data selected", async () => {
   const f = await fixture(), active = await f.legacy(), target = update(active.member);
   expect(await f.state(active.member, "keep me")).toEqual({ marker: "legacy bytes", saved: "keep me" });
@@ -309,6 +319,11 @@ test("[KERNEL-195] [JOURNEY-018] a commit that fails startup leaves the installe
     member: { sourceCommit: broken, selected: false } });
   expect(await f.describe()).toMatchObject({ activeHash: active.member.hash, status: "active" });
   expect(await f.state(active.member)).toEqual({ marker: "legacy bytes", saved: "keep me" });
+  const rejected = await f.receipt("broken");
+  await f.authorCall("modules.submit", { target, item: { name, dir: "startup-failure", commit: broken,
+    retryReceiptId: rejected.receiptId, intent: { ...intent, requireApproval: true } } }, "retry-broken");
+  expect((await f.receipt("retry-broken")).member.versionId).not.toBe(rejected.member.versionId);
+  expect(await f.receipt("broken")).toEqual(rejected);
 }, 30_000);
 
 test("[KERNEL-195] Git build receives the submitted commit and a failed attachment recipe preserves the active version", async () => {

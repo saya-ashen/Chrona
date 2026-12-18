@@ -10,6 +10,7 @@ export type ApprovedAction = { workspaceId: string; approvalId: string; payload:
 export type OnApproved = (action: ApprovedAction) => Promise<void>;
 
 export type StewardPorts = {
+  kernelUpdate?(request: import("@chrona/contracts/steward").UpdateRequest): Promise<import("@chrona/contracts/steward").UpdateStatus>;
   resources?: {
     list(workspaceId: string): import("./system/resource-contract").ResourceInstance[];
     sample(items: import("./system/resource-contract").ResourceInstance[], includeService: boolean): import("./system/resource-contract").ResourceSnapshot;

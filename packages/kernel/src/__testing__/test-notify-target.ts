@@ -6,7 +6,7 @@ import { testModuleProcess } from "./module-test-process";
 
 /** An ordinary approved target for routing tests; notification policy belongs to Notify's own tests. */
 export async function installNotifyTarget(ports: StewardPorts, workspaceId: string, mockDelivery = false) {
-  const manifest = moduleManifestSchema.parse({ name: "notify", entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "send", description: "Synthetic delivery target", visibility: ["modules"], parameters: { type: "object", properties: Object.fromEntries(["key", "level", "title", "body"].map(name => [name, { type: "string" }])) }, output: {} }] });
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "notify", entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "send", description: "Synthetic delivery target", visibility: ["modules"], parameters: { type: "object", properties: Object.fromEntries(["key", "level", "title", "body"].map(name => [name, { type: "string" }])) }, output: {} }] });
   const files = [
     { path: "module.json", bytes: Buffer.from(JSON.stringify(manifest)) },
     { path: "index.ts", bytes: Buffer.from(`import { on } from 'chrona';

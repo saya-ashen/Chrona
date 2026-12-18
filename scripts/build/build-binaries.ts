@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { kernelContracts } from "@chrona/contracts/steward";
 import { setupPinsFromEnv } from "../../apps/cli/src/setup-pins";
 
 import { $ } from "bun";
@@ -7,6 +8,7 @@ import { dirname, resolve } from "node:path";
 
 import { buildArtifacts, buildTargets, currentBuildTarget, parseBuildTarget, type BuildTargetName, type ReleaseResource } from "./manifest";
 import { normalizeElfInterpreterFile, removeElfLibraryPathsFile } from "./portable-elf";
+import { writeUpdateFeed } from "./update-feed";
 import { writeReleaseIdentity } from "./release-identity";
 import { buildProcessHelper } from "../../packages/process/scripts/build-helper";
 
@@ -58,6 +60,7 @@ export function compileArgs(target: BuildTargetName, binaryPath: string) {
     resolve(ROOT, buildArtifacts.binaryEntry),
     "--compile",
     "--define=CHRONA_COMPILED=true",
+    "--define=CHRONA_OFFICIAL_UPDATE_KEY=" + JSON.stringify(process.env.CHRONA_OFFICIAL_UPDATE_KEY ?? ""),
     '--define=process.env.NODE_ENV="production"',
     '--define=process.env.BUN_ENV="production"',
     `--target=${manifestTarget.bunTarget}`,
@@ -92,6 +95,7 @@ export async function prepareReleaseResources(releaseDir: string) {
   for (const resource of buildArtifacts.resources) await copyResource(resource, releaseDir);
   const resourcesRoot = resolve(releaseDir, buildArtifacts.resourcesRoot);
   await prepareReleaseProcessHelper(resourcesRoot);
+  await writeFile(resolve(resourcesRoot, "kernel-contracts.json"), JSON.stringify({ manifestVersion: 1, provides: kernelContracts }));
   await rm(resolve(resourcesRoot, "setup"), { recursive: true, force: true });
   await rm(resolve(resourcesRoot, "modules"), { recursive: true, force: true });
   const configured = setupPinsFromEnv();
@@ -142,6 +146,7 @@ export async function buildBinary(target: BuildTargetName) {
   console.log("");
   const tarPath = resolve(ROOT, "dist", "releases", `${manifestTarget.releaseName}.tar.gz`);
   await createTarGz(releaseDir, tarPath);
+  await writeUpdateFeed(dirname(tarPath), manifestTarget.releaseName);
   log("archive", tarPath);
 
   console.log("");

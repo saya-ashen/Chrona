@@ -22,7 +22,7 @@ async function fixture() {
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-05T12:00:00Z") };
   const context = moduleContext(ports, workspace.id);
   async function app(name: string, source = "user") {
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] });
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] });
     const module = await db.module.create({ data: { workspaceId: workspace.id, name, activeHash: "old", dataSchema: 1 } });
     const oldHash = await storeTestModuleMaterial(context.platform, manifest, "old"), nextHash = await storeTestModuleMaterial(context.platform, manifest, "next");
     module.activeHash = oldHash;

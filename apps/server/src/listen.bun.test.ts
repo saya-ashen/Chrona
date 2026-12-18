@@ -32,7 +32,7 @@ afterEach(async () => {
 });
 
 test("listen needs keepAlive and a path Chrona does not reserve", () => {
-  const base = { name: "web-x", entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true };
+  const base = { manifestVersion: 1, version: "0.1.0", name: "web-x", entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true };
   expect(moduleManifestSchema.safeParse({ ...base, listen: "/api/echo" }).success).toBe(true);
   expect(moduleManifestSchema.safeParse({ ...base, keepAlive: false, listen: "/api/echo" }).success).toBe(false);
   expect(moduleManifestSchema.safeParse({ ...base, listen: "/" }).success).toBe(true);
@@ -52,7 +52,7 @@ test("listen needs keepAlive and a path Chrona does not reserve", () => {
 test("[HTTP-006] [SDK-064] generic listener preserves application authentication and replaces the transport token", async () => {
   const selected = createScriptSandbox({ dataDir, executionMode: "trusted-local" });
   const { workspaceId } = await seedWorkspace("Listen");
-  const manifest = moduleManifestSchema.parse({ name: "echo", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["modules.list"], keepAlive: true, listen: "/api/echo" });
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "echo", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["modules.list"], keepAlive: true, listen: "/api/echo" });
   const module = await db.module.create({ data: { workspaceId, name: "echo", activeHash: "v1", status: "active" } });
   await installTestModuleVersion({ db, dataDir }, module, manifest, "listener", `import { chrona } from "chrona";
 chrona.serve(async request => {
@@ -73,7 +73,7 @@ chrona.serve(async request => {
 
 async function openProxy(source: string) {
   const { workspaceId } = await seedWorkspace("HTTP proxy");
-  const manifest = moduleManifestSchema.parse({
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0",
     name: "relay", entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, listen: ["/", "/api/relay"],
   });
   const module = await db.module.create({ data: { workspaceId, name: manifest.name, status: "active" } });
@@ -288,6 +288,30 @@ test("a listener socket failure before headers returns MODULE_UNAVAILABLE", asyn
   expect(await (await request("/health")).json()).toMatchObject({ status: "ok" });
 });
 
+test("[REL-017] the live kernel proxy drains an opted-in subscription while the client remains connected", async () => {
+  const { workspaceId } = await seedWorkspace("Update drain");
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "relay", entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, listen: "/api/relay" });
+  const module = await db.module.create({ data: { workspaceId, name: manifest.name } });
+  await installTestModuleVersion({ db, dataDir }, module, manifest, "drain", streamFixture.replace('"cache-control": "no-cache"', '"x-chrona-reconnect": "update"'));
+  const sandbox = createScriptSandbox({ dataDir, executionMode: "trusted-local" });
+  const steward = createStewardRuntime(db, { dataDir, sandbox: { ...sandbox.health, startModule: sandbox.startModule } });
+  const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const port = String(probe.port);
+  await probe.stop(true);
+  const http = await startBunHttp(steward, { ...readEnv(), PORT: port });
+  stop = async () => { http.stop(); await steward.stop(); };
+  const response = await fetch(new URL("/api/relay/stream/live", http.server.url), { signal: AbortSignal.timeout(5000) });
+  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+  await readEvents(reader, "event: open\ndata: live\n\n");
+  expect(http.server.pendingRequests).toBe(1);
+  expect(http.idle()).toBe(true);
+  expect(steward.tryQuiesce()).toBe(true);
+  const closed = http.drain();
+  await readEvents(reader, "\n\nevent: chrona-maintenance\ndata: {}\n\n");
+  expect((await reader.read()).done).toBe(true);
+  await closed;
+});
+
 test("an upstream SSE error after the first frame ends the stream without a replacement response", async () => {
   const request = await openProxy(streamFixture);
   const response = await request("/api/relay/stream/failed");
@@ -306,7 +330,7 @@ test("an upstream SSE error after the first frame ends the stream without a repl
 
 test("[HTTP-006] [HTTP-017] public binding protects ordinary entries and delegates only approved listener paths", async () => {
   const { workspaceId } = await seedWorkspace("Public listener");
-  const manifest = moduleManifestSchema.parse({ name: "multi", entry: "index.ts", keepAlive: true,
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "multi", entry: "index.ts", keepAlive: true,
     listen: ["/", "/api/callbacks", "/api/callbacks-private"], publicListen: ["/api/callbacks"] });
   const module = await db.module.create({ data: { workspaceId, name: manifest.name } });
   await installTestModuleVersion({ db, dataDir }, module, manifest, "public-listener", `import { chrona } from "chrona";

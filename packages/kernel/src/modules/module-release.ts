@@ -1,6 +1,6 @@
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
-import { moduleInstallRequestSchema, moduleManifestSchema, type ModuleManifest } from "@chrona/contracts/steward";
+import { moduleInstallRequestSchema, manifestHeaderError, moduleManifestSchema, type ModuleManifest } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { moduleMaterialDigest, snapshotModuleMaterial } from "./module-artifacts";
 import type { ModuleFile } from "./module-files";
@@ -14,6 +14,8 @@ function releaseManifest(bytes: Buffer, name: string): ModuleManifest {
   let raw: unknown;
   try { raw = JSON.parse(bytes.toString("utf8")); }
   catch (error) { throw Object.assign(new ModuleReleaseError("invalid", "invalid_release", "Release manifest is not JSON"), { cause: error }); }
+  const error = manifestHeaderError(raw);
+  if (error) throw new ModuleReleaseError("invalid", "invalid_release", error);
   const parsed = moduleManifestSchema.safeParse(raw);
   if (!parsed.success || parsed.data.name !== name) throw new ModuleReleaseError("invalid", "invalid_release", "Release manifest mismatch");
   return parsed.data;

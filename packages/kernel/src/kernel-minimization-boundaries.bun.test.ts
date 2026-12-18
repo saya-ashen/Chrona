@@ -15,7 +15,7 @@ async function fixture() {
   const workspaceId = (await db.workspace.create({ data: { name: "minimization-boundaries" } })).id;
   const ports: StewardPorts = { db, dataDir: "/unused", now: () => new Date("2026-11-08T12:00:00Z"), publicUrl: null };
   async function app(name: string, extra: Record<string, unknown> = {}) {
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], ...extra });
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], ...extra });
     const row = await db.module.create({ data: { workspaceId, name, activeHash: "approved" } });
     await db.moduleVersion.create({ data: { moduleId: row.id, hash: "approved", status: "approved", manifest, intent: {}, source: "", report: {} } });
     return { kind: "module" as const, module: name, moduleId: row.id, hash: "approved" };
@@ -59,7 +59,7 @@ test("private event host stays undiscoverable and accepts only its admitted Prov
 });
 test("Agent is a reserved kernel manifest name while approved Pi is an ordinary module", async () => {
   expect(KERNEL_MODULE_NAMES).toContain("agent");
-  const parsed = moduleManifestSchema.safeParse({ name: "agent", entry: "index.ts", tests: ["test.ts"], effects: [] });
+  const parsed = moduleManifestSchema.safeParse({ manifestVersion: 1, version: "0.1.0", name: "agent", entry: "index.ts", tests: ["test.ts"], effects: [] });
   expect(parsed.success).toBe(false);
   if (!parsed.success) expect(parsed.error.issues).toContainEqual(expect.objectContaining({ path: ["name"], code: "custom", message: "Name is reserved for a Chrona system module" }));
   const f = await fixture(), pi = await f.app("pi");
@@ -69,7 +69,7 @@ test("Agent is a reserved kernel manifest name while approved Pi is an ordinary 
 });
 test("retired contribution declarations are rejected instead of granting a kernel discovery surface", async () => {
   registerSystemModules();
-  const manifest = { name: "ordinary", entry: "index.ts", tests: ["test.ts"], effects: [] };
+  const manifest = { manifestVersion: 1, version: "0.1.0", name: "ordinary", entry: "index.ts", tests: ["test.ts"], effects: [] };
   for (const contributes of [{ memory: { interface: 1, context: "conversation-context" } }, { private: { hidden: true } }]) {
     const parsed = moduleManifestSchema.safeParse({ ...manifest, contributes });
     expect(parsed.success).toBe(false);

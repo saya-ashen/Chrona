@@ -15,7 +15,7 @@ const sandbox = createScriptSandbox({  });
   try {
     const runtime = createScriptSandbox({ dataDir: dir });
     const code = join(dir, "platform/store/sdk"); await mkdir(code, { recursive: true });
-    const manifest = moduleManifestSchema.parse({ name: "sdk-check", entry: "index.ts", tests: ["test.ts"], effects: [], data: { schema: 2, migrate: "migrate.ts" },
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "sdk-check", entry: "index.ts", tests: ["test.ts"], effects: [], data: { schema: 2, migrate: "migrate.ts" },
       keepAlive: true,
       tools: [{ name: "lookup", description: "Lookup", idempotent: true, parameters: { type: "object", properties: {} },
           output: {}

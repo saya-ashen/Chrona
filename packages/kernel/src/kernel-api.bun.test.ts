@@ -1,5 +1,6 @@
 import { installTestModuleVersion } from "./__testing__/module-release-test-fixture";
 import { afterEach, expect, test } from "bun:test";
+import { fenceAgentModule } from "./agent/module-drain";
 import { handleModuleCall } from "./modules/module-effects";
 import { createApprovals } from "./approvals";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -26,7 +27,7 @@ async function fixture(handler?: Parameters<typeof testModuleProcess>[0]) {
   cleanup.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   async function app(name: string, admin = false, uses = ["*"]) {
     const row = await db.module.create({ data: { workspaceId: workspace.id, name, activeHash: `${name}-v1` } });
-    const manifest = moduleManifestSchema.parse({ name, admin, uses, keepAlive: true, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "observe", description: "Observe", visibility: ["modules", "owner"], parameters: { type: "object", properties: {} }, output: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } }] });
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, admin, uses, keepAlive: true, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "observe", description: "Observe", visibility: ["modules", "owner"], parameters: { type: "object", properties: {} }, output: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } }] });
     row.activeHash = await installTestModuleVersion(ports, row, manifest);
     const origin = { ...kernelOrigin(workspace.id), caller: { kind: "module" as const, module: name, moduleId: row.id, hash: row.activeHash! } };
     return { row, origin, manifest };
@@ -34,14 +35,70 @@ async function fixture(handler?: Parameters<typeof testModuleProcess>[0]) {
   return { db, ports, workspace, app, received, advance: (ms: number) => { time += ms; }, owner: { ...kernelOrigin(workspace.id), caller: { kind: "owner" as const, via: null } } };
 }
 
-test("seven public namespaces expose exactly 47 tools; old names are rejected", async () => {
+test("[KERNEL-001] [KERNEL-208] seven public namespaces expose exactly 51 tools; old names are rejected", async () => {
   const f = await fixture();
   expect(listSystemModules().map(row => row.name).sort()).toEqual(["activity", "agent", "approvals", "modules", "secrets", "settings", "timers"]);
-  expect(listSystemModules().flatMap(row => row.tools)).toHaveLength(47);
+  expect(listSystemModules().flatMap(row => row.tools)).toHaveLength(51);
   expect(listSystemModules().find(row => row.name === "agent")?.tools.map(tool => tool.name).sort()).toEqual(["inspect", "native", "providers", "read", "recover", "register", "run", "stop", "write"]);
   for (const target of ["modules.reference", "modules.diagnostics", "modules.admit-candidates", "modules.candidate-check"]) await expect(callSync(f.ports, f.owner, target, {})).rejects.toMatchObject({ code: "not_found" });
   const page = await callSync(f.ports, f.owner, "modules.list", { limit: 1 });
   expect(page.output).toMatchObject({ items: [], nextCursor: null });
+});
+
+test("[KERNEL-209] preflight reads actual contracts without submitting or changing versions", async () => {
+  const f = await fixture(), viewer = await f.app("viewer", false, ["modules.compatibility"]);
+  const manifest = { ...viewer.manifest, requires: { "shell.pages": "^1.2.0" } };
+  const check = async (offline: boolean) => (await callSync(f.ports, viewer.origin, "modules.compatibility", { manifest, offline })).output;
+  expect(await check(true)).toEqual({ blockers: [], warnings: [] });
+  expect(await check(false)).toMatchObject({ blockers: [expect.stringContaining("shell.pages")] });
+  const candidates = [{ name: "viewer", requires: manifest.requires }, { name: "shell", provides: { pages: "1.3.0" } }];
+  expect((await callSync(f.ports, viewer.origin, "modules.compatibility", { candidates })).output)
+    .toMatchObject({ plan: { order: ["shell", "viewer"], blocked: [] } });
+  expect(await f.db.moduleVersion.count()).toBe(1);
+  const shell = await f.app("shell");
+  await installTestModuleVersion(f.ports, shell.row, { ...shell.manifest, provides: { pages: "1.3.0" } }, "with-pages");
+  expect(await check(false)).toEqual({ blockers: [], warnings: [] });
+  await installTestModuleVersion(f.ports, viewer.row, manifest, "dependent");
+  await expect(fenceAgentModule(f.ports, f.workspace.id, shell.row.id)).rejects.toThrow("viewer requires shell.pages");
+  expect((await f.db.module.findUniqueOrThrow({ where: { id: shell.row.id } })).executionFenceAt).toBeNull();
+});
+
+test("[KERNEL-209] optional integrations stop accepting calls across an incompatible change", async () => {
+  const f = await fixture(), reader = await f.app("reader", false, ["shell.observe"]), shell = await f.app("shell");
+  reader.origin.caller.hash = await installTestModuleVersion(f.ports, reader.row, { ...reader.manifest, optional: { "shell.pages": "^1" } }, "optional");
+  const provide = (pages: string) => installTestModuleVersion(f.ports, shell.row, { ...shell.manifest, provides: { pages },
+    tools: shell.manifest.tools.map(tool => ({ ...tool, contract: "pages" })) }, pages);
+  await provide("2.0.0");
+  await expect(callSync(f.ports, reader.origin, "shell.observe", {})).rejects.toMatchObject({ code: "forbidden" });
+  await provide("1.2.0");
+  expect((await callSync(f.ports, reader.origin, "shell.observe", {})).output).toEqual({ ok: true });
+});
+
+test("[KERNEL-208] only privileged callers can request registration for the exact active version", async () => {
+  const f = await fixture(), ordinary = await f.app("viewer"), manager = await f.app("manager", true, ["modules.register"]);
+  const args = { moduleId: ordinary.row.id, hash: ordinary.row.activeHash! };
+  await expect(callSync(f.ports, ordinary.origin, "modules.register", args, { key: "reject" })).rejects.toMatchObject({ code: "forbidden" });
+  await expect(callSync(f.ports, manager.origin, "modules.register", { ...args, hash: "old" }, { key: "old" })).rejects.toMatchObject({ code: "conflict" });
+  await expect(callSync(f.ports, f.owner, "modules.register", args, { key: "none" })).rejects.toMatchObject({ code: "conflict" });
+  const hash = await installTestModuleVersion(f.ports, ordinary.row, { ...ordinary.manifest, register: true, requires: { "kernel.lifecycle": "^1.1.0" } }, "new");
+  expect((await callSync(f.ports, manager.origin, "modules.register", { ...args, hash }, { key: "retry" })).output).toEqual({ requested: true });
+  const supervisor = moduleSupervisor(f.ports);
+  for (let i = 0; i < 100 && !supervisor.idle(); i++) await Bun.sleep(10);
+  const result = await callSync(f.ports, f.owner, "modules.health", { moduleId: args.moduleId, detail: true });
+  expect(result.output).toMatchObject({ items: [{ registration: { state: "ready", attempts: 1 } }] });
+});
+
+test("[REL-016] update actions require admin and a matching use, never a model grant", async () => {
+  const f = await fixture(), ordinary = await f.app("viewer"), manager = await f.app("manager", true, ["settings.kernel-update"]);
+  const input = { action: "status" };
+  await expect(callSync(f.ports, ordinary.origin, "settings.kernel-update", input)).rejects.toMatchObject({ code: "forbidden" });
+  await expect(callSync(f.ports, manager.origin, "settings.update-source", {})).rejects.toMatchObject({ code: "forbidden" });
+  f.ports.kernelUpdate = async () => ({ phase: "idle", candidate: null, received: 0, error: null,
+    current: { version: "1", digest: "0".repeat(64), commit: null, modified: true },
+    preferences: { source: "official", autoCheck: true, autoInstall: false, autoDownload: false } });
+  expect((await callSync(f.ports, manager.origin, "settings.kernel-update", input)).output).toMatchObject({ phase: "idle" });
+  const tools = listSystemModules().find(row => row.name === "settings")!.tools;
+  expect(tools.filter(tool => ["kernel-update", "update-source"].includes(tool.name)).map(tool => tool.agentCallable)).toEqual([false, false]);
 });
 
 test("[SDK-021] workspace calls use candidate permissions without granting them to the caller", async () => {
@@ -111,7 +168,7 @@ test("[KERNEL-068] [KERNEL-189] resource queries paginate app metrics and requir
 test("public wire requires application IDs and rejects JSON-text settings", async () => {
   expect(moduleCallSchema.safeParse({ id: "1", method: "call", params: { target: "mail.search" } }).success).toBe(false);
   expect(moduleCallSchema.safeParse({ id: "1", method: "call", params: { target: { moduleId: "mail-id", tool: "search" } } }).success).toBe(true);
-  const manifest = { name: "strict-app", entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "read", description: "Read", parameters: { type: "object", properties: {} }, output: {} }] };
+  const manifest = { manifestVersion: 1, version: "0.1.0", name: "strict-app", entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "read", description: "Read", parameters: { type: "object", properties: {} }, output: {} }] };
   expect(moduleManifestSchema.safeParse({ ...manifest, tools: [{ ...manifest.tools[0], callers: ["*"] }] }).success).toBe(false);
   const { output: _output, ...undeclared } = manifest.tools[0]!;
   expect(moduleManifestSchema.safeParse({ ...manifest, tools: [undeclared] }).success).toBe(false);

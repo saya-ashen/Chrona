@@ -34,6 +34,18 @@ Git checkout、worktree、历史和可选 bundle 由 Author 或发行方通过�
 
 运行 `chrona service install --start` 注册并启动当前用户的后台服务。可用 `--host`、`--port` 和 `--data-dir` 指定实例，使用 `--dry-run` 查看配置。`service start`、`stop`、`restart`、`status`、`logs` 和 `uninstall` 使用相同的 `--name` 选择实例。Linux 使用 systemd 用户服务，需注销后常驻时可为当前用户启用 `loginctl enable-linger $USER`。macOS 使用 LaunchAgent，Windows 使用用户登录触发的计划任务。服务会沿用显式的实例路径与 `BUN_INSTALL_CACHE_DIR`。对外监听所需的 API key 请通过 `CHRONA_CONFIG_FILE` 配置。
 
+## 内核在线更新
+
+Linux 和 macOS 独立发行包使用完整发行目录和持久 SQLite 数据目录，主机需提供 tar。Windows、源码和 Nix store 安装不自动替换。容器或外部包管理器维护的实例应设置 `CHRONA_UPDATE_MANAGED=external`。旧内核首次接入需要按原部署流程升级一次。服务入口所在发行目录必须保留。
+
+在系统设置中选择更新源和策略。默认每天检查，下载与安装分别授权。只有官方稳定源可开启自动安装。商店「系统更新」显示版本、提交和摘要，确认后等待工作完成，备份数据库与应用数据再重启。等待期间仍可取消，`waitingFor` 区分 HTTP 请求和传输、运行任务、数据库未结算调用与写入。持续阻塞 15 分钟会终止本次安装并保留当前服务。切换前会通知并关闭声明可重连的事件订阅。重连后请核对运行摘要和应用登记状态。启动迁移失败时恢复备份及旧版本。若试启动中断，保留数据目录内的 `kernel-updates/trial.json` 及对应备份，停服核实数据库和恢复状态后再处理。不要删除正在使用的发行目录或回滚材料。
+
+- 官方源读取 GitHub Releases 最新稳定版。发布环境在构建时设置仓库变量 `CHRONA_OFFICIAL_UPDATE_KEY`（Ed25519 公钥，SPKI DER 的 Base64），签名步骤使用同一密钥对的 `CHRONA_UPDATE_SIGNING_KEY`（PEM 私钥，Actions secret）。未配置签名时发布失败。
+- 本地开发运行 `bun run build`，在目标服务环境中把 `CHRONA_UPDATE_DIRECTORY` 设为可信发行目录的绝对路径，在设置里选择对应的 `file:///绝对路径`。此目录允许无签名发行，只有可信构建者应有写权限。
+- 跨机器开发在构建端提供独立的开发签名私钥 `CHRONA_UPDATE_SIGNING_KEY`，运行 `bun run build --serve`。默认监听 127.0.0.1:8080，可通过 `CHRONA_UPDATE_HOST` 和 `CHRONA_UPDATE_PORT` 指定局域网监听地址和端口。目标服务只配置对应的 `CHRONA_DEV_UPDATE_KEY` 公钥，格式同官方公钥。在设置中填写例如 `http://nikki:8080/`。重复构建后重新检查即可切换同版本不同摘要的发行包。开发源允许选择旧版本，仍须通过迁移兼容性检查。
+
+也可在运行服务的主机上执行 `chrona update` 检查，`chrona update --source <地址或 official>` 切换来源并检查（重置为每日检查、手动下载和安装），`chrona update --apply <完整摘要>` 安排安装，`chrona update --status` 查询，`chrona update --cancel` 取消未切换的更新。非默认数据目录使用 `--data-dir <路径>`。
+
 ## 停止与恢复
 
 停止依次关闭 HTTP 接单和 tick，等待 Provider、构建、唤醒及最终记录收尾，再关闭应用和数据库。取消、租约失效、超时或断线不能证明后代已经停止；未知停止继续占用容量，不自动重放外部效果。

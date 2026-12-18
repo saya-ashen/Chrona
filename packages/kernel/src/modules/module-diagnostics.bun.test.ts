@@ -18,7 +18,7 @@ async function fixture() {
   const workspace = await db.workspace.create({ data: { name: "diagnostics" } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", activeHash: "v1" } });
   const ports = { db, dataDir: "/not-used-for-read-only-diagnostics", publicUrl: null, now: () => new Date("2026-10-25T14:00:00Z") };
-  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", manifest: moduleManifestSchema.parse({ name: "example", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] }), source: "user", status: "approved", intent: {}, report: {} } });
+  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", manifest: moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "example", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] }), source: "user", status: "approved", intent: {}, report: {} } });
   const { activationId } = await db.$transaction(tx => recordModuleActivation(moduleContext(ports, workspace.id), tx, { moduleId: module.id, previousHash: null, hash: "v1" }));
   let execution = 0;
   const fail = (extra: Partial<Parameters<typeof recordModuleFailure>[1]> = {}) => db.$transaction(tx => recordModuleFailure(tx, { workspaceId: workspace.id, moduleId: module.id, activationId, hash: "v1", now: ports.now(), retry: true, ...extra, evidence: { ...(extra.evidence ?? evidence), runId: `run-${++execution}` } }));
@@ -26,6 +26,17 @@ async function fixture() {
   const incidents = () => moduleIncidents(db, workspace.id, module.id);
   return { db, workspace, module, ports, activationId, fail, recovery, incidents };
 }
+
+test.each(["building", "testing", "pending_review", "rejected"])("[KERNEL-207] candidate %s is separate from active version verification", async status => {
+  const f = await fixture();
+  const api = createModules(f.ports, f.workspace.id);
+  expect((await api.diagnostics())[0]).toMatchObject({ lifecycle: "awaiting-verification", evolution: [{ updatedAt: f.ports.now().toISOString() }] });
+  await f.db.moduleVersion.create({ data: { moduleId: f.module.id, hash: "v2", manifest: {}, source: "user", status, intent: {}, report: {},
+    createdAt: new Date(f.ports.now().getTime() + 1) } });
+  expect((await api.list())[0]!.health).toMatchObject({ lifecycle: status, activation: { hash: "v1", status: "awaiting-verification" } });
+  await f.db.module.update({ where: { id: f.module.id }, data: { status: "migrating" } });
+  expect((await api.health()).items[0]!.lifecycle).toBe("migrating");
+});
 
 test("repeated failures form one durable incident; connection alone and an unrelated event do not verify recovery", async () => {
   const f = await fixture();
@@ -230,7 +241,7 @@ test("detailed diagnostics require a declared use from modules and admit owner a
   await f.fail();
   for (const name of ["web", "mcp", "other"]) {
     const module = await f.db.module.create({ data: { workspaceId: f.workspace.id, name, activeHash: name } });
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [],
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [],
       uses: name === "other" ? [] : ["modules.health"] });
     await f.db.moduleVersion.create({ data: { moduleId: module.id, hash: name, manifest, source: "user", status: "approved", report: {}, intent: {} } });
     const origin = { workspaceId: f.workspace.id, caller: { kind: "module" as const, moduleId: module.id, module: name, hash: name }, chain: [], path: [] };

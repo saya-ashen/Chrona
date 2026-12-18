@@ -11,6 +11,7 @@ import { StewardError } from "../errors";
 import type { ModuleContext } from "./module-context";
 import { assertExternalModule, assertModuleOperation } from "./module-identity";
 import { pauseIn } from "./module-status";
+import { assertCompatible, compatibilityError } from "./module-compatibility";
 import { fenceAgentModuleIn, abortDrainedAgentRuns } from "../agent/module-drain";
 import { assertExecutionModuleIdle } from "../execution/execution-module-guard";
 import { ensureVersionMaterial } from "./module-source";
@@ -50,6 +51,7 @@ export async function switchActiveIn(context: ModuleContext, tx: Prisma.Transact
   const version = await tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } } });
   if (!version || version.status !== "approved") throw new StewardError("conflict", "Module version is not approved");
   const manifest = moduleManifestSchema.parse(version.manifest);
+  await assertCompatible(tx, workspaceId, manifest.name, manifest);
   await assertListenAvailable(tx, moduleId, manifest);
   await ensureVersionMaterial(context, version, { prepare: false });
   if (module.activeHash !== hash) {
@@ -80,7 +82,7 @@ async function automaticRollbackVersionError(input: AutomaticRollbackInput) {
     previousRow.status !== "approved") return "Candidate or rollback target is not an approved version.";
   const candidate = moduleManifestSchema.safeParse(candidateRow.manifest).data, previous = moduleManifestSchema.safeParse(previousRow.manifest).data;
   if (!candidate || !previous) return "Candidate or rollback target manifest is invalid.";
-  return automaticRollbackDataError(candidate, previous, moduleSchema, current);
+  return automaticRollbackDataError(candidate, previous, moduleSchema, current) ?? compatibilityError(tx, input.workspaceId, previous.name, previous);
 }
 async function automaticRollbackMigrationError(tx: Prisma.TransactionClient, workspaceId: string, moduleId: string, hash: string) {
   const migration = await tx.moduleMigration.findFirst({ where: { moduleId, module: { workspaceId } }, select: { hash: true } });

@@ -18,7 +18,7 @@ const pythonRuntime = runtimeTable.runtimes.find(runtime => runtime.extensions.i
 const pythonPrograms = process.platform === "win32" ? pythonRuntime.programs.win32 ?? pythonRuntime.programs.default : pythonRuntime.programs.default;
 const hasPython = pythonPrograms.some(program => Bun.which(program) !== null);
 const intent = { changes: ["Install a Python greeting tool"], preserves: ["Keep module data private"] };
-const manifest = {
+const manifest = { manifestVersion: 1, version: "0.1.0",
   name: "python-acceptance", entry: "main.py", keepAlive: true, activated: true,
   tools: [{ name: "greet", description: "Return a local Python greeting", visibility: ["owner"],
     parameters: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },

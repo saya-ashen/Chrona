@@ -57,6 +57,12 @@ export function createStewardRuntime(db: PrismaClient, options: RuntimeOptions =
   function wake() { void tickOnce(); }
   return {
     ports, service, tickOnce, wake,
+    idle: () => !stopping && !running && moduleSupervisor(ports).idle(),
+    tryQuiesce() {
+      if (running || stopping || !moduleSupervisor(ports).tryQuiesce()) return false;
+      stopping = true;
+      return true;
+    },
     /** HTTP socket of the module declaring `listen: path`, or null. */
     listener: (path: string) => moduleSupervisor(ports).listener(path),
     async health() {

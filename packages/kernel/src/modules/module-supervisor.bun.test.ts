@@ -37,7 +37,7 @@ async function fixture({ shared = false, keepAlive = false, idleMs, listen, uses
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp("/tmp/cms-test-");
   const workspace = await db.workspace.create({ data: { name: "supervisor" } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", activeHash: "v1" } });
-  const manifest = moduleManifestSchema.parse({ name: "example", entry: "index.ts", tests: ["test.ts"], keepAlive, listen, effects: [], uses, tools: [{ name: "daily", description: "Ordinary application operation", visibility: ["owner"], parameters: { type: "object", properties: {} },
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "example", entry: "index.ts", tests: ["test.ts"], keepAlive, listen, effects: [], uses, tools: [{ name: "daily", description: "Ordinary application operation", visibility: ["owner"], parameters: { type: "object", properties: {} },
       output: {}
 }] });
   const hash = await installTestModuleVersion({ db, dataDir }, module, manifest);
@@ -214,7 +214,7 @@ test.each([false, true] as const)("start failure rolls back once before delivery
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp("/tmp/cms-auto-rollback-");
   const workspace = await db.workspace.create({ data: { name: "auto rollback" } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", activeHash: "v2", dataSchema: 1 } });
-  const manifest = moduleManifestSchema.parse({ name: "example", entry: "index.ts", keepAlive: true, tests: ["test.ts"], listen: "/api/example", effects: ["network"] });
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "example", entry: "index.ts", keepAlive: true, tests: ["test.ts"], listen: "/api/example", effects: ["network"] });
 
   const ports: StewardPorts = { db, dataDir, now: () => new Date("2026-10-30T12:00:00Z"), publicUrl: null,
     sandbox: { available: true, isolated: true, startModule: (() => {
@@ -239,7 +239,7 @@ test.each(["handler", "lost"] as const)("post-delivery %s failures never trigger
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp("/tmp/cms-post-delivery-");
   const workspace = await db.workspace.create({ data: { name: "post-delivery" } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", activeHash: "v2", dataSchema: 1 } });
-  const manifest = moduleManifestSchema.parse({ name: "example", entry: "index.ts", keepAlive: true, tests: ["test.ts"], tools: [{ name: "daily", description: "Ordinary application operation", visibility: ["owner"], parameters: { type: "object", properties: {} },
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "example", entry: "index.ts", keepAlive: true, tests: ["test.ts"], tools: [{ name: "daily", description: "Ordinary application operation", visibility: ["owner"], parameters: { type: "object", properties: {} },
       output: {}
 }], effects: [] });
 
@@ -742,7 +742,7 @@ test("activated reaches opted-in modules once per version and again when a modul
   const workspace = await db.workspace.create({ data: { name: "activated" } });
   const create = async (name: string, label: string, extra: Record<string, unknown>) => {
     const module = await db.module.create({ data: { workspaceId: workspace.id, name } });
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "go", description: "go", parameters: { type: "object", properties: {} }, output: {} }], ...extra });
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "go", description: "go", parameters: { type: "object", properties: {} }, output: {} }], ...extra });
     const hash = await installTestModuleVersion({ db, dataDir }, module, manifest, label);
     return { ...module, activeHash: hash };
   };
@@ -771,7 +771,7 @@ test("[KERNEL-205] dependency registration waits for the old process to stop bef
   const workspace = await db.workspace.create({ data: { name: "activation-switch" } });
   const create = async (name: string, label: string, extra: Record<string, unknown>) => {
     const module = await db.module.create({ data: { workspaceId: workspace.id, name } });
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "go", description: "go", parameters: { type: "object", properties: {} }, output: {} }], ...extra });
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "go", description: "go", parameters: { type: "object", properties: {} }, output: {} }], ...extra });
     const hash = await installTestModuleVersion({ db, dataDir }, module, manifest, label);
     return { ...module, activeHash: hash, manifest };
   };
@@ -1030,7 +1030,7 @@ test("[KERNEL-016] retirement waiting rejects a cycle back through the app activ
   const workspace = await db.workspace.create({ data: { name: "retirement-cycle" } });
   const create = async (name: string, label: string, extra: Record<string, unknown>) => {
     const module = await db.module.create({ data: { workspaceId: workspace.id, name } });
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "go", description: "go", parameters: { type: "object", properties: {} }, output: {} }], ...extra });
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "go", description: "go", parameters: { type: "object", properties: {} }, output: {} }], ...extra });
     const hash = await installTestModuleVersion({ db, dataDir }, module, manifest, label);
     return { ...module, activeHash: hash, manifest };
   };
@@ -1128,7 +1128,7 @@ test.each(["handler", "lost", "lost-without-diagnostics"] as const)("unconfirmed
     const file = Bun.file(join(f.ports.dataDir, "platform", "activated.json"));
     expect(JSON.parse(await file.text())[f.module.id]).toMatchObject({ signature: f.hash, status: "unconfirmed" });
     const dependency = await f.db.module.create({ data: { workspaceId: f.module.workspaceId, name: "notify", activeHash: "n1" } });
-    await f.db.moduleVersion.create({ data: { moduleId: dependency.id, hash: "n1", manifest: { name: "notify", entry: "index.ts", effects: [], tests: ["test.ts"] }, source: "user", status: "approved", intent: {}, report: {} } });
+    await f.db.moduleVersion.create({ data: { moduleId: dependency.id, hash: "n1", manifest: { manifestVersion: 1, version: "0.1.0", name: "notify", entry: "index.ts", effects: [], tests: ["test.ts"] }, source: "user", status: "approved", intent: {}, report: {} } });
     for (let pass = 0; pass < 3; pass++) { await f.supervisor.reconcile(); await Bun.sleep(20); }
     await f.supervisor.stop();
     const restarted = createModuleSupervisor(f.ports, { timers: f.timers });

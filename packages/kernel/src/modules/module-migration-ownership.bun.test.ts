@@ -29,7 +29,7 @@ async function fixture() {
   } } };
   const context = moduleContext(ports, workspaceId);
   const module = await db.module.create({ data: { workspaceId, name: "sample", activeHash: "old", dataSchema: 1 } });
-  const manifest = moduleManifestSchema.parse({ name: "sample", entry: "index.ts", keepAlive: true, tests: ["test.ts"], data: { schema: 2, migrate: "migrate.ts" }, effects: [] });
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "sample", entry: "index.ts", keepAlive: true, tests: ["test.ts"], data: { schema: 2, migrate: "migrate.ts" }, effects: [] });
   const version = await db.moduleVersion.create({ data: { moduleId: module.id, hash: await storeTestModuleMaterial(context.platform, manifest), manifest, source: "user", status: "approved", intent: {}, report: {} } });
   const live = join(dataDir, "platform/data", module.id);
   await mkdir(live, { recursive: true }); await writeFile(join(live, "state"), "original");

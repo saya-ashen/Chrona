@@ -1,5 +1,6 @@
 import type { StewardRuntime } from "./steward-runtime";
 import { createLogger } from "./logger";
+import { updateDrain } from "./update-drain";
 import { createServerApp } from "./app";
 import { assertSafeBind, isUnsafePublicBindOverride, readEnv, resolveAllowedOrigins, resolvePort } from "./config/env";
 
@@ -9,6 +10,7 @@ export async function startBunHttp(steward: StewardRuntime, env: ReturnType<type
   const host = env.HOST, port = resolvePort(env);
   await assertSafeBind(env);
   const app = await createServerApp({ steward, env });
+  const subscriptions = updateDrain();
   let stopping = false;
   if (await isUnsafePublicBindOverride(env)) {
     log.warn("unsafe public bind enabled", {
@@ -26,7 +28,7 @@ export async function startBunHttp(steward: StewardRuntime, env: ReturnType<type
     hostname: host,
     port,
     idleTimeout: 120,
-    fetch: (request, server) => {
+    fetch: async (request, server) => {
       if (stopping) {
         return new Response(JSON.stringify({ error: "Server is shutting down" }), {
           status: 503,
@@ -34,10 +36,15 @@ export async function startBunHttp(steward: StewardRuntime, env: ReturnType<type
         });
       }
       // Routes that wait longer than idleTimeout widen it per request (v2-13).
-      return app.fetch(request, { server });
+      return subscriptions.track(request, await app.fetch(request, { server }));
     },
   });
 
   log.info("listening", { host, port });
-  return { server, stop() { stopping = true; server.stop(true); } };
+  return {
+    server,
+    stop() { stopping = true; server.stop(true); },
+    idle() { return subscriptions.idle(server.pendingRequests); },
+    drain() { stopping = true; subscriptions.close(); return server.stop(false); },
+  };
 }

@@ -80,6 +80,7 @@ jobs:
         env:
           CHRONA_SETUP_WEB_COMMIT: ${{ vars.CHRONA_SETUP_WEB_COMMIT }}
           CHRONA_SETUP_STORE_COMMIT: ${{ vars.CHRONA_SETUP_STORE_COMMIT }}
+          CHRONA_OFFICIAL_UPDATE_KEY: ${{ vars.CHRONA_OFFICIAL_UPDATE_KEY }}
         run: bun scripts/chrona.ts build ${{ matrix.target }}
 
       - name: Smoke test binary
@@ -175,6 +176,22 @@ jobs:
         with:
           path: .release-artifacts
           merge-multiple: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.2
+      - name: Sign kernel update feeds
+        env:
+          CHRONA_OFFICIAL_UPDATE_KEY: ${{ vars.CHRONA_OFFICIAL_UPDATE_KEY }}
+          CHRONA_UPDATE_SIGNING_KEY: ${{ secrets.CHRONA_UPDATE_SIGNING_KEY }}
+        run: |
+          for dir in .release-artifacts/chrona-{linux,darwin}-{arm64,x64} .release-artifacts/chrona-windows-x64; do
+            name=$(basename "$dir")
+            tar -xzf "$dir/$name.tar.gz" -C "$dir" "$name/release-identity.json"
+            CHRONA_UPDATE_NOTES="$(git log -1 --format=%s)" bun scripts/build/update-feed.ts "$dir" "$name"
+            rm "$dir/$name/release-identity.json"
+            rmdir "$dir/$name"
+          done
 
       - name: Generate SHA-256 checksums
         working-directory: .release-artifacts

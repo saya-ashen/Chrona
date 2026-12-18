@@ -34,7 +34,7 @@ async function fixture() {
   };
   return { db, dataDir, ports, workspace, call };
 }
-const manifest = moduleManifestSchema.parse({ name: "target", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["modules.*", "target.read"],
+const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "target", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["modules.*", "target.read"],
   tools: [{ name: "read", description: "Read", visibility: ["modules", "owner"], idempotent: true, readOnly: true, parameters: { type: "object", properties: {}, required: [] },
       output: {}
 }] });
@@ -67,7 +67,7 @@ test("references expose the current public contracts without runtime execution",
   expect(detailed).toMatchObject({ items: [{ target: "modules.health", inputSchema: expect.any(Object) }] });
   for (const reference of index) expect(reference).not.toHaveProperty("contractHash");
   expect(listSystemModules().find(module => module.name === "modules")!.tools.map(tool => tool.name)).toEqual([
-    "list", "describe", "tools", "health", "admit", "source", "submit", "receipt", "enable", "disable", "rollback", "remove", "operation",
+    "compatibility", "list", "describe", "tools", "health", "admit", "source", "submit", "receipt", "register", "enable", "disable", "rollback", "remove", "operation",
   ]);
   const diagnostics = listSystemModules().find(module => module.name === "modules")!.tools.find(tool => tool.name === "health")!;
   expect(await f.call("modules.tools", { target: "modules.health" })).toMatchObject({ target: "modules.health",

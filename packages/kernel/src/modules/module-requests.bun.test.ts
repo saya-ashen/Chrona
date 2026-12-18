@@ -30,7 +30,7 @@ async function fixture() {
   const ports: StewardPorts = { db, dataDir, now: () => now, publicUrl: null };
   const api = createStewardService(ports).forWorkspace(w);
   async function moduleNamed(name: string, part: Record<string, unknown>) {
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], ...part });
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], ...part });
     const module = await db.module.create({ data: { workspaceId: w, name, activeHash: `${name}-1` } });
     const hash = await installTestModuleVersion(ports, module, manifest);
     module.activeHash = hash;

@@ -35,7 +35,7 @@ async function fixture(name = "pi") {
   ports.moduleExternalInstaller = createExternalModuleInstaller(ports);
   cleanup.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const code = join(ports.moduleExternalResources!, name); await mkdir(code, { recursive: true });
-  const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], tools: [{ name: "health", description: "Offline provider health", visibility: ["owner"], parameters: { type: "object", properties: {} }, output: { type: "object", properties: { available: { type: "boolean" } }, required: ["available"], additionalProperties: false } }] });
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], tools: [{ name: "health", description: "Offline provider health", visibility: ["owner"], parameters: { type: "object", properties: {} }, output: { type: "object", properties: { available: { type: "boolean" } }, required: ["available"], additionalProperties: false } }] });
   await writeFile(join(code, "module.json"), JSON.stringify(manifest));
   await writeFile(join(code, "index.ts"), 'import { on } from "chrona";\non("tool", async () => ({ result: { available: true } }));\n');
   await writeFile(join(code, "test.ts"), "export {};\n");

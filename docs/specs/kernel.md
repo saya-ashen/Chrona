@@ -11,23 +11,23 @@
 
 ---
 
-## 1. 职责范围与 47 公开工具全景索引
+## 1. 职责范围与 51 公开工具全景索引
 
 - **职责范围**：七个公共工具命名空间及通用调用原语（`chrona.call` / `chrona.callStatus`）、Agent Run 队列、Provider 登记、应用材料和生命周期、审批、有限事实、预算、timer 以及存储保留/GC。
 - **明确非目标（Out of Scope）**：应用业务、页面、会话管理策略、日历、通知投递和具体 Provider 实现由独立应用承担。
 - **入口依据**：[公共工具声明](../../packages/kernel/src/system/tool-contract-declarations.ts)、[服务入口](../../packages/kernel/src/runtime/service.ts)。公共工具经实际应用 SDK 路由，内部停服管理入口由 CLI 使用。
 
-### 1.1 七大公开命名空间与规范章节对照（共 47 工具）
+### 1.1 七大公开命名空间与规范章节对照（共 51 工具）
 
 | 命名空间 | 工具数 | 公开工具清单 | 对应章节与主要编号范围 |
 | :--- | :--- | :--- | :--- |
 | `agent` | 9 | `register`、`providers`、`inspect`、`run`、`read`、`write`、`stop`、`native`、`recover` | §2.2（`KERNEL-026`–`067`、`177`） |
 | `activity` | 9 | `resources`、`runtime`、`runs`、`records`、`usage`、`consumer`、`facts`、`withdrawals`、`ack` | §2.3（`KERNEL-068`–`086`、`176`） |
 | `approvals` | 5 | `list`、`resolve`、`request`、`status`、`withdraw` | §2.5（`KERNEL-136`–`142`、`178`） |
-| `modules` | 13 | `list`、`describe`、`tools`、`health`、`admit`、`source`、`submit`、`receipt`、`enable`、`disable`、`rollback`、`remove`、`operation` | §2.4a–2.4b（`KERNEL-087`–`135`、`179`–`180`） |
+| `modules` | 15 | `compatibility`、`list`、`describe`、`tools`、`health`、`admit`、`source`、`submit`、`receipt`、`register`、`enable`、`disable`、`rollback`、`remove`、`operation` | §2.4a–2.4b（`KERNEL-087`–`135`、`179`–`180`） |
 | `timers` | 3 | `set`、`cancel`、`list` | §2.7（`KERNEL-156`–`166`） |
 | `secrets` | 6 | `get`、`set`、`remove`、`list`、`authorize`、`token` | §2.6（`KERNEL-143`–`155`） |
-| `settings` | 2 | `get`、`update` | §2.8（`KERNEL-002`、`167`–`170`） |
+| `settings` | 4 | `get`、`update`、`kernel-update`、`update-source` | §2.8（`KERNEL-002`、`167`–`170`） |
 
 ---
 
@@ -37,7 +37,8 @@
 
 | ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `KERNEL-001` | 内核启动 | 工具发现 | 七个命名空间 agent、activity、approvals、modules、timers、secrets、settings，共 47 工具 | 旧工具 not_found；空模块目录无下一页 | `Integration` ([`packages/kernel/src/kernel-api.bun.test.ts`](../../packages/kernel/src/kernel-api.bun.test.ts)，`seven public namespaces expose exactly 47 tools; old names are rejected`)；`Integration` ([`packages/kernel/src/kernel-minimization-boundaries.bun.test.ts`](../../packages/kernel/src/kernel-minimization-boundaries.bun.test.ts)，私有事件宿主及已退役声明边界) | `tested` |
+| `KERNEL-001` | 内核启动 | 工具发现 | 七个命名空间 agent、activity、approvals、modules、timers、secrets、settings，共 51 工具 | 旧工具 not_found；空模块目录无下一页 | `Integration` ([`packages/kernel/src/kernel-api.bun.test.ts`](../../packages/kernel/src/kernel-api.bun.test.ts)，`seven public namespaces expose exactly 51 tools; old names are rejected`)；`Integration` ([`packages/kernel/src/kernel-minimization-boundaries.bun.test.ts`](../../packages/kernel/src/kernel-minimization-boundaries.bun.test.ts)，私有事件宿主及已退役声明边界) | `tested` |
+| `KERNEL-209` | [Manifest 1](../../../chrona-design/architecture.md#模块-manifest-与契约兼容性) | `modules.compatibility`、提交和版本切换 | 离线校验结构与语义；在线检查实际环境及反向依赖，返回阻塞和降级 | 不兼容不切换，预检不得创建候选 | `Unit` `packages/contracts/src/steward/module-compatibility.bun.test.ts`、`Integration` `packages/kernel/src/kernel-api.bun.test.ts`、`packages/kernel/src/modules/module-git-install.bun.test.ts`（`[KERNEL-209]`） | `tested` |
 | `KERNEL-003` | 公共路由调用 | 解析参数 | 应用目标使用 moduleId 和 tool，接受原生 JSON 设置 | 旧字符串应用目标和 JSON 文本设置拒绝 | `Integration` ([`packages/kernel/src/kernel-api.bun.test.ts`](../../packages/kernel/src/kernel-api.bun.test.ts)，`public wire requires application IDs and rejects JSON-text settings`) | `tested` |
 | `KERNEL-004` | 固定 key 同步调用 | 查询或重复请求 | 保留原结果 | 参数变化 conflict；丢回复可查询原 key | `Integration` ([`packages/kernel/src/kernel-api.bun.test.ts`](../../packages/kernel/src/kernel-api.bun.test.ts)，`keyed synchronous calls retain their result, reject parameter drift, and can be looked up after a lost reply`) | `tested` |
 | `KERNEL-005` | 固定 key 异步调用 | 提交及查询 | 原参数绑定 key，投递前可按 target/key 恢复 | 无重复派发 | `Integration` ([`packages/kernel/src/kernel-api.bun.test.ts`](../../packages/kernel/src/kernel-api.bun.test.ts)，`async keys bind native arguments and can be recovered by target and key before delivery`) | `tested` |
@@ -62,7 +63,7 @@
 | `KERNEL-024` | 原目标已同名重装 | 查询回执 | 新身份独立 | 不继承旧目标回执 | `Integration` ([`packages/kernel/src/kernel-api.bun.test.ts`](../../packages/kernel/src/kernel-api.bun.test.ts)，`same-name reinstall cannot inherit the old target's call receipt`) | `tested` |
 | `KERNEL-025` | 固定 key 调用失败 | 重放 | 保留公开错误原因 | 原因有界 | `Integration` ([`packages/kernel/src/kernel-api.bun.test.ts`](../../packages/kernel/src/kernel-api.bun.test.ts)，`public errors retain a bounded recovery reason across keyed replay`) | `tested` |
 | `KERNEL-186` | 已激活应用在 `module.json` 声明 `uses`（支持精确 `<module>.<tool>`、整模块 `<module>.*` 或通配 `"*"`） | 调用任意应用工具或系统工具（含自用系统工具） | 仅目标匹配当前批准版本 `uses` 时放行；不再按工具 `visibility` 拦截模块间直调（`kernel` 钩子除外），且取消对 `agent.register` 的特殊白名单逻辑 | 未在 `uses` 声明的目标一律返回 `forbidden`；`kernel` 专用工具拒绝非内核调用；仅变更 `uses` 不触发激活审批 | `Integration` ([`packages/kernel/src/modules/module-calls.bun.test.ts`](../../packages/kernel/src/modules/module-calls.bun.test.ts)（`[KERNEL-186]`）) | `tested` |
-| `KERNEL-187` | 应用声明普通权限（默认 `admin: false`）或管理权限（`admin: true`） | 调用内核治理写工具（`modules.admit/source/submit/enable/disable/rollback/remove/operation`、`approvals.list/resolve/withdraw` 跨应用、`secrets.list/set/remove/authorize` 跨应用、`settings.update`、`activity.consumer` 写） | 仅同时满足 `admin: true` 且 `uses` 匹配目标时放行；普通应用匹配 `uses` 后即可调用所有应用工具与只读/常规系统工具（含 `activity.runs/records/usage/resources`、`activity.consumer` 读） | 普通应用即使声明 `uses: ["*"]` 调用治理写工具仍返回 `forbidden`；`admin: true` 但 `uses` 未匹配同样返回 `forbidden`；新增 `admin: true` 触发一次激活审批 | `Integration` ([`packages/kernel/src/kernel-api.bun.test.ts`](../../packages/kernel/src/kernel-api.bun.test.ts)（`[KERNEL-187]`）) | `tested` |
+| `KERNEL-187` | 应用声明普通权限（默认 `admin: false`）或管理权限（`admin: true`） | 调用内核治理写工具（`modules.admit/source/submit/register/enable/disable/rollback/remove/operation`、`approvals.list/resolve/withdraw` 跨应用、`secrets.list/set/remove/authorize` 跨应用、`settings.update`、`activity.consumer` 写） | 仅同时满足 `admin: true` 且 `uses` 匹配目标时放行；普通应用匹配 `uses` 后即可调用所有应用工具与只读/常规系统工具（含 `activity.runs/records/usage/resources`、`activity.consumer` 读） | 普通应用即使声明 `uses: ["*"]` 调用治理写工具仍返回 `forbidden`；`admin: true` 但 `uses` 未匹配同样返回 `forbidden`；新增 `admin: true` 触发一次激活审批 | `Integration` ([`packages/kernel/src/kernel-api.bun.test.ts`](../../packages/kernel/src/kernel-api.bun.test.ts)（`[KERNEL-187]`）) | `tested` |
 
 ### 2.2 `agent` 命名空间：Provider 注册、Run 调度、转录与交互（9 工具）
 
@@ -179,6 +180,8 @@
 | `KERNEL-112` | 候选过期或检查失败 | 候选调度和显式重试 | 健康尾部继续，显式新 key 重跑检查 | 旧失败不自动重试 | `Integration` ([`packages/kernel/src/modules/module-exact-release.bun.test.ts`](../../packages/kernel/src/modules/module-exact-release.bun.test.ts)，`stale candidates do not starve a healthy tail and explicit retry with a fresh key runs checks again`) | `tested` |
 | `KERNEL-113` | 新应用或更新检查通过 | 激活 | 可自动激活且发摘要通知 | 仍遵循批准版本约束 | `Integration` ([`packages/kernel/src/modules/modules.bun.test.ts`](../../packages/kernel/src/modules/modules.bun.test.ts)，`checks-passing fresh apps and updates activate without a card and send digest notices`)；`Integration` ([`packages/kernel/src/modules/checks/module-dependencies.bun.test.ts`](../../packages/kernel/src/modules/checks/module-dependencies.bun.test.ts)，依锁安装依赖后自动激活) | `tested` |
 | `KERNEL-205` | 应用的 `activated` 处理器在其依赖版本切换时调用该依赖，旧实例仍有在途事件 | 依赖版本更新并触发新的 `activated` 通知 | 新依赖调用等待旧实例事件排空及进程停止确认，再由新实例处理；激活处理器成功后记录新依赖签名 | 停止未知、依赖调用超时或处理器结果未知时不启动并发实例、不重放未确认处理器；发送前检查超时后，迟到的检查不得阻止下次通知，只有定时器保留 not_sent 恢复标记 | `Integration` ([`packages/kernel/src/modules/module-supervisor.bun.test.ts`](../../packages/kernel/src/modules/module-supervisor.bun.test.ts)，`[KERNEL-205]`) | `tested` |
+| `KERNEL-207` | 应用有更新或调用异常 | 读取列表及健康诊断 | 分离生命周期、运行观测和近期同步调用失败，详情含版本最近观测时间 | 同激活、同调用方和工具后续成功才标记再次成功，私密调用不记录，未知结果不重放 | `Integration` `packages/kernel/src/modules/module-diagnostics.bun.test.ts`、`packages/kernel/src/modules/module-calls.bun.test.ts`（`[KERNEL-207]`） | `tested` |
+| `KERNEL-208` | 声明可重复登记 | 启动、依赖变更或手动重新登记 | 报告结果，限次退避重试，按版本合并请求 | 不重放未确认激活，不替过期版本登记 | `Integration` `packages/kernel/src/modules/module-activation-registration.bun.test.ts`、`packages/kernel/src/kernel-api.bun.test.ts`（`[KERNEL-208]`） | `tested` |
 | `KERNEL-206` | keepAlive 模块的 listener 启动诊断或恢复查询遇到暂时性异常 | 启动失败后进入恢复 | 按实例身份保留恢复 gate，并在退避后重新检查及恢复；启动失败等待退出期间换版时，旧实例确认退出后释放自身 gate，允许新版启动 | 停止未知仍阻止替换；重试退避前不并发启动，恢复查询反复失败时仍有退避重试入口 | `Integration` ([`packages/kernel/src/modules/module-supervisor.bun.test.ts`](../../packages/kernel/src/modules/module-supervisor.bun.test.ts)，`[KERNEL-206]`) | `tested` |
 | `KERNEL-114` | 新应用或更新新增凭据声明或新增 `admin: true` 权限 | 审核 | 发起一次审批；仅变更 `uses` 声明不触发审批 | 未批准不切换版本 | `Integration` ([`packages/kernel/src/modules/modules.bun.test.ts`](../../packages/kernel/src/modules/modules.bun.test.ts)（`[KERNEL-114]`）) | `tested` |
 | `KERNEL-115` | 安装检查 | 执行 | 验证代码及启动 | 不复制私有数据或运行应用测试 | `Integration` ([`packages/kernel/src/modules/modules.bun.test.ts`](../../packages/kernel/src/modules/modules.bun.test.ts)，`installation checks neither copy private data nor execute application tests`)；`Integration` ([`packages/kernel/src/modules/checks/module-build-sdk.bun.test.ts`](../../packages/kernel/src/modules/checks/module-build-sdk.bun.test.ts)，真实 SDK 启动，不运行应用自测或私有数据预演)；`Integration` ([`packages/kernel/src/modules/checks/module-build-process.bun.test.ts`](../../packages/kernel/src/modules/checks/module-build-process.bun.test.ts)，启动握手与 HTTP readiness 的正反例)；`Integration` ([`packages/kernel/src/modules/checks/module-probe.bun.test.ts`](../../packages/kernel/src/modules/checks/module-probe.bun.test.ts)，仅检查启动，不运行未配置工具) | `tested` |

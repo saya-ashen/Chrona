@@ -4,9 +4,22 @@ import { join } from "node:path";
 import { mkdtempSync } from "node:fs";
 import { describe, expect, it } from "bun:test";
 
-import { acquireSqliteRuntimeLock, inspectSqliteRuntimeLock, quarantineStaleSqliteRuntimeLock, sqliteRuntimeLockPath } from "./sqlite-runtime-lock";
+import { acquireSqliteRuntimeLock, resumeSqliteRuntimeLock, inspectSqliteRuntimeLock, quarantineStaleSqliteRuntimeLock, sqliteRuntimeLockPath } from "./sqlite-runtime-lock";
 
 describe("SQLite runtime lock", () => {
+  it("[REL-016] exec handoff requires the exact lock and never admits another runtime", () => {
+    const directory = mkdtempSync(join(tmpdir(), "chrona-handoff-"));
+    const url = "file:" + join(directory, "chrona.db");
+    try {
+      const first = acquireSqliteRuntimeLock(url);
+      expect(() => resumeSqliteRuntimeLock(url, "old")).toThrow("ownership changed");
+      const next = resumeSqliteRuntimeLock(url, first.createdAt);
+      expect(() => acquireSqliteRuntimeLock(url)).toThrow("already in use");
+      next.release();
+      expect(inspectSqliteRuntimeLock(url).state).toBe("missing");
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  });
+
   it("rejects a second live owner and releases ownership", () => {
     const directory = mkdtempSync(join(tmpdir(), "chrona-lock-test-"));
     const databaseUrl = `file:${join(directory, "chrona.db")}`;

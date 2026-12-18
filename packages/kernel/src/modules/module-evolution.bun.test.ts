@@ -16,7 +16,7 @@ async function rollbackFixture(options: { paused?: boolean; migrating?: boolean;
   const db = testDb(), dataDir = await mkdtemp("/tmp/chrona-evolution-"); closes.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "auto rollback" } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "app", activeHash: "candidate", status: options.paused ? "paused" : options.migrating ? "migrating" : "active", dataSchema: options.dataSchema ?? 1 } });
-  const manifest = moduleManifestSchema.parse({ name: "app", entry: "index.ts", keepAlive: true, tests: ["test.ts"],
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "app", entry: "index.ts", keepAlive: true, tests: ["test.ts"],
     listen: options.entry ? "/api/app" : undefined, effects: options.effect ? [options.effect] : [], secrets: options.secret ? ["demo_credential"] : [], data: { schema: options.manifestSchema ?? 1 } });
   const previousHash = await storeTestModuleMaterial(join(dataDir, "platform"), { ...manifest, data: { schema: options.previousSchema ?? options.manifestSchema ?? 1 } }, "previous");
   if (!options.firstInstall) await db.moduleVersion.create({ data: { moduleId: module.id, hash: previousHash, manifest: { ...manifest, data: { schema: options.previousSchema ?? options.manifestSchema ?? 1 } }, source: "user", status: options.targetStatus ?? "approved", intent: {}, report: {} } });
@@ -39,7 +39,7 @@ test("activation outcome is tied to the active candidate and successful capabili
   const db = testDb(); closes.push(() => db.$disconnect());
   const workspace = await db.workspace.create({ data: { name: "evolution" } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", activeHash: "candidate", dataSchema: 2 } });
-  const manifest = { name: "example", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], uses: [], data: { schema: 2 } };
+  const manifest = { manifestVersion: 1, version: "0.1.0", name: "example", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], uses: [], data: { schema: 2 } };
   await db.moduleVersion.create({ data: { moduleId: module.id, hash: "old", manifest, source: "user", status: "approved", intent: {}, report: {} } });
   await db.moduleVersion.create({ data: { moduleId: module.id, hash: "candidate", manifest, source: "user", status: "approved", intent: { changes: ["repair search"], preserves: [] }, report: { tests: [], continuity: { status: "skipped" } } } });
   const context = moduleContext({ db, dataDir: "/tmp/not-used", publicUrl: null, now: () => new Date("2026-10-25T14:00:00Z") }, workspace.id);

@@ -61,7 +61,7 @@ async function fixture(credentials = true, listener = false) {
   const service = createStewardService(ports).forWorkspace(workspace.id);
   const root = join(dataDir, "sessions", "test"), dir = join(root, "price-watch");
   await mkdir(dir, { recursive: true });
-  const manifest = { name: "price-watch", entry: "index.ts", tools: [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "modules"], output: {}, parameters: { type: "object", properties: {} } }], effects: [], uses: ["notify.send"], tests: ["test.ts"] };
+  const manifest = { manifestVersion: 1, version: "0.1.0", name: "price-watch", entry: "index.ts", tools: [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "modules"], output: {}, parameters: { type: "object", properties: {} } }], effects: [], uses: ["notify.send"], tests: ["test.ts"] };
   async function write(value = 1, permissions?: { uses?: string[]; admin?: boolean; keepAlive?: boolean; listen?: string[]; publicListen?: string[] }) {
     await writeFile(join(dir, "module.json"), JSON.stringify({ ...manifest, ...permissions, ...(credentials ? { secrets: [`credential_${value}`] } : {}), params: { threshold: { type: "number", value } } }));
     await writeFile(join(dir, "index.ts"), `console.log(${value})`);
@@ -986,11 +986,11 @@ test("invalid manifests reject without inventing a module identity or leaking pa
   await writeFile(join(f.dir, "module.json"), "invalid JSON");
   expect(await f.propose()).toMatchObject({ status: "rejected", moduleId: null, report: { tests: [], errors: ["module.json: missing or not valid JSON"] } });
   // Real Pi run: a human title as name must come back as a fixable field error.
-  await writeFile(join(f.dir, "module.json"), JSON.stringify({ name: "喝水提醒", entry: "index.ts", tools: [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "modules"], output: {}, parameters: { type: "object", properties: {} } }], effects: [], tests: ["test.ts"] }));
+  await writeFile(join(f.dir, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name: "喝水提醒", entry: "index.ts", tools: [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "modules"], output: {}, parameters: { type: "object", properties: {} } }], effects: [], tests: ["test.ts"] }));
   expect(await f.propose()).toMatchObject({ status: "rejected", moduleId: null, report: { errors: [expect.stringMatching(/^name: /)] } });
   // Every removed field fails strictly, even when its legacy value is empty.
   for (const [field, value] of Object.entries({ triggers: [], settings: {}, contributes: {}, healthCheck: "health.ts" })) {
-    await writeFile(join(f.dir, "module.json"), JSON.stringify({ name: "water", entry: "index.ts", keepAlive: true, effects: [], tests: ["test.ts"], [field]: value }));
+    await writeFile(join(f.dir, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name: "water", entry: "index.ts", keepAlive: true, effects: [], tests: ["test.ts"], [field]: value }));
     expect(await f.propose()).toMatchObject({ status: "rejected", moduleId: null, report: { errors: [`module.json: Unrecognized key: "${field}"`] } });
   }
   expect(await f.db.module.count()).toBe(0);
@@ -1126,7 +1126,7 @@ test("removing an app asks once from any entry and backs up data and code", asyn
 test("the review shows output contracts and examples as digests, and every authority field in full", () => {
   const output = { type: "object", properties: Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`field${i}`, { type: "string" }])) };
   const tool = { name: "search", description: "Search", visibility: ["owner", "modules"], parameters: { type: "object", properties: {} }, output, examples: [{ args: {}, result: {} }] };
-  const shown = reviewManifest({ name: "mail", entry: "index.ts", tests: ["test.ts"], effects: ["network"], secrets: ["mail_oauth"], tools: [tool] });
+  const shown = reviewManifest({ manifestVersion: 1, version: "0.1.0", name: "mail", entry: "index.ts", tests: ["test.ts"], effects: ["network"], secrets: ["mail_oauth"], tools: [tool] });
   expect(shown).toContain('"output": "sha256:');
   expect(shown).toContain('"examples": "sha256:');
   expect(shown).not.toContain("field199");
@@ -1165,10 +1165,10 @@ test("proposals omit local Git metadata from the committed source", async () => 
   expect(files.map(file => file.path)).toEqual(["chrona-material.json", "index.ts", "module.json", "test.ts"]);
 });
 
-test("registered module routes retain fixed materials and reject removed upstream authority", async () => {
+test("[KERNEL-208] registered module routes retain fixed materials and reject removed upstream authority", async () => {
   const f = await fixture(false), proposal = await f.propose();
   const system = listSystemModules().find(module => module.name === "modules")!;
-  expect(system.tools.map(tool => tool.name)).toEqual(["list", "describe", "tools", "health", "admit", "source", "submit", "receipt", "enable", "disable", "rollback", "remove", "operation"]);
+  expect(system.tools.map(tool => tool.name)).toEqual(["compatibility", "list", "describe", "tools", "health", "admit", "source", "submit", "receipt", "register", "enable", "disable", "rollback", "remove", "operation"]);
   const scope = { workspaceId: f.workspace.id, caller: { kind: "owner" as const, via: null }, chain: [], path: [] };
   const compact = (await callSync(f.ports, scope, "modules.list", { name: "price-watch" })).output as { items: object[] };
   expect(compact.items).toHaveLength(1);

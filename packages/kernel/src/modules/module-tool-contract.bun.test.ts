@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { moduleCallbackContractHash } from "./module-tool-contract";
 
-const tool = moduleManifestSchema.parse({
+const tool = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0",
   name: "callback", entry: "index.ts", tests: ["test.ts"], effects: [],
   tools: [{
     name: "read", description: "Original documentation", visibility: ["owner", "modules"], idempotent: true,
@@ -32,7 +32,7 @@ test("callback hashes retain declared array order while canonicalizing object ke
 
 test("backend structural inputs preserve camelCase fields and nullable identity without opaque carriers", async () => {
   const { validateToolArgs, normalizedToolInputSchema } = await import("./module-tool-contract");
-  const endpoint = moduleManifestSchema.parse({ name: "backend", entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{
+  const endpoint = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "backend", entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{
     name: "start", description: "Start bound execution", visibility: ["kernel"], output: { type: "null" },
     parameters: { type: "object", properties: { operationId: { type: "string" }, sessionId: { type: ["string", "null"] }, deadline: { anyOf: [{ type: "string" }, { type: "null" }] }, providerOptions: { type: "object", properties: {}, additionalProperties: true } }, required: ["operationId", "sessionId", "deadline", "providerOptions"] },
   }] }).tools[0]!;
@@ -46,7 +46,7 @@ test("backend structural inputs preserve camelCase fields and nullable identity 
 test("tool inputs express and enforce integers, numeric ranges and large bounded enums", async () => {
   const { validateToolArgs, normalizedToolInputSchema } = await import("./module-tool-contract");
   const values = Array.from({ length: 21 }, (_, index) => `choice-${index}`);
-  const input = moduleManifestSchema.parse({ name: "ranges", entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{
+  const input = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "ranges", entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{
     name: "select", description: "Numeric business constraints", output: {}, parameters: { type: "object", properties: {
       count: { type: "integer", minimum: 0, maximum: 100 }, fraction: { type: "number", exclusiveMinimum: 0, exclusiveMaximum: 1 },
       choice: { type: "string", enum: values },

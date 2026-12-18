@@ -25,7 +25,7 @@ it.skipIf(process.platform === "win32")("[CLI-004] bare Chrona offers Setup in a
   mkdirSync(join(resources, "prisma"));
   symlinkSync(cliMigrationsDir, join(resources, "prisma", "migrations"), "dir");
   symlinkSync(resolve(import.meta.dir, "../../../packages/app-sdk"), join(resources, "module-sdk"), "dir");
-  writeFileSync(join(resources, "modules", "web", "module.json"), JSON.stringify({ name: "web", entry: "index.ts", keepAlive: true, effects: [], tests: [] }));
+  writeFileSync(join(resources, "modules", "web", "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name: "web", entry: "index.ts", keepAlive: true, effects: [], tests: [] }));
   writeFileSync(join(resources, "modules", "web", "index.ts"), "export {};\n");
   await seedTestModuleRelease(join(resources, "modules"), "web");
   const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });

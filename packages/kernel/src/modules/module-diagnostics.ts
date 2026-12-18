@@ -4,6 +4,7 @@ import type { Prisma } from "@chrona/db";
 import { redactSensitiveText } from "@chrona/logging/redaction";
 import type { StewardPorts } from "../ports";
 import { currentModuleEvolution, moduleEvolutionOutcomeSchema, updateModuleEvolution } from "./module-evolution";
+import { callFailureSchema } from "./module-observations";
 import { moduleFailurePolicy, recordModuleExecution } from "./module-failure-policy";
 
 export const kind = "module_runtime_incident";
@@ -29,6 +30,10 @@ export const moduleHealthSummarySchema = z.object({
   module: z.string(), moduleId: z.string(), activeHash: z.string().nullable(), configuredStatus: z.string(),
   /** When Chrona read these facts; runtime state "unobserved" means the supervisor is not running in this process. */
   observedAt: z.string(),
+  lifecycle: z.enum(["building", "testing", "pending_review", "migrating", "awaiting-verification", "verified", "failed", "rolled-back", "rejected"]).nullable(),
+  registration: z.object({ keys: z.record(z.string(), z.array(z.string())).optional(), state: z.enum(["pending", "running", "ready", "retrying", "failed"]), attempts: z.number().int(),
+    at: z.string().optional(), nextAt: z.string().optional(), reason: z.string().optional() }).optional(),
+  recentCallFailures: z.array(callFailureSchema).max(5),
   runtime: z.union([
     z.object({ state: z.enum(["running", "starting", "stopping"]), pid: z.number().nullable() }),
     z.object({ state: z.literal("unknown"), pid: z.number().nullable(), error: z.string().max(1000).optional() }),
@@ -55,7 +60,7 @@ export const moduleDiagnosticsOutputSchema = z.array(moduleHealthSummarySchema.e
   /** History, newest first: current and earlier activations, including legacy-unattributed snapshots. */
   incidents: z.array(incidentSchema).max(5),
   contractFailures: z.array(moduleOutputContractFailureSchema).max(5).default([]),
-  evolution: z.array(moduleEvolutionOutcomeSchema).max(5).default([]),
+  evolution: z.array(moduleEvolutionOutcomeSchema.extend({ updatedAt: z.string() })).max(5).default([]),
   evidenceTrust: z.string(),
 })).max(100);
 export type ModuleIncident = z.infer<typeof incidentSchema>;

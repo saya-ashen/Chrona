@@ -1,5 +1,6 @@
 import { moduleHealthSummarySchema } from "../modules/module-diagnostics";
 import { apiPage, pagePosition } from "../api-page";
+import { moduleSupervisor } from "../modules/module-supervisor";
 import { moduleOperation } from "../modules/module-operation";
 import { routedTargetName } from "../modules/module-calls";
 import { moduleManifestSchema, type RoutedTarget } from "@chrona/contracts/steward";
@@ -10,6 +11,7 @@ import { createModules } from "../modules/modules";
 import { runToolEntries } from "../modules/module-tools";
 import { discoveryAdmission } from "../modules/module-call-admission";
 import { CallError } from "../modules/module-call-error";
+import { checkManifest } from "../modules/module-compatibility";
 import { listSystemModules } from "../modules/module-registry";
 import { normalizedToolInputSchema } from "../modules/module-tool-contract";
 import type { Caller, Json, Tool } from "../modules/module-call-types";
@@ -23,21 +25,24 @@ import { readVersionMaterial } from "../modules/module-source";
 import { json } from "./shared";
 
 type ToolSearchOptions = { workspaceId: string; canRead: Awaited<ReturnType<typeof discoveryAdmission>>; words: string[]; userTools: boolean };
-function searchMatch({ canRead, words, userTools }: ToolSearchOptions, target: string, candidate: SystemTool | Tool, moduleId?: string) {
+function searchMatch({ canRead, words, userTools }: ToolSearchOptions, target: string, candidate: SystemTool | Tool,
+  moduleId?: string, provides?: Record<string, string>) {
   if (userTools && (candidate.agentTool === false || candidate.agentCallable === false || !candidate.visibility.some(audience => audience === "owner" || audience === "modules"))) return false;
   const name = target.split(".")[0]!;
-  return words.every(word => `${target} ${candidate.description}`.toLowerCase().includes(word)) && canRead(candidate, { id: moduleId ?? `system:${name}`, name });
+  return words.every(word => `${target} ${candidate.description}`.toLowerCase().includes(word)) && canRead(candidate, { id: moduleId ?? `system:${name}`, name, provides });
 }
 type ToolSearchResult = {
   moduleId?: string; hash?: string; target: string; description: string; policy?: "allow" | "ask"; inputSchema: Record<string, unknown>;
-  visibility: Tool["visibility"]; agentCallable: boolean;
+  visibility: Tool["visibility"]; agentCallable: boolean; readOnly?: true;
   outputSchema: Json | null; examples: Json[] | null; sideEffects: string[] | null; errors: Json[] | null; retry: string; idempotent: boolean;
 };
 function searchSystemResult(target: string, candidate: SystemTool): ToolSearchResult { return { target, description: candidate.description, visibility: candidate.visibility, agentCallable: candidate.agentCallable !== false, inputSchema: moduleToolContract(candidate).input, outputSchema: moduleToolContract(candidate).output as Json | null, examples: (candidate as { examples?: Json[] }).examples ?? null, sideEffects: "sideEffects" in candidate ? (candidate as { sideEffects?: string[] }).sideEffects ?? null : null, errors: "errors" in candidate ? (candidate as { errors?: Json[] }).errors ?? null : null, retry: candidate.idempotent ? "May be redelivered after an unknown async outcome; target declares idempotent." : "Unknown async outcomes are not redelivered automatically.", idempotent: candidate.idempotent }; }
-function searchModuleResult(target: string, candidate: Tool): ToolSearchResult { return { target, description: candidate.description, visibility: candidate.visibility, agentCallable: candidate.agentCallable !== false, inputSchema: normalizedToolInputSchema(candidate), outputSchema: candidate.output, examples: candidate.examples ? candidate.examples as unknown as Json[] : null, sideEffects: candidate.sideEffects ?? null, errors: candidate.errors ? candidate.errors as unknown as Json[] : null, retry: candidate.idempotent ? "May be redelivered after an unknown async outcome; target declares idempotent." : "Unknown async outcomes are not redelivered automatically.", idempotent: candidate.idempotent }; }
+function searchModuleResult(target: string, candidate: Tool): ToolSearchResult { return { target, description: candidate.description, visibility: candidate.visibility, agentCallable: candidate.agentCallable !== false, inputSchema: normalizedToolInputSchema(candidate), ...(candidate.readOnly && { readOnly: true }), outputSchema: candidate.output, examples: candidate.examples ? candidate.examples as unknown as Json[] : null, sideEffects: candidate.sideEffects ?? null, errors: candidate.errors ? candidate.errors as unknown as Json[] : null, retry: candidate.idempotent ? "May be redelivered after an unknown async outcome; target declares idempotent." : "Unknown async outcomes are not redelivered automatically.", idempotent: candidate.idempotent }; }
 async function searchActiveModuleTools(ports: StewardPorts, options: ToolSearchOptions, found: ToolSearchResult[]) {
-  for (const { target, tool, moduleId, source } of await activeModuleReferences(ports, options.workspaceId)) {
-    if (searchMatch(options, target, tool, moduleId)) found.push({ ...searchModuleResult(target, tool), moduleId, hash: source.hash, policy: tool.policy });
+  for (const { target, tool, moduleId, source, provides } of await activeModuleReferences(ports, options.workspaceId)) {
+    if (searchMatch(options, target, tool, moduleId, provides)) {
+      found.push({ ...searchModuleResult(target, tool), moduleId, hash: source.hash, policy: tool.policy });
+    }
   }
 }
 async function toolSearch(ports: StewardPorts, workspaceId: string, caller: Caller, query: unknown, userTools = false) {
@@ -55,8 +60,8 @@ async function toolSearch(ports: StewardPorts, workspaceId: string, caller: Call
 
 async function selectableUserTools(ports: StewardPorts, { workspaceId, canRead }: ToolSearchOptions) {
   const names = new Set<string>(), identities = new Set<string>();
-  for (const { name, module, tool, system } of await runToolEntries(ports, workspaceId)) {
-    if (tool.agentCallable === false || tool.agentTool === false || !canRead(tool, module) || names.has(name)) continue;
+  for (const { name, module, tool, system, manifest } of await runToolEntries(ports, workspaceId)) {
+    if (tool.agentCallable === false || tool.agentTool === false || !canRead(tool, { ...module, provides: manifest.provides }) || names.has(name)) continue;
     names.add(name);
     identities.add(JSON.stringify([`${module.name}.${tool.name}`, system ? null : module.id, system ? null : module.activeHash]));
   }
@@ -94,6 +99,12 @@ async function toolReferences(ports: StewardPorts, workspaceId: string, caller: 
       const page = apiPage(args.detail ? items : items.map(item => modulesToolIndex.parse(item)), { cursor: args.cursor, limit: args.limit }, scope, row => typeof row.target === "string" ? row.target : `${row.target.moduleId}.${row.target.tool}`);
       return json(page);
 }
+async function register(ports: StewardPorts, workspaceId: string, args: Record<string, unknown>) {
+  const moduleId = String(args.moduleId), hash = String(args.hash);
+  const row = await ports.db.module.findFirst({ where: { workspaceId, id: moduleId, activeHash: hash, status: "active" } });
+  if (!row || !await moduleSupervisor(ports).requestRegistration(moduleId, hash)) throw new CallError("conflict", "Registration unavailable for this version");
+  return { requested: true };
+}
 async function health(ports: StewardPorts, workspaceId: string, args: Record<string, unknown>) {
   const api = createModules(ports, workspaceId);
       const input = { cursor: args.cursor, limit: args.limit }, scope = `health:${workspaceId}:${args.moduleId ?? ""}:${!!args.detail}`;
@@ -126,9 +137,10 @@ export const modules: SystemModule = {
   description: "Installed identity, reachable contracts, fixed candidate receipts and governed lifecycle.",
   tools: publicSystemTools.modules,
   // Pure reads omit keyless invocation receipts; keys retain deduplication.
-  unrecorded: ["list", "describe", "tools", "health", "receipt"],
+  unrecorded: ["compatibility", "list", "describe", "tools", "health", "receipt"],
   async handle(context, name, args) {
     const { ports, workspaceId, caller, call } = context;
+    if (name === "compatibility") return json(await checkManifest(ports.db, workspaceId, args));
     if (name === "list") return list(ports, workspaceId, args);
     if (name === "describe") {
       const selector = typeof args.name === "string" ? { name: args.name } : { id: String(args.moduleId) };
@@ -136,7 +148,8 @@ export const modules: SystemModule = {
     }
     if (name === "tools") return toolReferences(ports, workspaceId, caller, args);
     if (name === "health") return health(ports, workspaceId, args);
-    if (name === "admit" || name === "submit") return writeCandidates(context, name, args);
+    if (name === "register") return register(ports, workspaceId, args);
+    if (["admit", "submit"].includes(name)) return writeCandidates(context, name as "admit" | "submit", args);
     if (name === "source") return json(await candidateSource(ports, workspaceId, caller, args));
     if (name === "receipt") return json(await checkCandidates(ports, workspaceId, caller, receiptSelector(args)));
     if (["operation", "rollback", "disable", "enable", "remove"].includes(name)) {

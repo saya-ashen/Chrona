@@ -16,7 +16,7 @@ async function fixture() {
 test.each(["entry", "web", "mcp", "qq", "cli", "custom-entry"] as const)("entry-module and application-requested approvals resolve from any source: %s", async source => {
   const { db, workspace, approvals } = await fixture();
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "entry" } });
-  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "a".repeat(64), manifest: { name: "entry", entry: "index.ts", keepAlive: true, effects: [], uses: ["chat.send"], tests: ["test.ts"] }, intent: {}, source: "user", report: {}, status: "pending_review" } });
+  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "a".repeat(64), manifest: { manifestVersion: 1, version: "0.1.0", name: "entry", entry: "index.ts", keepAlive: true, effects: [], uses: ["chat.send"], tests: ["test.ts"] }, intent: {}, source: "user", report: {}, status: "pending_review" } });
   const entry = await approvals.create({ action: "activate_module", moduleId: module.id, title: "Enable", detail: "Review", preview: "diff", payload: { kind: "activate_module", moduleId: module.id, hash: "a".repeat(64) } });
   const requested = await approvals.create({ action: "modify_external", title: "Update", detail: "Review", preview: "external diff", payload: { kind: "external_update" } });
   expect((await approvals.resolve(entry.id, { decision: "deny" }, source)).approval.status).toBe("denied");

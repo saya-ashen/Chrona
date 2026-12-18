@@ -22,7 +22,7 @@ import { propose } from "./module-proposal";
 const closes: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close(); });
 const authorHash = "a".repeat(64);
-const manifest = (name: string, admin = false, migration = false) => moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], admin, uses: admin ? ["modules.*"] : [], data: { schema: migration ? 2 : 1, ...(migration ? { migrate: "migrate.ts" } : {}) } });
+const manifest = (name: string, admin = false, migration = false) => moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], admin, uses: admin ? ["modules.*"] : [], data: { schema: migration ? 2 : 1, ...(migration ? { migrate: "migrate.ts" } : {}) } });
 async function fixture(migration = false, capability = true, hasData = migration) {
   const db = testDb(), dataDir = await mkdtemp(join(tmpdir(), "chrona-fixed-recovery-"));
   closes.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });

@@ -6,7 +6,8 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import type { Prisma } from "@chrona/db";
-import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { manifestHeaderError, moduleManifestSchema } from "@chrona/contracts/steward";
+import { assertCompatible } from "./module-compatibility";
 import { parseInput, StewardError } from "../errors";
 import { intentSchema, json, publicBuildReport, type ModuleContext, type BuildReport, type Proposal, type ModuleSource } from "./module-context";
 import { storeVersionMaterial, moduleMaterialDigest, snapshotModuleMaterial, withMaterialPublication } from "./module-artifacts";
@@ -45,6 +46,7 @@ async function queueVersion(context: ModuleContext, submission: Submission, retr
   const { db, ports } = context, { moduleId, hash, versionId, manifest, intent, source, report } = submission;
   return db.$transaction(async tx => {
     const module = await assertExternalModule(tx, context.workspaceId, moduleId, "propose");
+    await assertCompatible(tx, context.workspaceId, manifest.name, manifest);
     await assertExactReleaseUpdateIn(context, tx, moduleId, report, module);
     if (retryInitialInstall) {
       await assertInitialInstallRetry(tx, module);
@@ -89,6 +91,8 @@ async function readManifest(staging: string): Promise<{ manifest: Manifest } | {
       error: error instanceof SyntaxError ? "invalid JSON" : String(error) }));
     return { errors: ["module.json: missing or not valid JSON"] };
   }
+  const error = manifestHeaderError(raw);
+  if (error) return { errors: [error] };
   const parsed = moduleManifestSchema.safeParse(raw);
   // Schema issue paths and messages come from the contract, so the Provider can fix its manifest.
   return parsed.success ? { manifest: parsed.data } : { errors: manifestIssues(parsed.error.issues).slice(0,
@@ -103,6 +107,7 @@ function proposedModule(context: ModuleContext, manifest: Manifest, expectedModu
     const existing = await assertExternalName(tx, workspaceId, manifest.name, "propose");
     if (expectedModuleId !== undefined && (existing?.id ?? null) !== expectedModuleId) throw new StewardError("conflict",
       "Module identity changed before proposal");
+    if (!existing) await assertCompatible(tx, workspaceId, manifest.name, manifest);
     return existing ?? tx.module.create({ data: { workspaceId, name: manifest.name, createdAt: ports.now() } });
   });
 }
@@ -187,7 +192,10 @@ export async function proposeInitialGit(context: ModuleContext, input: {
       const { files, digest } = await readGitMaterial(repo, commit);
       return { manifest: materialManifest(files, name), digest };
     });
-    if (!existing) await db.module.create({ data: { id, workspaceId, name } });
+    if (!existing) {
+      await assertCompatible(db, workspaceId, name, manifest);
+      await db.module.create({ data: { id, workspaceId, name } });
+    }
     return queueVersion(context, { moduleId: id, hash, versionId: randomUUID(), manifest, source: "git",
       intent: { changes: [`Install ${name} from ${upstream.url} at ${commit}`], preserves: [], requireApproval: true },
       report: { tests: [], git: { commit, upstream, initialMaterialDigest: digest } } });

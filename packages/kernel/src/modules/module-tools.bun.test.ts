@@ -41,7 +41,7 @@ async function fixture() {
   const tool: ModuleManifest["tools"][number] = { name: "find-mail", description: "Find matching mail", visibility: ["owner"], policy: "allow", idempotent: false, parameters: { type: "object", properties: { query: { type: "string" }, count: { type: "number" }, unread: { type: "boolean" }, folder: { type: "string", enum: ["inbox", "sent"] } }, required: ["query"] },
       output: {}
 };
-  const manifest = { name: module.name, entry: "index.ts", tests: ["test.ts"], effects: ["network"], uses: ["notify.send"], params: { limit: { type: "number", value: 3 } }, tools: [tool] };
+  const manifest = { manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", tests: ["test.ts"], effects: ["network"], uses: ["notify.send"], params: { limit: { type: "number", value: 3 } }, tools: [tool] };
   const hash = await installTestModuleVersion(ports, module, manifest);
   module.activeHash = hash;
   await db.$transaction(tx => recordModuleActivation(moduleContext(ports, workspaceId), tx, { moduleId: module.id, previousHash: null, hash }));
@@ -79,8 +79,8 @@ test("owner tools list every toolset and call as the user", async () => {
   // Chrona's own tools open to the user (v2-13) come first.
   expect(tools.map(tool => tool.name)).toEqual([
     "m_approvals_list", "m_approvals_resolve", "m_approvals_withdraw",
-    "m_modules_list", "m_modules_describe", "m_modules_tools", "m_modules_health", "m_modules_admit", "m_modules_source", "m_modules_submit", "m_modules_receipt",
-    "m_modules_enable", "m_modules_disable", "m_modules_rollback", "m_modules_remove", "m_modules_operation", "m_settings_get", "m_settings_update",
+    "m_modules_compatibility", "m_modules_list", "m_modules_describe", "m_modules_tools", "m_modules_health", "m_modules_admit", "m_modules_source", "m_modules_submit", "m_modules_receipt",
+    "m_modules_register", "m_modules_enable", "m_modules_disable", "m_modules_rollback", "m_modules_remove", "m_modules_operation", "m_settings_kernel_update", "m_settings_update_source", "m_settings_get", "m_settings_update",
     "m_secrets_set", "m_secrets_remove", "m_secrets_list", "m_secrets_authorize", "m_activity_resources", "m_activity_runtime", "m_activity_runs", "m_activity_records", "m_activity_usage", "m_activity_consumer", "m_agent_providers", "m_mail_sort_find_mail",
   ]);
   expect(toolsets.find(set => set.name === "module_mail_sort")).toEqual({ name: "module_mail_sort", description: "Find matching mail", tools: ["m_mail_sort_find_mail"] });

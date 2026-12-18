@@ -17,7 +17,7 @@ async function fixture() {
   let now = new Date("2026-11-04T12:00:00Z");
   const ports = { db, dataDir: "/not-used-for-pause", publicUrl: null, now: () => now };
   const context = moduleContext(ports, workspace.id);
-  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", manifest: moduleManifestSchema.parse({ name: "example", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] }), source: "user", status: "approved", intent: {}, report: {} } });
+  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", manifest: moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "example", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] }), source: "user", status: "approved", intent: {}, report: {} } });
   const { activationId } = await db.$transaction(tx => recordModuleActivation(context, tx, { moduleId: module.id, previousHash: null, hash: "v1" }));
   // Deliberately opaque rule: lifecycle governance must never interpret calendar schemas.
   const schedule = (status = "active") => db.timer.create({ data: {

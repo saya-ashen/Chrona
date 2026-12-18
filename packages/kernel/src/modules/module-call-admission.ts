@@ -1,10 +1,10 @@
-import { matchesUse } from "@chrona/contracts/steward";
+import { matchesContract, matchesUse } from "@chrona/contracts/steward";
 import type { Prisma } from "@chrona/db";
 import type { StewardPorts } from "../ports";
 import type { Caller, RoutedTool } from "./module-call-types";
 import { currentCallerManifest } from "./module-owner";
 
-type Target = { id: string; name: string };
+type Target = { id: string; name: string; provides?: Record<string, string> };
 
 export function isKernelOnlyTool(tool: RoutedTool) {
   return tool.visibility.includes("kernel") && !tool.visibility.some(audience => audience !== "kernel");
@@ -20,6 +20,10 @@ export async function discoveryAdmission(db: StewardPorts["db"] | Prisma.Transac
     if (!manifest || isKernelOnlyTool(tool) || (tool.adminOnly && !manifest.admin)) return false;
     // This SDK operation binds the caller to a live grant in its handler.
     if (target.id === "local:tool-delegation" && tool.name === "invoke") return true;
+    if (tool.contract) {
+      const range = manifest.optional?.[`${target.name}.${tool.contract}`];
+      if (range && !matchesContract(target.provides?.[tool.contract], range)) return false;
+    }
     return matchesUse(manifest.uses, target.name, tool.name);
   };
 }

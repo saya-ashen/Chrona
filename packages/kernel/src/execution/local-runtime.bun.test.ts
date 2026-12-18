@@ -34,7 +34,7 @@ async function fixture(provider?: ProviderAdapter, sandbox?: TestProviderPorts["
   await testProviderPorts(ports);
   const workspace = await db.workspace.create({ data: { name: "local-modules" } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "entry-app", activeHash: "entry-v1", status: "active" } });
-  const hash = await installTestModuleVersion(ports, module, moduleManifestSchema.parse({ name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.run", "runtime-callback.event", ...uses] }));
+  const hash = await installTestModuleVersion(ports, module, moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.run", "runtime-callback.event", ...uses] }));
   const origin = { ...kernelOrigin(workspace.id), caller: { kind: "module" as const, module: module.name, moduleId: module.id, hash } };
   const request = async (key: string, prompt = "private prompt", options?: { contextId?: string; tools?: AgentRunTool[] }) =>
     (await callSync(ports, origin, "agent.run", { prompt, ...options }, { key })).output as { runId: string; contextId: string };
@@ -98,7 +98,7 @@ test("[KERNEL-185] an upgraded delegated tool requires a new Run in the same con
   try {
     const { ports, workspaceId } = f;
     const module = await ports.db.module.create({ data: { workspaceId, name: "versioned-tool" } });
-    const install = (description: string) => installTestModuleVersion(ports, module, moduleManifestSchema.parse({
+    const install = (description: string) => installTestModuleVersion(ports, module, moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0",
       name: module.name, entry: "index.ts", effects: [], tools: [{ name: "read", description, visibility: ["modules"],
         parameters: { type: "object", properties: {} }, output: { type: "string" } }],
     }));

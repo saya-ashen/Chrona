@@ -4,6 +4,9 @@ import { finishRunIn } from "../execution/run-finish";
 import { liveRuns } from "../execution/run-live";
 import { callProviderEndpoint, runProviderBinding } from "./agent-provider";
 
+import { assertCanDisable, assertCompatible } from "../modules/module-compatibility";
+import { moduleManifestSchema } from "@chrona/contracts/steward";
+
 export async function fenceAgentModuleIn(ports: StewardPorts, tx: Prisma.TransactionClient, workspaceId: string, moduleId: string) {
   await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${workspaceId}`;
   const now = ports.now();
@@ -36,7 +39,10 @@ export async function abortDrainedAgentRuns(ports: StewardPorts, workspaceId: st
 }
 
 export async function fenceAgentModule(ports: StewardPorts, workspaceId: string, moduleId: string) {
-  const result = await ports.db.$transaction(tx => fenceAgentModuleIn(ports, tx, workspaceId, moduleId));
+  const result = await ports.db.$transaction(async tx => {
+    await assertCanDisable(tx, workspaceId, moduleId);
+    return fenceAgentModuleIn(ports, tx, workspaceId, moduleId);
+  });
   await abortDrainedAgentRuns(ports, workspaceId, result.runIds);
   return { fenced: true, runs: result.runs };
 }
@@ -49,7 +55,11 @@ export async function fenceAgentVersionChange(
     await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${workspaceId}`;
     const current = await tx.module.findFirst({ where: { id: moduleId, workspaceId } });
     await beforeFence?.(tx, current);
-    if (current && current.activeHash !== hash) return fenceAgentModuleIn(ports, tx, workspaceId, moduleId);
+    if (current && current.activeHash !== hash) {
+      const version = await tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } } });
+      if (version) await assertCompatible(tx, workspaceId, current.name, moduleManifestSchema.parse(version.manifest));
+      return fenceAgentModuleIn(ports, tx, workspaceId, moduleId);
+    }
   });
   if (result) await abortDrainedAgentRuns(ports, workspaceId, result.runIds);
 }

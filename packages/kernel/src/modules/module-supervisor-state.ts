@@ -24,10 +24,10 @@ export function staged(error: unknown, stage: DeliveryStage) {
   const base: Error & { stage?: DeliveryStage } = error instanceof Error ? error : new Error(String(error));
   return Object.assign(base, { stage: base.stage ?? stage });
 }
-export function isHandlerRejection(error: unknown) {
+export function isHandlerRejection(error: unknown, event: ModuleEvent) {
   const rejection = error as { stage?: DeliveryStage; code?: string };
   if (rejection.stage !== "handler") return false;
-  return !!rejection.code && !["internal", "failed", "unknown"].includes(rejection.code);
+  return event.trigger.kind === "register" || !!rejection.code && !["internal", "failed", "unknown"].includes(rejection.code);
 }
 export type Process = ReturnType<NonNullable<NonNullable<StewardPorts["sandbox"]>["startModule"]>>;
 export type Timers = Pick<typeof globalThis, "setTimeout" | "clearTimeout">;
@@ -231,6 +231,9 @@ export async function validateTrigger(ports: StewardPorts, instance: Instance, e
       return;
     case "tool":
       if (!manifest.tools.some(tool => tool.name === trigger.id)) throw staged(new Error("Module trigger missing"), "unavailable");
+      return;
+    case "register":
+      if (!manifest.register) throw staged(new Error("Module has no register handler"), "unavailable");
       return;
     case "activated":
       if (!manifest.activated) throw staged(new Error("Module has no activated handler"), "unavailable");

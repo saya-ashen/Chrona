@@ -61,7 +61,7 @@ export async function factIntegrationFixture(cleanups: (() => Promise<void>)[]) 
     return { ...kernelOrigin(workspaceId), caller: { kind: "module" as const, module: row.name, moduleId: row.id, hash } };
   }
   async function app(name: string, uses = ["activity.*", "notification-channel.send"]) {
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses });
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses });
     const row = await ports.db.module.create({ data: { workspaceId, name } });
     const hash = await installTestModuleVersion(ports, row, manifest);
     return { row, origin: origin(row, hash), async replaceVersion(uses = ["activity.*", "notification-channel.send"]) {
@@ -80,7 +80,7 @@ export async function factIntegrationFixture(cleanups: (() => Promise<void>)[]) 
     const runtime = createScriptSandbox({ dataDir });
     ports.sandbox = { ...runtime.health, startModule: runtime.startModule };
     const row = await ports.db.module.create({ data: { workspaceId, name: "notification-channel" } });
-    const manifest = moduleManifestSchema.parse({ name: row.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true,
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: row.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true,
       tools: [{ name: "send", description: "Send to a local notification endpoint", visibility: ["modules"],
         parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] }, output: {} }] });
     await installTestModuleVersion(ports, row, manifest, "notification-channel", `

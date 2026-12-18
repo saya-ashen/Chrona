@@ -57,9 +57,9 @@ export async function currentModuleEvolution(db: Db, workspaceId: string, module
   return module ? latestModuleEvolution(db, workspaceId, moduleId, hash) : null;
 }
 
-export async function moduleEvolutionOutcomes(db: Db, workspaceId: string, moduleId: string) {
+export async function moduleEvolutionOutcomes(db: Db, workspaceId: string, moduleId: string, includeTime = false) {
   const rows = await db.moduleActivation.findMany({ where: { moduleId, module: { workspaceId } }, orderBy: [{ updatedAt: "desc" }, { activationId: "desc" }], take: 5 });
-  return rows.map(moduleActivationOutcome);
+  return rows.map(row => ({ ...moduleActivationOutcome(row), ...(includeTime && { updatedAt: row.updatedAt.toISOString() }) }));
 }
 
 // eslint-disable-next-line complexity -- Keep activation-epoch guards and outcome transitions together before saving the outcome.

@@ -14,7 +14,7 @@ type Fixture = Awaited<ReturnType<typeof fixture>>;
 type Read = { run: { runId: string; status: string; active: boolean }; items: { sequence: number; kind: string; payload: unknown }[]; nextCursor: string; ended: boolean; interactions: { id: string; status: string }[]; transcript: unknown[] };
 const owner = (f: Fixture) => ({ ...kernelOrigin(f.workspaceId), caller: { kind: "owner" as const, via: null } });
 async function install(f: Fixture, name: string, source: string, tools = ["relay"], uses = ["agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "context-sink.observe"], readOnly = false) {
-  const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", effects: [], uses, model: { tier: "any", maxCalls: 1, maxOutputTokens: 100 }, tests: ["test.ts"],
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", effects: [], uses, model: { tier: "any", maxCalls: 1, maxOutputTokens: 100 }, tests: ["test.ts"],
     tools: tools.map(name => ({ name, ...(readOnly ? { readOnly: true } : {}), description: "Offline SDK fixture", visibility: ["owner"], parameters: { type: "object", properties: name === "relay" ? { tool: { type: "string" }, args: { type: "string" }, key: { type: "string" } } : {} }, output: {} })) });
   const module = await f.ports.db.module.create({ data: { workspaceId: f.workspaceId, name, status: "active", activeHash: null } });
   const hash = await installTestModuleVersion(f.ports, module, manifest, name, source);
@@ -53,7 +53,7 @@ test("SDK Agent contexts preserve ownership, selected tools, scoped reads, inter
     expect(await relay("read", target)).toMatchObject({ ended: true });
     expect(await createRuns(f.ports, f.workspaceId).claimNext("background")).toBeNull();
 
-    const sinkManifest = moduleManifestSchema.parse({ name: "context-sink", entry: "index.ts", effects: [], tests: ["test.ts"], tools: [{ name: "observe", description: "Caller fixture", visibility: ["modules"], parameters: { type: "object", properties: {} }, output: {} }] });
+    const sinkManifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "context-sink", entry: "index.ts", effects: [], tests: ["test.ts"], tools: [{ name: "observe", description: "Caller fixture", visibility: ["modules"], parameters: { type: "object", properties: {} }, output: {} }] });
     const sink = await f.ports.db.module.create({ data: { workspaceId: f.workspaceId, name: "context-sink", status: "active", activeHash: null } });
     await installTestModuleVersion(f.ports, sink, sinkManifest, "sink", `import {on} from "chrona";on("tool",async t=>({result:{caller:t.caller}}));`);
     expect(await relay("run", { ...input, tools: [{ moduleId: consumer.module.id, tool: "relay" }] }, "owner-escalation")).toMatchObject({ error: "forbidden" });

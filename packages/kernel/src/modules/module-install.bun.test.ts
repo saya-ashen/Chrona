@@ -28,7 +28,7 @@ async function fixture() {
   ports.moduleExternalInstaller = createExternalModuleInstaller(ports);
   async function resource(name: string, extra: Record<string, unknown> = {}) {
     const dir = join(ports.moduleExternalResources!, name); await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, "module.json"), JSON.stringify(moduleManifestSchema.parse({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], ...extra })));
+    await writeFile(join(dir, "module.json"), JSON.stringify(moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], ...extra })));
     await writeFile(join(dir, "index.ts"), "// synthetic fixture\n");
     await writeFile(join(dir, "test.ts"), "// offline fixture\n");
     await seedTestModuleRelease(ports.moduleExternalResources!, name);

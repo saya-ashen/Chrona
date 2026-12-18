@@ -30,7 +30,7 @@ test("system errors retain bounded public reasons and classify unrecognized exce
   expect(systemFailureData(new CallError("invalid", "invalid input"), true)).toEqual({ status: "failed", errorCode: "invalid", errorReason: null, error: "invalid" });
 });
 
-const tool = moduleManifestSchema.parse({ name: "output-fixture", entry: "index.ts", effects: [], tools: [{
+const tool = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "output-fixture", entry: "index.ts", effects: [], tools: [{
   name: "inspect", description: "Inspect output", visibility: ["modules"], parameters: { type: "object" },
   output: { type: "object", properties: { count: { type: "integer" } }, required: ["count"] },
 }] }).tools[0]!;

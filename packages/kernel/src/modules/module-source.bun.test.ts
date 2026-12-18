@@ -18,7 +18,7 @@ async function fixture() {
   const context = moduleContext({ db, dataDir, now: () => new Date() } as StewardPorts, workspace.id);
   const resources = join(dataDir, "external"), code = join(resources, "fixture");
   await mkdir(code, { recursive: true });
-  await writeFile(join(code, "module.json"), JSON.stringify({ name: "fixture", entry: "index.ts", keepAlive: true, effects: [] }));
+  await writeFile(join(code, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name: "fixture", entry: "index.ts", keepAlive: true, effects: [] }));
   await writeFile(join(code, "index.ts"), "export {};\n");
   const release = await seedTestModuleRelease(resources, "fixture");
   const files = await snapshotModuleMaterial(resources, "fixture");

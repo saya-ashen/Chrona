@@ -3,6 +3,16 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "exports": { ".": "./src/index.ts", "./steward": "./src/steward/index.ts", "./module-material": "./src/steward/module-material.ts" },
-  "dependencies": { "zod": "^4.6.6" }
+  "exports": {
+    ".": "./src/index.ts",
+    "./steward": "./src/steward/index.ts",
+    "./module-material": "./src/steward/module-material.ts"
+  },
+  "dependencies": {
+    "semver": "7.8.5",
+    "zod": "^4.6.6"
+  },
+  "devDependencies": {
+    "@types/semver": "7"
+  }
 }

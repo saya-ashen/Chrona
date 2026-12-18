@@ -21,7 +21,7 @@ async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "chrona-material-test-")); roots.push(root);
   const dir = join(root, "submitted"); await mkdir(join(dir, "bin"), { recursive: true });
   const binary = Buffer.alloc(2 * 1024 * 1024, 0xa5); binary[0] = 0;
-  const manifest = { name: "fixture", entry: "index.ts", tests: ["test.ts"], keepAlive: true, uses: [], effects: [] };
+  const manifest = { manifestVersion: 1, version: "0.1.0", name: "fixture", entry: "index.ts", tests: ["test.ts"], keepAlive: true, uses: [], effects: [] };
   const record = { schema: 1, source: ["module.json", "index.ts", "test.ts", ".gitignore", "build.sh", "deps.lock"], artifacts: [{ path: "bin/program", sha256: digest(binary), executable: true }], build: { commands: ["cc source.c -o bin/program"], toolchain: "test cc", target: "test-host" } };
   for (const [path, text] of Object.entries({ "module.json": JSON.stringify(manifest), "index.ts": "export {};", "test.ts": "export {};", ".gitignore": "bin/\n", "build.sh": "exit 99\n", "deps.lock": "pinned" })) await writeFile(join(dir, path), text);
   await writeFile(join(dir, "bin/program"), binary); await chmod(join(dir, "bin/program"), 0o755);

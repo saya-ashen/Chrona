@@ -23,7 +23,7 @@ async function fixture() {
   const ports: StewardPorts = { db, dataDir, now: () => new Date("2026-11-08T12:00:00Z"), publicUrl: null };
   const api = createStewardService(ports).forWorkspace(workspaceId);
   async function moduleNamed(name: string, part: Record<string, unknown> = {}): Promise<Extract<Caller, { kind: "module" }>> {
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], ...part });
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], ...part });
     const module = await db.module.create({ data: { workspaceId, name, activeHash: "v1" } });
     await db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", manifest, source: "provider", intent: {}, report: {}, status: "approved" } });
     return { kind: "module", moduleId: module.id, module: name, hash: "v1" };
@@ -77,7 +77,7 @@ test("owner authority binds workspace, id, name, active hash/status and approved
   expect(await isAdminCaller(f.db, f.workspaceId, caller)).toBe(false);
   await expect(f.routed(caller, "secrets.list")).rejects.toMatchObject({ code: "forbidden" });
   for (const manifest of [{ name: "checked", uses: ["*"], admin: true },
-    { name: "forged", entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["*"], admin: true }]) {
+    { manifestVersion: 1, version: "0.1.0", name: "forged", entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["*"], admin: true }]) {
     await f.db.moduleVersion.update({ where, data: { status: "approved", manifest } });
     expect(await isAdminCaller(f.db, f.workspaceId, caller)).toBe(false);
   }

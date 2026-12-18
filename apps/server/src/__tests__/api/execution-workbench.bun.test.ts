@@ -74,7 +74,7 @@ beforeEach(async () => {
   const databases = await db.$queryRawUnsafe<{ name: string; file: string }[]>("PRAGMA database_list");
   databaseFile = databases.find(row => row.name === "main")!.file;
   workspaceId = (await db.workspace.create({ data: { name: "Generic workbench acceptance" } })).id;
-  const manifest = moduleManifestSchema.parse({ name: "execution-test", entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, listen: "/api/execution-test",
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "execution-test", entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, listen: "/api/execution-test",
     uses: methods.map(method => `agent.${method}`), tools: [{ name: "dispatch", description: "Owner Agent fixture", visibility: ["owner"],
       parameters: { type: "object", properties: { tool: { type: "string" }, input: { type: "string" }, key: { type: "string" } }, required: ["tool", "input"] }, output: {} }] });
   const module = await db.module.create({ data: { workspaceId, name: manifest.name, activeHash: "execution-fixture", status: "active" } });
@@ -161,7 +161,7 @@ test("HTTP Agent Runs retain auth, actual SDK caller identity, private fences, q
   expect(run.aborted).toBe(0);
   const other = await db.module.create({ data: { workspaceId, name: "other-execution-test", activeHash: "other-fixture" } });
   await db.moduleVersion.create({ data: { moduleId: other.id, hash: "other-fixture", source: "user", status: "approved", intent: {}, report: {},
-    manifest: moduleManifestSchema.parse({ name: other.name, entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["agent.read", "agent.write", "agent.stop"],
+    manifest: moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: other.name, entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["agent.read", "agent.write", "agent.stop"],
       tools: [{ name: "noop", description: "Unused identity fixture", visibility: ["owner"], parameters: { type: "object", properties: {} }, output: {} }] }) } });
   const intruder = { kind: "module" as const, module: other.name, moduleId: other.id, hash: "other-fixture" };
   await expect(direct(intruder, "agent.read", target(view))).rejects.toMatchObject({ code: "not_found" });

@@ -321,6 +321,7 @@ class ModuleSupervisor {
         timeout = this.timers.setTimeout(() => reject(new Error("Module start timeout")), RUN_LIMITS.jobTimeoutMs); })]);
     } finally { if (timeout) this.timers.clearTimeout(timeout); }
     instance.connected = true;
+    if (instance.manifest.keepAlive) this.announcements.connected(instance.moduleId);
     await recordModuleRecovery(this.ports, { workspaceId: instance.scope.workspaceId, moduleId: instance.moduleId, hash: instance.hash,
       activationId: instance.activationId }).catch(error => console.error(JSON.stringify({ component: "module-supervisor",
       event: "recovery_diagnostic.persist_failed", moduleId: instance.moduleId, hash: instance.hash, error: diagnosticText(String(error), 300) })));
@@ -450,8 +451,27 @@ class ModuleSupervisor {
     }
     finally { await this.finishBusy(instance); }
   }
+  registration(id: string, hash: string) { return this.announcements.registration(id, hash); }
+  async requestRegistration(id: string, hash: string) {
+    if (this.quiescing || !await this.announcements.requestRegistration(id, hash)) return false;
+    await this.reconcile();
+    return true;
+  }
+  private reconciling = 0;
+  private quiescing = false;
+  tryQuiesce() {
+    if (!this.idle()) return false;
+    this.quiescing = true;
+    if (this.poll) this.timers.clearTimeout(this.poll);
+    return true;
+  }
   async reconcile() {
-    if (this.stopped) return;
+    if (this.stopped || this.quiescing) return;
+    this.reconciling++;
+    try { await this.reconcileActive(); }
+    finally { this.reconciling--; }
+  }
+  private async reconcileActive() {
     const modules = (await this.ports.db.module.findMany({ where: { status: "active", activeHash: { not: null } } }));
     const active = new Map(modules.map(module => [module.id, module]));
     for (const instance of this.instances.values()) {
@@ -546,7 +566,7 @@ class ModuleSupervisor {
       if ((error as { staleActivation?: boolean }).staleActivation) throw error;
       // A bounded private observation may abandon a result while the application serves other work.
       if (retainHistory === false && privateTransport && error instanceof ModuleEventTimeout) return;
-      if (isHandlerRejection(error) || (error as { deliveryRejected?: boolean }).deliveryRejected) {
+      if (isHandlerRejection(error, event) || (error as { deliveryRejected?: boolean }).deliveryRejected) {
         // A validated application rejection (invalid input, conflict, permission, capacity)
         // completes this call; the SDK process remains healthy and can serve the next one.
         if (retainHistory !== false) await this.ports.db.moduleRun.update({ where: { id: runId }, data: handlerFailureData(error, event, privateTransport) });
@@ -608,9 +628,14 @@ class ModuleSupervisor {
     const currentKey = this.current.get(moduleId), instance = currentKey ? this.instances.get(currentKey) : undefined;
     return instanceStatus(instance, hash, keepAlive);
   }
+  idle() {
+    return !this.stopped && !this.quiescing && !this.reconciling && !this.announcements.busy && !this.recoveryFailures.size &&
+      !this.restarts.size && [...this.instances.values()].every(instance => !instance.busy && !instance.retiring &&
+        !instance.closing && !instance.deliveries.size && !instance.channel?.busy());
+  }
   async start() {
     if (this.started) return;
-    this.stopped = false; this.started = true;
+    this.stopped = false; this.quiescing = false; this.started = true;
     const loop = async () => {
       try { await this.reconcile(); }
       finally {
@@ -659,7 +684,9 @@ export function createModuleSupervisor(ports: StewardPorts, { timers = globalThi
   const runtime = new ModuleSupervisor(ports, timers, idleMs, backoffMs);
   // Preserve the closure API: consumers may extract methods without a receiver.
   return { liveHashes: runtime.liveHashes.bind(runtime), hasProcessUsing: runtime.hasProcessUsing.bind(runtime), deliver: runtime.deliver.bind(runtime),
+    registration: runtime.registration.bind(runtime), requestRegistration: runtime.requestRegistration.bind(runtime),
     reconcile: runtime.reconcile.bind(runtime), listener: runtime.listener.bind(runtime),
-    status: runtime.status.bind(runtime), start: runtime.start.bind(runtime), stop: runtime.stop.bind(runtime),
+    tryQuiesce: runtime.tryQuiesce.bind(runtime),
+    idle: runtime.idle.bind(runtime), status: runtime.status.bind(runtime), start: runtime.start.bind(runtime), stop: runtime.stop.bind(runtime),
       settleModule: runtime.settleModule.bind(runtime) };
 }

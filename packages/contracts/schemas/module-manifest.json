@@ -2,6 +2,61 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
+    "$schema": {
+      "description": "Editor hint only; never fetched by the host.",
+      "type": "string",
+      "format": "uri"
+    },
+    "manifestVersion": {
+      "type": "number",
+      "const": 1,
+      "description": "Chrona manifest format version."
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Application release version (SemVer)."
+    },
+    "provides": {
+      "description": "Local contract names and exact versions.",
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{1,40}$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      }
+    },
+    "requires": {
+      "description": "Required qualified contracts and npm ranges.",
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{1,40}\\.[a-z][a-z0-9-]{1,40}$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      }
+    },
+    "optional": {
+      "description": "Optional integrations disabled when incompatible.",
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{1,40}\\.[a-z][a-z0-9-]{1,40}$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      }
+    },
     "name": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]{1,40}$"
@@ -55,6 +110,11 @@
       "items": {
         "type": "object",
         "properties": {
+          "contract": {
+            "description": "Local contract containing this tool.",
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{1,40}$"
+          },
           "name": {
             "type": "string",
             "pattern": "^[a-z][a-z0-9-]{1,40}$"
@@ -221,6 +281,26 @@
     },
     "activated": {
       "default": false,
+      "type": "boolean"
+    },
+    "registrationKeys": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{1,40}\\.[a-z][a-z0-9-]{1,40}$"
+      },
+      "additionalProperties": {
+        "minItems": 1,
+        "maxItems": 20,
+        "type": "array",
+        "items": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{1,40}$"
+        }
+      }
+    },
+    "register": {
+      "description": "Repeat idempotent registration after startup or dependency changes.",
       "type": "boolean"
     },
     "content": {
@@ -560,6 +640,8 @@
     }
   },
   "required": [
+    "manifestVersion",
+    "version",
     "name",
     "entry"
   ],

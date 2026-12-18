@@ -43,7 +43,7 @@ async function fixture() {
   async function install(name: string, visibility: "kernel" | "modules" = "kernel", routed = false) {
     const module = await db.module.create({ data: { workspaceId, name, status: "active", activeHash: `${name}-v1` } });
     const endpoints = [...Object.values(declaration().endpoints), ...(routed ? ["inspect", "transcript"] : [])];
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.register"], tools: endpoints.map(endpoint => ({ name: endpoint, description: endpoint, visibility: [visibility], parameters: { type: "object", properties: {
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.register"], tools: endpoints.map(endpoint => ({ name: endpoint, description: endpoint, visibility: [visibility], parameters: { type: "object", properties: {
       ...(endpoint === "start" ? { token: { type: "string" }, prompt: { type: "string" } } : {}),
       ...(routed && ["health", "start", "inspect", "transcript"].includes(endpoint) ? { providerId: { type: "string" } } : {}),
     } }, output: {} })) });

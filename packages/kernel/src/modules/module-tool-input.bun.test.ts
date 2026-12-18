@@ -4,7 +4,7 @@ import { moduleManifestSchema, type ModuleToolParameter } from "@chrona/contract
 import { normalizedToolInputSchema } from "./module-tool-input";
 import { validArgs } from "./module-call-output";
 
-const manifest = (properties: Record<string, unknown>, required: string[] = []) => ({
+const manifest = (properties: Record<string, unknown>, required: string[] = []) => ({ manifestVersion: 1, version: "0.1.0",
   name: "input-fixture", entry: "index.ts", effects: [],
   tools: [{ name: "inspect", description: "Inspect input", visibility: ["modules"], output: {},
     parameters: { type: "object", properties, required } }],

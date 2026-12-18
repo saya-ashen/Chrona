@@ -40,7 +40,7 @@ function manifestSchema(schema: z.ZodType, input = false) {
   if (input) delete result.additionalProperties;
   return result;
 }
-export const testProviderManifest = moduleManifestSchema.parse({ name: moduleName, entry: "index.ts", tests: ["test.ts"], effects: [],
+export const testProviderManifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: moduleName, entry: "index.ts", tests: ["test.ts"], effects: [],
   keepAlive: true, uses: ["agent.register", "runtime-callback.event"],
   tools: declarations.map(([name, input, output]) => ({ name, description: "Test Provider operation", visibility: ["kernel"],
     parameters: manifestSchema(input, true) as ModuleTool["parameters"], output: manifestSchema(output) as ModuleTool["output"] })),

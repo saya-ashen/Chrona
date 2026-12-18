@@ -89,12 +89,12 @@ async function fixture({ activated = false, stage = "unknown", fenceApplication 
     if (name === "transcript") return { sessionDir: string, limit: { type: "number" } };
     return { operationId: string };
   };
-  const manifest = moduleManifestSchema.parse({ name: backend.name, entry: "index.ts", tests: ["test.ts"], activated, uses: ["agent.register", "runtime-callback.event"], effects: [], tools: Object.values(declaration.endpoints).map(name => ({ name, description: name, visibility: ["kernel"], parameters: { type: "object", properties: parameters(name) }, output: {} })) });
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: backend.name, entry: "index.ts", tests: ["test.ts"], activated, uses: ["agent.register", "runtime-callback.event"], effects: [], tools: Object.values(declaration.endpoints).map(name => ({ name, description: name, visibility: ["kernel"], parameters: { type: "object", properties: parameters(name) }, output: {} })) });
   backend.activeHash = await installTestModuleVersion(ports, backend, manifest);
   const backendCaller = { kind: "module" as const, module: backend.name, moduleId: backend.id, hash: backend.activeHash! };
   await registerAgentProvider(ports, workspaceId, backendCaller, declaration);
   const app = await db.module.create({ data: { workspaceId, name: "entry-app", activeHash: "app-v1" } });
-  const appManifest = moduleManifestSchema.parse({ name: app.name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["agent.run", "agent.stop"], model: { tier: "any", maxCalls: 2, maxOutputTokens: 20 } });
+  const appManifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: app.name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["agent.run", "agent.stop"], model: { tier: "any", maxCalls: 2, maxOutputTokens: 20 } });
   await db.moduleVersion.create({ data: { moduleId: app.id, hash: app.activeHash!, manifest: appManifest, source: "user", status: "approved", intent: {}, report: {} } });
   const caller = { kind: "module" as const, module: app.name, moduleId: app.id, hash: app.activeHash! };
   const runs = createRuns(ports, workspaceId);

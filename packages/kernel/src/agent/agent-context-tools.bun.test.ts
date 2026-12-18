@@ -83,7 +83,7 @@ async function fixture(selectedTargets: AgentRunTool[] | ((moduleId: string) => 
     { ...tool("internal"), agentCallable: false },
     { ...tool("delegate", ["kernel"]), parameters: { type: "object", properties: { moduleId: { type: "string" }, recipientId: { type: "string" } }, required: ["moduleId", "recipientId"] } },
   ]], [other, [tool("back"), { ...tool("inspect"), parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"] } }, { ...tool("relay", ["kernel", "modules"]), parameters: { type: "object", properties: { reference: { type: "string" } }, required: ["reference"] } }]]] as const) {
-    const manifest = moduleManifestSchema.parse({ name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [],
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [],
       admin: module.id === origin.id && admin, uses: module.id === other.id ?
         ["modules.tools", "context-origin.observe", ...(providerRole ? ["agent.register"] : ["context-origin.capture"])] :
         [...targets, "context-origin.capture", "context-origin.unselected", "context-origin.internal", "context-peer.relay", "context-peer.inspect",
@@ -105,7 +105,7 @@ test.each(["new", "registered", "active"])("a tool explicitly marked ask still c
   const runs = createRuns(f.ports, f.workspaceId);
   await runs.finish(f.run.id, { outcome: "finished", sessionId: null, error: null }, { stopEvidence: "provider_exited" });
   const submitter = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "author" } });
-  const manifest = moduleManifestSchema.parse({ name: submitter.name, entry: "index.ts", tests: ["test.ts"], effects: [], content: true, admin: true, uses: ["modules.*"],
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: submitter.name, entry: "index.ts", tests: ["test.ts"], effects: [], content: true, admin: true, uses: ["modules.*"],
     tools: [{ ...tool("submit", ["owner"]), parameters: { type: "object", properties: {
       requestKey: { type: "string" }, target: { type: "object", properties: {}, additionalProperties: true },
       item: { type: "object", properties: {}, additionalProperties: true },
@@ -117,10 +117,10 @@ test.each(["new", "registered", "active"])("a tool explicitly marked ask still c
   const submitterHash = await installTestModuleVersion(f.ports, submitter, manifest);
   const existing = kind === "new" ? null : await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "mail" } });
   const baseline = existing && kind === "active" ? await installTestModuleVersion(f.ports, existing,
-    moduleManifestSchema.parse({ name: "mail", entry: "index.ts", effects: [], tools: [], keepAlive: true })) : null;
+    moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "mail", entry: "index.ts", effects: [], tools: [], keepAlive: true })) : null;
   const content = join(f.ports.dataDir, "platform", "content", submitter.id), dir = "mail";
   await mkdir(join(content, dir), { recursive: true });
-  await writeFile(join(content, dir, "module.json"), JSON.stringify({ name: "mail", entry: "index.ts", effects: [], tools: [], keepAlive: true }));
+  await writeFile(join(content, dir, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name: "mail", entry: "index.ts", effects: [], tools: [], keepAlive: true }));
   await writeFile(join(content, dir, "index.ts"), "export {};");
   await writeFile(join(content, dir, "chrona-material.json"), JSON.stringify({ schema: 1, source: ["module.json", "index.ts"], artifacts: [],
     build: { commands: [], toolchain: "bun", target: "test" } }));
@@ -422,7 +422,7 @@ test("direct exposure cannot replace the selected route when model tool names co
   const selectedTargets: AgentRunTool[] = [];
   for (const [name, toolName, visibility] of [["foo-bar", "baz", "modules"], ["foo", "bar-baz", "owner"]] as const) {
     const module = await f.db.module.create({ data: { workspaceId: f.workspaceId, name, status: "active", activeHash: "v1" } });
-    await installTestModuleVersion(f.ports, module, moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"],
+    await installTestModuleVersion(f.ports, module, moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"],
       effects: [], tools: [tool(toolName, [visibility])] }));
     selectedTargets.push({ moduleId: module.id, tool: toolName, direct: visibility === "owner" });
   }
@@ -434,7 +434,7 @@ test("user tool discovery only returns routes selectable despite generated-name 
   const f = await fixture([], undefined, false, false, ["app.*", "app-alpha.*"]);
   for (const [name, toolName] of [["app-alpha", "echo"], ["app", "alpha-echo"]] as const) {
     const module = await f.db.module.create({ data: { workspaceId: f.workspaceId, name, status: "active", activeHash: "v1" } });
-    await installTestModuleVersion(f.ports, module, moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"],
+    await installTestModuleVersion(f.ports, module, moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"],
       effects: [], tools: [tool(toolName, ["owner"])] }));
   }
   const origin = { ...kernelOrigin(f.workspaceId), caller: f.context.caller };

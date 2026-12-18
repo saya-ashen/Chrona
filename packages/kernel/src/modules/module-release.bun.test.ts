@@ -11,7 +11,7 @@ async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "chrona-release-")); roots.push(root);
   const resources = join(root, "external"), code = join(resources, "fixture");
   await mkdir(code, { recursive: true });
-  await writeFile(join(code, "module.json"), JSON.stringify({ name: "fixture", entry: "index.ts", keepAlive: true, effects: [] }));
+  await writeFile(join(code, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name: "fixture", entry: "index.ts", keepAlive: true, effects: [] }));
   await writeFile(join(code, "index.ts"), "export {};\n");
   const release = await seedTestModuleRelease(resources, "fixture");
   return { root, code, release, ports: { moduleExternalResources: resources } };
