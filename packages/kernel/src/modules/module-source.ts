@@ -1,3 +1,4 @@
+import { bundledRuntime } from "./module-context";
 import { basename, dirname, join } from "node:path";
 import { lstatSync, renameSync } from "node:fs";
 import { chmod, mkdtemp, rm } from "node:fs/promises";
@@ -146,9 +147,9 @@ async function restoreGitRuntime(context: ModuleContext, version: ModuleVersion)
   ownedRestorations.add(staging);
   try {
     await checkoutModule(context.platform, path, source.files);
-    const dependencies = await installDependencies(context, staging, manifest);
+    const dependencies = bundledRuntime(version) ? undefined : await installDependencies(context, staging, manifest);
     if (dependencies?.errors.length) throw new StewardError("conflict", `Git runtime dependency restoration failed: ${dependencies.errors.join("; ")}`);
-    const files = await prepareGitRuntime(context, staging, source.sourceFiles, manifest.name, moduleVersionGit(version)!.commit);
+    const files = await prepareGitRuntime(context, staging, source.sourceFiles, manifest.name, moduleVersionGit(version)!);
     const errors = await smokeRun(context, staging, manifest, { moduleId: version.moduleId, hash: version.hash });
     if (errors.length) throw new StewardError("conflict", `Git runtime restoration failed: ${errors.join("; ")}`);
     if (moduleMaterialDigest(await snapshotModuleMaterial(context.platform, path, { verifyTree: true })) !== moduleMaterialDigest(files)) {
@@ -187,7 +188,7 @@ async function ensureGitVersionMaterial(context: ModuleContext, version: ModuleV
     throw new StewardError("conflict", "Approved Git runtime needs preparation before switching versions");
   }
   const files = await verifiedGitRuntime(context, version);
-  if (!files.some(file => file.path === "package.json") || context.ports.packages?.installedNpmDependencies?.(destination) !== false) return;
+  if (bundledRuntime(version) || !files.some(file => file.path === "package.json") || context.ports.packages?.installedNpmDependencies?.(destination) !== false) return;
   if (!prepare) throw new StewardError("conflict", "Installed npm dependencies need preparation before switching versions");
   const verify = async (path: string) => {
     if (moduleMaterialDigest(await snapshotModuleMaterial(context.platform, path, { verifyTree: true })) !== moduleVersionGit(version)?.runtimeDigest) {

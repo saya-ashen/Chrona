@@ -7,6 +7,7 @@ import { Database } from "bun:sqlite";
 import { inspectSqliteRuntimeLock } from "@chrona/db/sqlite-runtime-lock";
 import { seedTestModuleRelease } from "../../../packages/kernel/src/__testing__/module-release-test-fixture";
 import { cliMigrationsDir, cliTestEnv, spawnCli } from "./cli-process.fixture";
+import { loadSetupPins } from "./setup-pins";
 import { chronaLocalUrl, findResourceDir, getChronaDataDir, resolveMigrationsDir, startChronaServer } from "./start-server";
 
 const ORIGINAL_ENV = { ...process.env };
@@ -48,6 +49,19 @@ it.skipIf(process.platform === "win32")("[CLI-004] bare Chrona offers Setup in a
     expect(output.split(prompt)).toHaveLength(2);
     expect(output).not.toContain("#setup=");
   } finally { child.terminal?.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+it("[CLI-009] a full release rejects substituted or missing setup pins", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chrona-release-pins-"));
+  const expected = { web: "1".repeat(40), store: "2".repeat(40), chat: "3".repeat(40), direct: "4".repeat(40) };
+  try {
+    expect(() => loadSetupPins(dir, expected)).toThrow("提交与当前发行包不符");
+    const path = join(dir, "setup-pins.json");
+    writeFileSync(path, JSON.stringify({ ...expected, store: "5".repeat(40) }));
+    expect(() => loadSetupPins(dir, expected)).toThrow("提交与当前发行包不符");
+    writeFileSync(path, JSON.stringify(expected));
+    expect(loadSetupPins(dir, expected)).toEqual(expected);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 describe("findResourceDir", () => {

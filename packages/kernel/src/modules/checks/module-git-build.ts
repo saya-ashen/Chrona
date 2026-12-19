@@ -27,7 +27,8 @@ async function buildEnvironment(context: ModuleContext, sdkPackages: string, sou
     env[pathKey] = [bin, env[pathKey]].filter(Boolean).join(delimiter);
     env.CHRONA_BUILD_BUN = bun.program;
   }
-  return { ...env, NODE_PATH: sdkPackages, CHRONA_BUILD_SOURCE_COMMIT: sourceCommit,
+  return { ...env, BUN_INSTALL_CACHE_DIR: process.env.BUN_INSTALL_CACHE_DIR ?? join(context.ports.dataDir, "module-dependencies"),
+    NODE_PATH: sdkPackages, CHRONA_BUILD_SOURCE_COMMIT: sourceCommit,
     ...(context.ports.moduleSdk ? { CHRONA_SDK: context.ports.moduleSdk } : {}) };
 }
 
@@ -139,15 +140,16 @@ async function buildGitRuntime(context: ModuleContext, staging: string, sourceFi
   }
 }
 
-export async function prepareGitRuntime(context: ModuleContext, staging: string, sourceFiles: ModuleFile[], name: string, sourceCommit: string) {
-  await buildGitRuntime(context, staging, sourceFiles, name, sourceCommit);
+export async function prepareGitRuntime(context: ModuleContext, staging: string, sourceFiles: ModuleFile[], name: string,
+  { commit: sourceCommit, prebuilt }: { commit: string; prebuilt?: boolean }) {
+  if (!prebuilt) await buildGitRuntime(context, staging, sourceFiles, name, sourceCommit);
   const files = await snapshotModuleMaterial(context.platform, moduleRelativePath(context.platform, staging), { verifyTree: true });
   const sourceDigest = (material: ModuleFile[]) => moduleMaterialDigest(material.filter(file => file.path !== MODULE_MATERIAL_FILE));
   if (sourceDigest(moduleSourceFiles(files)) !== sourceDigest(sourceFiles)) {
     throw new StewardError("conflict", "Git build changed its committed source inputs");
   }
   const original = moduleMaterialRecord(sourceFiles)!;
-  if (!original.build.commands.length) {
+  if (prebuilt || !original.build.commands.length) {
     const descriptor = (material: ModuleFile[]) => moduleMaterialDigest(material.filter(file => file.path === MODULE_MATERIAL_FILE));
     if (descriptor(files) !== descriptor(sourceFiles)) throw new StewardError("conflict", "Git runtime changed its committed material record");
   }

@@ -166,6 +166,21 @@ test("reference source follows the selected approved version without falling bac
   await expect(interfaceReference(f.ports, f.workspace.id, "target")).rejects.toMatchObject({ code: "not_found" });
 });
 
+test("[KERNEL-063] Store rejects discovery and calls from wildcard applications", async () => {
+  const f = await fixture();
+  const create = async (name: string) => {
+    const app = await f.db.module.create({ data: { workspaceId: f.workspace.id, name, activeHash: "v1" } });
+    await f.db.moduleVersion.create({ data: { moduleId: app.id, hash: "v1", status: "approved", source: "user",
+      manifest: { ...manifest, name, uses: ["*"], admin: true }, intent: {}, report: {} } });
+    return { kind: "module" as const, module: name, moduleId: app.id, hash: "v1" };
+  };
+  const store = await create("store");
+  const other = await create("other"), web = await create("web");
+  await expect(f.call("modules.tools", { target: "store.read" }, other)).rejects.toMatchObject({ code: "not_found" });
+  await expect(f.call("store.read", {}, other)).rejects.toMatchObject({ code: "forbidden" });
+  expect(await f.call("modules.tools", { target: "store.read" }, web)).toMatchObject({ target: { moduleId: store.moduleId, tool: "read" } });
+});
+
 test("discovery stays workspace scoped and honors the current caller admission", async () => {
   const f = await fixture(), module = await active(f);
   const other = await f.db.workspace.create({ data: { name: "other" } });

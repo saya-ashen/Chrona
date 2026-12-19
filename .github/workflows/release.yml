@@ -80,6 +80,8 @@ jobs:
         env:
           CHRONA_SETUP_WEB_COMMIT: ${{ vars.CHRONA_SETUP_WEB_COMMIT }}
           CHRONA_SETUP_STORE_COMMIT: ${{ vars.CHRONA_SETUP_STORE_COMMIT }}
+          CHRONA_SETUP_CHAT_COMMIT: ${{ vars.CHRONA_SETUP_CHAT_COMMIT }}
+          CHRONA_SETUP_DIRECT_COMMIT: ${{ vars.CHRONA_SETUP_DIRECT_COMMIT }}
           CHRONA_OFFICIAL_UPDATE_KEY: ${{ vars.CHRONA_OFFICIAL_UPDATE_KEY }}
         run: bun scripts/chrona.ts build ${{ matrix.target }}
 
@@ -92,6 +94,14 @@ jobs:
           unpacked=$(mktemp -d)
           tar -xpzf dist/releases/chrona-${{ matrix.target }}.tar.gz -C "$unpacked"
           bun scripts/build/full-release-smoke.ts "$unpacked/chrona-${{ matrix.target }}"
+
+      - name: Build and verify Linux x64 lightweight installer
+        if: matrix.target == 'linux-x64'
+        run: |
+          bun scripts/build/lite-release.ts
+          unpacked=$(mktemp -d)
+          tar -xpzf dist/releases/chrona-linux-x64-lite.tar.gz -C "$unpacked"
+          bun scripts/build/full-release-smoke.ts "$unpacked/chrona-linux-x64-lite"
 
       - name: Verify Windows online onboarding
         if: matrix.target == 'windows-x64'
@@ -113,7 +123,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: chrona-${{ matrix.target }}
-          path: dist/releases/chrona-${{ matrix.target }}.tar.gz
+          path: dist/releases/chrona-${{ matrix.target }}*.tar.gz
           if-no-files-found: error
 
   macos-native:

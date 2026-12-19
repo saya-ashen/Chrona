@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { kernelContracts } from "@chrona/contracts/steward";
-import { setupPinsFromEnv } from "../../apps/cli/src/setup-pins";
+import { bundleSetup } from "./bundle-setup";
+import { fullPins, setupPinsFromEnv } from "../../apps/cli/src/setup-pins";
 
 import { $ } from "bun";
 import { chmod, cp, mkdir, rm, stat, writeFile } from "node:fs/promises";
@@ -45,7 +46,7 @@ export async function copyResource(resource: ReleaseResource, releaseDir: string
   log("copy", `${resource.from} → ${resource.to}`);
 }
 
-async function createTarGz(sourceDir: string, outFile: string) {
+export async function createTarGz(sourceDir: string, outFile: string) {
   const parentDir = dirname(sourceDir).replace(/\\/g, "/");
   const dirName = sourceDir.replace(/\\/g, "/").split("/").pop()!;
   const normalizedOut = outFile.replace(/\\/g, "/");
@@ -55,11 +56,13 @@ async function createTarGz(sourceDir: string, outFile: string) {
 
 export function compileArgs(target: BuildTargetName, binaryPath: string) {
   const manifestTarget = buildTargets[target];
+  const pins = setupPinsFromEnv();
   const args = [
     "build",
     resolve(ROOT, buildArtifacts.binaryEntry),
     "--compile",
     "--define=CHRONA_COMPILED=true",
+    "--define=CHRONA_RELEASE_PINS=" + JSON.stringify(pins && "chat" in pins ? pins : null),
     "--define=CHRONA_OFFICIAL_UPDATE_KEY=" + JSON.stringify(process.env.CHRONA_OFFICIAL_UPDATE_KEY ?? ""),
     '--define=process.env.NODE_ENV="production"',
     '--define=process.env.BUN_ENV="production"',
@@ -99,6 +102,7 @@ export async function prepareReleaseResources(releaseDir: string) {
   await rm(resolve(resourcesRoot, "setup"), { recursive: true, force: true });
   await rm(resolve(resourcesRoot, "modules"), { recursive: true, force: true });
   const configured = setupPinsFromEnv();
+  if (configured && "chat" in configured) await bundleSetup(resolve(resourcesRoot, "setup"), fullPins.parse(configured));
   const setupPinsPath = resolve(resourcesRoot, "setup-pins.json");
   if (configured) await writeFile(setupPinsPath, JSON.stringify(configured) + "\n");
   else await rm(setupPinsPath, { force: true });

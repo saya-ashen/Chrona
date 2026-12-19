@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { strict as assert } from "node:assert";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { requireSupervisedStop, spawnSupervised } from "../../packages/process/src/index";
@@ -171,24 +171,33 @@ async function assertOfficialBootstrap(database: string, release: string) {
   try {
     const rows = db.query<{ name: string; source: string; report: string }, []>(`SELECT m.name, v.source, v.report FROM Module m
       JOIN ModuleVersion v ON v.moduleId = m.id AND v.hash = m.activeHash ORDER BY m.name`).all();
-    assert.deepEqual(rows.map(row => row.name), ["store", "web"]);
+    assert.deepEqual(rows.map(row => row.name), Object.keys(pins).sort());
     for (const { name, source, report } of rows) {
       assert.equal(source, "git");
       const { git } = JSON.parse(report);
       assert.equal(git.commit, pins[name]);
+      assert.equal(!!git.prebuilt, await Bun.file(join(release, "resources/setup/git/bin/git")).exists());
       assert.equal(git.upstream.url, `https://github.com/chrona-core/chrona-module-${name}`);
     }
+    return !!pins.chat;
   } finally { db.close(); }
 }
 
-async function fullSmokeEnvironment(root: string) {
+async function fullSmokeEnvironment(root: string, bundled: boolean) {
   const env = releaseSmokeEnvironment(join(root, "data"), join(root, "config"));
   const system = process.env.SystemRoot ?? "C:\\Windows";
   env.PATH = windows ? [join(system, "System32"), join(system, "System32", "WindowsPowerShell", "v1.0")].join(";") : "/usr/bin:/bin";
   const git = Bun.which("git");
-  if (git && !Bun.which("git", { PATH: env.PATH })) env.PATH += delimiter + dirname(await realpath(git));
+  if (bundled && !windows) {
+    const bin = join(root, "bin");
+    await mkdir(bin);
+    for (const program of ["sh", "tar", "gzip"]) await symlink(Bun.which(program)!, join(bin, program));
+    env.PATH = bin;
+  }
+  if (bundled) assert.equal(Bun.which("git", { PATH: env.PATH }), null);
+  else if (git && !Bun.which("git", { PATH: env.PATH })) env.PATH += delimiter + dirname(await realpath(git));
   assert.equal(Bun.which("bun", { PATH: env.PATH }), null);
-  if (process.env.BUN_INSTALL_CACHE_DIR) env.BUN_INSTALL_CACHE_DIR = resolve(process.env.BUN_INSTALL_CACHE_DIR);
+  if (!bundled && process.env.BUN_INSTALL_CACHE_DIR) env.BUN_INSTALL_CACHE_DIR = resolve(process.env.BUN_INSTALL_CACHE_DIR);
   env.CHRONA_STEWARD_TICK_SECONDS = "1";
   return env;
 }
@@ -208,7 +217,7 @@ async function main() {
     return Response.json({ choices: [{ message: { content } }], usage: { prompt_tokens: 10, completion_tokens: 8 } });
   } });
   try {
-    const env = await fullSmokeEnvironment(root);
+    const env = await fullSmokeEnvironment(root, await Bun.file(join(release, "resources/setup/portable-git")).exists());
     if (windows || macos) await checkPackagedGuardian(release, binary, root, env);
     const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
     const origin = new URL(reservation.url.href);
@@ -221,9 +230,9 @@ async function main() {
         console.log("Web served its browser runtime and chunks");
       }
       const call = await firstLogin(link);
-      await assertOfficialBootstrap(join(root, "data", "chrona.db"), release);
-      await installOnboardingApps(call);
-      console.log("First login and separate Git app approvals succeeded");
+      const bundled = await assertOfficialBootstrap(join(root, "data", "chrona.db"), release);
+      if (!bundled) await installOnboardingApps(call);
+      console.log(bundled ? "First login and four bundled Git apps verified" : "First login and separate Git app approvals succeeded");
       await chat(call, new URL("/v1", model.url).href);
       console.log("Chat received the model reply");
     }

@@ -173,12 +173,21 @@ async function submitProposal(context: ModuleContext, input: ProposalInput, sour
 }
 
 /** Host setup submits an initial Git version without impersonating an application caller. */
+declare const CHRONA_RELEASE_PINS: Record<string, string> | null;
+function initialBuildMode(name: string, commit: string, prebuilt?: boolean) {
+  if (prebuilt && (typeof CHRONA_RELEASE_PINS === "undefined" || CHRONA_RELEASE_PINS?.[name] !== commit)) {
+    throw new StewardError("invalid", "Prebuilt material requires the kernel release commit");
+  }
+  return prebuilt ? { prebuilt: true as const } : {};
+}
 export async function proposeInitialGit(context: ModuleContext, input: {
+  prebuilt?: boolean;
   name: string; commit: string; upstream: NonNullable<NonNullable<BuildReport["git"]>["upstream"]>;
   root: string; dir: string; retry: boolean;
 }) {
   const { db, workspaceId } = context;
   const { name, commit, upstream, root, dir } = input;
+  const prebuilt = initialBuildMode(name, commit, input.prebuilt);
   const existing = await assertExternalName(db, workspaceId, name, "propose");
   if (existing && (existing.activeHash || existing.dataSchema !== null || existing.status !== "active")) {
     throw new StewardError("conflict", "Git setup only installs an application that has never been activated");
@@ -198,6 +207,6 @@ export async function proposeInitialGit(context: ModuleContext, input: {
     }
     return queueVersion(context, { moduleId: id, hash, versionId: randomUUID(), manifest, source: "git",
       intent: { changes: [`Install ${name} from ${upstream.url} at ${commit}`], preserves: [], requireApproval: true },
-      report: { tests: [], git: { commit, upstream, initialMaterialDigest: digest } } });
+      report: { tests: [], git: { commit, upstream, initialMaterialDigest: digest, ...prebuilt } } });
   }));
 }

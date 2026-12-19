@@ -1,3 +1,4 @@
+import { bundledRuntime } from "./module-context";
 import { moduleMaterialDigest, snapshotModuleMaterial } from "./module-artifacts";
 import { installDependencies } from "./checks/module-dependencies";
 import { assertBuildOwnership, buildOwnershipError } from "./checks/module-build-ownership";
@@ -80,12 +81,16 @@ type BuildStage = "dependencies" | "artifacts" | "checks" | "save" | "review";
 export type BuildProgress = (versionId: string, stage: BuildStage) => void;
 
 function buildHasErrors(report: BuildReport) { return Boolean(report.errors?.length); }
+async function buildDependencies(context: ModuleContext, staging: string, manifest: ReturnType<typeof moduleManifestSchema.parse>, version: ModuleVersion) {
+  if (!bundledRuntime(version)) return installDependencies(context, staging, manifest);
+}
+
 async function checkBuildCandidate({ context, module, version, manifest, staging, report, files, progress }: { context: ModuleContext;
   module: Awaited<ReturnType<typeof requireModule>>; version: ModuleVersion; manifest: ReturnType<typeof moduleManifestSchema.parse>;
   staging: string; report: BuildReport; progress: (stage: BuildStage) => void;
   files: NonNullable<Awaited<ReturnType<typeof stagingFiles>>> }): Promise<{ passed: boolean; needsMigration: boolean }> {
   progress("dependencies");
-  const dependencies = await installDependencies(context, staging, manifest);
+  const dependencies = await buildDependencies(context, staging, manifest, version);
   if (dependencies) report.dependencies = dependencies.installed;
   if (dependencies?.errors.length) {
     report.errors = dependencies.errors.map(error => error.slice(0, 4000));
@@ -95,7 +100,7 @@ async function checkBuildCandidate({ context, module, version, manifest, staging
   let runtimeHash: string | undefined;
   if (version.source === "git") {
     try {
-      runtimeHash = moduleMaterialDigest(await prepareGitRuntime(context, staging, files, manifest.name, moduleVersionGit(version)!.commit));
+      runtimeHash = moduleMaterialDigest(await prepareGitRuntime(context, staging, files, manifest.name, moduleVersionGit(version)!));
     } catch (error) {
       if (!(error instanceof StewardError)) throw error;
       console.error(JSON.stringify({ component: "module-build", event: "git_runtime.failed", versionId: version.id, error: error.message }));

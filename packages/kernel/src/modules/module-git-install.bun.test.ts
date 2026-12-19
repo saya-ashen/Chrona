@@ -1,9 +1,10 @@
 import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
 import { moduleContext } from "./module-context";
+import { releaseMaterialStatus } from "./module-release-trust";
 import { proposeInitialGit } from "./module-proposal";
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { moduleManifestSchema, type CandidateAdmissionOutput, type CandidateReceipt } from "@chrona/contracts/steward";
@@ -153,7 +154,7 @@ async function fixture() {
   return { author, manifest, content, dataDir, resources, workspace, ports, modules, admit, ownerCall, authorCall, submit, receipt, describe, history, repository, state, resolve, install, legacy };
 }
 
-test("[CLI-009] Git bootstrap keeps its official update baseline through approval and a later Git update", async () => {
+test("[KERNEL-204] [CLI-009] Git bootstrap keeps its official update baseline through approval and a later Git update", async () => {
   const f = await fixture(), directory = join(f.content, "source");
   await writeApp(directory, "initial");
   initRepo(directory);
@@ -169,6 +170,21 @@ test("[CLI-009] Git bootstrap keeps its official update baseline through approva
   await f.resolve(approval.id, "approve");
   const baseline = await f.repository(version);
   expect(baseline).toMatchObject({ sourceCommit: commit, upstream });
+  const status = () => releaseMaterialStatus(context, name, commit, upstream.url, version);
+  expect(await status()).toBe("matched");
+  expect(await releaseMaterialStatus(context, name, commit, "https://different.example/source")).toBe("source");
+  const local = join(baseline.repository, "notes.txt");
+  await writeFile(local, "local changes");
+  expect(await status()).toBe("modified");
+  await rm(local);
+  const marker = join(context.platform, "store", version.hash, "marker.txt");
+  const mode = (await stat(marker)).mode & 0o777;
+  await chmod(marker, 0o600);
+  await writeFile(marker, "modified");
+  expect(await status()).toBe("runtime");
+  await writeFile(marker, "initial");
+  await chmod(marker, mode);
+  expect(await status()).toBe("matched");
   expect(git(baseline.repository, ["remote", "get-url", "upstream"])).toBe(upstream.url);
   await writeFile(join(directory, "marker.txt"), "updated");
   const next = commitAll(directory, "Next official release");

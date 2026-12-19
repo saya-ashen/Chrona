@@ -8,9 +8,11 @@
 
 ## 联网用户发行包
 
-发布前先将配套的 Web 和 Store 版本发布到各自的官方仓库。然后把两者完整的 40 位 Git 提交分别配置为 GitHub Actions 仓库变量 `CHRONA_SETUP_WEB_COMMIT` 和 `CHRONA_SETUP_STORE_COMMIT`。本地构建使用同名环境变量。包内的 `resources/setup-pins.json` 只记录这两个提交。Linux、Windows 和 macOS 原生包均使用 `chrona-<平台>-<架构>.tar.gz` 命名。
+发布前先将配套的 Web 和 Store 版本发布到各自的官方仓库。然后把两者完整的 40 位 Git 提交分别配置为 GitHub Actions 仓库变量 `CHRONA_SETUP_WEB_COMMIT` 和 `CHRONA_SETUP_STORE_COMMIT`。本地构建使用同名环境变量。完整用户包还须将 Chat、Direct 的官方提交分别配置为 `CHRONA_SETUP_CHAT_COMMIT` 和 `CHRONA_SETUP_DIRECT_COMMIT`。包内的 `resources/setup-pins.json` 记录四个提交，`resources/setup/` 含对应 Git 历史、锁定的依赖和经摘要校验的便携 Git。仅设置前两个变量仍可构建旧式联网包；没有固定提交的更新包不能首装。Linux、Windows 和 macOS 原生包均使用 `chrona-<平台>-<架构>.tar.gz` 命名。
 
-用户确认后，CLI 分阶段下载、校验、安装并启用 Web 和 Store。每个应用留下真实 Git 提交及官方上游，供后续更新使用。Chat、Direct 和其他应用由 Store 按其目录联网安装，经过各自的激活审批。发布工作流会用新数据目录验证首登、应用安装和模拟模型回复。
+Linux 用 `tar -xpzf` 解压保留权限。完整包在用户确认后使用随包材料构建和启用四个基础应用；需要系统 shell、tar 和 gzip。服务器可用 `./chrona setup --yes --no-open` 前台启动，经 SSH 转发本机回环端口后打开终端中的一次性链接。不要公开首登链接或把它写入共享日志。
+
+旧式联网包在用户确认后，CLI 分阶段下载、校验、安装并启用 Web 和 Store。每个应用留下真实 Git 提交及官方上游，供后续更新使用。Chat、Direct 和其他应用由 Store 按其目录联网安装，经过各自的激活审批。发布工作流会用新数据目录验证首登、应用安装和模拟模型回复。
 
 ## macOS 虚拟机完整包
 

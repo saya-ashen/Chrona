@@ -1,11 +1,11 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { link, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { cp, link, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { moduleInstallRequestSchema, type ModuleInstallResult } from "@chrona/contracts/steward";
 import { ensurePrivateDirectory, secureGeneratedPrivateFile } from "@chrona/db/sqlite-url";
 import { installGitBase, setupProgress } from "./setup-git";
-import { setupNames, type SetupOptions } from "./setup-pins";
+import { bundledNames, setupNames, type SetupOptions } from "./setup-pins";
 import type { prepareChronaRuntime } from "./runtime";
 
 type SetupCandidate = { name: string; hash: string; approvalId: string; detail: string };
@@ -52,7 +52,6 @@ async function requestSetupInstall(api: Workspace, name: string, selection: { re
   return { request, receipt };
 }
 
-const base = setupNames;
 type SetupRuntime = Awaited<ReturnType<typeof prepareChronaRuntime>>;
 
 async function writeWebConfig(directory: string, file: string, value: object, replace = false) {
@@ -73,7 +72,7 @@ function activeModule(api: Workspace, name: string) {
     module.name === name && module.status === "active" && module.activeHash));
 }
 
-async function installBase(runtime: SetupRuntime, name: typeof base[number], releaseHash: string,
+async function installBase(runtime: SetupRuntime, name: typeof bundledNames[number], releaseHash: string,
   webConfig: ReturnType<typeof setupHostConfig>, retry: boolean) {
   const { ports, service } = runtime.steward;
   const api = service.forWorkspace("ws_default");
@@ -140,23 +139,39 @@ async function confirmInstallation(options: SetupOptions, confirm?: () => Promis
   return false;
 }
 
-async function missingBase(runtime: SetupRuntime) {
+function hasLocalBase(local: string | null | undefined, missing: readonly string[]) {
+  return !!local && missing.some(name => existsSync(join(local, name)));
+}
+
+async function missingBase(runtime: SetupRuntime, base: readonly (typeof bundledNames[number])[]) {
   const api = runtime.steward.service.forWorkspace("ws_default");
   const installed = await Promise.all(base.map(name => activeModule(api, name)));
   return base.filter((_, index) => !installed[index]);
 }
 
+async function prepareCache(runtime: SetupRuntime, root?: string) {
+  if (root && !await Bun.file(join(root, "git/bin/git")).exists()) {
+    await cp(join(root, "cache"), join(runtime.steward.ports.dataDir, "module-dependencies"),
+      { recursive: true, force: false, verbatimSymlinks: true });
+  }
+}
+
 async function bootstrapBase(runtime: SetupRuntime, target: URL, options: SetupOptions, confirm?: () => Promise<boolean>) {
-  const missing = await missingBase(runtime);
-  if (!missing.length) return true;
   const pins = options.setupPins;
+  const full = pins && "chat" in pins;
+  const missing = await missingBase(runtime, full ? bundledNames : setupNames);
+  if (!missing.length) return true;
   const local = runtime.steward.ports.moduleExternalResources;
-  if (!pins && !options.setup && (!local || !missing.some(name => existsSync(join(local, name))))) return;
+  if (!pins && !options.setup && !hasLocalBase(local, missing)) return;
   assertLinkOrigin(target);
   if (!await confirmInstallation(options, confirm)) return false;
+  const root = full ? options.setupRoot : undefined;
+  await prepareCache(runtime, root);
   if (!pins) return bootstrapLocal(runtime, target, missing, options.retry === true);
   for (const name of missing) {
-    await installGitBase(runtime, name, pins[name], options.retry === true, async id => {
+    const commit = (pins as Partial<Record<typeof name, string>>)[name];
+    if (!commit) throw new Error(`缺少 ${name} 的发行提交。`);
+    await installGitBase(runtime, name, commit, { retry: options.retry === true, root }, async id => {
       if (name === "web") await setSetupOrigin(join(runtime.steward.ports.dataDir, "platform", "data", id), target);
     });
   }
@@ -166,7 +181,7 @@ async function bootstrapBase(runtime: SetupRuntime, target: URL, options: SetupO
 async function bootstrapLocal(runtime: SetupRuntime, target: URL, missing: Awaited<ReturnType<typeof missingBase>>, retry: boolean) {
   const local = runtime.steward.ports.moduleExternalResources;
   if (!local || !missing.some(name => existsSync(join(local, name)))) {
-    throw new Error("缺少联网发行的 Web 和 Store 提交配置，请使用带 setup-pins.json 的发行包。");
+    throw new Error("此包缺少 setup-pins.json，不能用于首次安装。请下载完整用户包，内核更新包仅适用于已有实例。");
   }
   const { service } = runtime.steward;
   const catalog = await service.forWorkspace("ws_default").modules.catalog();

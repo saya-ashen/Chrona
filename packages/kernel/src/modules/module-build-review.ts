@@ -1,4 +1,5 @@
 import { assertExactReleaseUpdateIn, ExactReleaseUpdateError } from "./module-exact-release";
+import { storeReviewReason } from "./module-release-trust";
 import { onApproved } from "./module-activation";
 import { ExecutionModuleBusyError } from "../execution/execution-module-guard";
 import { isKernelOnlyTool } from "./module-call-admission";
@@ -121,14 +122,23 @@ async function activateChecked(context: ModuleContext, { version, module, report
   });
   await supersedeCandidates(context, module.id, hash);
 }
+async function reviewReasons(context: ModuleContext, review: Review, active: ModuleVersion | null,
+  receipt: Awaited<ReturnType<typeof assertCandidateVersionIn>>) {
+  const { version, report } = review;
+  const reasons = activationApprovalReasons(review, active, !!receipt);
+  const reason = receipt && await storeReviewReason(context, receipt.submitter);
+  if (reason) reasons.push(reason);
+  if ((receipt || report.git?.initialMaterialDigest) && intentSchema.parse(version.intent).requireApproval) reasons.push("提交者要求审批此版本");
+  return reasons;
+}
+
 export async function requestReview(context: ModuleContext, review: Review): Promise<Proposal> {
   const { db } = context, { version, module, report } = review, { hash } = version;
   await assertExactReleaseUpdateIn(context, db, module.id, report);
   const receipt = await assertCandidateVersionIn(context, db, version);
   const active = module.activeHash ? await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: module.activeHash } } }) : null;
   await assertExternalModule(db, context.workspaceId, module.id, "activate");
-  const reasons = activationApprovalReasons(review, active, !!receipt);
-  if ((receipt || report.git?.initialMaterialDigest) && intentSchema.parse(version.intent).requireApproval) reasons.push("提交者要求审批此版本");
+  const reasons = await reviewReasons(context, review, active, receipt);
   if (!reasons.length) {
     try { await activateChecked(context, review, !!active); }
     catch (error) {

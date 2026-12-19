@@ -13,7 +13,7 @@ export type ContinuityReport = { status: "passed" | "failed" | "skipped"; reason
 const gitSourceSchema = z.object({ commit: moduleSourceCommitSchema, upstream: gitUpstreamSchema.optional() }).strict();
 const legacyGitSchema = gitSourceSchema.extend({ seeded: z.boolean().optional() });
 const gitVersionSchema = gitSourceSchema.extend({ runtimeDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-  initialMaterialDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() });
+  prebuilt: z.literal(true).optional(), initialMaterialDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() });
 export type BuildReport = { git?: z.infer<typeof gitVersionSchema>; legacyGit?: z.infer<typeof legacyGitSchema>; exactReleaseUpdate?: import("./module-install-types").ExactReleaseBaseline; tests: TestReport;
   continuity?: ContinuityReport; migration?: TestReport[number]; errors?: string[];
   checkedActivation?: { activeHash: string | null; activationId: string | null };
@@ -67,4 +67,9 @@ export async function expireModuleApprovals(context: ModuleContext, moduleId: st
   const ids = open.filter(row => covers(row.payload)).map(row => row.id);
   await db.approval.updateMany({ where: { id: { in: ids }, status: "open" }, data: { status: "expired", resolvedAt: ports.now() } });
   for (const id of ids) await recordWithdrawal(db, workspaceId, `approval:${id}`, ports.now());
+}
+
+export function bundledRuntime(version: Pick<ModuleVersion, "source" | "report">) {
+  const git = moduleVersionGit(version);
+  return !!git?.initialMaterialDigest && git.prebuilt === true;
 }
