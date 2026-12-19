@@ -75,7 +75,8 @@ describe("clean steward SQLite baseline", () => {
       const tables = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => row.name);
       expect(tables).not.toContain("Connector"); expect(tables).not.toContain("InboundItem");
       expect(db.query('SELECT name FROM "_chrona_migrations" ORDER BY name').all()).toEqual([
-        { name: "0001_initial" }, { name: "0002_agent_context_tool_allowances" }, { name: "0003_module_callbacks" },
+        { name: "0001_initial" }, { name: "0002_agent_context_tool_allowances" }, { name: "0003_module_callbacks" }, { name: "0004_manifest_v1" },
+        { name: "0005_candidate_activation_result" },
       ]);
       expect(db.query('PRAGMA table_info("AgentContext")').all()).toContainEqual(expect.objectContaining({ name: "toolAllowances", notnull: 0 }));
       const retired = ["ExecutionExecutor", "ExecutorPairing", "ExecutorAssignment", "ExecutorSourceReceipt"];
@@ -123,11 +124,17 @@ describe("clean steward SQLite baseline", () => {
     const db = new Database(options.databasePath);
     db.run(`INSERT INTO "Workspace" (id, name, updatedAt) VALUES ('workspace', 'Personal', CURRENT_TIMESTAMP)`);
     db.run(`INSERT INTO "AgentContext" (id, workspaceId, ownerId, hash) VALUES ('context', 'workspace', 'owner', 'hash')`);
+    db.run(`INSERT INTO "Module" (id, workspaceId, name, activationId, activeHash) VALUES ('app', 'workspace', 'legacy', 'act', 'original')`);
+    db.run(`INSERT INTO "ModuleVersion" (id, moduleId, hash, manifest, intent, source, report, status)
+      VALUES ('v', 'app', 'original', '{"name":"legacy","register":true}', '{}', 'git', '{}', 'approved')`);
     const before = db.query('SELECT * FROM "_chrona_migrations"').get();
     db.close();
 
     ensureSqliteDatabase({ ...options, migrationsDir: resolve("packages/db/prisma/migrations") });
     inspect(options.databasePath, upgraded => {
+      const row = upgraded.query<{ hash: string; manifest: string }, []>('SELECT hash, manifest FROM ModuleVersion').get()!;
+      expect(row.hash).toBe("original");
+      expect(JSON.parse(row.manifest)).toEqual({ name: "legacy", register: true, manifestVersion: 1, version: "0.0.0-legacy", requires: { "kernel.lifecycle": "^1.1.0" } });
       expect(upgraded.query('SELECT id, toolAllowances FROM "AgentContext"').get()).toEqual({ id: "context", toolAllowances: null });
       expect(upgraded.query(`SELECT * FROM "_chrona_migrations" WHERE name = '0001_initial'`).get()).toEqual(before);
     });

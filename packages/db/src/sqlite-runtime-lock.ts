@@ -8,6 +8,7 @@ const LOCK_VERSION = 1;
 export type SqliteRuntimeLock = {
   databasePath: string;
   lockPath: string;
+  createdAt: string;
   release: () => void;
 };
 
@@ -164,9 +165,21 @@ export function acquireSqliteRuntimeLock(
     );
   }
 
+  return ownedLock(path, lockPath, owner);
+}
+
+/** execve preserves the owning PID and the original on-disk lock. */
+export function resumeSqliteRuntimeLock(url: string, createdAt: string): SqliteRuntimeLock {
+  const lockPath = sqliteRuntimeLockPath(url), owner = readOwner(lockPath);
+  if (owner?.pid !== process.pid || owner.createdAt !== createdAt) throw new Error("Database update lock ownership changed");
+  return ownedLock(databasePath(url), lockPath, owner);
+}
+
+function ownedLock(path: string, lockPath: string, owner: LockOwner): SqliteRuntimeLock {
   let released = false;
   return {
     databasePath: path,
+    createdAt: owner.createdAt,
     lockPath,
     release() {
       if (released) return;

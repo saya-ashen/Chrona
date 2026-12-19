@@ -37,7 +37,7 @@ async function fixture(handler: Parameters<typeof testModuleProcess>[0] = async 
   await supervisor.start();
   const workspace = await db.workspace.create({ data: { name: "supervisor boundary", settings: { moduleModel: modelCaps, limit: 888 } } });
   async function app(name = "ordinary", extra: Record<string, unknown> = {}) {
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "go", description: "Go", parameters: { type: "object", properties: {}, required: [] },
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "go", description: "Go", parameters: { type: "object", properties: {}, required: [] },
         output: {}
     }], ...extra });
     const row = await db.module.create({ data: { workspaceId: workspace.id, name, activeHash: null } });
@@ -59,7 +59,7 @@ test.each(["paused-entry"])("installed paused %s cannot launch through events, H
   await f.supervisor.reconcile();
   await until(async () => {
     const record = await readFile(join(f.dataDir, "platform/activated.json"), "utf8").then(JSON.parse).catch(() => ({}));
-    return ordinary.row.id in record;
+    return typeof record[ordinary.row.id] === "string";
   });
   await f.supervisor.reconcile();
   f.peer.processes[0]!.httpReady("http://127.0.0.1:32123");

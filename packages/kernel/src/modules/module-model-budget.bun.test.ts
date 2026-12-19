@@ -46,7 +46,7 @@ async function fixture(overrides = {}, timezone: string | null = "UTC") {
     ...(timezone === null ? {} : { timezone }), notifications: { timezone: "Pacific/Honolulu" }, moduleModel: { ...limits, ...overrides },
   } } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "budget-test", activeHash: "v1" } });
-  const manifest = moduleManifestSchema.parse({ name: module.name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["agent.run"], model: { tier: "arbitrary-tier", maxCalls: 2, maxOutputTokens: 20 } });
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["agent.run"], model: { tier: "arbitrary-tier", maxCalls: 2, maxOutputTokens: 20 } });
   const run = await db.moduleRun.create({ data: { moduleId: module.id, hash: "v1", triggerId: "tool", firedAt: now, createdAt: now, exitCode: 0 } });
   const scope: CallScope = { workspaceId: workspace.id, moduleId: module.id, hash: "v1", manifest, moduleRunId: run.id, eventKey: "event" };
   const ports: StewardPorts = { db, dataDir: "/unused", now: () => now, publicUrl: null };
@@ -280,7 +280,7 @@ async function completionFixture(dailyCalls: number) {
     timezone: "UTC", moduleModel: { ...limits, dailyCalls, maxOutputTokens: 1024 },
   } } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "entry-app", activeHash: "v1", status: "active" } });
-  const manifest = moduleManifestSchema.parse({ name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [],
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [],
     tools: [{ name: "noop", description: "Caller identity fixture", parameters: { type: "object", properties: {} }, output: {} }],
     uses: ["agent.run", "agent.read"], model: { maxCalls: 2, maxOutputTokens: 1024 } });
   await db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", status: "approved", source: "user", intent: {}, report: {}, manifest } });

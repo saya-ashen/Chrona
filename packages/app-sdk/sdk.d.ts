@@ -58,7 +58,12 @@ type WireTrigger = {
     error?: string;
 }
 /** Once per active version, and again when a declared dependency changes version: renew its registrations here. */
+/** Idempotent registrations only. May run again after an unknown outcome. */
  | {
+    kind: "register";
+    id: "register";
+    firedAt: string;
+} | {
     kind: "activated";
     id: "activated";
     firedAt: string;

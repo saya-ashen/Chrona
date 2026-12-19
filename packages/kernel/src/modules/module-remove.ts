@@ -1,8 +1,8 @@
+import { assertCanDisable } from "./module-compatibility";
 import { fenceAgentModule } from "../agent/module-drain";
 import { cp, mkdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { Prisma } from "@chrona/db";
-import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { audit } from "../audit";
 import { createApprovals, withdrawApplicationRequests } from "../approvals";
 import { moduleRemovePayloadSchema } from "./module-remove-payload";
@@ -28,16 +28,8 @@ async function assertRemovable(db: Db, module: Row) {
   assertModuleOperation(module, "remove");
   await assertExecutionModuleIdle(db, module.id);
   if (module.status === "migrating") throw new StewardError("conflict", "Module is migrating");
-  await assertNoDependents(db, module);
+  await assertCanDisable(db, module.workspaceId, module.id);
   await assertNoPendingWork(db, module);
-}
-async function assertNoDependents(db: Db, module: Row) {
-  const users = [];
-  for (const other of await db.module.findMany({ where: { workspaceId: module.workspaceId, status: "active", id: { not: module.id }, activeHash: { not: null } } })) {
-    const active = await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: other.id, hash: other.activeHash! } } });
-    if (moduleManifestSchema.safeParse(active?.manifest).data?.uses.some(target => target.startsWith(`${module.name}.`))) users.push(other.name);
-  }
-  if (users.length) throw new StewardError("conflict", `${users.join("、")} 正在调用 ${module.name}，先修改或删除它们`);
 }
 async function assertNoPendingWork(db: Db, module: Row) {
   if (await db.run.count({ where: { workspaceId: module.workspaceId, session: { moduleId: module.id }, OR: [{ status: { in: ["queued", "running"] } }, { stopStatus: "unknown" }] } })) throw new StewardError("conflict", "关联会话仍有排队、运行或停止待确认的工作，请先停止并核对结果");

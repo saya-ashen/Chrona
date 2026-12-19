@@ -26,7 +26,7 @@ test("supervisor startup preserves a paused Pi and never upgrades it from host r
   try {
     const workspace = await db.workspace.create({ data: { name: "paused Pi" } });
     const pi = await db.module.create({ data: { workspaceId: workspace.id, name: "pi", status: "paused", activeHash: "a".repeat(40) } });
-    await db.moduleVersion.create({ data: { moduleId: pi.id, hash: pi.activeHash!, manifest: moduleManifestSchema.parse({ name: "pi",
+    await db.moduleVersion.create({ data: { moduleId: pi.id, hash: pi.activeHash!, manifest: moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "pi",
       entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true }), status: "approved", source: "user", intent: {}, report: {} } });
     await supervisor.start();
     expect(await db.module.findUniqueOrThrow({ where: { id: pi.id } })).toEqual(pi);

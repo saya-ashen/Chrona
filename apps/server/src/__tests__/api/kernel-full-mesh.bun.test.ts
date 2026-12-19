@@ -112,7 +112,7 @@ async function fixture() {
   async function install(name: string, source: string, options: Partial<ModuleManifest>) {
     const row = await db.module.create({ data: { workspaceId, name } });
     await installTestModuleVersion({ db, dataDir: root }, row,
-      moduleManifestSchema.parse({ name, entry: "index.ts", keepAlive: true, ...options }), name, source);
+      moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, ...options }), name, source);
     return row.id;
   }
   const entry = await install("mesh-entry", entrySource, { listen: "/api/mesh-entry", uses: entryUses });

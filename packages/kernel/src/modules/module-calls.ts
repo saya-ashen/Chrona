@@ -15,6 +15,7 @@ import { MAX_CALL_DEPTH, RUN_LIMITS, type ModuleEvent, expectedModuleTargetSchem
 import type { StewardPorts } from "../ports";
 import { moduleSupervisor } from "./module-supervisor";
 import { diagnosticText, recordModuleOutputMismatch } from "./module-diagnostics";
+import { observeDelivery } from "./module-observations";
 import { currentModuleEvolution } from "./module-evolution";
 import { StewardError } from "../errors";
 import type { SystemTool } from "./module-system-types";
@@ -124,6 +125,11 @@ async function dispatchSyncModule({ ports, origin, resolved, target, args, chain
     validateResult: output => moduleOutputError(target, resolved.tool, output),
   });
 }
+function observeSyncDelivery({ ports, origin, resolved, activationId, privateTransport }: SyncInvocation, code?: string) {
+  if (privateTransport || code === "invalid" || resolved.tool.retainInput === false) return;
+  observeDelivery(ports, resolved.module.id, { caller: callerKey(origin.caller), activationId: activationId ?? null,
+    hash: resolved.module.activeHash, tool: resolved.tool.name }, code);
+}
 async function deliverSyncModule(input: SyncModuleDelivery) {
   const { ports, origin, resolved, target, finish, privateTransport } = input;
   try {
@@ -139,6 +145,7 @@ async function deliverSyncModule(input: SyncModuleDelivery) {
       }
     }
     const deliveryCode = deliveryErrorCode(error), code = publicCallError(deliveryCode);
+    observeSyncDelivery(input, error instanceof CallError && error.code === "forbidden" ? "forbidden" : code);
     const detail = privateTransport ? "Private operation failed" : message(error);
     const reason = deliveryReason(error, deliveryCode, code);
     await finish({ status: code === "unknown" ? "unknown" : "failed", error: `${code}: ${detail}`, errorCode: code, errorReason: reason ?? null });
@@ -151,8 +158,9 @@ async function invokeModuleSync({ ports, origin, resolved, target, args, chain, 
   // A keyless module-to-module read can never be replayed, so its result is not kept.
   // Agent tool calls keep theirs: Run transcripts show them.
   const transient = !key && resolved.tool.readOnly === true && origin.caller.kind === "module" && !isAgentContextEntry(ports, origin);
-  const reply = await deliverSyncModule({ ports, origin, resolved, target, args, chain, path, now, key, timeoutMs, activationId, rowId,
-    finish, privateTransport, transient, callbackId });
+  const delivery = { ports, origin, resolved, target, args, chain, path, now, key, timeoutMs, activationId, rowId,
+    finish, privateTransport, transient, callbackId };
+  const reply = await deliverSyncModule(delivery);
   const output = "result" in reply ? reply.result.result ?? null : null;
   try { checkModuleOutput(target, resolved.tool, output); }
   catch (error) {
@@ -162,6 +170,7 @@ async function invokeModuleSync({ ports, origin, resolved, target, args, chain, 
       hash: resolved.module.activeHash, tool: resolved.tool.name, callId: rowId, issues, now: ports.now() });
     throw error;
   }
+  observeSyncDelivery(delivery);
   await finish({ status: "succeeded", output: transient ? Prisma.DbNull : output as Prisma.InputJsonValue });
   return { callId: rowId, output: output as Json };
 }

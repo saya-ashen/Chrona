@@ -83,7 +83,7 @@ async function fixture(selectedTargets: AgentRunTool[] | ((moduleId: string) => 
     { ...tool("internal"), agentCallable: false },
     { ...tool("delegate", ["kernel"]), parameters: { type: "object", properties: { moduleId: { type: "string" }, recipientId: { type: "string" } }, required: ["moduleId", "recipientId"] } },
   ]], [other, [tool("back"), { ...tool("inspect"), parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"] } }, { ...tool("relay", ["kernel", "modules"]), parameters: { type: "object", properties: { reference: { type: "string" } }, required: ["reference"] } }]]] as const) {
-    const manifest = moduleManifestSchema.parse({ name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [],
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [],
       admin: module.id === origin.id && admin, uses: module.id === other.id ?
         ["modules.tools", "context-origin.observe", ...(providerRole ? ["agent.register"] : ["context-origin.capture"])] :
         [...targets, "context-origin.capture", "context-origin.unselected", "context-origin.internal", "context-peer.relay", "context-peer.inspect",
@@ -105,7 +105,7 @@ test.each(["new", "registered", "active"])("a tool explicitly marked ask still c
   const runs = createRuns(f.ports, f.workspaceId);
   await runs.finish(f.run.id, { outcome: "finished", sessionId: null, error: null }, { stopEvidence: "provider_exited" });
   const submitter = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "author" } });
-  const manifest = moduleManifestSchema.parse({ name: submitter.name, entry: "index.ts", tests: ["test.ts"], effects: [], content: true, admin: true, uses: ["modules.*"],
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: submitter.name, entry: "index.ts", tests: ["test.ts"], effects: [], content: true, admin: true, uses: ["modules.*"],
     tools: [{ ...tool("submit", ["owner"]), parameters: { type: "object", properties: {
       requestKey: { type: "string" }, target: { type: "object", properties: {}, additionalProperties: true },
       item: { type: "object", properties: {}, additionalProperties: true },
@@ -117,10 +117,10 @@ test.each(["new", "registered", "active"])("a tool explicitly marked ask still c
   const submitterHash = await installTestModuleVersion(f.ports, submitter, manifest);
   const existing = kind === "new" ? null : await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "mail" } });
   const baseline = existing && kind === "active" ? await installTestModuleVersion(f.ports, existing,
-    moduleManifestSchema.parse({ name: "mail", entry: "index.ts", effects: [], tools: [], keepAlive: true })) : null;
+    moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "mail", entry: "index.ts", effects: [], tools: [], keepAlive: true })) : null;
   const content = join(f.ports.dataDir, "platform", "content", submitter.id), dir = "mail";
   await mkdir(join(content, dir), { recursive: true });
-  await writeFile(join(content, dir, "module.json"), JSON.stringify({ name: "mail", entry: "index.ts", effects: [], tools: [], keepAlive: true }));
+  await writeFile(join(content, dir, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name: "mail", entry: "index.ts", effects: [], tools: [], keepAlive: true }));
   await writeFile(join(content, dir, "index.ts"), "export {};");
   await writeFile(join(content, dir, "chrona-material.json"), JSON.stringify({ schema: 1, source: ["module.json", "index.ts"], artifacts: [],
     build: { commands: [], toolchain: "bun", target: "test" } }));
@@ -394,6 +394,40 @@ test("[KERNEL-184] [KERNEL-188] discovery and delegation honor each tool’s age
   }
 });
 
+test("[KERNEL-188] Run admission uses the same optional contracts as tool discovery", async () => {
+  const f = await fixture([]);
+  const install = async (name: string, fields: Record<string, unknown>) => {
+    const app = await f.db.module.create({ data: { workspaceId: f.workspaceId, name, status: "active" } });
+    const hash = await installTestModuleVersion(f.ports, app, moduleManifestSchema.parse({
+      manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], ...fields,
+    }));
+    return { kind: "module" as const, module: name, moduleId: app.id, hash };
+  };
+  const caller = await install("chat", { tools: [tool("observe")], uses: ["modules.tools", "agent.*", "notify.*"],
+    optional: { "notify.delivery": "^1.0.0", "notify.history": "^1.0.0" } });
+  const notify = await install("notify", { provides: { delivery: "1.1.0", history: "2.0.0" }, tools: [
+    { ...tool("observe"), contract: "delivery" }, { ...tool("history"), contract: "history" },
+  ] });
+  const principal = { ...f.principal, caller };
+  const { output } = await callSync(f.ports, { ...kernelOrigin(f.workspaceId), caller }, "modules.tools", { audience: "user", query: "notify" });
+  const labels = (output as { items: { label: string }[] }).items.map(item => item.label);
+  expect(labels).toContain("notify.observe");
+  expect(labels).not.toContain("notify.history");
+  const target = { moduleId: notify.moduleId, tool: "observe" };
+  const { contextId } = await admitContextPrimitive(f.ports, principal, "context", { requestKey: "chat" }) as { contextId: string };
+  await admitContextPrimitive(f.ports, principal, "run", { requestKey: "send", contextId, lane: "foreground", prompt: "offline", tools: [target], attachments: [] });
+  const run = (await createRuns(f.ports, f.workspaceId).claimNext("foreground"))!;
+  const context = (await contextRunTools(f.ports, run))!;
+  expect(context.entries.map(entry => entry.name)).toEqual(["m_notify_observe"]);
+  expect(await f.invoke("m_notify_observe", context)).toMatchObject({ result: { caller: { moduleId: caller.moduleId } } });
+  await expect(selectContextTools(f.ports, principal, [{ ...target, tool: "history" }])).rejects.toMatchObject({
+    code: "forbidden", message: "Agent caller cannot use notify.history",
+  });
+  await expect(selectContextTools(f.ports, principal, [{ ...target, tool: "missing" }])).rejects.toMatchObject({
+    code: "not_found", message: `Agent tool ${notify.moduleId}.missing not found`,
+  });
+});
+
 test("[KERNEL-188] resource sampling works in Runs and ordinary delegations", async () => {
   registerToolDelegations();
   const f = await fixture(["activity.resources"]);
@@ -422,7 +456,7 @@ test("direct exposure cannot replace the selected route when model tool names co
   const selectedTargets: AgentRunTool[] = [];
   for (const [name, toolName, visibility] of [["foo-bar", "baz", "modules"], ["foo", "bar-baz", "owner"]] as const) {
     const module = await f.db.module.create({ data: { workspaceId: f.workspaceId, name, status: "active", activeHash: "v1" } });
-    await installTestModuleVersion(f.ports, module, moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"],
+    await installTestModuleVersion(f.ports, module, moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"],
       effects: [], tools: [tool(toolName, [visibility])] }));
     selectedTargets.push({ moduleId: module.id, tool: toolName, direct: visibility === "owner" });
   }
@@ -434,7 +468,7 @@ test("user tool discovery only returns routes selectable despite generated-name 
   const f = await fixture([], undefined, false, false, ["app.*", "app-alpha.*"]);
   for (const [name, toolName] of [["app-alpha", "echo"], ["app", "alpha-echo"]] as const) {
     const module = await f.db.module.create({ data: { workspaceId: f.workspaceId, name, status: "active", activeHash: "v1" } });
-    await installTestModuleVersion(f.ports, module, moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"],
+    await installTestModuleVersion(f.ports, module, moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"],
       effects: [], tools: [tool(toolName, ["owner"])] }));
   }
   const origin = { ...kernelOrigin(f.workspaceId), caller: f.context.caller };

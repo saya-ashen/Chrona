@@ -178,7 +178,7 @@ test("GC retains a superseded checkout through event drain and shutdown until ex
       },
     };
   } };
-  const manifest = moduleManifestSchema.parse({ name: f.module.name, entry: "index.ts", effects: [], tests: [], tools: [{
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: f.module.name, entry: "index.ts", effects: [], tests: [], tools: [{
     name: "read", description: "Read a fixture artifact", visibility: ["owner"], parameters: { type: "object", properties: {} },
     output: { type: "string" },
   }] });
@@ -305,7 +305,7 @@ test("backup cannot overlap runtime GC and completed archives restore the matchi
 
 test("dependency GC retains links from a restoration until its checkout is published", async () => {
   const f = await fixture();
-  const manifest = moduleManifestSchema.parse({ name: f.module.name, entry: "index.ts", effects: [], tests: [], keepAlive: true });
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: f.module.name, entry: "index.ts", effects: [], tests: [], keepAlive: true });
   const version = await f.version("restore-with-dependency", { manifest, age: 0, extraSource: [
     { path: "package.json", bytes: Buffer.from('{"dependencies":{"fixture":"1.0.0"}}') },
   ] });

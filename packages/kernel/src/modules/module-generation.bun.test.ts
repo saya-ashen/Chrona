@@ -18,7 +18,7 @@ async function fixture(name = "example", status = "active") {
   const workspace = await db.workspace.create({ data: { name: "activation" } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name, status } });
   const context = moduleContext({ db, dataDir, publicUrl: null, now: () => new Date("2026-11-04T12:00:00Z") }, workspace.id);
-  const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] });
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] });
   const hash = await storeTestModuleMaterial(context.platform, manifest);
   return { db, workspace, module, context, manifest, hash };
 }

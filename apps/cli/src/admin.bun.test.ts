@@ -26,7 +26,7 @@ async function fixture(name = "entry") {
   const db = new PrismaClient({ adapter: new PrismaBunSqlite({ url: databaseUrl }) }); dbs.push(db);
   await db.workspace.create({ data: { id: "ws_default", name: "Personal" } });
   let module = await db.module.create({ data: { workspaceId: "ws_default", name, status: "active", dataSchema: 1 } });
-  const manifest = { name, entry: "index.ts", keepAlive: true, effects: [], uses: [], tests: [] };
+  const manifest = { manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, effects: [], uses: [], tests: [] };
   const hashes: string[] = [];
   for (const variant of ["a", "b"]) {
     const files = [
@@ -47,7 +47,7 @@ async function offlineResources(dataDir: string, name: string) {
   const root = join(dataDir, "resources"), external = join(root, "external"), dir = join(external, name);
   mkdirSync(dir, { recursive: true });
   cpSync(resolve("packages/app-sdk"), join(root, "module-sdk"), { recursive: true });
-  writeFileSync(join(dir, "module.json"), JSON.stringify({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], ...(name === "mcp" ? { uses: ["*"],
+  writeFileSync(join(dir, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], ...(name === "mcp" ? { uses: ["*"],
       admin: true
 } : {}) }));
   writeFileSync(join(dir, "index.ts"), ["mcp", "web", "store"].includes(name) ? 'import { on } from "chrona"; on("tool", async () => ({}));\n'
@@ -218,7 +218,7 @@ test.each(["web", "notify"])("admin remove requests %s deletion offline and only
   const data = join(f.options.dataDir, "platform", "data", f.module.id);
   const content = join(f.options.dataDir, "platform", "content", f.module.id);
   for (const dir of [data, content]) { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "keep.txt"), "valuable"); }
-  await f.db.moduleVersion.updateMany({ where: { moduleId: f.module.id }, data: { manifest: { name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], uses: ["*"],
+  await f.db.moduleVersion.updateMany({ where: { moduleId: f.module.id }, data: { manifest: { manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], uses: ["*"],
       admin: true
 } } });
   try {

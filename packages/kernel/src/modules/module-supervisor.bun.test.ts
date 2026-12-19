@@ -6,7 +6,9 @@ import { join } from "node:path";
 
 
 import { moduleManifestSchema, type ModuleEvent } from "@chrona/contracts/steward";
+import { ModuleActivationAnnouncements } from "./module-supervisor-activation";
 import { createModuleSupervisor, moduleSupervisor } from "./module-supervisor";
+import { linkRetirementWait, trackDelivery, type Delivery, type Instance } from "./module-supervisor-state";
 import { registerSystemModules } from "../system/system-modules";
 import { callsSettled, callSync, kernelOrigin } from "./module-calls";
 import { installNotifyTarget } from "../__testing__/test-notify-target";
@@ -35,7 +37,7 @@ async function fixture({ shared = false, keepAlive = false, idleMs, listen, uses
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp("/tmp/cms-test-");
   const workspace = await db.workspace.create({ data: { name: "supervisor" } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", activeHash: "v1" } });
-  const manifest = moduleManifestSchema.parse({ name: "example", entry: "index.ts", tests: ["test.ts"], keepAlive, listen, effects: [], uses, tools: [{ name: "daily", description: "Ordinary application operation", visibility: ["owner"], parameters: { type: "object", properties: {} },
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "example", entry: "index.ts", tests: ["test.ts"], keepAlive, listen, effects: [], uses, tools: [{ name: "daily", description: "Ordinary application operation", visibility: ["owner"], parameters: { type: "object", properties: {} },
       output: {}
 }] });
   const hash = await installTestModuleVersion({ db, dataDir }, module, manifest);
@@ -123,6 +125,81 @@ test.each(["stop", "exit", "timeout", "disable"])("HTTP readiness wait settles s
   if (action === "timeout") expect(diagnostics).toContainEqual(expect.objectContaining({ error: "Error: Module HTTP start timeout" }));
 });
 
+test("[KERNEL-206] replacement during failed startup releases only the retired process after exit", async () => {
+  const f = await fixture({ keepAlive: true });
+  const ready = Promise.withResolvers<void>();
+  const peer = testModuleProcess(async () => ({}), () => ready.promise, { deferExit: true });
+  f.ports.sandbox!.startModule = peer.startModule;
+  const starting = f.supervisor.reconcile();
+  try {
+    await until(() => peer.processes.length === 1);
+    f.advance(1_000_000);
+    await until(() => peer.processes[0]!.socket.destroyed);
+    const hash = await installTestModuleVersion(f.ports, f.module, f.manifest, "startup-v2");
+    f.ports.sandbox!.startModule = f.startModule;
+    await f.supervisor.reconcile();
+    expect(f.supervisor.status(f.module.id, hash, true).state).toBe("stopping");
+    expect(f.processes).toHaveLength(0);
+    peer.processes[0]!.resolveExit();
+    await starting;
+    await f.supervisor.reconcile();
+    await f.supervisor.deliver(f.module.id, hash, event);
+    expect(f.processes).toHaveLength(1);
+  } finally {
+    peer.processes[0]?.resolveExit();
+    ready.resolve();
+    await starting;
+  }
+});
+
+test("[KERNEL-206] a process exit after listener IPC readiness releases the gate after backoff", async () => {
+  const f = await fixture({ keepAlive: true, listen: "/api/recovery" });
+  let firstExit = true;
+  const peer = testModuleProcess(async () => ({}), undefined, { deferExit: true, onReady: () => {
+    if (firstExit) { firstExit = false; peer.processes[0]!.resolveExit(); peer.processes[0]!.kill(); }
+  } });
+  f.ports.sandbox!.startModule = peer.startModule;
+  try {
+    await expect(f.supervisor.listener("/api/recovery")).resolves.toBeNull();
+    await expect(Promise.resolve().then(() => f.deliver())).rejects.toMatchObject({ stage: "unavailable" });
+    f.advance(1000);
+    await f.deliver();
+    expect(peer.processes).toHaveLength(2);
+  } finally {
+    const stopping = f.supervisor.stop();
+    for (const process of peer.processes) process.resolveExit();
+    await stopping;
+  }
+});
+
+test("[KERNEL-206] a transient recovery lookup failure retains a retry path behind backoff", async () => {
+  const f = await fixture({ keepAlive: true, listen: "/api/recovery" }), peer = testModuleProcess(async () => ({}));
+  let failStart = true, failLookup = false;
+  const findUnique = f.db.module.findUnique.bind(f.db.module);
+  Object.defineProperty(f.db.module, "findUnique", { configurable: true, value: async (...args: Parameters<typeof findUnique>) => {
+    if (failLookup) { failLookup = false; throw new Error("synthetic recovery lookup failure"); }
+    return findUnique(...args);
+  } });
+  f.ports.sandbox!.startModule = input => {
+    if (failStart) { failStart = false; failLookup = true; throw new Error("synthetic listener startup failure"); }
+    return peer.startModule(input);
+  };
+  try {
+    await expect(f.supervisor.listener("/api/recovery")).resolves.toBeNull();
+    await expect(Promise.resolve().then(() => f.deliver())).rejects.toMatchObject({ stage: "unavailable" });
+    f.advance(1000);
+    await until(() => f.pending().includes(1000));
+    await expect(Promise.resolve().then(() => f.deliver())).rejects.toMatchObject({ stage: "unavailable" });
+    f.advance(1000);
+    await f.deliver();
+    expect(peer.processes).toHaveLength(1);
+  } finally {
+    const stopping = f.supervisor.stop();
+    for (const process of peer.processes) process.resolveExit();
+    await stopping;
+  }
+});
+
 test("ordinary tool delivery records observed behavior without readiness claims", async () => {
   const seen: ModuleEvent[] = [];
   const f = await fixture({ handler: async event => { seen.push(event); return { result: { applied: true } }; } });
@@ -137,7 +214,7 @@ test.each([false, true] as const)("start failure rolls back once before delivery
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp("/tmp/cms-auto-rollback-");
   const workspace = await db.workspace.create({ data: { name: "auto rollback" } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", activeHash: "v2", dataSchema: 1 } });
-  const manifest = moduleManifestSchema.parse({ name: "example", entry: "index.ts", keepAlive: true, tests: ["test.ts"], listen: "/api/example", effects: ["network"] });
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "example", entry: "index.ts", keepAlive: true, tests: ["test.ts"], listen: "/api/example", effects: ["network"] });
 
   const ports: StewardPorts = { db, dataDir, now: () => new Date("2026-10-30T12:00:00Z"), publicUrl: null,
     sandbox: { available: true, isolated: true, startModule: (() => {
@@ -162,7 +239,7 @@ test.each(["handler", "lost"] as const)("post-delivery %s failures never trigger
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp("/tmp/cms-post-delivery-");
   const workspace = await db.workspace.create({ data: { name: "post-delivery" } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", activeHash: "v2", dataSchema: 1 } });
-  const manifest = moduleManifestSchema.parse({ name: "example", entry: "index.ts", keepAlive: true, tests: ["test.ts"], tools: [{ name: "daily", description: "Ordinary application operation", visibility: ["owner"], parameters: { type: "object", properties: {} },
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "example", entry: "index.ts", keepAlive: true, tests: ["test.ts"], tools: [{ name: "daily", description: "Ordinary application operation", visibility: ["owner"], parameters: { type: "object", properties: {} },
       output: {}
 }], effects: [] });
 
@@ -389,29 +466,30 @@ test("one real exit seen by both the socket and process observers counts once", 
   expect(await moduleFailurePolicy(f.db, { workspaceId: f.module.workspaceId, moduleId: f.module.id, hash: f.hash, activationId: f.activation.activationId })).toMatchObject({ consecutiveFailures: 1 });
 });
 
-test("version switch blocks new events until the old event drains and its process stops", async () => {
-  let finish!: () => void, entered = false, settled = false;
+test("version switch waits for the old event to drain and process stop before delivering new events", async () => {
+  let finish!: () => void, entered = false, settled = false, nextSettled = false;
   const gate = new Promise<void>(resolve => { finish = resolve; });
   const f = await fixture({ handler: async (_event, _call, input) => { if (input.codeDir.endsWith(f.hash)) { entered = true; await gate; } return { result: input.codeDir }; } });
-  let nextHash: string;
-  // Observe rejection immediately, then assert the outcome after releasing the gate.
+  // Observe both requests immediately, then release the old event after verifying the new one waits.
   const old = f.deliver().then(reply => { settled = true; return { reply }; }, error => { settled = true; return { error }; });
   try {
     await until(() => entered);
-    nextHash = await installTestModuleVersion(f.ports, f.module, f.manifest, "v2");
-    await expect(f.supervisor.deliver(f.module.id, nextHash, event)).rejects.toMatchObject({ stage: "unavailable", message: expect.stringContaining("not confirmed descendant stop") });
+    const nextHash = await installTestModuleVersion(f.ports, f.module, f.manifest, "v2");
+    const next = f.supervisor.deliver(f.module.id, nextHash, event).then(reply => { nextSettled = true; return { reply }; }, error => {
+      nextSettled = true; return { error }; });
+    await until(() => f.supervisor.status(f.module.id, nextHash, false).state === "stopping");
+    expect(nextSettled).toBe(false);
     expect(settled).toBe(false);
     expect(f.processes).toHaveLength(1);
     expect(f.processes[0]!.socket.destroyed).toBe(false);
-  } finally {
     finish();
     expect(await old).toMatchObject({ reply: { result: { result: expect.stringContaining(f.hash) } } });
+    expect(await next).toMatchObject({ reply: { result: { result: expect.stringContaining(nextHash) } } });
+    expect(f.processes).toHaveLength(2);
+    expect(f.processes[1]!.input.dataDir).toBe(f.processes[0]!.input.dataDir);
+  } finally {
+    finish();
   }
-  await until(() => f.processes[0]!.socket.destroyed);
-  const reply = await f.supervisor.deliver(f.module.id, nextHash, event);
-  expect(reply).toMatchObject({ result: { result: expect.stringContaining(nextHash) } });
-  expect(f.processes).toHaveLength(2);
-  expect(f.processes[1]!.input.dataDir).toBe(f.processes[0]!.input.dataDir);
   await f.supervisor.stop(); expect(f.processes.every(process => process.socket.destroyed)).toBe(true);
 });
 test.each(["same activation", "new hash", "new activation"])("rejected exit retains ownership and blocks %s without automatic restart", async replacement => {
@@ -664,7 +742,7 @@ test("activated reaches opted-in modules once per version and again when a modul
   const workspace = await db.workspace.create({ data: { name: "activated" } });
   const create = async (name: string, label: string, extra: Record<string, unknown>) => {
     const module = await db.module.create({ data: { workspaceId: workspace.id, name } });
-    const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "go", description: "go", parameters: { type: "object", properties: {} }, output: {} }], ...extra });
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "go", description: "go", parameters: { type: "object", properties: {} }, output: {} }], ...extra });
     const hash = await installTestModuleVersion({ db, dataDir }, module, manifest, label);
     return { ...module, activeHash: hash };
   };
@@ -686,6 +764,343 @@ test("activated reaches opted-in modules once per version and again when a modul
   const recorded = async () => JSON.parse(await Bun.file(join(dataDir, "platform/activated.json")).text().catch(() => "{}"));
   await until(async () => (await recorded())[app.id] === `${app.activeHash} web@${webV2}`);
   expect(await recorded()).toEqual({ [app.id]: `${app.activeHash} web@${webV2}`, [wildcard.id]: wildcard.activeHash });
+});
+
+test("[KERNEL-205] dependency registration waits for the old process to stop before delivering activated", async () => {
+  const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp("/tmp/cms-activation-switch-");
+  const workspace = await db.workspace.create({ data: { name: "activation-switch" } });
+  const create = async (name: string, label: string, extra: Record<string, unknown>) => {
+    const module = await db.module.create({ data: { workspaceId: workspace.id, name } });
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "go", description: "go", parameters: { type: "object", properties: {} }, output: {} }], ...extra });
+    const hash = await installTestModuleVersion({ db, dataDir }, module, manifest, label);
+    return { ...module, activeHash: hash, manifest };
+  };
+  const web = await create("web", "w1", { tools: [
+    { name: "page-set", description: "Register a page", parameters: { type: "object", properties: {} }, output: {} },
+    { name: "hold", description: "Hold an in-flight request", parameters: { type: "object", properties: {} }, output: {} },
+  ] });
+  const app = await create("app", "a1", { activated: true, uses: ["web.page-set"] });
+  let pageSets = 0, activations = 0, release!: () => void, markHold!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; }), holdEntered = new Promise<void>(resolve => { markHold = resolve; });
+  const peer = testModuleProcess(async (event, call, input) => {
+    if (input.identity.name === "web" && event.trigger.kind === "tool" && event.trigger.id === "page-set") { pageSets++; return {}; }
+    if (input.identity.name === "web" && event.trigger.kind === "tool" && event.trigger.id === "hold") { markHold(); await gate; return {}; }
+    if (input.identity.name === "app" && event.trigger.kind === "activated") {
+      activations++;
+      const response = await call("call", { target: "web.page-set", args: {}, mode: "sync", reply: false });
+      if (response && typeof response === "object" && "error" in response) throw new Error("web.page-set failed");
+    }
+    return {};
+  }, undefined, { deferExit: true });
+  const ports: StewardPorts = { db, dataDir, now: () => new Date("2026-12-13T12:00:00Z"), publicUrl: null,
+    sandbox: { available: true, isolated: true, startModule: peer.startModule } };
+  const supervisor = moduleSupervisor(ports);
+  cleanups.push(async () => { release(); await supervisor.stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
+  try {
+    await supervisor.reconcile();
+    const file = Bun.file(join(dataDir, "platform/activated.json"));
+    await until(async () => pageSets === 1 && (await file.exists()) && JSON.parse(await file.text())[app.id] === `${app.activeHash} web@${web.activeHash}`);
+
+    const held = supervisor.deliver(web.id, web.activeHash!, { ...event, trigger: { kind: "tool", id: "hold", args: {}, caller: { kind: "owner", via: null }, firedAt: ports.now().toISOString() } });
+    await holdEntered;
+    const oldWeb = peer.processes.find(process => process.input.identity.name === "web")!;
+    const webClosed = new Promise<void>(resolve => oldWeb.socket.once("close", () => resolve()));
+    const webV2 = await installTestModuleVersion({ db, dataDir }, web, web.manifest, "w2");
+    await supervisor.reconcile();
+    await until(() => activations === 2);
+    expect(pageSets).toBe(1);
+    expect(oldWeb.socket.destroyed).toBe(false);
+
+    release();
+    await held;
+    await Promise.race([webClosed, Bun.sleep(3000).then(() => { throw new Error("old process socket did not close"); })]);
+    expect(pageSets).toBe(1);
+    expect(peer.processes.filter(process => process.input.identity.name === "web")).toHaveLength(1);
+    const probe = supervisor.deliver(web.id, webV2, { ...event, trigger: { kind: "tool", id: "page-set", args: {},
+      caller: { kind: "owner", via: null }, firedAt: ports.now().toISOString() } }, { timeoutMs: 250 });
+    await expect(probe).rejects.toMatchObject({ stage: "unavailable" });
+    expect(pageSets).toBe(1);
+    expect(peer.processes.filter(process => process.input.identity.name === "web")).toHaveLength(1);
+    oldWeb.resolveExit();
+    await until(async () => pageSets === 2 && (await file.exists()) && JSON.parse(await file.text())[app.id] === `${app.activeHash} web@${webV2}`);
+    expect(oldWeb.socket.destroyed).toBe(true);
+    expect(activations).toBe(2);
+    expect(peer.processes.some(process => process.input.identity.name === "web" && process.input.codeDir.endsWith(webV2))).toBe(true);
+  } finally {
+    release();
+    const stopping = supervisor.stop();
+    for (const process of peer.processes) process.resolveExit();
+    await stopping;
+  }
+});
+
+test("[KERNEL-205] a concurrent delivery cannot bypass a keepAlive startup failure before backoff", async () => {
+  const f = await fixture({ keepAlive: true }), peer = testModuleProcess(async () => ({}));
+  let holdLookup = false, releaseLookup!: () => void, markLookup!: () => void;
+  const lookupGate = new Promise<void>(resolve => { releaseLookup = resolve; });
+  const lookupEntered = new Promise<void>(resolve => { markLookup = resolve; });
+  const findFirst = f.db.moduleActivation.findFirst.bind(f.db.moduleActivation);
+  Object.defineProperty(f.db.moduleActivation, "findFirst", { configurable: true, value: async (args: Parameters<typeof findFirst>[0]) => {
+    if (holdLookup) { holdLookup = false; markLookup(); await lookupGate; }
+    return findFirst(args);
+  } });
+  let failStart = true;
+  f.ports.sandbox!.startModule = input => {
+    if (failStart) { failStart = false; holdLookup = true; throw new Error("synthetic keepAlive startup failure"); }
+    return peer.startModule(input);
+  };
+  const starting = f.supervisor.start();
+  try {
+    await lookupEntered;
+    expect(f.supervisor.status(f.module.id, f.hash, true).state).toBe("backoff");
+    await expect(f.deliver()).rejects.toMatchObject({ stage: "unavailable" });
+    releaseLookup();
+    await starting;
+    expect(f.supervisor.status(f.module.id, f.hash, true).state).toBe("backoff");
+    f.advance(1000);
+    await until(() => peer.processes.length === 1);
+    expect(peer.processes).toHaveLength(1);
+  } finally {
+    releaseLookup();
+    await f.supervisor.stop();
+  }
+});
+
+test("[KERNEL-205] a timed-out ownership wait never dispatches after the old instance stops", async () => {
+  let finish!: () => void, entered = false;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const f = await fixture({ handler: async (_event, _call, input) => { if (input.codeDir.endsWith(f.hash)) { entered = true; await gate; } return {}; } });
+  try {
+    const old = f.deliver();
+    await until(() => entered);
+    const nextHash = await installTestModuleVersion(f.ports, f.module, f.manifest, "timeout-v2");
+    const next = f.supervisor.deliver(f.module.id, nextHash, event, { timeoutMs: 1000, deadline: f.ports.now().getTime() + 5000 });
+    await until(() => f.supervisor.status(f.module.id, nextHash, false).state === "stopping");
+    f.advance(1000);
+    await expect(next).rejects.toMatchObject({ stage: "unavailable" });
+    expect(f.processes).toHaveLength(1);
+    expect(f.processes[0]!.socket.destroyed).toBe(false);
+    finish();
+    await old;
+    await f.supervisor.stop();
+    expect(f.processes).toHaveLength(1);
+  } finally { finish(); }
+});
+
+test("[KERNEL-205] an unsent timeout leaves the healthy module process available", async () => {
+  let release!: () => void, markDispatch!: () => void, markDispatchDone!: () => void, handled = 0;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const dispatchEntered = new Promise<void>(resolve => { markDispatch = resolve; });
+  const dispatchDone = new Promise<void>(resolve => { markDispatchDone = resolve; });
+  const f = await fixture({ handler: async () => { handled++; return {}; } });
+  try {
+    const pending = f.supervisor.deliver(f.module.id, f.hash, event, { timeoutMs: 1000, dispatch: async send => {
+      markDispatch(); await gate; try { send(); } finally { markDispatchDone(); }
+    } });
+    await dispatchEntered;
+    f.advance(1000);
+    await expect(pending).rejects.toMatchObject({ stage: "unavailable" });
+    release();
+    await dispatchDone;
+    expect((await f.db.moduleRun.findFirstOrThrow({ where: { moduleId: f.module.id } })).output).toBeNull();
+    expect(handled).toBe(0);
+    expect(f.processes).toHaveLength(1);
+    expect(f.processes[0]!.socket.destroyed).toBe(false);
+    await f.deliver();
+    expect(handled).toBe(1);
+    expect(f.processes).toHaveLength(1);
+  } finally { release(); }
+});
+
+test("[KERNEL-205] the final send fence rejects a dispatch released after its deadline", async () => {
+  let now = Date.UTC(2026, 9, 21), release!: () => void, markDispatch!: () => void, markDone!: () => void, handled = 0;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const entered = new Promise<void>(resolve => { markDispatch = resolve; });
+  const done = new Promise<void>(resolve => { markDone = resolve; });
+  const f = await fixture({ handler: async () => { handled++; return {}; } });
+  f.ports.now = () => new Date(now);
+  try {
+    const pending = f.supervisor.deliver(f.module.id, f.hash, event, { timeoutMs: 1000, dispatch: async send => {
+      markDispatch(); await gate; try { send(); } finally { markDone(); }
+    } });
+    await entered;
+    now += 1001;
+    release();
+    await done;
+    await expect(pending).rejects.toMatchObject({ stage: "unavailable" });
+    f.advance(2000);
+    expect(handled).toBe(0);
+    expect(f.processes).toHaveLength(1);
+    expect(f.processes[0]!.socket.destroyed).toBe(false);
+    await f.deliver();
+    expect(handled).toBe(1);
+    expect(f.processes).toHaveLength(1);
+  } finally { release(); }
+});
+
+test("[KERNEL-205] an unconfirmed stop during an ownership wait blocks the replacement", async () => {
+  const f = await fixture();
+  const unknown = new Error("synthetic retirement stop proof unknown");
+  f.expectStopErrors(unknown);
+  const start = f.ports.sandbox!.startModule!;
+  f.ports.sandbox!.startModule = input => {
+    const process = start(input), peer = f.processes.at(-1)!;
+    return { ...process, kill: () => peer.rejectExit(unknown) };
+  };
+  await f.deliver();
+  const nextHash = await installTestModuleVersion(f.ports, f.module, f.manifest, "unknown-stop-v2");
+  await expect(f.supervisor.deliver(f.module.id, nextHash, event)).rejects.toMatchObject({ stage: "unavailable", message: unknown.message });
+  expect(f.supervisor.status(f.module.id, nextHash, false)).toMatchObject({ state: "unknown", error: expect.stringContaining(unknown.message) });
+  expect(f.processes).toHaveLength(1);
+});
+
+test.each(["before", "after"])("[KERNEL-016] independent IPC calls arriving %s retirement avoid a same-hash wait cycle", async timing => {
+  type Call = Parameters<Parameters<typeof testModuleProcess>[0]>[1];
+  const calls = new Map<string, Call>();
+  const holding = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const f = await fixture({ shared: true, uses: ["other.daily"], handler: async (_, call, input) => {
+    if (timing === "after" && input.identity.name === "example" && calls.has("example")) {
+      holding.resolve();
+      await release.promise;
+    } else calls.set(input.identity.name, call);
+    return { result: {} };
+  } });
+  const other = await f.db.module.create({ data: { workspaceId: f.module.workspaceId, name: "other" } });
+  const tools = f.manifest.tools.map(tool => ({ ...tool, visibility: ["modules", "owner"] }));
+  let held: Promise<unknown> | undefined;
+  for (const module of [f.module, other]) {
+    const uses = module === other ? ["example.daily"] : ["other.daily"];
+    const manifest = moduleManifestSchema.parse({ ...f.manifest, name: module.name, tools, uses });
+    const hash = await installTestModuleVersion(f.ports, module, manifest, module.name);
+    await f.supervisor.deliver(module.id, hash, event);
+    if (timing === "after" && module === f.module) {
+      held = f.supervisor.deliver(module.id, hash, event);
+      await holding.promise;
+    }
+  }
+  if (timing === "before") {
+    const deliver = f.supervisor.deliver.bind(f.supervisor);
+    const both = Promise.withResolvers<void>();
+    let arrived = 0;
+    f.supervisor.deliver = async (...args) => {
+      if (++arrived === 2) both.resolve();
+      await both.promise;
+      return deliver(...args);
+    };
+  }
+  for (const { id } of [f.module, other]) {
+    await f.db.module.update({ where: { id }, data: { activationId: crypto.randomUUID() } });
+  }
+  const invoke = (from: string, moduleId: string) => calls.get(from)!("call", {
+    target: { moduleId, tool: "daily" }, args: {}, mode: "sync", reply: false, timeoutMs: 3000,
+  });
+  const first = invoke("other", f.module.id);
+  if (held) {
+    try {
+      await until(() => f.supervisor.status(f.module.id, null, false).state === "stopping");
+      expect(await invoke("example", other.id)).toMatchObject({ error: { code: "unavailable", message: "Module is retiring" } });
+    } finally {
+      release.resolve();
+      await held;
+    }
+    expect(await first).toMatchObject({ result: { output: {} } });
+    return;
+  }
+  const second = invoke("example", other.id);
+  expect(await Promise.race([first, second])).toMatchObject({ error: { code: "cycle" } });
+  expect(await Promise.all([first, second])).toContainEqual(expect.objectContaining({ result: { output: {} } }));
+});
+
+test("[KERNEL-016] the retirement wait edge makes reentrant delivery fail cycle detection", () => {
+  const delivery = () => ({ promise: Promise.resolve({} as never), waits: new Set<Delivery>() });
+  const parent = delivery(), retiring = delivery();
+  const shortWait = linkRetirementWait(parent, [retiring]), longWait = linkRetirementWait(parent, [retiring]);
+  shortWait();
+  expect(parent.waits.has(retiring)).toBe(true);
+  const target = { barrier: parent, closing: false, deliveries: new Map() } as unknown as Instance;
+  try {
+    expect(() => trackDelivery(target, event, new Map([["retiring-run", retiring]]), "retiring-run", async () => ({} as never)))
+      .toThrow("Call would wait on its own lifecycle barrier");
+  } finally { longWait(); }
+  expect(parent.waits.size).toBe(0);
+});
+
+test("[KERNEL-016] retirement waiting rejects a cycle back through the app activation barrier", async () => {
+  const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp("/tmp/cms-retirement-cycle-");
+  const workspace = await db.workspace.create({ data: { name: "retirement-cycle" } });
+  const create = async (name: string, label: string, extra: Record<string, unknown>) => {
+    const module = await db.module.create({ data: { workspaceId: workspace.id, name } });
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "go", description: "go", parameters: { type: "object", properties: {} }, output: {} }], ...extra });
+    const hash = await installTestModuleVersion({ db, dataDir }, module, manifest, label);
+    return { ...module, activeHash: hash, manifest };
+  };
+  const web = await create("web", "w1", { uses: ["app.go"], tools: [
+    { name: "page-set", description: "Register a page", parameters: { type: "object", properties: {} }, output: {} },
+    { name: "hold", description: "Hold an in-flight request", parameters: { type: "object", properties: {} }, output: {} },
+  ] });
+  const app = await create("app", "a1", { activated: true, uses: ["web.page-set"], tools: [
+    { name: "go", description: "go", visibility: ["modules", "owner"], parameters: { type: "object", properties: {} }, output: {} },
+  ] });
+  let pageSets = 0, activations = 0, cycleCode: string | undefined, pageSetCode: string | undefined, release!: () => void, markHold!: () => void, markCallApp!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; }), holdEntered = new Promise<void>(resolve => { markHold = resolve; });
+  const appCallStarted = new Promise<void>(resolve => { markCallApp = resolve; });
+  const peer = testModuleProcess(async (event, call, input) => {
+    const isWebTool = input.identity.name === "web" && event.trigger.kind === "tool";
+    if (isWebTool && event.trigger.id === "page-set") { pageSets++; return {}; }
+    if (isWebTool && event.trigger.id === "hold") {
+      markHold(); await gate; markCallApp();
+      const response = await call("call", { target: "app.go", args: {}, mode: "sync", reply: false });
+      if (response && typeof response === "object" && "error" in response) {
+        const detail = (response as { error?: { code?: string; message?: string } }).error;
+        cycleCode = `${detail?.code}: ${detail?.message}`;
+        return {};
+      }
+    }
+    if (input.identity.name === "app" && event.trigger.kind === "activated") {
+      activations++;
+      const response = await call("call", { target: "web.page-set", args: {}, mode: "sync", reply: false });
+      if (response && typeof response === "object" && "error" in response) {
+        const detail = (response as { error?: { code?: string; message?: string } }).error;
+        pageSetCode = detail?.code;
+        throw Object.assign(new Error(`web.page-set failed: ${detail?.code}:${detail?.message}`), { code: detail?.code });
+      }
+    }
+    return {};
+  });
+  const ports: StewardPorts = { db, dataDir, now: () => new Date("2026-12-13T12:00:00Z"), publicUrl: null,
+    sandbox: { available: true, isolated: true, startModule: peer.startModule } };
+  const supervisor = moduleSupervisor(ports);
+  cleanups.push(async () => { release(); await supervisor.stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
+  try {
+    await supervisor.reconcile();
+    const file = Bun.file(join(dataDir, "platform/activated.json"));
+    await until(async () => pageSets === 1 && (await file.exists()) && JSON.parse(await file.text())[app.id] === `${app.activeHash} web@${web.activeHash}`);
+    const held = supervisor.deliver(web.id, web.activeHash!, { ...event, trigger: { kind: "tool", id: "hold", args: {},
+      caller: { kind: "owner", via: null }, firedAt: ports.now().toISOString() } });
+    await holdEntered;
+    const oldWeb = peer.processes.find(process => process.input.identity.name === "web")!;
+    const appV2 = await installTestModuleVersion({ db, dataDir }, app, app.manifest, "a2");
+    const currentWeb = await db.module.findUniqueOrThrow({ where: { id: web.id } });
+    await db.module.update({ where: { id: web.id }, data: { activationId: `${currentWeb.activationId}-next` } });
+    await supervisor.reconcile();
+    await until(() => activations === 2);
+    expect(pageSets).toBe(1);
+    expect(oldWeb.socket.destroyed).toBe(false);
+    release();
+    await appCallStarted;
+    await held;
+    await until(() => pageSetCode === "cycle" || !!cycleCode?.startsWith("cycle:"));
+    if (pageSetCode === "cycle") {
+      expect(pageSets).toBe(1);
+      expect(JSON.parse(await file.text())[app.id]).toMatchObject({ status: "unconfirmed", signature: `${appV2} web@${web.activeHash}` });
+    } else {
+      await until(async () => pageSets === 2 && (await file.exists()) && JSON.parse(await file.text())[app.id] === `${appV2} web@${web.activeHash}`);
+      expect(JSON.parse(await file.text())[app.id]).toBe(`${appV2} web@${web.activeHash}`);
+    }
+    expect(activations).toBe(2);
+    await supervisor.stop();
+    expect(oldWeb.socket.destroyed).toBe(true);
+  } finally { release(); }
 });
 
 
@@ -713,7 +1128,7 @@ test.each(["handler", "lost", "lost-without-diagnostics"] as const)("unconfirmed
     const file = Bun.file(join(f.ports.dataDir, "platform", "activated.json"));
     expect(JSON.parse(await file.text())[f.module.id]).toMatchObject({ signature: f.hash, status: "unconfirmed" });
     const dependency = await f.db.module.create({ data: { workspaceId: f.module.workspaceId, name: "notify", activeHash: "n1" } });
-    await f.db.moduleVersion.create({ data: { moduleId: dependency.id, hash: "n1", manifest: { name: "notify", entry: "index.ts", effects: [], tests: ["test.ts"] }, source: "user", status: "approved", intent: {}, report: {} } });
+    await f.db.moduleVersion.create({ data: { moduleId: dependency.id, hash: "n1", manifest: { manifestVersion: 1, version: "0.1.0", name: "notify", entry: "index.ts", effects: [], tests: ["test.ts"] }, source: "user", status: "approved", intent: {}, report: {} } });
     for (let pass = 0; pass < 3; pass++) { await f.supervisor.reconcile(); await Bun.sleep(20); }
     await f.supervisor.stop();
     const restarted = createModuleSupervisor(f.ports, { timers: f.timers });
@@ -723,6 +1138,33 @@ test.each(["handler", "lost", "lost-without-diagnostics"] as const)("unconfirmed
     } finally { await restarted.stop(); }
     expect(JSON.stringify(logs.mock.calls)).not.toContain("fixture-value");
   } finally { logs.mockRestore(); }
+});
+
+test("[KERNEL-205] late activation check after an unsent timeout cannot suppress the next announcement", async () => {
+  let handled = 0;
+  const f = await fixture({ handler: async () => { handled++; return {}; } });
+  await f.db.moduleVersion.updateMany({ where: { moduleId: f.module.id }, data: { manifest: { ...f.manifest, activated: true } } });
+  const modules = await f.db.module.findMany();
+  const announcements = new ModuleActivationAnnouncements(f.ports, f.supervisor.deliver.bind(f.supervisor), () => false);
+  const lookup = f.db.module.findUniqueOrThrow.bind(f.db.module);
+  const gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+  Object.defineProperty(f.db.module, "findUniqueOrThrow", { configurable: true, value: async (args: Parameters<typeof lookup>[0]) => {
+    if (args.select?.activationId && f.processes.length) { entered.resolve(); await gate.promise; }
+    return lookup(args);
+  } });
+  const first = announcements.announce(modules);
+  try {
+    await entered.promise;
+    f.advance(1_000_000);
+    await first;
+    expect(handled).toBe(0);
+    gate.resolve();
+    await f.db.module.findMany();
+    await announcements.announce(modules);
+    expect(handled).toBe(1);
+    await announcements.announce(modules);
+    expect(handled).toBe(1);
+  } finally { gate.resolve(); }
 });
 
 test("activation failures proven unsent remain retryable without recording success", async () => {

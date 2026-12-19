@@ -39,7 +39,7 @@ test("output contract size is inclusive and empty schemas round trip without nar
 });
 
 test("tool output is mandatory in strict manifests", () => {
-  const manifest = { name: "fixture", entry: "index.ts", effects: [], tests: ["test.ts"], tools: [
+  const manifest = { manifestVersion: 1, version: "0.1.0", name: "fixture", entry: "index.ts", effects: [], tests: ["test.ts"], tools: [
     { name: "get", description: "Read", parameters: { type: "object" },
         output: {}
     },

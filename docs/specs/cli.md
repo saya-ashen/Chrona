@@ -24,7 +24,7 @@
 
 | ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `CLI-001` | CLI 可执行 | 解析命令 | 注册 start、setup、backup、restore、doctor、admin；start 和 setup 接收 host、port、no-open | 显式选项保留传入值 | `Unit` ([`apps/cli/src/program.bun.test.ts`](../../apps/cli/src/program.bun.test.ts)，`Chrona retains its local commands and explicit start options`) | `tested` |
+| `CLI-001` | CLI 可执行 | 解析命令 | 注册 start、update、setup、service、backup、restore、doctor、admin；start 和 setup 接收 host、port、no-open | 显式选项保留传入值 | `Unit` ([`apps/cli/src/program.bun.test.ts`](../../apps/cli/src/program.bun.test.ts)，`Chrona retains its local commands and explicit start options`) | `tested` |
 | `CLI-002` | 未提供 no-open | 解析 start | 默认 open 为 true | 显式关闭见上一条 | `Unit` ([`apps/cli/src/program.bun.test.ts`](../../apps/cli/src/program.bun.test.ts)，`start parser enables browser opening by default`) | `tested` |
 | `CLI-003` | 普通 CLI 未提供打包启动入口 | 请求 start 或 setup | 返回仅发行二进制支持该命令的明确错误 | 启动入口缺失时不继续运行 | `Integration` ([`apps/cli/src/program.bun.test.ts`](../../apps/cli/src/program.bun.test.ts)，`[CLI-003]`) | `tested` |
 | `CLI-004` | 有发行资源及显式绑定参数 | start | 先初始化私有配置、数据和迁移路径，再启动服务；交互式首次安装 Web 与应用商店前，先说明本地代码以当前用户权限运行、应用审批不是系统沙箱，再询问一次是否安装，默认同意 | 显式 host/port 和 no-open 得以保留；后台启动沿用空内核行为 | `Integration` ([`apps/cli/src/start-server.bun.test.ts`](../../apps/cli/src/start-server.bun.test.ts)，`initializes packaged runtime paths before booting with explicit bind options`) | `tested` |

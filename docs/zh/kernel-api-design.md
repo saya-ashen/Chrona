@@ -8,7 +8,7 @@
 
 ## 1. 设计边界
 
-内核目标提供一个调用原语及七个命名空间：`modules / approvals / secrets / settings / activity / timers / agent`。六个基础命名空间共 38 个工具，加上 `agent` 的 9 个工具后共 47 个。通用 Agent API 归内核，内核不包含具体 Provider；具体 Provider 由独立应用注册，内核不预装或携带具体 Provider，也允许没有 Provider 时启动。此目标替代“Agent 是唯一不可替换内置应用、Pi 是唯一内置 Provider”的旧设计；当前源码已按此合同实现并完成记录中的定向检查，已部署实例仍使用先前版本，离线检查与线上可用性须分别记录。
+内核目标提供一个调用原语及七个命名空间：`modules / approvals / secrets / settings / activity / timers / agent`。六个基础命名空间共 41 个工具，加上 `agent` 的 9 个工具后共 50 个。通用 Agent API 归内核，内核不包含具体 Provider；具体 Provider 由独立应用注册，内核不预装或携带具体 Provider，也允许没有 Provider 时启动。此目标替代“Agent 是唯一不可替换内置应用、Pi 是唯一内置 Provider”的旧设计；当前源码已按此合同实现并完成记录中的定向检查，已部署实例仍使用先前版本，离线检查与线上可用性须分别记录。
 
 内核保留真实身份、路由、精确授权、硬预算、单 Run 队列、租约、取消、实际停止证据、敏感交付、受控生命周期与持久唤醒。通知、会话、记忆、文件业务、页面、应用设置、业务调度策略和多消费者分发由普通应用承担。应用名称不授予权力；本地执行仍是 trusted-local，不承诺隔离同一 OS 用户下的恶意代码。
 
@@ -42,7 +42,7 @@
 
 `callStatus` 表示工具调用是否返回；`modules.operation` 表示生命周期动作是否实际完成。一次成功返回可能只拿到等待审批的业务回执，两者不能混为成功。瞬时 ID、时间戳等允许不同，但关联及行为保证必须满足合同。
 
-## 3. modules：发现、材料与生命周期（13 个）
+## 3. modules：发现、材料与生命周期（14 个）
 
 | API | 功能与主要输入 | 相对改造前实现 |
 | --- | --- | --- |
@@ -54,6 +54,7 @@
 | `source` | 将准入范围内的精确版本材料交给实际获准提交方 | 保留能力，统一字段与返回 |
 | `submit` | 冻结并提交完整材料，返回固定 `receiptId`；不隐式选择 latest | 修改：key 移至选项 |
 | `receipt` | 按 `receiptId`，或准入与原提交 key 查询固定结果。跨提交方应用须在当前获批版本显式声明 `modules.receipt` | 修改 `candidate-check`：改名及选择器 |
+| `register` | 按 `moduleId` 与活动 `hash` 请求重新登记，返回 `requested` | 限管理权限，结果由 `health.registration` 提供，不重复激活 |
 | `enable` | 启用指定 `moduleId` | 修改：身份、幂等与操作返回 |
 | `disable` | 停用应用，保留数据；停止请求与停止确认分开 | 修改：同上 |
 | `rollback` | 选择指定应用的已批准版本；恢复数据另行确认 | 修改：同上 |
@@ -75,7 +76,7 @@
 
 `result` 按操作声明类型，`error` 使用固定错误码；使用判别联合约束各状态允许的字段，不能任意混搭。`done` 表示对应动作的合同后置条件已成立：启停表示持久选择和调用准入已改变，回滚表示版本选择/必要数据恢复已完成，删除表示删除已完成。启停或版本切换不证明进程已退出、新进程已就绪或业务已完成；实际运行与退出证据由 `modules.health` 的 `running / stopping / unknown` 等状态报告，未知停止继续保留容量与数据安全守卫。删除批准不等于数据已删除。操作回执不随应用删除或同名重装消失。
 
-声明 `admin: true` 且 `uses` 匹配对应工具的活跃应用可用固定 `target`、`item`、材料摘要和调用 key 直接提交，也可先用 `modules.admit` 绑定提交方与目标基线，再凭 `admissionId` 导出同一基线或提交。直接 owner 可签发准入，内容读写绑定实际提交应用。Agent Run 通过应用工具准备和提交材料。`modules.admit/source/submit`、应用生命周期操作、`approvals.resolve/withdraw`、`settings.update` 和 `activity.consumer` 由获准入口直调，并从 `audience: "user"` 隐藏。
+声明 `admin: true` 且 `uses` 匹配对应工具的活跃应用可用固定 `target`、`item`、材料摘要和调用 key 直接提交，也可先用 `modules.admit` 绑定提交方与目标基线，再凭 `admissionId` 导出同一基线或提交。直接 owner 可签发准入，内容读写绑定实际提交应用。Agent Run 通过应用工具准备和提交材料。`modules.admit/source/submit`、应用生命周期操作、`approvals.resolve/withdraw`、`settings.update`、`settings.kernel-update`、`settings.update-source` 和 `activity.consumer` 由获准入口直调，并从 `audience: "user"` 隐藏。
 
 候选提交保留材料专用回执，明确区分检查、等待审批、版本获准与当前选中，不能把曾获准当作目前活动。单次仅提交一个应用，使用 `target`、`item`、`member`，保留精确基线、固定材料摘要、丢回复后查询和审批后重查；不提供原子多应用激活。单应用可以经正常提交及明确审批迁移自身数据。不新增独立公开迁移工具；这不是旧架构用户数据迁移授权。
 
@@ -217,8 +218,8 @@ Chrona 接入工具桥、会话关联和运行控制，明确显示必要覆盖�
 | `tools[].agentCallable` | 控制 Agent Run 绑定与工具委托，默认 `true` | 独立于目录发现和确认策略 |
 | HTTP 入口 | `listen` 与 owner 权限独立，不隐式互授 | 修改相关判定 |
 | `tools[].output` | 所有工具必须声明输出 schema | 修改：去除可选输出合同 |
-| 其他 Manifest | 保留 `name / description / entry / tests / packages / secrets / model / effects / keepAlive / activated / listen / content / data / params` | 保留能力，不为改名将 `effects` 换成 `network` |
-| SDK 事件 | `tool / call_result / activated / timer` | 新增公开 `timer`，不恢复旧 schedule 合同 |
+| 其他 Manifest | 保留 `name / description / entry / tests / packages / secrets / model / effects / keepAlive / activated / register / listen / content / data / params` | 保留能力，不为改名将 `effects` 换成 `network` |
+| SDK 事件 | `tool / call_result / activated / register / timer` | 新增公开 `timer`，不恢复旧 schedule 合同 |
 | SDK 方法 | `call / callStatus / serve / exec / paths / secret / token` | 保留能力，更新调用与身份类型 |
 
 

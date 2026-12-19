@@ -62,11 +62,11 @@ async function fixture() {
     return { kind: "module" as const, module: name, moduleId: module.id, hash };
   }
   const provider = await install("test-provider", "provider-v1", testProviderManifest);
-  const caller = await install("provenance-caller", "caller-v1", {
+  const caller = await install("provenance-caller", "caller-v1", { manifestVersion: 1, version: "0.1.0",
     name: "provenance-caller", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["agent.run", "provenance-target.observe"],
     tools: [{ name: "forward", description: "Forward untrusted arguments", visibility: ["kernel"], parameters, output: {} }],
   });
-  const target = await install("provenance-target", "target-v1", {
+  const target = await install("provenance-target", "target-v1", { manifestVersion: 1, version: "0.1.0",
     name: "provenance-target", entry: "index.ts", tests: ["test.ts"], effects: [],
     tools: [{ name: "observe", description: "Observe provenance", visibility: ["modules"], idempotent: true, parameters, output: {} }],
   });
@@ -152,7 +152,8 @@ test("retained delivery preserves the original Run and caller after a newer Run 
   const { deadlineAt, ...identity } = original.call!;
   expect(deadlineAt).toBeDefined();
   expect(replay).toMatchObject({ args: original.args, caller: original.caller, call: { ...identity, attempt: 2 } });
-  expect(replay.call?.deadlineAt).toBeUndefined();
+  // Each delivery has its own budget, independent of the original caller's wait.
+  expect(Date.parse(replay.call!.deadlineAt!)).toBeGreaterThan(Date.parse(deadlineAt!));
   expect(replay.call!.executionRunId).toBe(f.run.id);
   expect(replay.call!.executionRunId).not.toBe(newer.run.id);
   expect(settled).toMatchObject({ runId: f.run.id, callerModuleId: f.caller.moduleId, callerHash: f.caller.hash, attempts: 2, status: "succeeded" });

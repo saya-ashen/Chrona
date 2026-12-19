@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { Prisma } from "@chrona/db";
-import { callerSchema, moduleManifestSchema } from "@chrona/contracts/steward";
+import { callerSchema, matchesUse, moduleManifestSchema } from "@chrona/contracts/steward";
 import { candidateAdmissionInputSchema, candidateReceiptSchema } from "../../../contracts/src/steward/module-candidates";
 import type { Caller } from "./module-call-types";
-import { moduleVersionGit, type ModuleContext, type ModuleVersion } from "./module-context";
+import { intentSchema, moduleVersionGit, type ModuleContext, type ModuleVersion } from "./module-context";
 import { StewardError } from "../errors";
-import { isAdminCaller } from "./module-owner";
+import { currentCallerManifest, isAdminCaller } from "./module-owner";
 import { readStoredVersionMaterial, moduleMaterialDigest } from "./module-artifacts";
 import { assertPinnedCommit, moduleGitHash } from "./module-git";
 import { assertExternalModule, assertExternalName } from "./module-identity";
@@ -72,6 +72,7 @@ export async function readCandidateSetIn(context: ModuleContext, db: CandidateDb
   const row = await db.candidateReceipt.findFirst({ where: { id: receiptId, admission: { workspaceId: context.workspaceId } }, include: { admission: true } });
   return row ? candidateSetSchema.parse({ receiptId: row.id, admissionId: row.admissionId, requestKey: row.requestKey, submitter: {
     moduleId: row.admission.submitterModuleId, hash: row.admission.submitterHash }, state: row.state, approvalId: row.approvalId,
+    ...(row.activationFailed ? { activationFailed: true } : {}),
     member: z.array(candidateSetSchema.shape.member).length(1).parse(row.members)[0] }) : null;
 }
 async function assertUnboundVersion(context: ModuleContext, id: string) {
@@ -116,6 +117,26 @@ async function assertCandidateMemberIn(context: ModuleContext, db: CandidateDb, 
     throw new StewardError("conflict", "Fixed candidate material digest changed");
   }
 }
+// Only a frozen, owner-reviewed Git update can survive a change of its issuing application.
+// The original caller still owns the receipt and cannot submit new work under its retired hash.
+async function reviewedSuccessor(db: CandidateDb, workspaceId: string, issuer: Caller, set: CandidateSet) {
+  if (issuer.kind !== "module" || issuer.moduleId !== set.submitter.moduleId || issuer.hash !== set.submitter.hash) return;
+  const app = await db.module.findUnique({ where: { id: issuer.moduleId }, select: { activeHash: true } });
+  if (!app?.activeHash || app.activeHash === issuer.hash) return;
+  if (!await requiresReviewedUpdate(db, issuer, set)) return;
+  const successor = { ...issuer, hash: app.activeHash };
+  const current = await currentCallerManifest(db, workspaceId, successor);
+  if (current?.admin && ["admit", "submit"].every(tool => matchesUse(current.uses, "modules", tool))) return successor;
+}
+async function requiresReviewedUpdate(db: CandidateDb, issuer: Extract<Caller, { kind: "module" }>, set: CandidateSet) {
+  if (!set.member.sourceCommit || !set.member.expectedActiveHash) return false;
+  const candidate = await db.moduleVersion.findUnique({ where: { id: set.member.versionId }, select: { intent: true } });
+  if (!intentSchema.safeParse(candidate?.intent).data?.requireApproval) return;
+  const previous = await db.moduleVersion.findFirst({ where: { moduleId: issuer.moduleId, hash: issuer.hash, status: "approved" },
+    select: { manifest: true } });
+  const original = moduleManifestSchema.safeParse(previous?.manifest).data;
+  return original?.admin && original.name === issuer.module;
+}
 /** Final transaction fence, also called after a credential approval. */
 export async function assertCandidateSetIn(context: ModuleContext, db: CandidateDb, set: CandidateSet) {
   const stored = await readCandidateSetIn(context, db, set.receiptId);
@@ -125,8 +146,9 @@ export async function assertCandidateSetIn(context: ModuleContext, db: Candidate
   if (admission.receiptId !== set.receiptId ||
     candidateDigest(admission.input.submitter) !== candidateDigest(set.submitter)) throw new StewardError("conflict",
     "Candidate admission binding changed");
-  await assertCandidateIssuer(db, context.workspaceId, admission.issuer);
-  await assertCandidateSubmitter(db, context.workspaceId, set.submitter);
+  const successor = await reviewedSuccessor(db, context.workspaceId, admission.issuer, set);
+  await assertCandidateIssuer(db, context.workspaceId, successor ?? admission.issuer);
+  await assertCandidateSubmitter(db, context.workspaceId, successor ?? set.submitter);
   await assertCandidateMemberIn(context, db, set, admission, set.member);
 }
 export async function setCandidateSetStateIn(context: ModuleContext, db: CandidateDb, set: CandidateSet, state: CandidateSet["state"],
@@ -137,7 +159,11 @@ export async function setCandidateSetStateIn(context: ModuleContext, db: Candida
     if (state !== stored.state) throw new StewardError("conflict", "Candidate receipt is terminal");
     return;
   }
-  await db.candidateReceipt.update({ where: { id: set.receiptId }, data: { state, approvalId } });
+  const activationFailed = state === "rejected" && !!approvalId && !!await db.approval.findFirst({
+    where: { id: approvalId, moduleId: set.member.moduleId, action: "activate_module", status: "approved" }, select: { id: true },
+  });
+  await db.candidateReceipt.update({ where: { id: set.receiptId }, data: { state, approvalId, activationFailed } });
+  return activationFailed;
 }
 
 export class CandidateIdentityError extends StewardError {

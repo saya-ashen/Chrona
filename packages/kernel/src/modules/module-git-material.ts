@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { moduleMaterialEntryPath, MODULE_MATERIAL_FILE, MODULE_SOURCE_MAX_BYTES, MODULE_SOURCE_MAX_FILES,
   MODULE_ARTIFACT_MAX_BYTES, MODULE_ARTIFACT_MAX_FILE_BYTES, isModuleMaterialPath, type ModuleMaterial } from "../../../contracts/src/steward/module-material";
-import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { manifestHeaderError, moduleManifestSchema } from "@chrona/contracts/steward";
 import { StewardError, parseInput } from "../errors";
 import type { ModuleContext } from "./module-context";
 import { moduleMaterialDigest, moduleMaterialRecord, moduleSourceFiles } from "./module-artifacts";
@@ -60,6 +60,8 @@ export function materialManifest(files: ModuleFile[], name: string) {
   let raw: unknown;
   try { raw = JSON.parse(decode.decode(manifestFile?.bytes ?? new Uint8Array())); }
   catch (error) { throw Object.assign(new StewardError("invalid", "Candidate module.json is missing or invalid"), { cause: error }); }
+  const error = manifestHeaderError(raw);
+  if (error) throw new StewardError("invalid", error);
   const manifest = parseInput(moduleManifestSchema, raw);
   const record = moduleMaterialRecord(files);
   const has = (path: string) => files.some(file => file.path === path) || record?.artifacts.some(file => file.path === path);

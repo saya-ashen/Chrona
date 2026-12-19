@@ -40,7 +40,7 @@ test.each([
   try {
     const workspaceId = (await db.workspace.create({ data: { name: "finalization" } })).id;
     const module = await db.module.create({ data: { workspaceId, name: "fixture-app", activeHash: "hash", status: "active" } });
-    await db.moduleVersion.create({ data: { moduleId: module.id, hash: "hash", manifest: { name: "fixture-app", entry: "index.ts", keepAlive: true, effects: [], uses: ["agent.run", "agent.read"], tests: ["test.ts"] }, status: "approved", source: "user", intent: {}, report: {} } });
+    await db.moduleVersion.create({ data: { moduleId: module.id, hash: "hash", manifest: { manifestVersion: 1, version: "0.1.0", name: "fixture-app", entry: "index.ts", keepAlive: true, effects: [], uses: ["agent.run", "agent.read"], tests: ["test.ts"] }, status: "approved", source: "user", intent: {}, report: {} } });
     const origin = { ...kernelOrigin(workspaceId), caller: { kind: "module" as const, module: module.name, moduleId: module.id, hash: "hash" } };
     const run = (await callSync(ports, origin, "agent.run", { prompt: "Work once" }, { key: "run" })).output as { runId: string; contextId: string };
     runId = run.runId;

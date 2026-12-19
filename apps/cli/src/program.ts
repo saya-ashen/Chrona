@@ -20,6 +20,15 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       if (!options.startServer) throw new Error("chrona start is only available in packaged Chrona binaries.");
       await options.startServer(input);
     });
+  program.command("update").description("Check for kernel updates on the running local instance")
+    .option("--data-dir <path>", "Running instance data directory").option("--source <url>", "Official or trusted developer feed")
+    .option("--protocol", "Print the supported trial protocol")
+    .option("--status", "Read current update status").option("--cancel", "Cancel pending update")
+    .option("--apply <digest>", "Confirm this exact build for installation when idle")
+    .action(async options => {
+      if (options.protocol) return console.log("chrona-trial-v1");
+      await (await import("./update-runtime")).updateCommand(options);
+    });
   program.command("setup").description("Install Web and App Store and start browser onboarding")
     .option("--host <host>", "Host to bind")
     .option("--port <port>", "Port to bind")

@@ -7,6 +7,7 @@ import type { ApprovedAction } from "../ports";
 import { StewardError } from "../errors";
 import { assertDynamicModuleActivation, expireModuleApprovals, requireModule, type ModuleContext } from "./module-context";
 import { dataEmpty, snapshotAt, type Restore } from "./module-data";
+import { assertCompatible } from "./module-compatibility";
 import { activateIn, startMigration } from "./module-generation";
 import { withMaterialPublication } from "./module-artifacts";
 import { moduleGitHash } from "./module-git";
@@ -51,6 +52,7 @@ async function prepareApproved(context: ModuleContext, tx: Prisma.TransactionCli
   if (restore && (restore.schema !== to || snapshotAt(context, moduleId,
     to) !== restore.snapshotAt)) throw new StewardError("conflict", "Module restore snapshot is missing or changed");
   if (restore || (from !== null && to > from && !await dataEmpty(join(context.platform, "data", moduleId)))) {
+    await assertCompatible(tx, context.workspaceId, manifest.name, manifest);
     const startedAt = await startMigration(context, tx, moduleId, hash, { from, to });
     return { module, version, manifest, from, to, startedAt };
   }
@@ -128,6 +130,7 @@ async function prepareRollback(context: ModuleContext, tx: Prisma.TransactionCli
     if (!at) throw new StewardError("conflict", `没有 schema ${to} 的数据快照，无法回滚到该版本`);
     return { restore: { schema: to, snapshotAt: at }, module };
   }
+  await assertCompatible(tx, context.workspaceId, manifest.name, manifest);
   const startedAt = await startMigration(context, tx, moduleId, hash, { from, to });
   return { migration: { module, version, manifest, from, to, startedAt } };
 }

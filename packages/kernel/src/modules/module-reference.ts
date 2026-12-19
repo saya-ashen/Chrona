@@ -5,7 +5,7 @@ import { listSystemModules, type Caller, type SystemTool, type Tool } from "./mo
 import { discoveryAdmission } from "./module-call-admission";
 import { StewardError } from "../errors";
 
-type Reference = { target: string; moduleId?: string; source: { kind: "system" | "module"; hash: string | null }; tool: SystemTool | Tool };
+type Reference = { target: string; moduleId?: string; provides?: Record<string, string>; source: { kind: "system" | "module"; hash: string | null }; tool: SystemTool | Tool };
 /** Batch only current approved versions, without loading historical manifests or runtime evidence. */
 export async function activeModuleReferences(ports: StewardPorts, workspaceId: string) {
   const modules = (await ports.db.module.findMany({ where: { workspaceId, status: "active", activeHash: { not: null } }, orderBy: {
@@ -20,7 +20,7 @@ export async function activeModuleReferences(ports: StewardPorts, workspaceId: s
   return modules.flatMap(module => {
     const version = byModule.get(module.id), manifest = moduleManifestSchema.safeParse(version?.manifest).data;
     if (!manifest || version?.hash !== module.activeHash) return [];
-    return manifest.tools.map(tool => ({ target: `${module.name}.${tool.name}`, source: { kind: "module" as const,
+    return manifest.tools.map(tool => ({ provides: manifest.provides, target: `${module.name}.${tool.name}`, source: { kind: "module" as const,
       hash: module.activeHash! }, moduleId: module.id, tool }));
   });
 }
@@ -44,8 +44,9 @@ async function exactReference(ports: StewardPorts, workspaceId: string, target: 
   const version = await ports.db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: module.activeHash } },
     select: { status: true, manifest: true } });
   if (version?.status !== "approved") return;
-  const tool = moduleManifestSchema.safeParse(version.manifest).data?.tools.find(tool => tool.name === toolName);
-  return tool ? { target, source: { kind: "module", hash: module.activeHash }, moduleId: module.id, tool } : undefined;
+  const manifest = moduleManifestSchema.safeParse(version.manifest).data;
+  const tool = manifest?.tools.find(tool => tool.name === toolName);
+  return tool ? { target, provides: manifest?.provides, source: { kind: "module", hash: module.activeHash }, moduleId: module.id, tool } : undefined;
 }
 
 function retryDescription(idempotent: boolean) {
@@ -64,7 +65,7 @@ export async function interfaceReference(ports: StewardPorts, workspaceId: strin
   const canRead = caller ? await discoveryAdmission(ports.db, caller, workspaceId) : () => true;
   const visible = (entry: Reference) => {
     const name = entry.target.split(".")[0]!;
-    return canRead(entry.tool, { name, id: entry.moduleId ?? `system:${name}` });
+    return canRead(entry.tool, { name, provides: entry.provides, id: entry.moduleId ?? `system:${name}` });
   };
   if (target) {
     const entry = await exactReference(ports, workspaceId, target);

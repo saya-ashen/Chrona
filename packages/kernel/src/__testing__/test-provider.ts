@@ -86,7 +86,7 @@ export async function createTestAgentContext(db: StewardPorts["db"], workspaceId
     where: { moduleId_hash: { moduleId: module.id, hash: "context-test-v1" } },
     create: {
       moduleId: module.id, hash: "context-test-v1", status: "approved", source: "user", intent: {}, report: {},
-      manifest: { name: module.name, entry: "index.ts", keepAlive: true, effects: [], tests: ["test.ts"] },
+      manifest: { manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", keepAlive: true, effects: [], tests: ["test.ts"] },
     }, update: {},
   });
   return db.agentContext.create({ data: { workspaceId, ownerId: "owner", moduleId: module.id, hash: "context-test-v1" } });

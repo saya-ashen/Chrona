@@ -33,7 +33,7 @@ Chrona/docs/specs/
 ├── README.md                                  # 本规范与全局 ID 前缀注册表
 ├── invariants.md                              # 全局系统不变量（INV-xxx）
 ├── journeys.md                                # 跨模块端到端核心用户旅程（JOURNEY-xxx）
-├── kernel.md                                  # 通用内核与 47 个公开工具（KERNEL-xxx）
+├── kernel.md                                  # 通用内核与 50 个公开工具（KERNEL-xxx）
 ├── host.md                                    # 模块宿主、脚本环境与资源计量（HOST-xxx）
 ├── sdk.md                                     # 应用 SDK 与公开 wire/manifest 合同（SDK-xxx）
 ├── db.md                                      # SQLite 迁移、事务、运行锁与备份恢复（DB-xxx）

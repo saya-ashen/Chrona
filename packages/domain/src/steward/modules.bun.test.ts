@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { matchesUse, moduleManifestSchema, moduleCallSchema, moduleEventReplySchema } from "@chrona/contracts/steward";
 
-const manifest = {
+const manifest = { manifestVersion: 1, version: "0.1.0",
   name: "price-watch", entry: "index.ts",
   keepAlive: true,
   effects: ["network"], uses: ["notify.send", "agent.run"], tests: ["test.ts"],

@@ -98,6 +98,7 @@ export async function createModuleChannel<Scope = unknown>({ onCall, timers = gl
       if ("error" in reply || Object.keys(reply.result).length) throw new Error("Invalid SDK ping reply");
     },
     connected: () => !closed && transport.connected(),
+    busy: () => inflight.size > 0 || pending.size > 0,
     diagnostics: () => [...records],
     /** Resolves true when it had to wait for calls the module was still waiting on. */
     drained: async () => { const waiting = [...inflight]; await Promise.allSettled(waiting); return waiting.length > 0; },

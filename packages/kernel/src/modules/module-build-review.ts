@@ -21,6 +21,7 @@ import { recordApprovalFact } from "../notification-facts";
 import { dataEmpty } from "./module-data";
 import { redactSensitiveText } from "@chrona/logging/redaction";
 import { activateIn } from "./module-generation";
+import { ActivationConflict } from "./module-compatibility";
 import { audit } from "../audit";
 import { codeDifference, compactDiff, continuityPreview, insertCodeDiff } from "./module-preview";
 
@@ -238,6 +239,10 @@ async function recoveredReviewMaterial(context: ModuleContext, version: ModuleVe
   const needsMigration = module.dataSchema !== null && manifest.data.schema > module.dataSchema && !await dataEmpty(join(context.platform, "data", module.id));
   return { version, module, report, files, needsMigration };
 }
+function terminalReviewError(error: unknown): error is StewardError {
+  return error instanceof ModuleIdentityError || error instanceof ExactReleaseUpdateError ||
+    error instanceof CandidateIdentityError || error instanceof ActivationConflict;
+}
 const recoveringReviews = new WeakMap<ModuleContext["db"], Set<string>>();
 /** Resume exact approved effects or repair never-created reviews; denied/expired cards stay resolved. */
 export async function recoverReviews(context: ModuleContext) {
@@ -253,11 +258,13 @@ export async function recoverReviews(context: ModuleContext) {
         if (version.status === "rejected") { await refreshCandidateReceipt(context, version); continue; }
         await recoverReview(context, version);
       } catch (error) {
-        if (error instanceof ModuleIdentityError || error instanceof ExactReleaseUpdateError || error instanceof CandidateIdentityError) {
+        if (terminalReviewError(error)) {
           console.error(JSON.stringify({ component: "module-build", event: "review.rejected", versionId: version.id, error: error.message }));
-          await db.moduleVersion.updateMany({ where: { id: version.id, status: "pending_review" }, data: { status: "rejected",
-            report: json({ ...(version.report as BuildReport), errors: [error.message] }) } });
-          await expireModuleApprovals(context, version.moduleId);
+          await db.$transaction(async tx => {
+            const changed = await tx.moduleVersion.updateMany({ where: { id: version.id, status: "pending_review" }, data: { status: "rejected",
+              report: json({ ...(version.report as BuildReport), errors: [error.message] }) } });
+            if (changed.count) await expireModuleApprovals(context, version.moduleId, tx);
+          });
           await refreshCandidateReceipt(context, version);
           continue;
         }

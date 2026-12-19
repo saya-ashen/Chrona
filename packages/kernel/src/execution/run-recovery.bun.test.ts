@@ -14,7 +14,7 @@ beforeEach(async () => {
   workspaceId = (await db.workspace.create({ data: { name: "recovery" } })).id;
   ports = { db, dataDir: await mkdtemp(join(tmpdir(), "chrona-recovery-")), now: () => time, publicUrl: null };
   const module = await db.module.create({ data: { workspaceId, name: "recovery-app", activeHash: "hash", status: "active" } });
-  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "hash", manifest: { name: "recovery-app", entry: "index.ts", keepAlive: true, effects: [], uses: [], tests: ["test.ts"] }, status: "approved", source: "user", intent: {}, report: {} } });
+  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "hash", manifest: { manifestVersion: 1, version: "0.1.0", name: "recovery-app", entry: "index.ts", keepAlive: true, effects: [], uses: [], tests: ["test.ts"] }, status: "approved", source: "user", intent: {}, report: {} } });
   principal = { workspaceId, ownerId: "owner", caller: { kind: "module", moduleId: module.id, hash: "hash" } };
   sessionId = (await admitContextPrimitive(ports, principal, "context", { requestKey: "context" }) as { contextId: string }).contextId;
 });

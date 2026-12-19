@@ -11,7 +11,10 @@ import { injectedModules, localModules, systemModules } from "./module-registry"
 type Db = StewardPorts["db"] | Prisma.TransactionClient;
 
 /** Target identity and delivery fences share one resolution policy. */
-export type Target = { module: { id: string; name: string; activeHash: string; workspaceId: string }; tool: RoutedTool; system?: SystemModule };
+export type Target = {
+  module: { id: string; name: string; activeHash: string; workspaceId: string; provides?: Record<string, string> };
+  tool: RoutedTool; system?: SystemModule;
+};
 export function assertExpectedRequest(requested: RoutedTarget, expected?: ExpectedModuleTarget) {
   if (typeof requested !== "string" && expected && requested.moduleId !== expected.moduleId) {
     throw new CallError("conflict", "Target and expected identity differ");
@@ -113,7 +116,7 @@ export async function resolveTarget(db: Db, workspaceId: string, target: string)
   const manifest = moduleManifestSchema.safeParse(version?.manifest).data;
   const tool = manifest?.tools.find(candidate => candidate.name === name.tool);
   if (!manifest || !tool) return new CallError("not_found", `Tool ${target} not found`);
-  return { module: { ...module, activeHash: module.activeHash }, tool };
+  return { module: { ...module, activeHash: module.activeHash, provides: manifest.provides }, tool };
 }
 
 /** An id-based route must still resolve to that exact application. */

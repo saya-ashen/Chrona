@@ -16,7 +16,7 @@ import {
 import { dirname, resolve, sep } from "node:path";
 import { Database } from "bun:sqlite";
 
-import { acquireSqliteRuntimeLock, type SqliteRuntimeLock } from "./sqlite-runtime-lock";
+import { acquireSqliteRuntimeLock, resumeSqliteRuntimeLock, type SqliteRuntimeLock } from "./sqlite-runtime-lock";
 import { ensurePrivateDirectory, secureGeneratedPrivateFile, sqlitePathFromFileUrl } from "./sqlite-url";
 
 import { backupDataFiles, backupDataRoots, recoverDataFiles, replaceDataFiles, stageDataFiles, type RestoreDataFiles } from "./sqlite-backup-files";
@@ -124,7 +124,13 @@ function assertPrivateProcessesStopped(dataDir: string, preservedRoots: string[]
   }
 }
 
-export function backupSqliteDatabase(databaseUrl: string, outputPath: string, dataDir?: string): SqliteBackupResult {
+function maintenanceLock(url: string, held?: SqliteRuntimeLock) {
+  if (!held) return acquireSqliteRuntimeLock(url);
+  resumeSqliteRuntimeLock(url, held.createdAt);
+  return null;
+}
+
+export function backupSqliteDatabase(databaseUrl: string, outputPath: string, dataDir?: string, held?: SqliteRuntimeLock): SqliteBackupResult {
   const sourcePath = requireFilePath(databaseUrl);
   const backupPath = resolve(outputPath);
   if (!existsSync(sourcePath)) {
@@ -136,7 +142,7 @@ export function backupSqliteDatabase(databaseUrl: string, outputPath: string, da
 
   if (dataDir) assertOutsideDataRoots(dataDir, sourcePath, backupPath);
   createPrivateDirectory(dirname(backupPath));
-  const lock = dataDir ? acquireSqliteRuntimeLock(databaseUrl) : null;
+  const lock = dataDir ? maintenanceLock(databaseUrl, held) : null;
   try {
     if (existsSync(restoreMarkerPath(sourcePath))) throw new Error("Recover the interrupted restore before creating a backup.");
     if (dataDir) assertPrivateProcessesStopped(dataDir);
@@ -383,14 +389,15 @@ export function restoreSqliteDatabase(
   databaseUrl: string,
   inputPath: string,
   options: RestoreOptions = {},
+  held?: SqliteRuntimeLock,
 ): Omit<SqliteBackupResult, "omitted"> & { recoveryPath: string | null } {
   if (options.dataDir) assertOutsideDataRoots(options.dataDir, requireFilePath(databaseUrl), resolve(inputPath));
-  const lock = acquireSqliteRuntimeLock(databaseUrl);
+  const lock = held ? resumeSqliteRuntimeLock(databaseUrl, held.createdAt) : acquireSqliteRuntimeLock(databaseUrl);
   try {
     if (options.dataDir) assertPrivateProcessesStopped(options.dataDir);
     return restoreWithLock(lock, databaseUrl, inputPath, options);
   } finally {
-    lock.release();
+    if (!held) lock.release();
   }
 }
 

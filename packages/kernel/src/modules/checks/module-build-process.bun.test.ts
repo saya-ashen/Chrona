@@ -32,7 +32,7 @@ function fixture({ call = false, exitOnPing = false }: { call?: boolean; exitOnP
     return { pid: 1, exited: exit.promise, stderr: () => "", kill() { killed = true; void peer.close(); } };
   };
   const context = { ports: { sandbox: { available: true, startModule } } } as unknown as ModuleContext;
-  const manifest = (listen = false) => moduleManifestSchema.parse({ name: "startup", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], ...(listen ? { listen: "/api/startup" } : {}) });
+  const manifest = (listen = false) => moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "startup", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], ...(listen ? { listen: "/api/startup" } : {}) });
   return { context, manifest, messages, ping: ping.promise, reply: reply.promise, killed: () => killed,
     report(endpoint = "http://127.0.0.1:32123") { peer.send({ type: "http-ready", endpoint }); } };
 }

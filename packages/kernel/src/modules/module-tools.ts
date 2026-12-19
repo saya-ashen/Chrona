@@ -8,7 +8,8 @@ import { audit } from "../audit";
 import { CallError, callSync, listSystemModules, type SystemTool } from "./module-calls";
 
 type Scope = { workspaceId: string };
-type Entry = { name: string; module: { id: string; name: string; activeHash: string | null }; manifest: { description?: string; admin?: boolean;
+type Entry = { name: string; module: { id: string; name: string; activeHash: string | null };
+  manifest: { description?: string; admin?: boolean; provides?: Record<string, string>;
   tools: (SystemTool | ModuleTool)[] }; tool: SystemTool | ModuleTool; direct: boolean; system?: true };
 /** Chrona's own interfaces (v2-13): always direct, few, and part of how the Provider works. */
 function systemEntries(): Entry[] {

@@ -17,7 +17,7 @@ async function fixture(name: string) {
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp(join(tmpdir(), "chrona-secret-claims-"));
   cleanups.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspaceId = (await db.workspace.create({ data: { name: "secrets" } })).id;
-  const manifest = moduleManifestSchema.parse({ name: "consumer", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["secrets.get"], secrets: [name] });
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "consumer", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["secrets.get"], secrets: [name] });
   const module = await db.module.create({ data: { workspaceId, name: manifest.name, activeHash: "v1" } });
   const where = { moduleId_hash: { moduleId: module.id, hash: "v1" } };
   await db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", manifest, source: "provider", intent: {}, report: {}, status: "approved" } });

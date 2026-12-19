@@ -14,7 +14,7 @@ registerSystemModule(modules);
 const closes: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close(); });
 const owner: Caller = { kind: "owner", via: null }, hash = "a".repeat(64);
-const manifest = (name: string, admin = false) => moduleManifestSchema.parse({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], admin, uses: admin ? ["modules.*"] : [] });
+const manifest = (name: string, admin = false) => moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], admin, uses: admin ? ["modules.*"] : [] });
 async function fixture() {
   const db = testDb(), dataDir = await mkdtemp("/tmp/chrona-candidate-refusal-");
   closes.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });

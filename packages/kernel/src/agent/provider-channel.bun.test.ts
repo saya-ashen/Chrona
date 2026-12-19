@@ -89,8 +89,22 @@ test("expiry rejects late approval and returns cancellation; queued notice is su
   expect(await result).toEqual({ decision: "cancel" });
   expect((await api.provider.list())[0]!.interactions[0]!.status).toBe("expired");
   // A durable withdrawal exists even if no notification application is running.
-  expect((await db.kernelFact.findMany({ where: { consumedAt: null } })).map(row => row.payload)).toContainEqual({ type: "withdraw", data: { key: `provider-input:${f.run.id}` } });
+  expect((await db.kernelFact.findMany({ where: { consumedAt: null } })).map(row => row.payload)).toContainEqual({ type: "withdraw", data: { key: `provider-input:${f.run.id}:${request.id}` } });
   expect(await db.moduleInvocation.count({ where: { target: "notify", tool: "withdraw" } })).toBe(0);
+});
+test("[KERNEL-060] [KERNEL-061] a later question on the same run has its own notice and withdrawal", async () => {
+  const f = await fixture();
+  for (const count of [1, 2]) {
+    const answer = f.channel.events.question(question(), f.controller.signal);
+    const request = await waiting();
+    const key = `provider-input:${f.run.id}:${request.id}`;
+    const facts = (await db.kernelFact.findMany()).map(row => row.payload);
+    expect(facts).toContainEqual(expect.objectContaining({ type: "notice", data: expect.objectContaining({ key, questionId: request.id }) }));
+    expect(facts).not.toContainEqual({ type: "withdraw", data: { key } });
+    await api.provider.answer(request.id, { decision: "cancel" });
+    await answer;
+    expect(await db.kernelFact.count()).toBe(count * 2);
+  }
 });
 test("restart/no live process cannot reuse pending requests", async () => {
   const f = await fixture(), result = f.channel.events.question(question(), f.controller.signal), request = await waiting();
@@ -118,7 +132,7 @@ test("progress is safe, deduplicated and bounded; requests publish durable notif
   for (let i = 0; i < 350; i++) await f.channel.events.progress({ phase: i % 2 ? "reading" : "writing", tool: null });
   const result = f.channel.events.question(question(), f.controller.signal), request = await waiting();
   // Notification budgets belong to notify; the kernel publishes a normal request fact.
-  expect(await notice(db)).toMatchObject({ kind: "provider-input-required", idempotencyKey: `provider-input:${f.run.id}` });
+  expect(await notice(db)).toMatchObject({ kind: "provider-input-required", idempotencyKey: `provider-input:${f.run.id}:${request.id}` });
   await api.provider.answer(request.id, { decision: "cancel" }); expect(await result).toEqual({ decision: "cancel" });
   await f.channel.close();
   expect(await db.runEvent.count()).toBe(300);

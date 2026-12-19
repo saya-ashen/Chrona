@@ -5,7 +5,7 @@ import manifestJson from "../../schemas/module-manifest.json";
 import { isEntryModule, listenPaths, matchesUse, moduleManifestSchema, moduleRuntimeParams, secretSpecSchema } from "./index";
 import { moduleToolSchema } from "./module-tool";
 
-const current = { name: "sample-app", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: ["network"], uses: ["notify.send"] };
+const current = { manifestVersion: 1, version: "0.1.0", name: "sample-app", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: ["network"], uses: ["notify.send"] };
 
 const committedManifest = z.fromJSONSchema(manifestJson as unknown as Parameters<typeof z.fromJSONSchema>[0]);
 

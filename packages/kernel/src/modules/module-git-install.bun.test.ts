@@ -1,3 +1,4 @@
+import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
 import { moduleContext } from "./module-context";
 import { proposeInitialGit } from "./module-proposal";
 import { afterEach, expect, test } from "bun:test";
@@ -32,7 +33,7 @@ function git(cwd: string, args: string[], input?: string) {
 
 async function writeApp(dir: string, marker: string) {
   await mkdir(dir, { recursive: true });
-  const manifest = moduleManifestSchema.parse({ name, entry: "index.ts", tools: [{
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tools: [{
     name: "state", description: "Read or write the saved fixture state", visibility: ["owner"],
     parameters: { type: "object", properties: { save: { type: "string" } } },
     output: { type: "object", required: ["marker", "saved"], additionalProperties: false,
@@ -81,7 +82,7 @@ async function fixture() {
   // Bootstrap the already-approved caller. The target app uses only governed lifecycle operations.
   const hash = "a".repeat(64);
   const author = await db.module.create({ data: { workspaceId: workspace.id, name: "git-author", activeHash: hash } });
-  const manifest = moduleManifestSchema.parse({ name: author.name, entry: "index.ts", admin: true, uses: ["modules.*"], tools: [{
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: author.name, entry: "index.ts", admin: true, uses: ["modules.*"], tools: [{
     name: "author", description: "Fixture submitter", parameters: { type: "object", properties: {} }, output: {},
   }] });
   await db.moduleVersion.create({ data: { moduleId: author.id, hash, manifest, intent: {}, report: {}, source: "user", status: "approved" } });
@@ -149,7 +150,7 @@ async function fixture() {
     await submit({ admissionId }, "legacy", "legacy");
     return install("legacy");
   }
-  return { content, dataDir, resources, workspace, ports, modules, admit, ownerCall, authorCall, submit, receipt, describe, history, repository, state, resolve, install, legacy };
+  return { author, manifest, content, dataDir, resources, workspace, ports, modules, admit, ownerCall, authorCall, submit, receipt, describe, history, repository, state, resolve, install, legacy };
 }
 
 test("[CLI-009] Git bootstrap keeps its official update baseline through approval and a later Git update", async () => {
@@ -225,6 +226,71 @@ test("[KERNEL-194] [KERNEL-195] [JOURNEY-018] an admitted full commit survives d
   expect(await readFile(join(dir, "untracked.txt"), "utf8")).toBe("keep local work");
 }, 30_000);
 
+test.each([true, false])("[KERNEL-204] reviewed Git update survives only an authorized successor (admin=%s)", async admin => {
+  const f = await fixture(), active = await f.legacy(), target = update(active.member);
+  const dir = join(f.content, "upgrade");
+  await writeApp(dir, "updated");
+  initRepo(dir);
+  const commit = commitAll(dir, "Reviewed update");
+  const item = { name, dir: "upgrade", commit, intent: { ...intent, requireApproval: true } };
+  await f.authorCall("modules.submit", { target, item }, "upgrade");
+  await f.modules.buildPending();
+  const prior = await f.receipt("upgrade");
+  expect(prior.state).toBe("pending_approval");
+  const hash = "b".repeat(64);
+  await f.ports.db.moduleVersion.create({ data: { moduleId: f.author.id, hash, status: "approved", source: "user",
+    manifest: { ...f.manifest, admin }, intent: {}, report: {} } });
+  const switchTo = (activeHash: string) => f.ports.db.module.update({ where: { id: f.author.id }, data: { activeHash } });
+  await switchTo(hash);
+  const approval = f.resolve(prior.approvalId!, "approve");
+  if (admin) await approval;
+  else await expect(approval).rejects.toMatchObject({ code: "conflict" });
+  await f.modules.buildPending();
+  const readOriginal = async () => (await f.ownerCall("modules.receipt", { receiptId: prior.receiptId })).output;
+  if (admin) {
+    expect(await readOriginal()).toMatchObject({ state: "approved", submitter: prior.submitter, member: { selected: true } });
+    return;
+  }
+  const failed = await readOriginal();
+  expect(failed).toMatchObject({ state: "rejected", activationFailed: true, member: { selected: false } });
+  expect(await f.describe()).toMatchObject({ activeHash: active.member.hash });
+  await switchTo(f.author.activeHash!);
+  const retry = { target, item: { ...item, retryReceiptId: prior.receiptId } };
+  await f.authorCall("modules.submit", retry, "retry");
+  await expect(f.authorCall("modules.submit", retry, "duplicate")).rejects.toMatchObject({ code: "conflict" });
+  await f.modules.buildPending();
+  const next = await f.receipt("retry");
+  expect(next.state).toBe("pending_approval");
+  expect(next.approvalId).not.toBe(prior.approvalId);
+  await f.resolve(next.approvalId!, "approve");
+  expect(await f.receipt("retry")).toMatchObject({ state: "approved", member: { selected: true } });
+  await f.ports.db.approval.delete({ where: { id: prior.approvalId! } });
+  expect(await readOriginal()).toEqual(failed);
+}, 30_000);
+
+test("[KERNEL-204] a listener claimed after review settles only the approved update as failed", async () => {
+  const f = await fixture(), active = await f.legacy(), target = update(active.member);
+  const dir = join(f.content, "listen");
+  await writeApp(dir, "new listener");
+  const manifest = join(dir, "module.json"), listen = "/api/fixture";
+  await writeFile(manifest, JSON.stringify({ ...JSON.parse(await readFile(manifest, "utf8")), keepAlive: true, listen }));
+  await writeFile(join(dir, "index.ts"), '\nimport { chrona } from "chrona"; chrona.serve(() => new Response("ready"));', { flag: "a" });
+  initRepo(dir);
+  const commit = commitAll(dir, "Listener");
+  const item = { name, dir: "listen", commit, intent: { ...intent, requireApproval: true } };
+  await f.authorCall("modules.submit", { target, item }, "listen");
+  await f.modules.buildPending();
+  const pending = await f.receipt("listen");
+  expect(pending.state).toBe("pending_approval");
+  const peer = await f.ports.db.module.create({ data: { workspaceId: f.workspace.id, name: "listener" } });
+  await installTestModuleVersion(f.ports, peer, { ...f.manifest, name: peer.name, keepAlive: true, listen }, "listener",
+    'import { chrona } from "chrona"; chrona.serve(() => new Response("ready"));');
+  await expect(f.resolve(pending.approvalId!, "approve")).rejects.toThrow("is served by module");
+  await f.modules.buildPending();
+  expect(await f.receipt("listen")).toMatchObject({ state: "rejected", activationFailed: true });
+  expect(await f.describe()).toMatchObject({ activeHash: active.member.hash });
+}, 30_000);
+
 test("[KERNEL-204] retry a rejected first Git install without reusing the old approval or receipt", async () => {
   const f = await fixture(), dir = join(f.content, "retry");
   await writeApp(dir, "retry");
@@ -290,6 +356,16 @@ test("[KERNEL-194] [KERNEL-195] competing first submissions leave just the admit
   expect(await readdir(join(f.dataDir, "platform", "repos"))).toEqual([result!.value.member.moduleId]);
 }, 30_000);
 
+test("[KERNEL-209] direct submission refuses missing dependencies without creating a receipt", async () => {
+  const f = await fixture(), dir = join(f.content, "blocked");
+  await writeApp(dir, "blocked");
+  const file = join(dir, "module.json");
+  await writeFile(file, JSON.stringify({ ...await Bun.file(file).json(), requires: { "missing.api": "^1" } }));
+  initRepo(dir);
+  await expect(f.submit({ target: fresh }, "blocked", "blocked", commitAll(dir, "Missing provider"))).rejects.toMatchObject({ code: "conflict" });
+  await expect(f.receipt("blocked")).rejects.toMatchObject({ code: "not_found" });
+});
+
 test("[KERNEL-195] [JOURNEY-018] a commit that fails startup leaves the installed application and data selected", async () => {
   const f = await fixture(), active = await f.legacy(), target = update(active.member);
   expect(await f.state(active.member, "keep me")).toEqual({ marker: "legacy bytes", saved: "keep me" });
@@ -309,6 +385,11 @@ test("[KERNEL-195] [JOURNEY-018] a commit that fails startup leaves the installe
     member: { sourceCommit: broken, selected: false } });
   expect(await f.describe()).toMatchObject({ activeHash: active.member.hash, status: "active" });
   expect(await f.state(active.member)).toEqual({ marker: "legacy bytes", saved: "keep me" });
+  const rejected = await f.receipt("broken");
+  await f.authorCall("modules.submit", { target, item: { name, dir: "startup-failure", commit: broken,
+    retryReceiptId: rejected.receiptId, intent: { ...intent, requireApproval: true } } }, "retry-broken");
+  expect((await f.receipt("retry-broken")).member.versionId).not.toBe(rejected.member.versionId);
+  expect(await f.receipt("broken")).toEqual(rejected);
 }, 30_000);
 
 test("[KERNEL-195] Git build receives the submitted commit and a failed attachment recipe preserves the active version", async () => {

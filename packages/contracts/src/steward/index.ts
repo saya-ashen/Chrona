@@ -6,12 +6,15 @@
 import { z } from "zod";
 import { wakeBudgetSchema, routedTargetSchema, pageInput, PUBLIC_CALL_ERRORS, PUBLIC_CALL_REASONS } from "./kernel-api";
 import { THINKING_LEVELS } from "./agent";
+import { manifestFields, registrationCompatible } from "./module-compatibility";
+export * from "./module-compatibility";
 import { slug, moduleToolSchema } from "./module-tool";
 import { moduleEntrySchema } from "./module-entry";
 export { moduleEntrySchema, type ModuleEntry } from "./module-entry";
 export { slug, TOOL_VISIBILITY, type ModuleTool } from "./module-tool";
 import { moduleOriginSchema, moduleCapabilitiesSchema, moduleVersionHashSchema } from "./module-lifecycle";
 export * from "./module-lifecycle";
+export * from "./kernel-update";
 export { moduleToolParameterSchema, type ModuleToolParameter } from "./module-input";
 export { moduleOutputSchema, compileModuleOutput } from "./module-output";
 import type { ProviderEvents } from "./provider";
@@ -93,6 +96,7 @@ export type SecretSpec = z.infer<typeof secretSpecSchema>;
 export type ModuleIdentity = { readonly moduleId: string; readonly name: string; readonly hash: string };
 
 export const moduleManifestSchema = z.object({
+  ...manifestFields,
   name: slug,
   /** What the module's toolset offers; callers find its tools by this, like an MCP server's description. */
   description: z.string().min(1).max(300).optional(),
@@ -104,10 +108,13 @@ export const moduleManifestSchema = z.object({
   keepAlive: z.boolean().default(false),
   /** Receive activation once per active version and when a declared dependency changes version. */
   activated: z.boolean().default(false),
+  registrationKeys: z.record(interfaceRefSchema, z.array(slug).min(1).max(20)).optional(),
+  register: z.boolean().optional().describe("Repeat idempotent registration after startup or dependency changes."),
   /** A private file directory at `chrona.paths.content`, kept with the module's data (v2-8: no longer shown to the user or the Provider; expose files through tools). */
   content: z.boolean().default(false),
   /**
-   * Serves HTTP under this path (v2-4 entry modules): `chrona.serve` binds authenticated HTTP on an ephemeral IPv4 loopback port and reports it over the module channel
+   * Serves HTTP under this path (v2-4 entry modules):
+   * `chrona.serve` binds authenticated HTTP on an ephemeral IPv4 loopback port and reports it over the module channel
    * and Chrona forwards requests with an internal transport token. One active module per path.
    * Public requests to ordinary entries require the host API key. Application credentials belong to the application.
    * Kernel paths (`/api/steward*`, `/api/workspaces`, `/api/health`) are reserved. Requires keepAlive.
@@ -137,11 +144,23 @@ export const moduleManifestSchema = z.object({
   data: z.object({ schema: z.number().int().min(1), migrate: z.string().regex(/^[A-Za-z0-9_-]+\.(ts|py|sh)$/).optional() }).strict().default({ schema: 1 }),
   tests: z.array(z.string().regex(/^[A-Za-z0-9_-]+\.(ts|py|sh)$/)).max(10).default([]),
 }).strict().superRefine((manifest, ctx) => {
+  const issue = (path: (string | number)[], message: string) => ctx.addIssue({ code: "custom", path, message });
+  if (manifest.name === "kernel") issue(["name"], "Reserved contract namespace");
+  for (const key of Object.keys(manifest.optional ?? {})) if (manifest.requires?.[key]) issue(["optional", key], "Already required");
+  if (manifest.register && !registrationCompatible(manifest.requires?.["kernel.lifecycle"])) {
+    issue(["requires", "kernel.lifecycle"], "Registration requires kernel.lifecycle >=1.1.0");
+  }
+  manifest.tools.forEach((tool, index) => {
+    if (tool.contract && !Object.hasOwn(manifest.provides ?? {}, tool.contract)) issue(["tools", index, "contract"], "Undeclared contract");
+  });
   for (const [key, param] of Object.entries(manifest.params)) {
     if (typeof param.value !== param.type) ctx.addIssue({ code: "custom", path: ["params", key, "value"], message: "Value must match parameter type" });
   }
-  if (!manifest.tools.length && !manifest.keepAlive && !manifest.activated) {
-    ctx.addIssue({ code: "custom", path: ["tools"], message: "A module needs a tool, keepAlive, or an activation handler" });
+  if (![manifest.tools.length, manifest.keepAlive, manifest.activated, manifest.register].some(Boolean)) {
+    ctx.addIssue({ code: "custom", path: ["tools"], message: "A module needs a tool, keepAlive, or an activation or registration handler" });
+  }
+  if (Object.keys(manifest.registrationKeys ?? {}).some(target => !manifest.register || !manifest.uses.includes(target))) {
+    ctx.addIssue({ code: "custom", path: ["registrationKeys"], message: "Registration keys require register and explicit tool dependencies" });
   }
   const hookTool = manifest.beforeAgentStart?.tool;
   if (hookTool && !manifest.tools.some(tool => tool.name === hookTool && tool.readOnly && tool.visibility.includes("kernel"))) {
@@ -205,7 +224,8 @@ export const moduleEventSchema = z.object({
     /** The result of an async call this module made with `reply: true` (`id` is always "call"). */
     z.object({ kind: z.literal("call_result"), id: z.literal("call"), firedAt: iso, callId: z.string().max(128), target: routedTargetSchema, key: z.string().max(500),
       status: z.enum(["succeeded", "failed", "unknown"]), output: z.json().optional(), error: z.string().max(2000).optional() }).strict(),
-    /** For activated manifests: once per active version and when a declared dependency changes. */
+    z.object({ kind: z.literal("register"), id: z.literal("register"), firedAt: iso }).strict(),
+    /** Legacy activated-only apps also receive dependency changes. */
     z.object({ kind: z.literal("activated"), id: z.literal("activated"), firedAt: iso }).strict(),
   ]),
   now: iso,

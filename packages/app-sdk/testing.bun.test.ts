@@ -12,7 +12,7 @@ test("testing preserves the original async receipt by key and ID, including deli
   try {
     await mkdir(join(directory, "node_modules"));
     await cp(import.meta.dirname, join(directory, "node_modules", "chrona"), { recursive: true });
-    await writeFile(join(directory, "module.json"), JSON.stringify({ name: "consumer", entry: "index.ts", effects: [], uses: ["fixture.echo"] }));
+    await writeFile(join(directory, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name: "consumer", entry: "index.ts", effects: [], uses: ["fixture.echo"] }));
     await writeFile(join(directory, "index.ts"), `import { chrona, on } from "chrona";
 on("tool", async event => ({ result: event.args.action === "status"
   ? await chrona.callStatus(event.args.selector)

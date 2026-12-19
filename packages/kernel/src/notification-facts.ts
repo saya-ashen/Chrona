@@ -20,7 +20,7 @@ const lifecycleFactSchema = z.discriminatedUnion("kind", [
 ]);
 export type LifecycleFact = z.infer<typeof lifecycleFactSchema>;
 // The question and response protocol remain in provider interactions; this is only its runtime identity.
-const noticeSchema = z.object({ key: identity, kind: z.literal("provider-input-required"), run: identity, session: identity.optional() }).strict();
+const noticeSchema = z.object({ key: identity, kind: z.literal("provider-input-required"), run: identity, questionId: identity.optional(), session: identity.optional() }).strict();
 export const kernelFactSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("notice"), data: noticeSchema }).strict(),
   z.object({ type: z.literal("lifecycle"), data: z.object({ key: identity, ...links, fact: lifecycleFactSchema }).strict() }).strict(),

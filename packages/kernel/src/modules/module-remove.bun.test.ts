@@ -19,7 +19,7 @@ async function fixture(name = "pi", entry = false) {
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-05T12:00:00Z") };
   closes.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name, activeHash: null } });
-  const manifest = moduleManifestSchema.parse({ name: module.name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], ...(entry ? { uses: ["*"],
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: module.name, provides: { api: "1.0.0" }, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], ...(entry ? { uses: ["*"],
       admin: true
 } : {}) });
   const hash = await storeTestModuleMaterial(join(dataDir, "platform"), manifest);
@@ -41,7 +41,7 @@ test.each(["dependency", "unknown-call", "unhandled-reply", "unknown-effect"])("
   const f = await fixture();
   if (kind === "dependency") {
     const other = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "consumer", activeHash: "consumer" } });
-    await f.db.moduleVersion.create({ data: { moduleId: other.id, hash: "consumer", manifest: { ...f.manifest, name: "consumer", uses: [`${f.module.name}.*`] }, source: "user", status: "approved", intent: {}, report: {} } });
+    await f.db.moduleVersion.create({ data: { moduleId: other.id, hash: "consumer", manifest: { ...f.manifest, name: "consumer", requires: { [`${f.module.name}.api`]: "^1" } }, source: "user", status: "approved", intent: {}, report: {} } });
   }
   if (kind === "unknown-call" || kind === "unhandled-reply") await f.db.moduleInvocation.create({ data: { workspaceId: f.workspace.id, caller: `module:${f.module.id}`, callerModuleId: f.module.id, target: "other", tool: "read", args: {}, key: "once", mode: "async", status: kind === "unknown-call" ? "unknown" : "succeeded", reply: kind === "unhandled-reply" } });
   if (kind === "unknown-effect") await f.db.moduleCall.create({ data: { moduleId: f.module.id, hash: f.module.activeHash!, method: "exec", key: "once", status: "failed", error: "unknown" } });
@@ -84,7 +84,7 @@ test.each(["unknown", "dependency"])("MCP removal rechecks %s after approval", a
   if (kind === "unknown") await f.db.moduleInvocation.create({ data: { workspaceId: f.workspace.id, caller: "owner", target: "mcp", tool: "read", args: {}, key: "unknown", mode: "sync", status: "unknown" } });
   else {
     const other = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "consumer", activeHash: "consumer" } });
-    await f.db.moduleVersion.create({ data: { moduleId: other.id, hash: "consumer", manifest: { ...f.manifest, name: "consumer", uses: ["mcp.read"] }, source: "user", status: "approved", intent: {}, report: {} } });
+    await f.db.moduleVersion.create({ data: { moduleId: other.id, hash: "consumer", manifest: { ...f.manifest, name: "consumer", requires: { "mcp.api": "^1" } }, source: "user", status: "approved", intent: {}, report: {} } });
   }
   await expect(removeApproved(f.context, action)).rejects.toMatchObject({ code: "conflict" });
   expect(await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).toMatchObject({ status: "active" });

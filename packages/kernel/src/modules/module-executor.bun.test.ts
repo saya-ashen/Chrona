@@ -40,7 +40,7 @@ async function fixture({ effects = [], uses = ["notify.send"], readTool = false 
   await mkdir(dir, { recursive: true });
   const tools = [{ name: "inspect", description: "Inspect price state", visibility: ["owner", "modules"], output: {}, parameters: { type: "object", properties: {} } }];
   if (readTool) tools.push({ ...tools[0]!, name: "read", description: "Read the in-memory counter" });
-  await writeFile(join(dir, "module.json"), JSON.stringify({ name: "price-watch", entry: "index.ts", tools, effects, uses, params: { threshold: { type: "number", value: 42 } }, tests: ["test.ts"] }));
+  await writeFile(join(dir, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name: "price-watch", entry: "index.ts", tools, effects, uses, params: { threshold: { type: "number", value: 42 } }, tests: ["test.ts"] }));
   await writeFile(join(dir, "index.ts"), source);
   await writeFile(join(dir, "test.ts"), "process.exit(0)");
   await seedTestModuleRelease(root, "price-watch");
@@ -134,7 +134,7 @@ test.each(["version", "manifest", "tool"])("invalid module metadata %s fails bef
   const f = await fixture();
   if (kind === "version") await f.db.moduleVersion.deleteMany({ where: { moduleId: f.moduleId } });
   if (kind === "manifest") await f.db.moduleVersion.updateMany({ where: { moduleId: f.moduleId }, data: { manifest: {} } });
-  if (kind === "tool") await f.db.moduleVersion.updateMany({ where: { moduleId: f.moduleId }, data: { manifest: { name: "price-watch", entry: "index.ts", tests: ["test.ts"], effects: [], tools: [] } } });
+  if (kind === "tool") await f.db.moduleVersion.updateMany({ where: { moduleId: f.moduleId }, data: { manifest: { manifestVersion: 1, version: "0.1.0", name: "price-watch", entry: "index.ts", tests: ["test.ts"], effects: [], tools: [] } } });
   await expect(f.fire()).rejects.toMatchObject({ code: "not_found" });
   expect(f.calls).toHaveLength(0);
   expect(await f.db.moduleRun.count()).toBe(0);

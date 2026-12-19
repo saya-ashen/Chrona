@@ -11,6 +11,7 @@ import type { Caller } from "./module-call-types";
 import { CallError } from "./module-call-error";
 import { audit } from "../audit";
 import { assertExternalModule } from "./module-identity";
+import { assertCompatible } from "./module-compatibility";
 import { assertInitialInstallRetry } from "./module-proposal";
 import { currentCallerManifest } from "./module-owner";
 import type { StewardPorts } from "../ports";
@@ -25,7 +26,7 @@ import { moduleMaterialDigest, snapshotModuleMaterial } from "./module-artifacts
 import { storeVersionMaterial, restoreModuleArtifacts, readStoredVersionSource, withMaterialPublication } from "./module-artifacts";
 import { assertCandidateAdmissionIn, assertCandidateIssuer, assertCandidateSubmitter, assertCandidateTargetIn, candidateDigest, candidateRequestId,
   readCandidateAdmissionIn, readCandidateSetIn, type CandidateAdmissionRecord, type CandidateDb,
-  type CandidateSet } from "./module-candidate-records";
+  setCandidateSetStateIn, type CandidateSet } from "./module-candidate-records";
 
 async function confinedMaterial<T>(operation: () => Promise<T>): Promise<T> {
   try { return await operation(); }
@@ -99,10 +100,8 @@ async function receiptView(context: ModuleContext, db: CandidateDb, set: Candida
     else if (approved) state = "approved";
   }
   // The stable receipt carries a persistent final result; selected remains a current projection.
-  if (state !== set.state) {
-    await db.candidateReceipt.update({ where: { id: set.receiptId }, data: { state } });
-  }
-  return { ...set, state, member };
+  const activationFailed = state !== set.state && await setCandidateSetStateIn(context, db, set, state, set.approvalId);
+  return { ...set, state, member, ...(activationFailed ? { activationFailed: true as const } : {}) };
 }
 async function replay(context: ModuleContext, db: CandidateDb, caller: Caller, input: CandidateSubmitInput) {
   const receiptId = candidateRequestId("submission", context.workspaceId, caller, input.requestKey);
@@ -218,10 +217,10 @@ async function queueCandidate(db: CandidateDb, workspaceId: string, item: Frozen
   const data = { id: item.versionId, moduleId, hash, source: sourceCommit ? "git" : "candidate",
     manifest: json(item.manifest), intent: json(item.item.intent), report: json(report), status: "building", createdAt };
   if (retry) {
-    const version = await rejectedInstall(db, item, retry);
+    const version = await rejectedGitCandidate(db, item, retry);
     const runtimeDigest = moduleVersionGit(version)?.runtimeDigest;
     if (runtimeDigest && report.git) report.git.runtimeDigest = runtimeDigest;
-    await audit(db, { workspaceId, actor: "chrona", kind: "module_install_retried", subjectId: moduleId,
+    await audit(db, { workspaceId, actor: "chrona", kind: item.target.expectedActiveHash === null ? "module_install_retried" : "module_update_retried", subjectId: moduleId,
       details: { receiptId: retry, versionId: version.id, nextVersionId: item.versionId, hash,
         errors: (version.report as BuildReport).errors ?? [] } });
     // A new version ID keeps the original receipt terminal even when this hash becomes active.
@@ -233,16 +232,28 @@ async function queueCandidate(db: CandidateDb, workspaceId: string, item: Frozen
   await db.moduleVersion.create({ data });
 }
 
-async function rejectedInstall(db: CandidateDb, item: Frozen, retry: string) {
+async function rejectedGitCandidate(db: CandidateDb, item: Frozen, retry: string) {
   const { moduleId, hash } = item;
   const version = await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } } });
-  const binding = version && await db.candidateMember.findUnique({ where: { versionId: version.id }, include: { receipt: true } });
-  if (version?.status !== "rejected" || version.source !== "git" || !item.item.intent.requireApproval ||
-    item.target.expectedActiveHash !== null || binding?.receipt.state !== "rejected" || binding.receiptId !== retry) {
+  if (version?.status !== "rejected" || version.source !== "git" || !item.item.intent.requireApproval) {
+    throw new StewardError("conflict", "Only a rejected Git version with a new review can be retried");
+  }
+  const binding = await db.candidateMember.findUnique({ where: { versionId: version.id }, include: { receipt: true } });
+  if (!binding || binding.receipt.state !== "rejected" || binding.receiptId !== retry) {
     throw new StewardError("conflict", "The rejected installation changed or cannot be retried");
   }
-  await assertInitialInstallRetry(db, await db.module.findUniqueOrThrow({ where: { id: moduleId } }));
+  if (item.target.expectedActiveHash === null) {
+    await assertInitialInstallRetry(db, await db.module.findUniqueOrThrow({ where: { id: moduleId } }));
+  } else if (!retryableUpdate(binding.receipt, item)) {
+    throw new StewardError("conflict", "Only failed validation or activation on the same baseline can be retried");
+  }
   return version;
+}
+
+function retryableUpdate(receipt: { approvalId: string | null; activationFailed: boolean; members: unknown }, item: Frozen) {
+  if (!Array.isArray(receipt.members)) return false;
+  const previous = receipt.members[0] as CandidateSet["member"] | undefined;
+  return previous?.expectedActiveHash === item.target.expectedActiveHash && (!receipt.approvalId || receipt.activationFailed);
 }
 
 async function assertNewCandidate(db: CandidateDb, workspaceId: string, moduleId: string, hash: string) {
@@ -277,6 +288,7 @@ async function publishCandidate(context: ModuleContext, caller: Caller, input: C
     const admission = inline ?? await authorizedAdmission(context, tx, caller, input.admissionId);
     if (admission.receiptId) throw new StewardError("conflict", "Candidate admission was already consumed");
     await assertCandidateAdmissionIn(context, tx, admission, caller);
+    await submissionRefusal(!!invocationId, () => assertCompatible(tx, workspaceId, frozen.manifest.name, frozen.manifest));
     if (inline) await createAdmission(context, tx, input.admissionId, inline);
     const receiptId = candidateRequestId("submission", workspaceId, caller, input.requestKey);
     const set: CandidateSet = {

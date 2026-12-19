@@ -2,7 +2,7 @@ import { moduleManifestSchema, moduleInstallRequestSchema, moduleInstallResultSc
 import { moduleIdentity, moduleCapabilities } from "./module-identity";
 
 /** Synthetic only: no credentials, accounts, network clients or real execution resources. */
-const manifest = (name: string) => moduleManifestSchema.parse({ name, description: `Fixture ${name}`, entry: "index.ts", keepAlive: true, effects: [], tests: ["test.ts"], tools: [] });
+const manifest = (name: string) => moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, description: `Fixture ${name}`, entry: "index.ts", keepAlive: true, effects: [], tests: ["test.ts"], tools: [] });
 export const moduleLifecycleFixtures = {
   pi: { row: { id: "fixture-pi", name: "pi", status: "active", activeHash: "a".repeat(64) }, manifest: manifest("pi"), ...moduleIdentity({ name: "pi" }) },
   external: { row: { id: "fixture-alpha", name: "alpha", status: "active", activeHash: "b".repeat(64) }, manifest: manifest("alpha"), ...moduleIdentity({ name: "alpha" }) },

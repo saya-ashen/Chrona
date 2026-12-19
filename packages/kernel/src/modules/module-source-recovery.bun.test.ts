@@ -22,7 +22,7 @@ async function fixture(python = false) {
   cleanups.push(async () => { await db.$disconnect(); await rm(root, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "recovery" } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "fixture" } });
-  const manifest = { name: "fixture", entry: python ? { path: "index.py", runtime: "python3", args: [] } : "index.ts", packages: ["git"], tests: ["test.ts"], uses: [], effects: [], keepAlive: true };
+  const manifest = { manifestVersion: 1, version: "0.1.0", name: "fixture", entry: python ? { path: "index.py", runtime: "python3", args: [] } : "index.ts", packages: ["git"], tests: ["test.ts"], uses: [], effects: [], keepAlive: true };
   const binary = Buffer.from("#!/bin/sh\nexit 0\n");
   const inputs = python ? { "index.py": "import recovered\n", "pyproject.toml": "[project]\nname = 'fixture'\nversion = '1.0.0'\n", "uv.lock": "version = 1\n" } : {
     "index.ts": "import { value } from 'recovered'; if (value !== 42) throw new Error('dependency missing');\n",

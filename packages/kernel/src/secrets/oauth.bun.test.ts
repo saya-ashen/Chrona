@@ -24,7 +24,7 @@ async function fixture(definition = google, publicUrl: string | null = "https://
   cleanups.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspaceId = (await db.workspace.create({ data: { name: "oauth" } })).id;
   const ports: StewardPorts = { db, dataDir, now: () => new Date(), publicUrl };
-  const manifest = (oauth: OAuthDefinition) => moduleManifestSchema.parse({ name: "mail", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: ["network"], uses: ["secrets.*"], secrets: [{ name, oauth }] });
+  const manifest = (oauth: OAuthDefinition) => moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "mail", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: ["network"], uses: ["secrets.*"], secrets: [{ name, oauth }] });
   const initial = manifest(definition);
   const module = await db.module.create({ data: { workspaceId, name: "mail", activeHash: "v1" } });
   await db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", manifest: initial, source: "provider", intent: {}, report: {}, status: "approved" } });
@@ -53,7 +53,7 @@ async function fixture(definition = google, publicUrl: string | null = "https://
     return { started, url, state: url.searchParams.get("state")! };
   }
   async function owner() {
-    const manifest = moduleManifestSchema.parse({ name: "web", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["*"],
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "web", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["*"],
         admin: true
     });
     const page = await db.module.create({ data: { workspaceId, name: "web", activeHash: "page" } });
@@ -94,7 +94,7 @@ test.skipIf(process.platform === "win32")("credential storage rejects caller-cre
 });
 
 test("manifest OAuth definitions require query-free HTTPS endpoints and cannot replace PKCE/state fields", () => {
-  const parse = (oauth: unknown) => moduleManifestSchema.safeParse({ name: "mail", entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, secrets: [{ name: "mail_google", oauth }] }).success;
+  const parse = (oauth: unknown) => moduleManifestSchema.safeParse({ manifestVersion: 1, version: "0.1.0", name: "mail", entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, secrets: [{ name: "mail_google", oauth }] }).success;
   expect(parse(google)).toBe(true);
   for (const authorizationUrl of ["http://example.com/auth", "https://u:p@example.com/auth", "https://example.com/auth?state=forged", "https://example.com/auth#fragment"]) expect(parse({ ...google, authorizationUrl })).toBe(false);
   for (const tokenUrl of ["http://example.com/token", "https://example.com/token?client_secret=x"]) expect(parse({ ...google, tokenUrl })).toBe(false);
@@ -178,7 +178,7 @@ test("entry authorization uses the approved manifest; credential edits clear bin
 
 test("entry authorization refuses ambiguous definitions for the same declared secret", async () => {
   const f = await fixture(), owner = await f.owner();
-  const manifest = moduleManifestSchema.parse({ name: "other", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], secrets: [{ name: "mail_google", oauth: { ...google, tokenUrl: "https://other.example/token" } }] });
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "other", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], secrets: [{ name: "mail_google", oauth: { ...google, tokenUrl: "https://other.example/token" } }] });
   const module = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "other", activeHash: "v1" } });
   await f.db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", manifest, source: "provider", intent: {}, report: {}, status: "approved" } });
   await expect(owner("secrets.authorize", { ...f.args, scopes: google.scopes })).rejects.toMatchObject({ code: "forbidden" });

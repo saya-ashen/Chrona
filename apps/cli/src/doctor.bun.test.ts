@@ -219,7 +219,7 @@ it.each(["fresh", "custom", "changed-release", "inactive", "inactive-rejected"])
     const resources = join(directory, "external"), code = join(resources, "web");
     const inactive = scenario.startsWith("inactive");
     mkdirSync(code, { recursive: true });
-    writeFileSync(join(code, "module.json"), JSON.stringify({ name: "web", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], ...(inactive ? { secrets: ["fixture_key"] } : {}) }));
+    writeFileSync(join(code, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name: "web", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], ...(inactive ? { secrets: ["fixture_key"] } : {}) }));
     writeFileSync(join(code, "index.ts"), "// synthetic fixture\n");
     writeFileSync(join(code, "test.ts"), "// offline fixture\n");
     await seedTestModuleRelease(resources, "web");
@@ -297,7 +297,7 @@ it("reports rejected updates and clears the error for the next candidate without
     await db.workspace.create({ data: { id: workspaceId, name: "Doctor" } });
     const resources = join(directory, "external"), code = join(resources, "files");
     mkdirSync(code, { recursive: true });
-    writeFileSync(join(code, "module.json"), JSON.stringify({ name: "files", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] }));
+    writeFileSync(join(code, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name: "files", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] }));
     writeFileSync(join(code, "index.ts"), "// synthetic fixture\n");
     writeFileSync(join(code, "test.ts"), "// offline fixture\n");
     await seedTestModuleRelease(resources, "files");
@@ -333,7 +333,7 @@ it("reports rejected updates and clears the error for the next candidate without
     expect(outdated.message).toContain("files: bundled material differs from the active version; inspect local application changes before selecting chrona admin install files --update --request-key <new-key>");
     expect(snapshot()).toEqual(outdatedBefore);
     await db.module.update({ where: { id: module.id }, data: { activeHash: installed.hash } });
-    writeFileSync(join(code, "module.json"), JSON.stringify({ name: "files", description: "Rejected update", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] }));
+    writeFileSync(join(code, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name: "files", description: "Rejected update", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] }));
     await seedTestModuleRelease(resources, "files");
     const update = await installExternal(ports, workspaceId, { package: "files", mode: "update", requestKey: "doctor-rejected" });
     const reason = "Type check index.ts:1 TS2322: Type string is not assignable to number";
@@ -350,7 +350,7 @@ it("reports rejected updates and clears the error for the next candidate without
     expect(snapshot()).toEqual(rejectedBefore);
     await refreshInstallationReceipts(ports, workspaceId);
     expect((await inspectExternalApps()).message).toContain(`files: update ${update.hash!.slice(0, 8)} was rejected: ${reason}`);
-    writeFileSync(join(code, "module.json"), JSON.stringify({ name: "files", description: "Next update", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] }));
+    writeFileSync(join(code, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name: "files", description: "Next update", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] }));
     await seedTestModuleRelease(resources, "files");
     await installExternal(ports, workspaceId, { package: "files", mode: "update", requestKey: "doctor-next-update" });
     const next = await inspectExternalApps();

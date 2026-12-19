@@ -1,5 +1,7 @@
+import { assertCompatible, assertCanDisable } from "./module-compatibility";
 import { randomUUID } from "node:crypto";
 import { fenceAgentModule } from "../agent/module-drain";
+import { moduleManifestSchema } from "@chrona/contracts/steward";
 import type { Prisma } from "@chrona/db";
 import { audit } from "../audit";
 import { StewardError } from "../errors";
@@ -33,6 +35,7 @@ export async function pauseIn(context: ModuleContext, tx: Prisma.TransactionClie
   const module = await requireModule(context, tx, moduleId), result = { moduleId, status: "paused" as const };
   if (module.status === "paused") return result;
   if (module.status === "migrating") throw new StewardError("conflict", "Module is migrating");
+  if (source !== "automatic") await assertCanDisable(tx, context.workspaceId, moduleId);
   await assertExecutionModuleIdle(tx, moduleId);
   await tx.module.update({ where: { id: moduleId }, data: { status: "paused" } });
   await recordStatus(context, tx, moduleId, "module_disabled", { source, reason, ...(incidentId ? { incidentId } : {}) });
@@ -43,6 +46,8 @@ async function resumeIn(context: ModuleContext, tx: Prisma.TransactionClient, mo
   assertModuleOperation(module, "enable");
   if (module.status === "active" && !module.executionFenceAt) return result;
   if ((module.status !== "paused" && module.status !== "active") || !module.activeHash) throw new StewardError("conflict", "Module is not paused");
+  const current = await tx.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId, hash: module.activeHash } }, select: { manifest: true } });
+  await assertCompatible(tx, context.workspaceId, module.name, moduleManifestSchema.parse(current.manifest));
   if (module.executionFenceAt) {
     // A failed pause can leave an active module fenced. Only confirmed drain permits reopening it.
     await assertExecutionModuleIdle(tx, moduleId);

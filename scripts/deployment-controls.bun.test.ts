@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 
+import { idleDatabase } from "../apps/cli/src/update-runtime";
 import { writeReleaseIdentity } from "./build/release-identity";
 import { acquireSqliteRuntimeLock } from "../packages/db/src/sqlite-runtime-lock";
 import { ensureSqliteDatabase } from "../packages/db/src/sqlite-migrations";
@@ -35,6 +36,21 @@ async function releaseFixture(root: string) {
   await writeReleaseIdentity(release, process.cwd());
   return release;
 }
+
+test("[KERNEL-209] kernel update checks the candidate lifecycle against active consumers", async () => {
+  const f = await fixture();
+  try {
+    const release = await releaseFixture(f.root), path = join(release, "resources/kernel-contracts.json");
+    f.db.exec(`INSERT INTO Module (id, workspaceId, name, activeHash, activationId) VALUES ('app','workspace','reader','active','act');
+      INSERT INTO ModuleVersion (id,moduleId,hash,manifest,intent,source,report,status) VALUES
+      ('v','app','active','{"manifestVersion":1,"requires":{"kernel.lifecycle":"^1.1.0"}}','{}','git','{}','approved')`);
+    const publish = (version: string) => writeFile(path, JSON.stringify({ manifestVersion: 1, provides: { "kernel.lifecycle": version } }));
+    await publish("1.0.0");
+    expect(() => idleDatabase(f.databaseUrl, release)).toThrow("reader requires kernel.lifecycle");
+    await publish("1.1.0");
+    expect(idleDatabase(f.databaseUrl, release)).toBe(true);
+  } finally { await f.close(); }
+});
 
 function cli(command: string, args: string[]) {
   return spawnSync(process.execPath, [script, command, ...args], { cwd: process.cwd(), encoding: "utf8", timeout: 30_000 });

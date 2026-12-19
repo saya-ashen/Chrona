@@ -28,7 +28,7 @@ async function fixture(provider?: ProviderAdapter) {
 }
 async function caller(ports: TestProviderPorts, workspaceId: string) {
   const module = await ports.db.module.create({ data: { workspaceId, name: "entry-app", activeHash: "entry-v1", status: "active" } });
-  await ports.db.moduleVersion.create({ data: { moduleId: module.id, hash: "entry-v1", status: "approved", source: "user", intent: {}, report: {}, manifest: { name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["agent.run", "agent.providers"], keepAlive: true, model: { tier: "any", maxCalls: 2, maxOutputTokens: 20 } } } });
+  await ports.db.moduleVersion.create({ data: { moduleId: module.id, hash: "entry-v1", status: "approved", source: "user", intent: {}, report: {}, manifest: { manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["agent.run", "agent.providers"], keepAlive: true, model: { tier: "any", maxCalls: 2, maxOutputTokens: 20 } } } });
   return { ...kernelOrigin(workspaceId), run: { eventKey: "execution:fixture" }, caller: { kind: "module" as const, module: module.name, moduleId: module.id, hash: "entry-v1" } };
 }
 

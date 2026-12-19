@@ -39,8 +39,10 @@ export function testModuleSandbox(runModule: NonNullable<NonNullable<StewardPort
 type Start = NonNullable<NonNullable<StewardPorts["sandbox"]>["startModule"]>;
 /** In-process wire peer for engine tests. Production SDK/bwrap coverage lives in supervisor tests. */
 export function testModuleProcess(handler: (event: ModuleEvent, call: (method: ModuleCall["method"],
-  params: ModuleCall["params"]) => Promise<unknown>, input: Parameters<Start>[0]) => Promise<unknown>, beforeReady?: () => Promise<void>) {
-  const processes: { socket: Socket; httpReady(endpoint: string): void; kill(): void; rejectExit(error: Error): void; input: Parameters<Start>[0] }[] = [];
+  params: ModuleCall["params"]) => Promise<unknown>, input: Parameters<Start>[0]) => Promise<unknown>, beforeReady?: () => Promise<void>,
+  { deferExit = false, onReady }: { deferExit?: boolean; onReady?: () => void } = {}) {
+  const processes: { socket: Socket; httpReady(endpoint: string): void; kill(): void; rejectExit(error: Error): void; resolveExit(): void;
+    input: Parameters<Start>[0] }[] = [];
   const startModule: Start = input => {
     const socket = createConnection({ host: "127.0.0.1", port: Number(new URL(input.ipcEndpoint).port) });
     let finish!: (value: { code: number | null; signal: string | null }) => void;
@@ -63,13 +65,13 @@ export function testModuleProcess(handler: (event: ModuleEvent, call: (method: M
     });
     let buffer = "";
     socket.on("error", () => {});
-    socket.on("close", () => { finish({ code: 1, signal: null }); });
+    socket.on("close", () => { if (!deferExit) finish({ code: 1, signal: null }); });
     socket.on("data", chunk => {
       buffer += chunk.toString();
       let end: number;
       while ((end = buffer.indexOf("\n")) >= 0) {
         const message = JSON.parse(buffer.slice(0, end)); buffer = buffer.slice(end + 1);
-        if (message.type === "ready") continue;
+        if (message.type === "ready") { onReady?.(); continue; }
         if (message.ping === true) { socket.write(JSON.stringify({ id: message.id, result: {} }) + "\n"); continue; }
         if (message.event) {
           activeEvents.add(message.id);
@@ -83,8 +85,12 @@ export function testModuleProcess(handler: (event: ModuleEvent, call: (method: M
       }
     });
     const kill = () => socket.destroy();
-    processes.push({ socket, kill, input, rejectExit(error) { rejectExit(error); socket.destroy(); }, httpReady(endpoint) {
-      socket.write(JSON.stringify({ type: "http-ready", endpoint }) + "\n"); } });
+    processes.push({
+      socket, kill, input,
+      rejectExit(error) { rejectExit(error); socket.destroy(); },
+      resolveExit() { finish({ code: 1, signal: null }); },
+      httpReady(endpoint) { socket.write(JSON.stringify({ type: "http-ready", endpoint }) + "\n"); },
+    });
     return { pid: processes.length, exited, stderr: () => "", kill };
   };
   return { startModule, processes };

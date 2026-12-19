@@ -19,6 +19,8 @@ type WireTrigger = { kind: "timer"; id: string; eventId: string; timerId: string
   | { kind: "tool"; id: string; firedAt: string; args: Record<string, unknown>; caller?: Caller; call?: { id: string; key: string | null; attempt: number; chain: string[]; delegate?: Caller; /** Kernel-bound original Agent run, absent for ordinary module calls. */ executionRunId?: string; deadlineAt?: string } }
   | { kind: "call_result"; id: "call"; firedAt: string; callId: string; target: CallTarget; key: string; status: "succeeded" | "failed" | "unknown"; output?: unknown; error?: string }
   /** Once per active version, and again when a declared dependency changes version: renew its registrations here. */
+  /** Idempotent registrations only. May run again after an unknown outcome. */
+  | { kind: "register"; id: "register"; firedAt: string }
   | { kind: "activated"; id: "activated"; firedAt: string };
 export type Trigger = Exclude<WireTrigger, { kind: "schedule" }>;
 type EventResult = { result?: unknown };

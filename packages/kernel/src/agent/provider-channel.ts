@@ -66,7 +66,6 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
   const { db, now } = ports, journal = providerJournal(db, run.id, now);
   const write = journal.write;
   let outputSequence = 0;
-  const withdraw = () => withdrawNotice(db, ports, run.workspaceId, `provider-input:${run.id}`);
   let closed = false, previous = "", observerFailure: unknown;
   async function observe(request: ProviderInteraction) {
     if (!onInteraction) return;
@@ -83,18 +82,22 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
   async function question(raw: Parameters<ProviderEvents["question"]>[0], signal?: AbortSignal, source?: ProviderInteraction["source"], deadline = Infinity): Promise<ProviderAnswer> {
     checkQuestionCapacity(signal);
     const { at, expires, request, safe } = prepareQuestion(run, raw, source, deadline, now);
+    const noticeKey = `provider-input:${run.id}:${request.id}`;
     let resolve!: (value: ProviderAnswer) => void;
     const answer = new Promise<ProviderAnswer>(done => { resolve = done; });
     const entry: Pending = { ...run, runId: run.id, db, request, claimed: false, closed: false, async settle(value, status) {
       if (entry.closed) return;
       entry.closed = true; clearTimeout(timer); signal?.removeEventListener("abort", abort);
       try {
-        await providerReceipt(db, run.workspaceId, request.id, status, now());
+        await db.$transaction(async tx => {
+          await providerReceipt(tx, run.workspaceId, request.id, status, now());
+          await withdrawNotice(tx, ports, run.workspaceId, noticeKey);
+        });
         request.status = status;
         wakeRunReaders(run.id);
         await observe(request);
-        if (owned.size === 1) { await withdraw(); void drainCalls(ports, run.workspaceId).catch(error => console.error(JSON.stringify({
-          component: "provider-channel", event: "drain_calls.failed", workspaceId: run.workspaceId, error: String(error).slice(0, 2000) }))); }
+        void drainCalls(ports, run.workspaceId).catch(error => console.error(JSON.stringify({
+          component: "provider-channel", event: "drain_calls.failed", workspaceId: run.workspaceId, error: String(error).slice(0, 2000) })));
       } catch (error) { resolve({ decision: "cancel" }); throw error; }
       finally { pending.delete(request.id); owned.delete(request.id); }
       resolve(signal?.aborted || closed || now() >= expires ? { decision: "cancel" } : value);
@@ -113,14 +116,13 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
         const stored = { ...request, question: { method, title, message, options, timeoutMs } };
         await tx.runInteraction.create({ data: { id: request.id, runId: run.id, request: stored, createdAt: at } });
         if (!signal?.aborted && !closed && !entry.closed) await notifyUser(tx, ports, run.workspaceId, { kind: "provider-input-required",
-          run: run.id, ...(run.sessionId ? { session: run.sessionId } : {}), key: `provider-input:${run.id}` });
+          run: run.id, ...(run.sessionId ? { session: run.sessionId } : {}), questionId: request.id, key: noticeKey });
       });
       wakeRunReaders(run.id);
       if (!entry.closed) await observe(request);
       if (signal?.aborted || closed) abort();
       void drainCalls(ports, run.workspaceId).catch(error => console.error(JSON.stringify({ component: "provider-channel",
         event: "drain_calls.failed", workspaceId: run.workspaceId, error: String(error).slice(0, 2000) })));
-      if (entry.closed && !owned.size) await withdraw();
       return await answer;
     } catch (error) {
       await entry.settle({ decision: "cancel" }, "interrupted");

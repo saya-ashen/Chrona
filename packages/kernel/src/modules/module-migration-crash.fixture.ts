@@ -65,7 +65,7 @@ export async function migrationFixture(onClose: (close: () => Promise<void>) => 
   const { id: workspaceId } = await db.workspace.create({ data: { name: "application data migration" } });
   const { id: moduleId, name } = await db.module.create({ data: { workspaceId, name: "sample", dataSchema: 1 } });
   const paths = migrationPaths(dataDir, moduleId);
-  const v1 = moduleManifestSchema.parse({ name, entry: "index.ts", data: { schema: 1 },
+  const v1 = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", data: { schema: 1 },
     tools: [{ name: "observe", description: "Observe data", parameters: { type: "object", properties: {} }, output: { type: "object", properties: {} } }] });
   const originalHash = await storeTestModuleMaterial(paths.platform, v1);
   await db.moduleVersion.create({ data: { moduleId, hash: originalHash, manifest: v1, source: "user", status: "approved", intent: {}, report: {} } });

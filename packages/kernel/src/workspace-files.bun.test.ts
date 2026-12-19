@@ -13,7 +13,7 @@ async function fixture() {
   const db = testDb(), root = await mkdtemp(join(tmpdir(), "chrona-file-ownership-"));
   const workspace = await db.workspace.create({ data: { name: "files" } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "web", activeHash: "approved", status: "active" } });
-  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "approved", status: "approved", source: "user", intent: {}, report: {}, manifest: { name: "web", entry: "index.ts", tests: ["test.ts"], effects: [] } } });
+  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "approved", status: "approved", source: "user", intent: {}, report: {}, manifest: { manifestVersion: 1, version: "0.1.0", name: "web", entry: "index.ts", tests: ["test.ts"], effects: [] } } });
   const ports: StewardPorts = { db, dataDir: root, now: () => new Date(), publicUrl: null };
   const content = join(root, "platform/content", module.id);
   await mkdir(content, { recursive: true });

@@ -31,7 +31,7 @@ async function fixture(done = Promise.resolve(finished)) {
   await testProviderPorts(ports);
   const workspaceId = (await db.workspace.create({ data: { name: "context" } })).id;
   const module = await db.module.create({ data: { workspaceId, name: "mind", activeHash: "hash", status: "active" } });
-  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "hash", manifest: { name: "mind", entry: "index.ts", keepAlive: true, effects: [], uses: ["agent.run"], tests: ["test.ts"] }, status: "approved", source: "user", intent: {}, report: {} } });
+  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "hash", manifest: { manifestVersion: 1, version: "0.1.0", name: "mind", entry: "index.ts", keepAlive: true, effects: [], uses: ["agent.run"], tests: ["test.ts"] }, status: "approved", source: "user", intent: {}, report: {} } });
   const origin = { ...kernelOrigin(workspaceId), caller: { kind: "module" as const, module: module.name, moduleId: module.id, hash: "hash" } };
   const tick = createTick(ports);
   return { db, ports, workspaceId, module, origin, starts, tick };

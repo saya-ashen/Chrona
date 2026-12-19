@@ -26,6 +26,7 @@ export const COMMANDS: Record<string, Partial<Record<string, Command>>> = {
   },
   build: {
     all: binary(),
+    "--serve": command("Build and serve the kernel update feed", ...binary().steps, ["scripts/build/serve-updates.ts"]),
     helper: command("Build the source POSIX process guardian (Windows backend unavailable)", ["packages/process/scripts/build-helper.ts"]),
     smoke: command("Release smoke", ["scripts/build/release-smoke.ts"]),
     ...Object.fromEntries(Object.keys(buildTargets).map(t => [t, binary(t)])),

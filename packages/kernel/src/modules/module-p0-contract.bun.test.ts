@@ -33,7 +33,7 @@ async function fixture() {
   for (const [root, names] of [[ports.moduleExternalResources!, ["fixture-backend", "fixture-entry", "fixture-notifier", "pi", "qq"]]] as const) {
     for (const name of names) {
       const dir = join(root, name); await mkdir(dir, { recursive: true });
-      await writeFile(join(dir, "module.json"), JSON.stringify(moduleManifestSchema.parse({ name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] })));
+      await writeFile(join(dir, "module.json"), JSON.stringify(moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] })));
       await writeFile(join(dir, "index.ts"), "// synthetic, never executed\n");
       await writeFile(join(dir, "test.ts"), "// synthetic author test\n");
       await seedTestModuleRelease(root, name);

@@ -5,6 +5,7 @@ import { moduleToolParametersSchema } from "./module-input";
 export const slug = z.string().regex(/^[a-z][a-z0-9-]{1,40}$/);
 export const TOOL_VISIBILITY = ["owner", "modules", "kernel"] as const;
 export const moduleToolSchema = z.object({
+  contract: slug.optional().describe("Local contract containing this tool."),
   name: slug, description: z.string().min(1).max(500),
   /** Every callable tool declares its output contract. */
   output: moduleOutputSchema,
