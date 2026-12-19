@@ -104,11 +104,13 @@ const agentRecoverOutput = z.discriminatedUnion("state", [
 ]);
 export const kernelAgentInputs = {
   register: agentProviderRegisterInput,
+  prune: z.object({ keep: z.array(agentProviderRegisterInput.shape.id).max(100) }).strict(),
   providers: pageInput.extend({ id: z.string().min(1).max(64).optional() }),
   inspect: agentInspectInput, run: agentRunInput, read: agentReadInput, write: agentWriteInput,
   stop: z.object({ runId: id }).strict(), native: agentNativeInput, recover: agentRecoverInput,
 };
 export const kernelAgentOutputs = {
+  prune: z.object({ removed: z.number().int().nonnegative() }).strict(),
   register: agentProviderViewSchema, providers: pageOutput(agentProviderViewSchema), inspect: agentInspectOutput,
   run: agentRunViewSchema, read: agentReadOutput,
   write: z.object({ accepted: z.literal(true) }).strict(), stop: agentRunViewSchema.extend({ stopConfirmed: z.boolean() }),

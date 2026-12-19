@@ -57,6 +57,7 @@ export async function switchActiveIn(context: ModuleContext, tx: Prisma.Transact
   if (module.activeHash !== hash) {
     await withdrawApplicationRequests(tx, module, 'Requesting application version changed', context.ports.now());
     await removeObsoleteTimers(tx, workspaceId, moduleId, hash);
+    await tx.agentProvider.deleteMany({ where: { workspaceId, moduleId, hash: { not: hash } } });
   }
   await tx.module.update({ where: { id: moduleId }, data: { activeHash: hash, status: "active", ...(module.activeHash !== hash ? {
     activationId: randomUUID(), executionFenceAt: null } : {}) } });

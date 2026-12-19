@@ -3,7 +3,7 @@ import { satisfies, subset, valid, validRange } from "semver";
 import { slug } from "./module-tool";
 
 export const kernelContracts: Readonly<Record<string, string>> = {
-  "kernel.lifecycle": "1.1.0", "kernel.modules": "1.0.0", "kernel.agent": "1.0.0", "kernel.update": "1.0.0",
+  "kernel.lifecycle": "1.1.0", "kernel.modules": "1.0.0", "kernel.agent": "1.1.0", "kernel.update": "1.0.0",
 };
 const exact = z.string().min(1).max(256).refine(v => /^\d/.test(v) && v === v.trim() && valid(v) !== null, "Expected an exact SemVer version");
 const range = z.string().min(1).max(256).refine(v => !!v.trim() && validRange(v) !== null, "Invalid npm SemVer range");

@@ -76,13 +76,30 @@ describe("clean steward SQLite baseline", () => {
       expect(tables).not.toContain("Connector"); expect(tables).not.toContain("InboundItem");
       expect(db.query('SELECT name FROM "_chrona_migrations" ORDER BY name').all()).toEqual([
         { name: "0001_initial" }, { name: "0002_agent_context_tool_allowances" }, { name: "0003_module_callbacks" }, { name: "0004_manifest_v1" },
-        { name: "0005_candidate_activation_result" },
+        { name: "0005_candidate_activation_result" }, { name: "0006_current_provider_directory" },
       ]);
       expect(db.query('PRAGMA table_info("AgentContext")').all()).toContainEqual(expect.objectContaining({ name: "toolAllowances", notnull: 0 }));
       const retired = ["ExecutionExecutor", "ExecutorPairing", "ExecutorAssignment", "ExecutorSourceReceipt"];
       for (const name of retired) expect(tables).not.toContain(name);
       expect(tables.filter(name => name !== "_chrona_migrations").sort()).toEqual([...models, "ModuleCallback"].sort());
     });
+  });
+
+  test("[KERNEL-027] upgrade removes orphaned and superseded registrations but retains paused providers", () => {
+    const options = fixture();
+    ensureSqliteDatabase(options);
+    const db = new Database(options.databasePath);
+    try {
+      db.run(`INSERT INTO "Workspace" (id, name, updatedAt) VALUES ('ws', 'Test', CURRENT_TIMESTAMP)`);
+      db.run(`INSERT INTO "Module" (id, workspaceId, name, activationId, activeHash, status) VALUES ('app', 'ws', 'provider', 'act', 'new', 'paused')`);
+      for (const [id, owner, hash] of [["orphan", "gone", "new"], ["old", "app", "old"], ["valid", "app", "new"]] as const) {
+        db.run(`INSERT INTO "AgentProvider" (workspaceId, id, moduleId, hash, revision, declaration, updatedAt)
+          VALUES ('ws', ?, ?, ?, 'revision', '{}', CURRENT_TIMESTAMP)`, [id, owner, hash]);
+      }
+    } finally { db.close(); }
+    addMigration(options.migrationsDir, "0006_current_provider_directory", readFileSync(resolve("packages/db/prisma/migrations/0006_current_provider_directory/migration.sql"), "utf8"));
+    ensureSqliteDatabase(options);
+    inspect(options.databasePath, db => expect(db.query('SELECT id FROM "AgentProvider"').all()).toEqual([{ id: 'valid' }]));
   });
 
   test("workspace scheduling and delivery indexes exist", () => {

@@ -91,6 +91,7 @@ export async function removeApproved(context: ModuleContext, action: ApprovedAct
     }
     await tx.moduleRemoval.create({ data: { moduleId, workspaceId, name, hash, createdAt: ports.now() } });
     await withdrawApplicationRequests(tx, current, 'Requesting application removed', ports.now());
+    await tx.agentProvider.deleteMany({ where: { workspaceId, moduleId } });
     await tx.module.delete({ where: { id: moduleId } });
     await audit(tx, { workspaceId, actor: "user", kind: "module_removed", subjectId: moduleId, details: { name, hash, backup } });
   });

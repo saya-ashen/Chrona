@@ -4,12 +4,13 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { moduleManifestSchema, type AgentProviderRegistration } from "@chrona/contracts/steward";
-import { registerAgentProvider, selectAgentProvider, assertProviderBinding, callProviderEndpoint, listAgentProviders } from "./agent-provider";
+import { pruneAgentProviders, registerAgentProvider, selectAgentProvider, assertProviderBinding, callProviderEndpoint, listAgentProviders } from "./agent-provider";
 import { admitContextPrimitive } from "./agent-context";
 import { moduleSupervisor } from "../modules/module-supervisor";
 import { testModuleProcess } from "../__testing__/module-test-process";
 import { testDb } from "../__testing__/test-db";
 import type { StewardPorts } from "../ports";
+import { registerSystemModules } from "../system/system-modules";
 import { callSync, kernelOrigin } from "../modules/module-calls";
 import { evidence } from "../modules/module-supervisor-state";
 import "../modules/module-effects";
@@ -43,7 +44,7 @@ async function fixture() {
   async function install(name: string, visibility: "kernel" | "modules" = "kernel", routed = false) {
     const module = await db.module.create({ data: { workspaceId, name, status: "active", activeHash: `${name}-v1` } });
     const endpoints = [...Object.values(declaration().endpoints), ...(routed ? ["inspect", "transcript"] : [])];
-    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.register"], tools: endpoints.map(endpoint => ({ name: endpoint, description: endpoint, visibility: [visibility], parameters: { type: "object", properties: {
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.register", "agent.prune"], tools: endpoints.map(endpoint => ({ name: endpoint, description: endpoint, visibility: [visibility], parameters: { type: "object", properties: {
       ...(endpoint === "start" ? { token: { type: "string" }, prompt: { type: "string" } } : {}),
       ...(routed && ["health", "start", "inspect", "transcript"].includes(endpoint) ? { providerId: { type: "string" } } : {}),
     } }, output: {} })) });
@@ -69,6 +70,21 @@ test("registered backend resolves through its actual module and a colliding appl
   const malformed = { ...declaration(), moduleId: second.module.id };
   await expect(registerAgentProvider(f.ports, f.workspaceId, first.caller, malformed)).rejects.toThrow();
   expect(await f.db.agentProvider.count()).toBe(1);
+});
+
+test("[KERNEL-027] pruning removes only obsolete registrations of the current approved owner", async () => {
+  registerSystemModules();
+  const f = await fixture(), remote = await f.install("backend-remote"), other = await f.install("backend-other");
+  for (const id of ["remote-node", "remote-node-pi"]) await registerAgentProvider(f.ports, f.workspaceId, remote.caller, declaration(id));
+  await registerAgentProvider(f.ports, f.workspaceId, other.caller, declaration("other"));
+  await expect(pruneAgentProviders(f.ports, f.workspaceId, { ...remote.caller, hash: "stale" }, [])).rejects.toMatchObject({ code: "forbidden" });
+  const prune = async (keep: string[]) => (await callSync(f.ports, { ...kernelOrigin(f.workspaceId), caller: remote.caller },
+    "agent.prune", { keep }, { key: crypto.randomUUID() })).output;
+  expect(await prune(["remote-node-pi"])).toEqual({ removed: 1 });
+  expect(await prune(["remote-node-pi"])).toEqual({ removed: 0 });
+  expect((await listAgentProviders(f.ports, f.workspaceId, {})).items.map(item => item.id)).toEqual(["other", "remote-node-pi"]);
+  expect(await prune([])).toEqual({ removed: 1 });
+  expect((await listAgentProviders(f.ports, f.workspaceId, {})).items.map(item => item.id)).toEqual(["other"]);
 });
 
 test("routes health and opted-in calls to the bound provider in a shared module", async () => {

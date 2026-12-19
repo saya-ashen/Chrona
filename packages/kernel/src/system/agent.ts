@@ -10,7 +10,7 @@ import { admitContextPrimitive, ownedRun, view, type ModulePrincipal } from "../
 import { assertAgentInterruptPrincipal } from "../agent/agent-context-admission";
 import { contextInteractions } from "../agent/agent-context-read";
 import { recoverAgentRun } from "../agent/agent-run-recovery";
-import { callProviderEndpoint, listAgentProviders, registerAgentProvider, runProviderBinding, providerSnapshot } from "../agent/agent-provider";
+import { callProviderEndpoint, listAgentProviders, pruneAgentProviders, registerAgentProvider, runProviderBinding, providerSnapshot } from "../agent/agent-provider";
 import { maskProviderPayload } from "../agent/agent-provider-redaction";
 import { diagnosticText } from "../modules/module-diagnostics";
 import { watchRunEvents } from "../execution/run-event-wake";
@@ -191,8 +191,9 @@ async function stop(ports: StewardPorts, principal: ModulePrincipal, { runId }: 
 
 export const agent: SystemModule = {
   name: "agent", description: "Registered providers and caller-owned durable Agent Runs.", tools: publicSystemTools.agent,
-  unrecorded: ["register", "providers", "inspect", "run", "read", "write", "stop", "native", "recover"],
+  unrecorded: ["register", "prune", "providers", "inspect", "run", "read", "write", "stop", "native", "recover"],
   async handle({ ports, workspaceId, caller, call, run: scope }, name, raw) {
+    if (name === "prune") return json(await pruneAgentProviders(ports, workspaceId, caller, kernelAgentInputs.prune.parse(raw).keep));
     if (name === "register") return json(await registerAgentProvider(ports, workspaceId, caller, kernelAgentInputs.register.parse(raw)));
     if (name === "providers") return json(await listAgentProviders(ports, workspaceId, kernelAgentInputs.providers.parse(raw)));
     if (caller.kind !== "module") throw new CallError("forbidden", "Agent Runs require their actual module caller");

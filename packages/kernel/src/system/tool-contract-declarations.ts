@@ -16,6 +16,7 @@ const consumerOutput = z.object({ moduleId: z.string().nullable(), revision: z.s
 const readers = ["modules", "owner"] as const;
 const agentGuidance: Record<keyof typeof kernelAgentInputs, string> = {
   register: "Register this caller's Provider declaration.",
+  prune: "Withdraw this application's Provider registrations absent from its complete configured ID list. An empty list withdraws all.",
   providers: "Discover available Providers and their capabilities before selecting one.",
   inspect: "Inspect a declared versioned Provider or owned Run query without starting a Run.",
   run: "Accept a caller-owned Run and return its identity without waiting for model completion. Persist the call key and exact arguments before sending; recover a lost response with the same key and arguments. Read progress with agent.read.",
@@ -32,7 +33,7 @@ export const publicSystemTools = {
     const key = name as keyof typeof kernelAgentInputs;
     return tool(key, `Kernel Agent ${key}. ${agentGuidance[key]} Call synchronously (mode: sync); mode: async is unsupported. callStatus can observe a keyed synchronous invocation receipt, not live Run progress or new stop evidence. Provider identity and Run ownership are checked by the kernel.`, {}, [], {
       agentCallable: key === "providers", visibility: key === "providers" ? ["modules", "owner"] : ["modules"],
-      idempotent: ["register", "providers", "inspect", "read", "recover"].includes(key), input: kernelAgentInputs[key], output: kernelAgentOutputs[key],
+      idempotent: ["register", "prune", "providers", "inspect", "read", "recover"].includes(key), input: kernelAgentInputs[key], output: kernelAgentOutputs[key],
     });
   })),
   activity: declaredSystemTools("activity", [
