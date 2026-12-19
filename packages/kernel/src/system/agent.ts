@@ -58,7 +58,7 @@ async function readTranscriptPage(ports: StewardPorts, principal: ModulePrincipa
   });
   const page = providerTranscriptPage.parse(raw);
   const gaps = page.gaps.map(gap => gap.reason);
-  const items = page.items.filter(item => item.kind !== "text" || !item.partial).map(item => {
+  const items = page.items.filter(item => !("partial" in item && item.partial)).map(item => {
     if (item.kind !== "tool") return item;
     const { output: _liveOutput, ...call } = item;
     try { return { ...call, args: JSON.stringify(maskProviderPayload(JSON.parse(item.args), [], 512 * 1024)) }; }
@@ -108,7 +108,7 @@ async function read(ports: StewardPorts, principal: ModulePrincipal, args: Exclu
         const raw = await callProviderEndpoint(ports, principal.workspaceId, binding, "transcript", { sessionDir: join(ports.dataDir, "sessions", run.sessionId!, ".chrona", "sessions"), limit: args.limit, ...(live ? { runId: run.id } : {}) });
         // A normalized conversation is a collection of messages, not a native RPC reply.
         // Keep its complete bounded transcript below the 32 MiB module transport envelope.
-        const records = runtimeTranscriptSchema.parse(raw).filter(item => item.kind !== "text" || !item.partial || (live && item.id === run.id));
+        const records = runtimeTranscriptSchema.parse(raw).filter(item => !("partial" in item && item.partial) || (live && item.id === run.id));
         transcript = maskTranscript(records.map(item => {
           if (live || item.kind !== "tool" || item.output === undefined) return item;
           const { output: _liveOutput, ...call } = item;

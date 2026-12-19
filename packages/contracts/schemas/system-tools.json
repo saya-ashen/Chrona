@@ -1476,6 +1476,24 @@
                       "args": {
                         "type": "string"
                       },
+                      "partial": {
+                        "type": "boolean",
+                        "const": true
+                      },
+                      "argumentChars": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "toolPhase": {
+                        "type": "string",
+                        "enum": [
+                          "generating",
+                          "ready",
+                          "executing",
+                          "interrupted"
+                        ]
+                      },
                       "output": {
                         "type": "string",
                         "maxLength": 24000
@@ -2386,6 +2404,24 @@
                           },
                           "args": {
                             "type": "string"
+                          },
+                          "partial": {
+                            "type": "boolean",
+                            "const": true
+                          },
+                          "argumentChars": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "toolPhase": {
+                            "type": "string",
+                            "enum": [
+                              "generating",
+                              "ready",
+                              "executing",
+                              "interrupted"
+                            ]
                           },
                           "output": {
                             "type": "string",

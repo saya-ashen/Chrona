@@ -49,6 +49,9 @@ test("[SDK-034] runtime transcripts reject mixed variants and enforce the item c
   expect(runtimeTranscriptSchema.parse([])).toEqual([]);
   expect(runtimeTranscriptSchema.parse(Array(300).fill(items[0]))).toHaveLength(300);
   expect(runtimeTranscriptSchema.safeParse(Array(301).fill(items[0])).success).toBe(false);
+  const draft = { kind: 'tool', at, tool: 'lookup', args: '{}', partial: true, toolPhase: 'generating', argumentChars: 146442 } as const;
+  expect(runtimeTranscriptSchema.parse([draft])).toEqual([draft]);
+  expect(runtimeTranscriptSchema.safeParse([{ ...draft, argumentChars: -1 }]).success).toBe(false);
   expect(runtimeTranscriptSchema.safeParse([{ ...items[0], partial: false }]).success).toBe(false);
   expect(runtimeTranscriptSchema.safeParse([{ ...items[1], text: "result" }]).success).toBe(false);
 });
