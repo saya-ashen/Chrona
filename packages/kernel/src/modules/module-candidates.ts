@@ -26,7 +26,7 @@ import { moduleMaterialDigest, snapshotModuleMaterial } from "./module-artifacts
 import { storeVersionMaterial, restoreModuleArtifacts, readStoredVersionSource, withMaterialPublication } from "./module-artifacts";
 import { assertCandidateAdmissionIn, assertCandidateIssuer, assertCandidateSubmitter, assertCandidateTargetIn, candidateDigest, candidateRequestId,
   readCandidateAdmissionIn, readCandidateSetIn, type CandidateAdmissionRecord, type CandidateDb,
-  type CandidateSet } from "./module-candidate-records";
+  setCandidateSetStateIn, type CandidateSet } from "./module-candidate-records";
 
 async function confinedMaterial<T>(operation: () => Promise<T>): Promise<T> {
   try { return await operation(); }
@@ -100,10 +100,8 @@ async function receiptView(context: ModuleContext, db: CandidateDb, set: Candida
     else if (approved) state = "approved";
   }
   // The stable receipt carries a persistent final result; selected remains a current projection.
-  if (state !== set.state) {
-    await db.candidateReceipt.update({ where: { id: set.receiptId }, data: { state } });
-  }
-  return { ...set, state, member };
+  const activationFailed = state !== set.state && await setCandidateSetStateIn(context, db, set, state, set.approvalId);
+  return { ...set, state, member, ...(activationFailed ? { activationFailed: true as const } : {}) };
 }
 async function replay(context: ModuleContext, db: CandidateDb, caller: Caller, input: CandidateSubmitInput) {
   const receiptId = candidateRequestId("submission", context.workspaceId, caller, input.requestKey);
@@ -241,16 +239,21 @@ async function rejectedGitCandidate(db: CandidateDb, item: Frozen, retry: string
     throw new StewardError("conflict", "Only a rejected Git version with a new review can be retried");
   }
   const binding = await db.candidateMember.findUnique({ where: { versionId: version.id }, include: { receipt: true } });
-  if (binding?.receipt.state !== "rejected" || binding.receiptId !== retry) {
+  if (!binding || binding.receipt.state !== "rejected" || binding.receiptId !== retry) {
     throw new StewardError("conflict", "The rejected installation changed or cannot be retried");
   }
   if (item.target.expectedActiveHash === null) {
     await assertInitialInstallRetry(db, await db.module.findUniqueOrThrow({ where: { id: moduleId } }));
-  } else if (binding.receipt.approvalId || !Array.isArray(binding.receipt.members) ||
-    (binding.receipt.members[0] as CandidateSet["member"]).expectedActiveHash !== item.target.expectedActiveHash) {
-    throw new StewardError("conflict", "Only failed validation on the same baseline can be retried");
+  } else if (!retryableUpdate(binding.receipt, item)) {
+    throw new StewardError("conflict", "Only failed validation or activation on the same baseline can be retried");
   }
   return version;
+}
+
+function retryableUpdate(receipt: { approvalId: string | null; activationFailed: boolean; members: unknown }, item: Frozen) {
+  if (!Array.isArray(receipt.members)) return false;
+  const previous = receipt.members[0] as CandidateSet["member"] | undefined;
+  return previous?.expectedActiveHash === item.target.expectedActiveHash && (!receipt.approvalId || receipt.activationFailed);
 }
 
 async function assertNewCandidate(db: CandidateDb, workspaceId: string, moduleId: string, hash: string) {

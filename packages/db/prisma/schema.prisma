@@ -423,6 +423,7 @@ model CandidateReceipt {
   requestDigest String
   state String
   approvalId String?
+  activationFailed Boolean @default(false)
   createdAt DateTime
   admission CandidateAdmission @relation(fields: [admissionId], references: [id], onDelete: Cascade)
   /// Canonical complete immutable set; missing lookup bindings cannot erase membership.

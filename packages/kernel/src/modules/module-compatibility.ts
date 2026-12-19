@@ -15,9 +15,12 @@ export async function compatibilityError(tx: Prisma.TransactionClient, workspace
   const blocked = issues.find(issue => !issue.optional);
   return blocked ? dependencyMessage(blocked) : null;
 }
+export class ActivationConflict extends StewardError {
+  constructor(message: string) { super("conflict", message); }
+}
 export async function assertCompatible(tx: Prisma.TransactionClient, workspaceId: string, name: string, next?: ModuleManifest) {
   const error = await compatibilityError(tx, workspaceId, name, next);
-  if (error) throw new StewardError("conflict", error);
+  if (error) throw new ActivationConflict(error);
 }
 export async function assertCanDisable(tx: Prisma.TransactionClient, workspaceId: string, id: string) {
   const app = await tx.module.findFirst({ where: { workspaceId, id, status: "active" }, select: { name: true } });

@@ -76,6 +76,7 @@ describe("clean steward SQLite baseline", () => {
       expect(tables).not.toContain("Connector"); expect(tables).not.toContain("InboundItem");
       expect(db.query('SELECT name FROM "_chrona_migrations" ORDER BY name').all()).toEqual([
         { name: "0001_initial" }, { name: "0002_agent_context_tool_allowances" }, { name: "0003_module_callbacks" }, { name: "0004_manifest_v1" },
+        { name: "0005_candidate_activation_result" },
       ]);
       expect(db.query('PRAGMA table_info("AgentContext")').all()).toContainEqual(expect.objectContaining({ name: "toolAllowances", notnull: 0 }));
       const retired = ["ExecutionExecutor", "ExecutorPairing", "ExecutorAssignment", "ExecutorSourceReceipt"];

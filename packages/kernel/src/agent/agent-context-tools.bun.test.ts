@@ -394,6 +394,40 @@ test("[KERNEL-184] [KERNEL-188] discovery and delegation honor each tool’s age
   }
 });
 
+test("[KERNEL-188] Run admission uses the same optional contracts as tool discovery", async () => {
+  const f = await fixture([]);
+  const install = async (name: string, fields: Record<string, unknown>) => {
+    const app = await f.db.module.create({ data: { workspaceId: f.workspaceId, name, status: "active" } });
+    const hash = await installTestModuleVersion(f.ports, app, moduleManifestSchema.parse({
+      manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], ...fields,
+    }));
+    return { kind: "module" as const, module: name, moduleId: app.id, hash };
+  };
+  const caller = await install("chat", { tools: [tool("observe")], uses: ["modules.tools", "agent.*", "notify.*"],
+    optional: { "notify.delivery": "^1.0.0", "notify.history": "^1.0.0" } });
+  const notify = await install("notify", { provides: { delivery: "1.1.0", history: "2.0.0" }, tools: [
+    { ...tool("observe"), contract: "delivery" }, { ...tool("history"), contract: "history" },
+  ] });
+  const principal = { ...f.principal, caller };
+  const { output } = await callSync(f.ports, { ...kernelOrigin(f.workspaceId), caller }, "modules.tools", { audience: "user", query: "notify" });
+  const labels = (output as { items: { label: string }[] }).items.map(item => item.label);
+  expect(labels).toContain("notify.observe");
+  expect(labels).not.toContain("notify.history");
+  const target = { moduleId: notify.moduleId, tool: "observe" };
+  const { contextId } = await admitContextPrimitive(f.ports, principal, "context", { requestKey: "chat" }) as { contextId: string };
+  await admitContextPrimitive(f.ports, principal, "run", { requestKey: "send", contextId, lane: "foreground", prompt: "offline", tools: [target], attachments: [] });
+  const run = (await createRuns(f.ports, f.workspaceId).claimNext("foreground"))!;
+  const context = (await contextRunTools(f.ports, run))!;
+  expect(context.entries.map(entry => entry.name)).toEqual(["m_notify_observe"]);
+  expect(await f.invoke("m_notify_observe", context)).toMatchObject({ result: { caller: { moduleId: caller.moduleId } } });
+  await expect(selectContextTools(f.ports, principal, [{ ...target, tool: "history" }])).rejects.toMatchObject({
+    code: "forbidden", message: "Agent caller cannot use notify.history",
+  });
+  await expect(selectContextTools(f.ports, principal, [{ ...target, tool: "missing" }])).rejects.toMatchObject({
+    code: "not_found", message: `Agent tool ${notify.moduleId}.missing not found`,
+  });
+});
+
 test("[KERNEL-188] resource sampling works in Runs and ordinary delegations", async () => {
   registerToolDelegations();
   const f = await fixture(["activity.resources"]);

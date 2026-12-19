@@ -42,9 +42,12 @@ export async function selectContextTools(ports: ToolLookup, principal: ModulePri
   const selectedByName = new Map<string, (typeof entries)[number] & { confirmation?: ToolConfirmation; expectedHash?: string }>();
   for (const target of targets) {
     const entry = entries.find(entry => typeof target === "string" ? `${entry.module.name}.${entry.tool.name}` === target : entry.module.id === target.moduleId && entry.tool.name === target.tool);
-    if (!entry) throw new CallError("not_found", `Agent tool ${target} not found`);
-    if (entry.tool.agentCallable === false || !canCall(entry.tool, entry.module)) {
-      throw new CallError("forbidden", `Agent caller cannot use ${target}`);
+    if (!entry) {
+      const label = typeof target === "string" ? target : `${target.moduleId}.${target.tool}`;
+      throw new CallError("not_found", `Agent tool ${label} not found`);
+    }
+    if (entry.tool.agentCallable === false || !canCall(entry.tool, { ...entry.module, provides: entry.manifest.provides })) {
+      throw new CallError("forbidden", `Agent caller cannot use ${entry.module.name}.${entry.tool.name}`);
     }
     const direct = typeof target !== "string" && target.direct === true;
     const prior = selectedByName.get(entry.name);

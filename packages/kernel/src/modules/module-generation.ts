@@ -11,7 +11,7 @@ import { StewardError } from "../errors";
 import type { ModuleContext } from "./module-context";
 import { assertExternalModule, assertModuleOperation } from "./module-identity";
 import { pauseIn } from "./module-status";
-import { assertCompatible, compatibilityError } from "./module-compatibility";
+import { ActivationConflict, assertCompatible, compatibilityError } from "./module-compatibility";
 import { fenceAgentModuleIn, abortDrainedAgentRuns } from "../agent/module-drain";
 import { assertExecutionModuleIdle } from "../execution/execution-module-guard";
 import { ensureVersionMaterial } from "./module-source";
@@ -39,7 +39,7 @@ async function assertListenAvailable(tx: Prisma.TransactionClient, moduleId: str
     const active = await tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: other.id, hash: other.activeHash! } } });
     const listen = moduleManifestSchema.shape.listen.parse((active?.manifest as { listen?: unknown } | undefined)?.listen);
     const taken = listenPaths({ listen }).find(path => listenPaths(manifest).includes(path));
-    if (taken) throw new StewardError("conflict", `${taken} is served by module ${other.name}`);
+    if (taken) throw new ActivationConflict(`${taken} is served by module ${other.name}`);
   }
 }
 /** Switches an approved version and returns the pre-switch row for activation history. */

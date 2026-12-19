@@ -4797,6 +4797,11 @@
                         "minLength": 1,
                         "maxLength": 256
                       },
+                      "questionId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      },
                       "session": {
                         "type": "string",
                         "minLength": 1,
@@ -9452,6 +9457,10 @@
             }
           ]
         },
+        "activationFailed": {
+          "type": "boolean",
+          "const": true
+        },
         "member": {
           "type": "object",
           "properties": {
@@ -9660,6 +9669,10 @@
               "type": "null"
             }
           ]
+        },
+        "activationFailed": {
+          "type": "boolean",
+          "const": true
         },
         "member": {
           "type": "object",
