@@ -17,6 +17,9 @@ test.skipIf(process.platform === "win32").each([
     if (mode === "timeout") {
       globalThis.setTimeout = (callback, delay, ...args) => originalTimeout(callback, delay === 30_000 ? 25 : delay, ...args);
     }
+    mock.module(${JSON.stringify(new URL('./update-runtime.ts', import.meta.url).href)}, () => ({
+      inheritedLock() {}, async selectKernel() {}, async attachUpdater() { return () => {}; },
+    }));
     mock.module(${JSON.stringify(runtime)}, () => ({ async prepareChronaRuntime() {
       return {
         steward: { start() {} },

@@ -152,7 +152,8 @@ test("retained delivery preserves the original Run and caller after a newer Run 
   const { deadlineAt, ...identity } = original.call!;
   expect(deadlineAt).toBeDefined();
   expect(replay).toMatchObject({ args: original.args, caller: original.caller, call: { ...identity, attempt: 2 } });
-  expect(replay.call?.deadlineAt).toBeUndefined();
+  // Each delivery has its own budget, independent of the original caller's wait.
+  expect(Date.parse(replay.call!.deadlineAt!)).toBeGreaterThan(Date.parse(deadlineAt!));
   expect(replay.call!.executionRunId).toBe(f.run.id);
   expect(replay.call!.executionRunId).not.toBe(newer.run.id);
   expect(settled).toMatchObject({ runId: f.run.id, callerModuleId: f.caller.moduleId, callerHash: f.caller.hash, attempts: 2, status: "succeeded" });
