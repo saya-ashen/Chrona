@@ -9,7 +9,7 @@
     "./module-material": "./src/steward/module-material.ts"
   },
   "dependencies": {
-    "semver": "7.8.5",
+    "semver": "7.8.6",
     "zod": "^4.6.6"
   },
   "devDependencies": {
