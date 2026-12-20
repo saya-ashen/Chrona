@@ -84,7 +84,7 @@ Chrona/docs/specs/
 | `AUTHOR` | `chrona-module-author` | 活跃 |
 | `CHAT` | `chrona-module-chat` | 活跃 |
 | `FILES` | `chrona-module-files` | 活跃 |
-| `VIEWER` | `chrona-module-file-viewer` | 活跃 |
+| `VIEWER` | `chrona-module-files` | 合并到 Files，保留预览编号 |
 | `MAIL` | `chrona-module-mail-attachments` | 活跃 |
 | `MCP` | `chrona-module-mcp` | 活跃 |
 | `MERMAID` | `chrona-module-mermaid` | 活跃 |
