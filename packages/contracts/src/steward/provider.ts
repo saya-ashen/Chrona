@@ -50,7 +50,21 @@ export const providerOutputSchema = z.object({
 }).strict();
 export type ProviderOutput = z.infer<typeof providerOutputSchema>;
 
+export const sessionEventSchema = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('commands'), commands: z.array(z.strictObject({
+    name: z.string().min(1).max(128).regex(/^[^\s/\\\p{Cc}\p{Cf}]+$/u), source: z.enum(['extension', 'skill', 'prompt']),
+    description: z.string().max(500).optional(),
+  })).max(2048) }),
+  z.strictObject({ type: z.literal('compaction'), id, state: z.enum(['running', 'retrying', 'completed', 'cancelled', 'failed']),
+    reason: z.enum(['threshold', 'overflow', 'manual']).optional(), attempt: count.optional(), willRetry: z.boolean().optional(),
+    tokensBefore: count.optional(), estimatedTokensAfter: count.optional(), durationMs: count.optional(),
+    summary: z.string().max(4096).optional(), truncated: z.boolean().optional(), error: z.string().max(500).optional(),
+    lastMessageId: z.string().max(512).optional(), inputTokens: count.optional(), outputTokens: count.optional(),
+  }),
+]);
+export type SessionEvent = z.infer<typeof sessionEventSchema>;
 export type ProviderEvents = {
+  session?(value: SessionEvent): Promise<void>;
   /** Bounded redacted native protocol event, retained under the owning Run. */
   raw?(value: Record<string, unknown>): Promise<void>;
   output?(value: ProviderOutput): Promise<void>;

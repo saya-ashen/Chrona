@@ -26,7 +26,7 @@ async function usableGit(command: string) {
 }
 
 async function useLiteGit(platform: string) {
-  const lite = join(process.env.CHRONA_RESOURCE_DIR ?? join(process.execPath, "..", "resources"), "setup", "git", "bin");
+  const lite = join(process.env.CHRONA_OFFLINE_RESOURCES ?? process.env.CHRONA_RESOURCE_DIR ?? join(process.execPath, "..", "resources"), "setup", "git", "bin");
   if (platform === "linux-x64" && await Bun.file(join(lite, "git")).exists()) {
     for (const [file, hash] of Object.entries(liteGit)) {
       if (new Bun.CryptoHasher("sha256").update(await Bun.file(join(lite, file)).arrayBuffer()).digest("hex") !== hash) throw new Error("Invalid bundled Git: " + file);
@@ -38,7 +38,7 @@ async function useLiteGit(platform: string) {
 }
 
 async function gitArchive(release: GitRelease, download: (url: string, options: RequestInit) => Promise<Response>) {
-  const bundled = Bun.file(join(process.env.CHRONA_RESOURCE_DIR ?? join(process.execPath, "..", "resources"), "setup", "portable-git"));
+  const bundled = Bun.file(join(process.env.CHRONA_OFFLINE_RESOURCES ?? process.env.CHRONA_RESOURCE_DIR ?? join(process.execPath, "..", "resources"), "setup", "portable-git"));
   return await bundled.exists() ? new Response(bundled) : await download(release.url, { signal: AbortSignal.timeout(180_000) });
 }
 
@@ -49,7 +49,7 @@ export async function ensurePortableGit(dataDir: string, download: (url: string,
   if (await useLiteGit(platform)) return;
   const release = releases[platform];
   if (!release) throw new Error(`No portable Git package is available for ${platform}`);
-  const root = join(dataDir, "platform", "runtime", "git");
+  const root = join(dataDir, "cache", "git");
   const installed = join(root, `${platform}-${release.sha256}`);
   const bin = join(installed, release.bin);
   const executable = join(bin, release.executable);

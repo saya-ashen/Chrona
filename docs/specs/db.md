@@ -67,8 +67,19 @@
 | `DB-041` | 事务已结束 | 使用先前获得的数据库访问接口提交迟到写入 | 拒绝已关闭事务作用域的写入 | 提交和回滚后都拒绝迟到写入 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`[DB-041]`) | `tested` |
 | `DB-042` | 事务已结束 | 直接进入事务入口提交迟到工作 | 拒绝已关闭事务作用域 | 直接入口不得重新打开已关闭的作用域 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`[DB-042]`) | `tested` |
 | `DB-043` | 事务已提交且有多个独立提交后回执 | 其中一个回执抛错 | 报告该失败并仍执行其余独立回执各一次 | 事务已持久提交，回执失败仍向调用方报告 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`[DB-043]`) | `tested` |
-| `DB-044` | 运行服务或私有应用进程仍占用数据 | 请求完整备份 | 拒绝备份 | 条件用例依赖 Linux 进程检查 | `Integration` ([`packages/db/src/sqlite-backup.bun.test.ts`](../../packages/db/src/sqlite-backup.bun.test.ts)，`refuses a still-running orphan app after the service lock was released`) | `tested` |
 | `DB-045` | SQLite WAL 写事务仍未提交 | 发起独立读取 | 在写事务结束前返回已提交数据，提交后可读到新数据 | 事务内部仍可读取自身未提交写入 | `Integration` ([`packages/db/src/transaction-context.bun.test.ts`](../../packages/db/src/transaction-context.bun.test.ts)，`[DB-045]`) | `tested` |
+
+### 整机备份、迁移与代际恢复
+
+| ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `DB-044` | 运行服务或私有应用进程仍占用数据 | 请求完整备份 | 拒绝备份 | 条件用例依赖 Linux 进程检查 | `Integration` ([`packages/db/src/sqlite-backup.bun.test.ts`](../../packages/db/src/sqlite-backup.bun.test.ts)，`refuses a still-running orphan app after the service lock was released`) | `tested` |
+| `DB-047` | CLI 将备份导入目标机 | 在私有副本清除会话授权并冻结历史活动 | 保留原始备份与历史决定，暂停原活动应用，定时器待重新登记，队列和审批不得自动执行 | 未完成迁移需先在来源环境恢复，普通内核试启动回退不使用迁移导入流程 | `Integration` [`[DB-047]`](../../apps/cli/src/backup.bun.test.ts) | `implemented` |
+| `DB-051` | 整机迁移包含保留代际 | 备份、还原或中断修复 | 核对配置快照、Git 提交、应用材料及 `kernels` 中锁定的内核，配置与数据一同恢复或回退 | 缺失或损坏的必需材料阻止完整迁移，不覆盖目标 `.env` 和登录凭据 | `Integration` [`[DB-051]`](../../apps/cli/src/backup.bun.test.ts) | `implemented` |
+| `DB-050` | 代际发布 | 事务提交 | 同一内容在不同工作区共享代际 ID，本地实例和发布按工作区隔离；不可变清单与激活记录分离，历史激活复用清单，备份从清单读取 | 故障、移除排空与导入冻结独立保存在运行记录，审计不参与解析或恢复 | `Integration` [`[DB-050]`](../../apps/cli/src/admin.bun.test.ts) | `implemented` |
+| `DB-049` | 迁移来源曾签发候选准入、回调或等待交互 | 导入预览和恢复副本 | 列出失效数量，终止旧交互，撤掉已挂载回调和未使用准入；保留已用回执及原始备份 | 未结算控制命令仅提示待核对，不伪造成功 | `Integration` [`[DB-049]`](../../apps/cli/src/backup.bun.test.ts) | `implemented` |
+| `DB-048` | Web 的登录状态和首次设置保存在模块数据内 | 普通归档、验证后导入或内核回退 | 不携带来源端登录状态、宿主配置或设置链接，只保留目标端同工作区同应用身份的当前配置 | 空白主机重新设置，不跟随目标链接，不影响普通业务文件 | `Integration` [`[DB-048]`](../../apps/cli/src/backup.bun.test.ts) | `implemented` |
+| `DB-046` | 普通迁移备份与内核更新回退 | 选择保留宿主凭据根 | 归档跳过受保护目录，恢复和中断修复保持目标当前凭据 | 旧完整归档也不能替换该根；底层显式完整快照仍遵循 DB-017 | `Integration` [`[DB-046]`](../../apps/cli/src/backup.bun.test.ts) | `implemented` |
 
 ---
 

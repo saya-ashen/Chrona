@@ -1,11 +1,10 @@
 import { expect, test } from "bun:test";
 import fc from "fast-check";
-import { candidateAdmissionInputSchema, candidateCheckInputSchema, candidateReceiptSchema, fixedCandidateSubmitInputSchema, lifecycleOperationSchema, resolveApprovalSchema, expectedModuleTargetSchema, modulesToolInputSchemas, moduleInstallRequestSchema, moduleInstallResultSchema, moduleVersionHashSchema } from "./index";
+import { candidateAdmissionInputSchema, candidateCheckInputSchema, candidateReceiptSchema, fixedCandidateSubmitInputSchema, lifecycleOperationSchema, resolveApprovalSchema, expectedModuleTargetSchema, moduleInstallRequestSchema, moduleInstallResultSchema, moduleVersionHashSchema } from "./index";
 
 test.each([64])("module source versions accept %i hex characters throughout lifecycle inputs", length => {
   const hash = "a".repeat(length);
   expect(moduleVersionHashSchema.parse(hash)).toBe(hash);
-  expect(modulesToolInputSchemas.rollback.parse({ moduleId: "example-id", hash, reason: "user selected version" })).toMatchObject({ hash });
   expect(moduleInstallResultSchema.parse({ package: "qq", requestKey: "install", status: "building", moduleId: "module", hash, approvalId: null, error: null }).hash).toBe(hash);
 });
 

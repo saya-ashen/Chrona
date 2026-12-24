@@ -70,6 +70,48 @@ async function fixture(at = now) {
   return { db, databaseUrl, ports, workspace, module, platform, store, version, material };
 }
 
+test("[KERNEL-217] unresolved calls retain both releases through restart until settlement", async () => {
+  const f = await fixture();
+  const caller = await f.version("origin"), target = await f.version("receiver");
+  const row = await f.db.moduleInvocation.create({ data: { workspaceId: f.workspace.id, caller: "module:" + f.module.id,
+    callerModuleId: f.module.id, callerHash: caller.hash, target: f.module.name, targetModuleId: f.module.id, targetHash: target.hash,
+    mode: "async", tool: "deliver", args: {}, status: "unknown", key: "interrupted" } });
+  await collectStore(f.ports, now);
+  expect(await f.db.moduleVersion.count()).toBe(2);
+  await f.db.moduleInvocation.update({ where: { id: row.id }, data: { status: "succeeded" } });
+  await collectStore(f.ports, new Date(+now + DAY_MS));
+  expect(await f.db.moduleVersion.count()).toBe(0);
+});
+
+test("[KERNEL-217] retention counts distinct published generations rather than elapsed days", async () => {
+  const f = await fixture(), workspaceId = f.workspace.id;
+  const releases = await Promise.all(["expired", "third", "second", "current"].map(name => f.version(name)));
+  for (const [index, release] of releases.entries()) {
+    const id = String(index), createdAt = new Date(index + 1);
+    await f.db.generation.create({ data: { id, workspaceId, digest: id, revision: id, createdAt,
+      manifest: { retainGenerations: 3, selected: [{ hash: release.hash }] } } });
+    await f.db.publication.create({ data: { id, workspaceId, generationId: id, baseline: id, details: {}, createdAt } });
+  }
+  await f.db.publication.create({ data: { id: "again", workspaceId, generationId: "3", baseline: "3", details: {}, createdAt: new Date(6) } });
+  await f.db.workspace.update({ where: { id: workspaceId }, data: { publicationId: "again" } });
+  await collectStore(f.ports, now);
+  expect((await readdir(f.store)).sort()).toEqual(releases.slice(1).map(item => item.hash).sort());
+});
+
+test("[KERNEL-217] history pins previous, selected and unchanged material including expired Git checkouts", async () => {
+  const f = await fixture(), prior = await f.version("prior"), next = await f.version("next"), unchanged = await f.version("unchanged");
+  const expired = await f.version("expired");
+  await f.db.generation.create({ data: { id: "expired", workspaceId: f.workspace.id, digest: "old", revision: "old",
+    createdAt: new Date(0), manifest: { selected: [{ hash: expired.hash }] } } });
+  await f.db.moduleVersion.update({ where: { id: unchanged.id }, data: { source: "git" } });
+  await f.db.generation.create({ data: { id: "retained", createdAt: new Date(1), workspaceId: f.workspace.id, digest: "snapshot", revision: "revision",
+    manifest: { selected: [prior, next, unchanged].map(item => ({ hash: item.hash })) } } });
+  await collectStore(f.ports, now);
+  expect((await readdir(f.store)).sort()).toEqual([prior.hash, next.hash, unchanged.hash].sort());
+  expect(await f.db.moduleVersion.count()).toBe(3);
+  expect(await readStoredVersionMaterial(f.platform, prior.hash)).toHaveLength(4);
+});
+
 test("daily collection expires old version records and reclaims both checkout and unshared material", async () => {
   const f = await fixture();
   const unique = await f.version("unique"), shared = await f.version("shared"), kept = await f.version("keep", { age: 30 });
@@ -104,20 +146,25 @@ test("daily collection expires old version records and reclaims both checkout an
   expect((await readdir(f.store)).sort()).toEqual([".restore-in-progress", "ordinary-file"]);
 });
 
-test("active and rollback material survives; settled recovery references release their material", async () => {
+test("[KERNEL-217] stable generation survives but activation history alone does not retain material", async () => {
   const f = await fixture(), active = await f.version("active"), previous = await f.version("previous");
   const pending = await f.version("pending", { status: "pending_review" }), restore = await f.version("restore");
   const migration = await f.version("migration"), installation = await f.version("installation"), obsolete = await f.version("obsolete");
-  const recovery = await f.version("recovery", { status: "rejected" });
+  const recovery = await f.version("recovery", { status: "rejected" }), peer = await f.version("restore-peer");
   const moduleId = f.module.id, workspaceId = f.workspace.id;
   await f.db.module.update({ where: { id: moduleId }, data: { activeHash: active.hash, status: "migrating" } });
-  const activation = { moduleId, candidateHash: active.hash, previousHash: previous.hash,
+  await f.db.generation.create({ data: { id: "restore", workspaceId, digest: "target", revision: "restore", createdAt: new Date(0),
+    manifest: { selected: [{ hash: restore.hash }, { hash: peer.hash }] } } });
+  await f.db.generation.create({ data: { id: "stable", workspaceId, digest: "snapshot", revision: "stable", createdAt: new Date(0),
+    manifest: { selected: [{ hash: previous.hash }] } } });
+  await f.db.workspace.update({ where: { id: workspaceId }, data: { stableGenerationId: "stable" } });
+  const activation = { moduleId, candidateHash: active.hash, previousHash: obsolete.hash,
     activatedAt: now.toISOString(), status: "awaiting-verification", changes: [], checks: {}, observedCapabilities: [], dataHandling: "",
     nextAction: "", rollback: {}, createdAt: now, updatedAt: now };
   await f.db.moduleActivation.create({ data: { activationId: "latest", ...activation } });
   await f.db.moduleMigration.create({ data: { moduleId, hash: migration.hash, toSchema: 2, previousStatus: "active", createdAt: now } });
   await f.db.approval.create({ data: { workspaceId, moduleId, action: "activate_module", title: "Restore", detail: "", preview: "",
-    payload: { kind: "activate_module", moduleId, hash: restore.hash, restore: { schema: 1 } }, status: "approved", resolvedAt: now } });
+    payload: { kind: "activate_module", moduleId, hash: restore.hash, restore: { schema: 1, target: { generationId: "restore" } } }, status: "approved", resolvedAt: now } });
   await f.db.moduleInstallation.create({ data: { id: "install", workspaceId, moduleId, requestKey: "install", package: f.module.name, hash: installation.hash,
     status: "building", mode: "update" } });
   await f.db.moduleInstallation.create({ data: { id: "recover", workspaceId, requestKey: "recover", package: f.module.name,
@@ -131,7 +178,7 @@ test("active and rollback material survives; settled recovery references release
     id: `${receiptId}:submission`, hash: marked.hash, phase: "proposing", existingVersionId: null, marker,
   } } } });
   expect(await collectStore(f.ports, now)).toEqual({ versionsRemoved: 1, checkoutsRemoved: 1, indexesRemoved: 1, objectsRemoved: 1 });
-  const pendingRecovery = [pending, restore, migration, installation, recovery, marked];
+  const pendingRecovery = [pending, restore, peer, migration, installation, recovery, marked];
   const hashes = [active, previous, ...pendingRecovery].map(version => version.hash).sort();
   expect((await readdir(f.store)).sort()).toEqual(hashes);
   for (const hash of hashes) expect(await readStoredVersionMaterial(f.platform, hash)).toHaveLength(4);
@@ -148,7 +195,7 @@ test("active and rollback material survives; settled recovery references release
     f.db.moduleInstallation.updateMany({ where: { id: { in: ["install", "recover"] } }, data: { status: "failed" } }),
     f.db.moduleActivation.create({ data: { ...activation, activationId: "successor", createdAt: settledAt, updatedAt: settledAt } }),
   ]);
-  expect(await collectStore(f.ports, new Date(now.getTime() + DAY_MS))).toEqual({ versionsRemoved: 6, checkoutsRemoved: 6, indexesRemoved: 6, objectsRemoved: 6 });
+  expect(await collectStore(f.ports, new Date(now.getTime() + DAY_MS))).toEqual({ versionsRemoved: 7, checkoutsRemoved: 7, indexesRemoved: 7, objectsRemoved: 7 });
   expect((await readdir(f.store)).sort()).toEqual([active.hash, previous.hash].sort());
   for (const version of pendingRecovery) await expect(readStoredVersionMaterial(f.platform, version.hash)).rejects.toMatchObject({ code: "ENOENT" });
 });
@@ -191,8 +238,9 @@ test("GC retains a superseded checkout through event drain and shutdown until ex
       return { result: await Bun.file(new URL("./artifact", import.meta.url)).text() };
     });
   ` });
-  const next = await f.version("next");
-  await f.db.module.update({ where: { id: f.module.id }, data: { activeHash: version.hash } });
+  const next = await f.version("next", { manifest });
+  const { selectTestVersion } = await import("./__testing__/module-release-test-fixture");
+  await selectTestVersion(f.ports, f.module.id, version.hash);
   const supervisor = moduleSupervisor(f.ports), timestamp = now.toISOString();
   const data = join(f.platform, "data", f.module.id), ready = Bun.file(join(data, "reading"));
   const delivery = supervisor.deliver(f.module.id, version.hash, {
@@ -208,8 +256,16 @@ test("GC retains a superseded checkout through event drain and shutdown until ex
       throw new Error("Module did not reach the artifact read barrier");
     })();
     await Promise.race([entered, delivery.then(() => { throw new Error("Module replied before GC"); })]);
-    // Model the active pointer changing while an already admitted event still owns the old checkout.
-    await f.db.module.update({ where: { id: f.module.id }, data: { activeHash: next.hash } });
+    // Advance past both retention and the immediate predecessor while the old event is in flight.
+    const { buildGeneration } = await import("./modules/generation-store");
+    const { activateGeneration } = await import("./modules/module-generation");
+    const context = moduleContext(f.ports, f.workspace.id);
+    for (const retainGenerations of [2, 1]) {
+      const target = await buildGeneration(context, { sources: {
+        "chrona.config.ts": `export const systemConfig = {modules:{example:{}},retainGenerations:${retainGenerations}};`,
+      } }, { example: next.hash });
+      await activateGeneration(context, target.id);
+    }
     stopped = supervisor.settleModule(f.module.id);
     expect(await collectStore(f.ports, now)).toEqual({ versionsRemoved: 0, checkoutsRemoved: 0, indexesRemoved: 0, objectsRemoved: 0 });
     expect(await Bun.file(join(f.store, version.hash, "artifact")).text()).toBe("unique");
@@ -231,7 +287,7 @@ test("GC retains a superseded checkout through event drain and shutdown until ex
   }
   await stopped;
   expect(await collectStore(f.ports, new Date(now.getTime() + 2 * DAY_MS)))
-    .toEqual({ versionsRemoved: 1, checkoutsRemoved: 1, indexesRemoved: 1, objectsRemoved: 4 });
+    .toEqual({ versionsRemoved: 1, checkoutsRemoved: 1, indexesRemoved: 1, objectsRemoved: 3 });
   await expect(readStoredVersionMaterial(f.platform, version.hash)).rejects.toMatchObject({ code: "ENOENT" });
   expect(await readdir(f.store)).toEqual([next.hash]);
 });

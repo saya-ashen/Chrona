@@ -1,13 +1,15 @@
 import { z } from "zod";
-import { satisfies, subset, valid, validRange } from "semver";
+import { rcompare, satisfies, subset, valid, validRange } from "semver";
 import { slug } from "./module-tool";
 
 export const kernelContracts: Readonly<Record<string, string>> = {
-  "kernel.lifecycle": "1.1.0", "kernel.modules": "1.0.0", "kernel.agent": "1.1.0", "kernel.update": "1.0.0",
+  "kernel.lifecycle": "1.1.0", "kernel.modules": "1.0.0", "kernel.agent": "1.2.0", "kernel.update": "1.0.0",
 };
 const exact = z.string().min(1).max(256).refine(v => /^\d/.test(v) && v === v.trim() && valid(v) !== null, "Expected an exact SemVer version");
 const range = z.string().min(1).max(256).refine(v => !!v.trim() && validRange(v) !== null, "Invalid npm SemVer range");
 const contracts = z.record(z.string().regex(/^[a-z][a-z0-9-]{1,40}\.[a-z][a-z0-9-]{1,40}$/), range);
+export const releaseVersion = exact, releaseRange = range;
+export const newestVersionFirst = (a: string, b: string) => rcompare(a, b);
 export const manifestFields = {
   $schema: z.string().url().optional().describe("Editor hint only; never fetched by the host."),
   manifestVersion: z.literal(1).describe("Chrona manifest format version."),

@@ -72,6 +72,12 @@
 
 | ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
 | --- | --- | --- | --- | --- | --- | --- |
+| `HOST-051` | 并发写入本机构建缓存 | 同一构建身份的多个发布者 | 在私有目录写完整产物和摘要后一次发布；相同字节可共用胜出结果，不同字节须显式报告冲突 | 不读取中断的暂存目录，异常与冲突不覆盖已发布结果；本地摘要不是发行信任证明 | `Integration` [`[HOST-051]`](../../packages/host/src/runtime/standard-build.bun.test.ts) | `implemented` |
+| `HOST-049` | 页面组合试验 | 以私有 IPC 启动 Bun 应用 | 只读代码、临时数据与内容、无外部网络或生产绑定 | 无隔离能力即失败，试验目录随命名空间释放 | `Integration` [`[HOST-049]`](../../packages/host/src/runtime/script-sandbox.bun.test.ts) | `implemented` |
+| `HOST-046` | 无状态 Bun 工具 | 启动隔离实例 | 只读代码及 SDK、私有临时目录、独立网络、通过认证 Unix 套接字通信 | 隔离不可用时拒绝启动，不降级为本地执行 | `Integration` [`[HOST-046]`](../../packages/host/src/runtime/script-sandbox.bun.test.ts) | `implemented` |
+| `HOST-045` | 受限本地构建 | Bun、Python 和 Rust 标准步骤 | Linux 上通过独立挂载及网络命名空间运行，只读工具链、临时工作目录、固定输入与锁。发行程序使用内嵌 Bun 和随包进程监督器，准备和编译 Bun 应用不需要另装 Bun | 不可隔离则报错，缓存需复核输入及输出 | `Integration` [`[HOST-045]`](../../packages/host/src/runtime/standard-build.bun.test.ts) | `implemented` |
+| `HOST-044` | 当前主机选择原生预构建包 | 读取指定本地制品 | 核验固定摘要、目标平台、架构和可执行入口，Linux 还需匹配 ELF ABI、可执行加载段和可用系统加载器，生成标准材料 | 不调用编译器、不隐式授予来源信任，拒绝错配与符号链接 | `Integration` [`[HOST-044]`](../../packages/host/src/runtime/rust-builder.bun.test.ts) | `implemented` |
+| `HOST-043` | 用户明确选择本机 Rust 构建 | 使用固定 Cargo 清单、锁、工具链及源码离线构建可执行文件 | 独立输出可通过通用原生入口通信和停止；缓存身份区分源码、工具链和执行隔离，页面与原生产物分别缓存 | 不下载、无生产凭据、输出冲突和版本不匹配拒绝，trusted-local 不提供进程隔离 | `Integration` [`packages/host/src/runtime/rust-builder.bun.test.ts`](../../packages/host/src/runtime/rust-builder.bun.test.ts) `[HOST-043]` | `implemented` |
 | `HOST-042` | 应用提供静态页面，或静态页面及按需工具 | 激活并重启宿主 | 见[设计契约 HOST-042](../../../chrona-design/architecture.md#host-042) | 无工具、无常驻声明且无激活入口的清单被拒绝 | `Unit` `packages/contracts/src/steward/module-manifest-boundary.bun.test.ts`（`[HOST-042]`）；`Browser` [tool-apps.browser-test.ts](../../../chrona-module-web/integration/tool-apps.browser-test.ts)（Linux 实机运行宿主和 Chromium，离线安装材料及 Provider 夹具，重启后两个组件保持原修订且无需模块进程，调用 `preview` 后启动 Mermaid） | `tested` |
 
 ## 3. 模块级不变量与状态转换

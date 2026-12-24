@@ -1,9 +1,11 @@
+import { ensureVersionMaterial } from "./module-source";
 import { afterEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
-import { onApproved, rollback } from "./module-activation";
+import { activateIn } from "./module-generation";
+import { onApproved } from "./module-activation";
 import { createApprovals } from "../approvals";
 import { StewardError } from "../errors";
 import type { StewardPorts } from "../ports";
@@ -12,7 +14,7 @@ import { admitCandidates, checkCandidates, submitCandidates } from "./module-can
 import { moduleContext } from "./module-context";
 import { buildPending } from "./module-build";
 import { storeVersionMaterial } from "./module-artifacts";
-import { seedTestModuleRelease, storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
+import { seedTestGeneration, seedTestModuleRelease, storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
 import { testModuleSandbox } from "../__testing__/module-test-process";
 import { createRuns, liveRuns } from "../execution/runs";
 import { testDb } from "../__testing__/test-db";
@@ -21,12 +23,12 @@ import { propose } from "./module-proposal";
 
 const closes: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close(); });
-const authorHash = "a".repeat(64);
 const manifest = (name: string, admin = false, migration = false) => moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], admin, uses: admin ? ["modules.*"] : [], data: { schema: migration ? 2 : 1, ...(migration ? { migrate: "migrate.ts" } : {}) } });
 async function fixture(migration = false, capability = true, hasData = migration) {
   const db = testDb(), dataDir = await mkdtemp(join(tmpdir(), "chrona-fixed-recovery-"));
   closes.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "fixed recovery" } });
+  const authorHash = await storeTestModuleMaterial(join(dataDir, "platform"), manifest("author", true));
   const author = await db.module.create({ data: { workspaceId: workspace.id, name: "author", activeHash: authorHash } });
   await db.moduleVersion.create({ data: { moduleId: author.id, hash: authorHash, manifest: manifest("author", true), intent: {}, report: {}, source: "user", status: "approved" } });
   const caller: Caller = { kind: "module", module: "author", moduleId: author.id, hash: authorHash };
@@ -38,6 +40,8 @@ async function fixture(migration = false, capability = true, hasData = migration
   const baselineHash = await storeVersionMaterial(context.platform, baselineFiles);
   await db.moduleVersion.create({ data: { moduleId: module.id, hash: baselineHash, manifest: manifest("alpha"), intent: { changes: ["baseline"] }, report: {}, source: "user", status: "approved" } });
   await db.module.update({ where: { id: module.id }, data: { activeHash: baselineHash } });
+  await ensureVersionMaterial(context, await db.moduleVersion.findFirstOrThrow({ where: { moduleId: module.id, hash: baselineHash } }));
+  await seedTestGeneration(ports, workspace.id, ["author", "alpha"]);
   const dir = join(context.platform, "content", author.id, "alpha");
   await mkdir(dir, { recursive: true });
   await writeFile(join(dir, "module.json"), JSON.stringify(manifest("alpha", capability, migration)));
@@ -65,12 +69,18 @@ async function approvalFixture(migration = false) {
   return { ...f, approval, approvals };
 }
 
-test("fixed review and activation recover using the ordinary single-version path", async () => {
+test("[KERNEL-180] review during a running task resumes the approved receipt after settlement", async () => {
   const f = await approvalFixture();
   expect(f.approval).toMatchObject({ moduleId: f.module.id, payload: { kind: "activate_module", moduleId: f.module.id, hash: f.receipt.member.hash } });
-  await f.db.approval.update({ where: { id: f.approval.id }, data: { status: "approved", resolvedAt: f.ports.now() } });
+  const provider = await localProvider(f);
+  await expect(f.approvals.resolve(f.approval.id, { decision: "approve" }, "test")).rejects.toMatchObject({ code: "conflict" });
   await buildPending(f.context);
-  expect(await f.check()).toMatchObject({ state: "approved", member: { selected: true } });
+  expect(provider.aborts()).toBe(0);
+  expect(await f.approvals.list()).toMatchObject([{ id: f.approval.id, status: "approved" }]);
+  expect(await f.check()).toMatchObject({ approvalId: f.approval.id, member: { selected: false, status: "pending_review" } });
+  await provider.exit();
+  await buildPending(f.context);
+  expect(await f.check()).toMatchObject({ receiptId: f.receipt.receiptId, approvalId: f.approval.id, state: "approved", member: { selected: true } });
   await buildPending(f.context);
   expect((await f.check()).member.selected).toBe(true);
 });
@@ -79,7 +89,7 @@ test.each(["baseline", "submitter", "issuer", "digest"])("approval rechecks fixe
   const f = await approvalFixture();
   if (kind === "baseline") await f.db.module.update({ where: { id: f.module.id }, data: { activeHash: "changed" } });
   if (kind === "submitter") await f.db.module.update({ where: { id: f.author.id }, data: { activeHash: "changed" } });
-  if (kind === "issuer") await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: f.author.id, hash: authorHash } }, data: { manifest: manifest("author") } });
+  if (kind === "issuer") await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: f.author.id, hash: f.author.activeHash! } }, data: { manifest: manifest("author") } });
   if (kind === "digest") {
     const { status: _status, selected: _selected, ...member } = f.receipt.member;
     await f.db.candidateReceipt.update({ where: { id: f.receipt.receiptId }, data: { members: [{ ...member, materialDigest: "0".repeat(64) }] } });
@@ -203,7 +213,7 @@ async function localProvider(f: FixedFixture) {
   return { run, child, exit, reportExit, aborts: () => aborts };
 }
 
-test("fixed activation drains a running Provider and converges when actual exit arrives around recovery", async () => {
+test("[KERNEL-180] a fixed upgrade lets the running Provider finish and resumes the same receipt", async () => {
   await assertInterleavedSettlementConverges({
     async beginRequest() {
       const f = await fixture(false, false);
@@ -215,7 +225,8 @@ test("fixed activation drains a running Provider and converges when actual exit 
       const pending = await f.check();
       expect(pending).toMatchObject({ receiptId: f.receipt.receiptId, state: "submitted", approvalId: null, member: { status: "pending_review", selected: false } });
       expect(provider.child.exitCode).toBeNull();
-      expect(provider.aborts()).toBe(1);
+      expect(provider.aborts()).toBe(0);
+      expect(await f.db.run.findUniqueOrThrow({ where: { id: provider.run.id } })).toMatchObject({ status: "running", cancelRequestedAt: null });
       return { ...f, ...provider, pending, checks: () => checks };
     },
     async enterWaiting(f, scenario) {
@@ -224,13 +235,14 @@ test("fixed activation drains a running Provider and converges when actual exit 
         expect(await f.check()).toEqual(f.pending);
         expect(f.child.exitCode).toBeNull();
       }
-      expect(f.aborts()).toBe(scenario === "ordered" ? 2 : 1);
+      expect(f.aborts()).toBe(0);
     },
     resolveExternally: f => f.exit(),
     async readFinalState(f) {
       await buildPending(f.context);
       const receipt = await f.check();
       expect(receipt).toEqual({ ...f.pending, state: "approved", member: { ...f.pending.member, status: "approved", selected: true } });
+      expect(await f.db.run.findUniqueOrThrow({ where: { id: f.run.id } })).toMatchObject({ status: "finished", cancelRequestedAt: null });
       await f.reportExit();
       await buildPending(f.context);
       expect(await f.check()).toEqual(receipt);
@@ -249,8 +261,11 @@ async function rollbackFixture() {
   const readActivation = () => f.db.module.findUniqueOrThrow({ where: { id: f.module.id },
     select: { activeHash: true, activationId: true, executionFenceAt: true } });
   async function switchAwayAndBack() {
-    await expect(rollback(f.context, f.module.id, olderHash)).resolves.toMatchObject({ status: "active", activeHash: olderHash });
-    await expect(rollback(f.context, f.module.id, f.baselineHash)).resolves.toMatchObject({ status: "active", activeHash: f.baselineHash });
+    for (const hash of [olderHash, f.baselineHash]) {
+      await ensureVersionMaterial(f.context, await f.db.moduleVersion.findFirstOrThrow({ where: { moduleId: f.module.id, hash } }));
+      await f.db.$transaction(tx => activateIn(f.context, tx, { moduleId: f.module.id, hash, reason: "activate" }));
+      expect((await readActivation()).activeHash).toBe(hash);
+    }
     const current = await readActivation();
     expect(current.activationId).not.toBe(f.module.activationId);
     expect(current.executionFenceAt).toBeNull();
@@ -266,15 +281,16 @@ async function recoverWithNewFence() {
   const pending = await f.check();
   expect(pending).toMatchObject({ receiptId: f.receipt.receiptId, state: "submitted", member: { status: "pending_review", selected: false } });
   expect(await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.module.id, hash: pending.member.hash } } }))
-    .toMatchObject({ report: { activationWait: { activeHash: f.baselineHash, activationId: f.module.activationId } } });
+    .toMatchObject({ report: { checkedActivation: { activeHash: f.baselineHash, activationId: f.module.activationId } } });
   await oldProvider.exit();
   const current = await f.switchAwayAndBack();
 
   const newProvider = await localProvider(f);
-  await expect(rollback(f.context, f.module.id, f.olderHash)).rejects.toMatchObject({ code: "conflict" });
+  await expect(f.db.$transaction(tx => activateIn(f.context, tx, { moduleId: f.module.id, hash: f.olderHash, reason: "activate" })))
+    .rejects.toMatchObject({ code: "conflict" });
   const fenced = await f.readActivation();
-  expect(fenced).toEqual({ ...current, executionFenceAt: expect.any(Date) });
-  expect(await f.db.run.findUniqueOrThrow({ where: { id: newProvider.run.id } })).toMatchObject({ stopStatus: "unknown" });
+  expect(fenced).toEqual(current);
+  expect(await f.db.run.findUniqueOrThrow({ where: { id: newProvider.run.id } })).toMatchObject({ status: "running", cancelRequestedAt: null });
   await newProvider.exit();
   expect(await f.db.run.findUniqueOrThrow({ where: { id: newProvider.run.id } })).toMatchObject({ stopStatus: "confirmed" });
 
@@ -282,7 +298,7 @@ async function recoverWithNewFence() {
   return { pending, receipt: await f.check(), active: await f.readActivation(), fenced };
 }
 
-test("a new activation fence cannot resume a fixed candidate waiting on the old activation", async () => {
+test("a new run cannot resume a fixed candidate waiting on the old activation", async () => {
   const { pending, receipt, active, fenced } = await recoverWithNewFence();
   expect(active).toEqual(fenced);
   expect(receipt).toMatchObject({ receiptId: pending.receiptId, member: { hash: pending.member.hash, selected: false } });
@@ -304,8 +320,8 @@ test("[KERNEL-180] Provider exit after the first idle check cannot let an old fi
       catch (error) {
         if (switchConflict || !(error instanceof StewardError) || error.code !== "conflict") throw error;
         switchConflict = error;
-        // The failed switch has rolled back. Hold its rejection before review starts the second idle check.
-        expect(await f.db.run.findUniqueOrThrow({ where: { id: provider.run.id } })).toMatchObject({ stopStatus: "unknown" });
+        // Finish after rollback but before the caller receives the conflict.
+        expect(await f.db.run.findUniqueOrThrow({ where: { id: provider.run.id } })).toMatchObject({ status: "running", cancelRequestedAt: null });
         expect(provider.child.exitCode).toBeNull();
         await provider.exit();
         expect(await f.db.run.findUniqueOrThrow({ where: { id: provider.run.id } })).toMatchObject({ stopStatus: "confirmed" });
@@ -316,7 +332,7 @@ test("[KERNEL-180] Provider exit after the first idle check cannot let an old fi
   try { await buildPending({ ...f.context, db }); }
   catch (error) { if (error !== switchConflict) throw error; }
   expect(switchConflict).toBeDefined();
-  expect(provider.aborts()).toBe(1);
+  expect(provider.aborts()).toBe(0);
   expect(await f.readActivation()).toMatchObject({ activeHash: f.baselineHash, activationId: f.module.activationId });
 
   const current = await f.switchAwayAndBack();

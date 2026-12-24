@@ -37,7 +37,7 @@ async function fixture() {
   registerSystemModules();
   await installNotifyTarget(ports, workspaceId, true);
   const api = createModules(ports, workspaceId);
-  const module = await db.module.create({ data: { workspaceId, name: "mail-sort", activeHash: "hash" } });
+  const module = await db.module.create({ data: { workspaceId, name: "mail-sort" } });
   const tool: ModuleManifest["tools"][number] = { name: "find-mail", description: "Find matching mail", visibility: ["owner"], policy: "allow", idempotent: false, parameters: { type: "object", properties: { query: { type: "string" }, count: { type: "number" }, unread: { type: "boolean" }, folder: { type: "string", enum: ["inbox", "sent"] } }, required: ["query"] },
       output: {}
 };
@@ -61,31 +61,31 @@ test("catalog groups deferred application tools with their schema and descriptio
     inputSchema: { ...f.tool.parameters, additionalProperties: false, description: "[module mail-sort] Find matching mail" }, outputSchema: {}, examples: null, sideEffects: null, errors: null,
     idempotent: false, policy: "allow", retry: "Unknown async outcomes are not redelivered automatically." });
 });
-test("deferred tools retain routed caller identity", async () => {
+test("[KERNEL-248] deferred tools retain routed caller identity", async () => {
   const f = await fixture();
-  await f.db.moduleVersion.updateMany({ where: { moduleId: f.module.id }, data: { manifest: { ...f.manifest, description: "Sort and search work mail" } } });
+  await installTestModuleVersion(f.ports, f.module, { ...f.manifest, description: "Sort and search work mail" });
   expect((await f.catalog()).at(-1)).toMatchObject({ name: "m_mail_sort_find_mail", exposure: "deferred", namespace: { name: "module_mail_sort", description: "Sort and search work mail" } });
   expect(await f.call()).toMatchObject({ result: { found: 3 } });
   expect(await notice(f.db)).toMatchObject({ moduleId: f.module.id });
-  expect(await f.db.audit.findFirstOrThrow({ where: { kind: "module_tool_call" } })).toMatchObject({ actorKey: "user", subjectId: f.module.id, details: { tool: "m_mail_sort_find_mail" } });
+  expect(f.calls[0]).toMatchObject({ input: { trigger: { caller: { kind: "owner", via: null } } } });
 });
 test("module names are unique within the workspace", async () => {
   const f = await fixture();
   await expect((async () => { await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "mail-sort" } }); })()).rejects.toThrow();
 });
-test("owner tools list every toolset and call as the user", async () => {
+test("[KERNEL-248] owner tools list every toolset and call as the user", async () => {
   const f = await fixture(), api = f.api;
   const { tools, toolsets } = await api.tools();
   // Chrona's own tools open to the user (v2-13) come first.
   expect(tools.map(tool => tool.name)).toEqual([
     "m_approvals_list", "m_approvals_resolve", "m_approvals_withdraw",
-    "m_modules_compatibility", "m_modules_list", "m_modules_describe", "m_modules_tools", "m_modules_health", "m_modules_admit", "m_modules_source", "m_modules_submit", "m_modules_receipt",
-    "m_modules_register", "m_modules_enable", "m_modules_disable", "m_modules_rollback", "m_modules_remove", "m_modules_operation", "m_settings_kernel_update", "m_settings_update_source", "m_settings_get", "m_settings_update",
+    "m_modules_switch", "m_modules_compatibility", "m_modules_list", "m_modules_describe", "m_modules_tools", "m_modules_health", "m_modules_admit", "m_modules_source", "m_modules_submit", "m_modules_receipt",
+    "m_modules_register", "m_modules_enable", "m_modules_disable", "m_modules_remove", "m_modules_operation", "m_settings_kernel_update", "m_settings_update_source", "m_settings_get", "m_settings_update",
     "m_secrets_set", "m_secrets_remove", "m_secrets_list", "m_secrets_authorize", "m_activity_resources", "m_activity_runtime", "m_activity_runs", "m_activity_records", "m_activity_usage", "m_activity_consumer", "m_agent_providers", "m_mail_sort_find_mail",
   ]);
   expect(toolsets.find(set => set.name === "module_mail_sort")).toEqual({ name: "module_mail_sort", description: "Find matching mail", tools: ["m_mail_sort_find_mail"] });
   expect(await api.callTool("m_mail_sort_find_mail", { query: "hi" })).toMatchObject({ result: { found: 3 } });
-  expect(await f.db.audit.findFirstOrThrow({ where: { kind: "module_tool_call" } })).toMatchObject({ actorKey: "user", details: { via: null } });
+  expect(await f.db.audit.count({ where: { kind: "module_tool_call" } })).toBe(0);
   await expect(api.callTool("m_mail_sort_find_mail", {})).rejects.toMatchObject({ code: "invalid" });
 });
 test.each([
@@ -101,7 +101,7 @@ test("native objects and arrays stay structured through validation, Provider sch
   const f = await fixture();
   const tool = { ...f.tool, parameters: { type: "object" as const, properties: { filters: { type: "array" as const, items: { type: "object" as const,
     properties: { query: { type: "string" as const, enum: ["open", "closed"] }, tags: { type: "array" as const, items: { type: "string" as const } }, count: { type: "number" as const } }, required: ["query"], additionalProperties: false } }, empty: { type: "object" as const, properties: {}, required: [] } }, required: ["filters"] } };
-  await f.db.moduleVersion.updateMany({ where: { moduleId: f.module.id }, data: { manifest: { ...f.manifest, tools: [tool] } } });
+  await installTestModuleVersion(f.ports, f.module, { ...f.manifest, tools: [tool] });
   const schema = (await f.catalog()).at(-1)?.inputSchema;
   expect(schema).toMatchObject({ properties: { filters: { type: "array", items: { type: "object", additionalProperties: false, required: ["query"] } } } });
   const args = { filters: [{ query: "open", tags: ["priority", "today"], count: 2 }, { query: "closed" }], empty: {} };
@@ -115,7 +115,7 @@ test("native objects and arrays stay structured through validation, Provider sch
     expect(f.calls).toEqual([]);
   }
 });
-test("success returns result, runs sandbox with scoped input and deduplicates shared effects", async () => {
+test("[KERNEL-248] success returns result, runs sandbox with scoped input and deduplicates shared effects", async () => {
   const f = await fixture(), args = { query: "hello", count: 2, unread: true, folder: "inbox" };
   expect(await f.call(args)).toEqual({ result: { found: 3 } });
   expect(await f.call(args)).toEqual({ result: { found: 3 } });
@@ -124,7 +124,7 @@ test("success returns result, runs sandbox with scoped input and deduplicates sh
     input: { trigger: { id: "find-mail", kind: "tool", firedAt: f.ports.now().toISOString(), args, caller: { kind: "owner", via: null }, call: { id: expect.any(String), key: null, attempt: 1, chain: [] } }, now: f.ports.now().toISOString(), params: { limit: 3 } } });
   expect((await notices(f.db)).length).toBe(1);
   expect(await f.db.run.count({ where: { lane: "background" } })).toBe(0);
-  expect(await f.db.moduleRun.findFirstOrThrow({ where: { moduleId: f.module.id } })).toMatchObject({ triggerId: "tool:find-mail", firedAt: f.ports.now(), exitCode: 0, error: null });
+  expect(await f.db.moduleRun.count({ where: { moduleId: f.module.id } })).toBe(0);
 });
 test("module failure returns truncated public stderr and shares the consecutive failure pause", async () => {
   const f = await fixture();
@@ -142,20 +142,24 @@ test.each(["paused", "migrating", "no-hash"])("catalog and call re-resolve modul
   await expect(f.call()).rejects.toMatchObject({ code: "not_found" });
   expect((await f.catalog()).length).toBe(before.length - 1);
 });
-test("ambiguous concatenated names expose and call only the first tool; overlong names are hidden", async () => {
+test("[KERNEL-248] ambiguous concatenated names expose and call only the first tool; overlong names are hidden", async () => {
   const f = await fixture();
-  const module = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "mail-sort-find", activeHash: "later" } });
-  await f.db.moduleVersion.create({ data: { moduleId: module.id, hash: "later", manifest: { ...f.manifest, name: module.name, tools: [{ ...f.tool, name: "mail", description: "Hidden collision" }] }, intent: {}, source: "user", report: {}, status: "approved" } });
+  const module = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "mail-sort-find" } });
+  await installTestModuleVersion(f.ports, module, { ...f.manifest, name: module.name,
+    tools: [{ ...f.tool, name: "mail", description: "Hidden collision" }] });
+  const longName = "x".repeat(34);
+  const other = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: longName } });
+  await installTestModuleVersion(f.ports, other, { ...f.manifest, name: longName, tools: [{ ...f.tool, name: longName }] });
   const catalog = await f.catalog();
   expect(catalog.filter(tool => tool.name === "m_mail_sort_find_mail")).toHaveLength(1);
   expect(catalog.at(-1)?.inputSchema.description).toBe("[module mail-sort] Find matching mail");
-  await f.call(); expect(await f.db.moduleRun.findFirstOrThrow({ where: { moduleId: f.module.id } })).toMatchObject({ moduleId: f.module.id });
-  await f.db.module.update({ where: { id: module.id }, data: { name: "a".repeat(64) } });
-  expect((await f.catalog()).length).toBe(catalog.length);
+  await f.call();
+  expect(f.calls[0]).toMatchObject({ dataDir: join(f.ports.dataDir, "platform/data", f.module.id) });
+  expect(catalog.some(entry => entry.name.endsWith(longName))).toBe(false);
 });
 test("call uses the current version rather than a previously catalogued schema", async () => {
   const f = await fixture(); await f.catalog();
-  await f.db.moduleVersion.updateMany({ where: { moduleId: f.module.id }, data: { manifest: { ...f.manifest, tools: [{ ...f.tool, parameters: { type: "object", properties: { changed: { type: "boolean" } }, required: ["changed"] } }] } } });
+  await installTestModuleVersion(f.ports, f.module, { ...f.manifest, tools: [{ ...f.tool, parameters: { type: "object", properties: { changed: { type: "boolean" } }, required: ["changed"] } }] });
   await expect(f.call()).rejects.toMatchObject({ code: "invalid", message: expect.stringContaining("changed") });
 });
 

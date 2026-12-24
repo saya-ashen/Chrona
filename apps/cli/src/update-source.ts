@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { updateCandidate, type UpdateCandidate } from "@chrona/contracts/steward";
 import { verifyReleaseIdentity } from "../../../scripts/build/release-identity";
-import { currentBuildTarget } from "../../../scripts/build/manifest";
+import { buildTargets, currentBuildTarget } from "../../../scripts/build/manifest";
 import { version } from "../package.json";
 
 declare const CHRONA_OFFICIAL_UPDATE_KEY: string;
@@ -61,45 +61,54 @@ export function parseFeed(bytes: string, key: string | null) {
   if (item.target !== target) throw new Error("Wrong release platform");
   return item;
 }
-export async function checkFeed(source: string, signal: AbortSignal) {
+function releaseFile(source: string, file: string, pinned?: string) {
+  return source === "official" && pinned ? `../../download/v${encodeURIComponent(pinned)}/${file}` : file;
+}
+export async function checkFeed(source: string, signal: AbortSignal, pinned?: string) {
   const chunks: Buffer[] = [];
-  await read(source, `latest-${target}.json`, AbortSignal.any([signal, AbortSignal.timeout(15_000)]), 32_768, chunk => chunks.push(Buffer.from(chunk)));
+  await read(source, releaseFile(source, `latest-${target}.json`, pinned), AbortSignal.any([signal, AbortSignal.timeout(15_000)]), 32_768, chunk => chunks.push(Buffer.from(chunk)));
   const officialKey = typeof CHRONA_OFFICIAL_UPDATE_KEY === "string" ? CHRONA_OFFICIAL_UPDATE_KEY : "";
   const key = source === "official" ? officialKey : sourceUrl(source).protocol === "file:" ? null : process.env.CHRONA_DEV_UPDATE_KEY!;
   const item = parseFeed(Buffer.concat(chunks).toString(), key);
+  if (pinned && item.version !== pinned) throw new Error(`Kernel feed does not contain ${pinned}`);
   if (source === "official" && (!/^\d+\.\d+\.\d+$/.test(item.version) || item.modified)) throw new Error("Expected a stable release");
   return item;
 }
-function probeKernel(binary: string, version: string) {
+export function probeKernel(binary: string, expected?: string) {
   const protocol = Bun.spawnSync([binary, "update", "--protocol"], { timeout: 10_000, stderr: "ignore" });
   if (protocol.exitCode || protocol.stdout.toString().trim() !== "chrona-trial-v1") throw new Error("Unsupported kernel update protocol");
   const probe = Bun.spawnSync([binary, "--version"], { timeout: 10_000, stderr: "ignore" });
-  if (probe.exitCode || probe.stdout.toString().trim() !== version) throw new Error("Kernel version check failed");
+  const actual = probe.stdout.toString().trim();
+  if (probe.exitCode || !actual || expected && actual !== expected) throw new Error("Kernel version check failed");
+  return actual;
+}
+export async function extractKernel(archive: string, stage: string) {
+  const tar = Bun.which("tar");
+  if (!tar) throw new Error("tar is required for kernel updates");
+  const proc = Bun.spawn([tar, "-xzpf", archive, "-C", stage, "--no-same-owner"], { timeout: 90_000, stderr: "ignore" });
+  if (await proc.exited !== 0) throw new Error("Cannot unpack kernel release");
 }
 export async function fetchRelease(dir: string, source: string, item: UpdateCandidate, cancel: AbortSignal, progress: (size: number) => void) {
   const signal = AbortSignal.any([cancel, AbortSignal.timeout(300_000)]);
   const stage = await mkdtemp(join(dir, "stage-")), archive = join(stage, "update.tar.gz"), hash = createHash("sha256");
-  const name = `chrona-${target}`, release = join(stage, name);
+  const name = `chrona-${target}-kernel`, release = join(stage, name);
   try {
     const writer = Bun.file(archive).writer();
     let received = 0;
     try {
-      await read(source, `${name}.tar.gz`, signal, item.size, chunk => {
+      await read(source, releaseFile(source, `${name}.tar.gz`, item.version), signal, item.size, chunk => {
         hash.update(chunk);
         writer.write(chunk);
         progress(received += chunk.byteLength);
       });
     } finally { await writer.end(); }
     if (received !== item.size || hash.digest("hex") !== item.archive) throw new Error("Kernel archive changed. Check again.");
-    const tar = Bun.which("tar");
-    if (!tar) throw new Error("tar is required for kernel updates");
-    const proc = Bun.spawn([tar, "-xzpf", archive, "-C", stage, "--no-same-owner"], { timeout: 90_000, stderr: "ignore" });
-    if (await proc.exited !== 0) throw new Error("Cannot unpack kernel release");
+    await extractKernel(archive, stage);
     await rm(archive);
     await verifyReleaseIdentity(release);
     const actual = await buildIdentity(release);
     if (actual.digest !== item.digest || actual.commit !== item.commit || actual.modified !== item.modified) throw new Error("Release identity changed");
-    const binary = join(release, "chrona");
+    const binary = join(release, buildTargets[target].binaryName);
     if (!(await stat(binary)).isFile()) throw new Error("Missing kernel executable");
     probeKernel(binary, item.version);
     signal.throwIfAborted();

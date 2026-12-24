@@ -90,6 +90,7 @@
         "@chrona/kernel": "workspace:*",
         "@chrona/logging": "workspace:*",
         "@chrona/process": "workspace:*",
+        "@chrona/runtime-config": "workspace:*",
       },
     },
     "packages/kernel": {
@@ -101,6 +102,7 @@
         "@chrona/domain": "workspace:*",
         "@chrona/logging": "workspace:*",
         "@chrona/process": "workspace:*",
+        "@chrona/runtime-config": "workspace:*",
         "chrona": "workspace:*",
       },
     },
@@ -116,6 +118,8 @@
       "name": "@chrona/runtime-config",
       "version": "0.1.0",
       "dependencies": {
+        "@chrona/contracts": "workspace:*",
+        "typescript": "^5.9.3",
         "zod": "^4.6.6",
       },
     },

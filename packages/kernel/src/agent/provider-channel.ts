@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { safeProviderPayload } from "./agent-provider-redaction";
+import { maskProviderPayload, safeProviderPayload } from "./agent-provider-redaction";
 import type { Prisma } from "@chrona/db";
 import type { Json } from "../modules/module-call-types";
 import { providerAnswerSchema, providerInteractionSchema, providerOutputSchema, providerProgressSchema, providerQuestionSchema, providerResourcesSchema,
@@ -137,6 +137,9 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
       if (value.sequence !== outputSequence + 1) throw new StewardError("conflict", "Provider output sequence has a gap");
       write("output", { ...value, text: providerText(value.text, [run.token ?? ""], 24_000, true) });
       outputSequence = value.sequence;
+    },
+    async session(value) {
+      if (!closed) await write('session', maskProviderPayload(value, [run.token ?? ''], 70_000));
     },
     async raw(value) { if (!closed) await write("raw", safeProviderPayload(value, [run.token ?? ""])); },
     async progress(raw) {

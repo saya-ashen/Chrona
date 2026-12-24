@@ -1,4 +1,5 @@
 import { bunCommand, ProcessStopUnknownError, requireSupervisedStop, spawnSupervised } from "@chrona/process";
+import { buildPackage, preparePackage } from "../runtime/build-package";
 import { existsSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -76,16 +77,26 @@ export function createModulePackages({ timeoutMs = 600_000, processHelper, dataD
     } finally { installing--; }
   }
   return {
+    async build(root: string, output: string, declaration: Parameters<typeof buildPackage>[2], webSdk?: string) {
+      const cache = dataDir && resolve(dataDir, "build-cache");
+      if (cache && declaration.build.some(step => step.type === "bun" || step.type === "page")) {
+        await preparePackage(root, cache, declaration.build);
+      }
+      await buildPackage(root, output, declaration, { cache, webSdk });
+    },
     installedNpmDependencies,
+    installedPythonDependencies(dir: string) {
+      return existsSync(join(dir, process.platform === "win32" ? ".venv/Scripts/python.exe" : ".venv/bin/python"));
+    },
     async collectUnusedNpmDependencies(restoring: ReadonlySet<string> = new Set(), now = new Date()) {
       if (!dataDir || !installCache || installing || unknownStop) return 0;
       collecting ??= collectSharedNpmDependencies(dataDir, installCache, restoring, now);
       try { return await collecting; }
       finally { collecting = undefined; }
     },
-    async install({ dir, packages, only }: { dir: string; packages: string[]; only?: "npm" }) {
+    async install({ dir, packages, only }: { dir: string; packages: string[]; only?: "npm" | "python" }) {
       const errors: string[] = [], installed: Installed = { npm: false, python: false, packages: {} }, has = (file: string) => existsSync(join(dir, file));
-      const npm = await prepareNpm(dir, has);
+      const npm = only === "python" ? undefined : await prepareNpm(dir, has);
       if (npm !== undefined) {
         if (npm === true) installed.npm = true;
         else errors.push(npm);

@@ -1,8 +1,10 @@
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { moduleContext, moduleGit, moduleGitHash, proposeInitialGit, rejectionSummary } from "@chrona/kernel";
-import type { SetupName } from "./setup-pins";
+import { activateInitialGit, approveInitialGit, buildPending, moduleContext, moduleGit, moduleGitHash, proposeInitialGit, rejectionSummary } from "@chrona/kernel";
+import type { SetupName, SetupOptions } from "./setup-pins";
 import type { prepareChronaRuntime } from "./runtime";
+
+declare const CHRONA_RELEASE_DIGESTS: Record<SetupName, string> | null;
 
 type SetupRuntime = Awaited<ReturnType<typeof prepareChronaRuntime>>;
 
@@ -33,8 +35,9 @@ async function renderProgress<T>(message: string, operation: (update: (detail: s
   }
 }
 
-async function fetchSetupRelease(context: ReturnType<typeof moduleContext>, name: SetupName, commit: string, retry: boolean, root?: string) {
-  const url = `https://github.com/chrona-core/chrona-module-${name}.git`;
+export async function fetchSetupRelease(context: ReturnType<typeof moduleContext>, name: string, commit: string,
+  { retry, root, prepared }: { retry: boolean; root?: string; prepared?: { url: string; digest: string; web?: string } }) {
+  const url = prepared?.url ?? `https://github.com/chrona-core/chrona-module-${name}.git`;
   await mkdir(context.platform, { recursive: true });
   const directory = await mkdtemp(join(context.platform, ".setup-git-"));
   try {
@@ -49,8 +52,9 @@ async function fetchSetupRelease(context: ReturnType<typeof moduleContext>, name
       const received = await moduleGit(directory, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"]);
       if (received.toString().trim() !== commit) throw new Error(`[${name}] 官方仓库返回的提交与发行版本不符。`);
       return proposeInitialGit(context, {
-        name, commit, upstream: { url: url.slice(0, -4), branch: "main" }, root: context.platform, dir: basename(directory), retry,
-        prebuilt: !!root && await Bun.file(join(root, "git/bin/git")).exists(),
+        runtime: root ? { root, digest: prepared?.digest ?? CHRONA_RELEASE_DIGESTS![name as SetupName] } : undefined,
+        prepare: prepared && { web: prepared.web },
+        name, commit, upstream: { url: url.replace(/\.git$/, ""), branch: "main" }, root: context.platform, dir: basename(directory), retry,
       });
     });
   } finally { await rm(directory, { recursive: true, force: true }); }
@@ -60,46 +64,52 @@ async function prepareRelease(runtime: SetupRuntime, name: SetupName, commit: st
   const context = moduleContext(runtime.steward.ports, "ws_default");
   const module = await context.db.module.findUnique({ where: { workspaceId_name: { workspaceId: context.workspaceId, name } } });
   const previous = module && await context.db.moduleVersion.findUnique({ where: { moduleId_hash: {
-    moduleId: module.id, hash: moduleGitHash(module.id, commit),
+    moduleId: module.id, hash: moduleGitHash(module.name, commit),
   } } });
+  if (module && (module.activeHash || module.dataSchema !== null)) throw new Error(`[${name}] 已有安装记录，请先核对应用状态。`);
   if (previous && (previous.status !== "rejected" || !retry)) {
     console.log(`[${name}] 恢复已有安装记录 ${commit.slice(0, 12)}。`);
     return previous;
   }
-  return fetchSetupRelease(context, name, commit, retry, root);
+  return fetchSetupRelease(context, name, commit, { retry, root });
 }
 
-export async function installGitBase(runtime: SetupRuntime, name: SetupName, commit: string, { retry, root }: { retry: boolean; root?: string },
-  configure: (id: string) => Promise<void>) {
-  const { ports, service } = runtime.steward;
-  const api = service.forWorkspace("ws_default");
-  const version = await prepareRelease(runtime, name, commit, retry, root);
-  await configure(version.moduleId);
+export async function installGitBase(runtime: SetupRuntime, missing: SetupName[], options: SetupOptions, configure: (id: string) => Promise<void>) {
+  const web = new Map<string, string>();
+  const context = { ...moduleContext(runtime.steward.ports, "ws_default"), buildTarget: missing.includes("web") ? web : undefined };
+  const versions: Awaited<ReturnType<typeof prepareRelease>>[] = [];
+  for (const name of missing) {
+    const commit = (options.setupPins as Partial<Record<SetupName, string>>)[name];
+    if (!commit) throw new Error("缺少发行提交 " + name);
+    const version = await prepareRelease(runtime, name, commit, options.retry === true, options.setupRoot);
+    if (name === "web") {
+      await configure(version.moduleId);
+      web.set(name, version.hash);
+    }
+    if (version.status !== "approved") await checkRelease(context, name, version);
+    versions.push(version);
+  }
+  await setupProgress("启用已确认的完整代际", () => activateInitialGit(context, versions));
+  return true;
+}
+
+async function checkRelease(context: Parameters<typeof buildPending>[0], name: string, version: Awaited<ReturnType<typeof prepareRelease>>) {
   const built = await setupProgress(`[${name}] 准备并检查应用`, async update => {
     const stages = {
       dependencies: [0, "安装依赖"], artifacts: [1, "生成制品"], checks: [2, "运行检查"],
       save: [3, "保存制品"], review: [4, "准备审批"],
     } as const;
     update?.("[░░░░░] 准备构建");
-    await api.modules.buildPending(undefined, update && ((id, stage) => {
+    await buildPending(context, undefined, update && ((id, stage) => {
       if (id !== version.id) return;
       const [completed, label] = stages[stage];
       update(`[${"█".repeat(completed)}${"░".repeat(5 - completed)}] ${label}`);
-    }));
-    const built = await ports.db.moduleVersion.findUniqueOrThrow({ where: { id: version.id } });
+    }), version.id);
+    const built = await context.db.moduleVersion.findUniqueOrThrow({ where: { id: version.id } });
     if (built.status === "rejected") {
       throw new Error(`[${name}] ${rejectionSummary(built.report)}。排除故障后运行 chrona setup --retry。`);
     }
     return built;
   }, " [█████]");
-  const approvals = await ports.db.approval.findMany({ where: { workspaceId: "ws_default", moduleId: built.moduleId,
-    action: "activate_module", status: "open" } });
-  const approval = approvals.find(item => (item.payload as { hash?: string } | null)?.hash === built.hash);
-  if (!approval || built.status !== "pending_review") throw new Error(`[${name}] 找不到该 Git 版本的待处理激活审批。`);
-  await setupProgress(`[${name}] 启用已确认的版本`, async () => {
-    await api.approvals.resolve(approval.id, { decision: "approve", scope: "once" }, "cli");
-    const active = await ports.db.module.findUniqueOrThrow({ where: { id: built.moduleId } });
-    if (active.activeHash !== built.hash || active.status !== "active") throw new Error(`[${name}] 应用未能启用。`);
-  });
-  console.log(`[${name}] 安装完成。`);
+  await approveInitialGit(context, built);
 }

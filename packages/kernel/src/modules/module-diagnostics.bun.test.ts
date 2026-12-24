@@ -1,4 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
 import { testDb } from "../__testing__/test-db";
 import { moduleIncidents, recordModuleFailure, recordModuleRecovery, incidentNextAction, moduleDiagnosticsOutputSchema, moduleHealthOutputSchema, recordModuleOutputMismatch, type ModuleFailureEvidence } from "./module-diagnostics";
 import { createModules, moduleHealthSummary } from "./modules";
@@ -238,13 +240,19 @@ test("health pages by name, filters open before pagination and isolates workspac
 
 test("detailed diagnostics require a declared use from modules and admit owner and system callers", async () => {
   const f = await fixture(); registerSystemModules();
-  await f.fail();
+  f.ports.dataDir = await mkdtemp("/tmp/chrona-diagnostics-");
+  cleanups.push(() => rm(f.ports.dataDir, { recursive: true, force: true }));
+  const version = await f.db.moduleVersion.findFirstOrThrow({ where: { moduleId: f.module.id } });
+  const hash = await installTestModuleVersion(f.ports, f.module, moduleManifestSchema.parse(version.manifest));
+  const { activationId } = await f.db.$transaction(tx => recordModuleActivation(moduleContext(f.ports, f.workspace.id), tx,
+    { moduleId: f.module.id, previousHash: "v1", hash }));
+  await f.fail({ hash, activationId });
   for (const name of ["web", "mcp", "other"]) {
-    const module = await f.db.module.create({ data: { workspaceId: f.workspace.id, name, activeHash: name } });
+    const module = await f.db.module.create({ data: { workspaceId: f.workspace.id, name } });
     const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [],
       uses: name === "other" ? [] : ["modules.health"] });
-    await f.db.moduleVersion.create({ data: { moduleId: module.id, hash: name, manifest, source: "user", status: "approved", report: {}, intent: {} } });
-    const origin = { workspaceId: f.workspace.id, caller: { kind: "module" as const, moduleId: module.id, module: name, hash: name }, chain: [], path: [] };
+    const callerHash = await installTestModuleVersion(f.ports, module, manifest);
+    const origin = { workspaceId: f.workspace.id, caller: { kind: "module" as const, moduleId: module.id, module: name, hash: callerHash }, chain: [], path: [] };
     const request = callSync(f.ports, origin, "modules.health", { moduleId: f.module.id, detail: true });
     if (name === "other") await expect(request).rejects.toMatchObject({ code: "forbidden" });
     else expect((await request).output).toMatchObject({ items: [{ module: "example", incidents: [{ failures: 1 }] }] });

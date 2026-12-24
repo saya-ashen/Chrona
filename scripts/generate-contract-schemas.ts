@@ -11,7 +11,7 @@ import { renderCallsDeclaration, type CallContracts } from "../packages/app-sdk/
 export const contractSchemasDirectory = resolve(import.meta.dirname, "../packages/contracts/schemas");
 export const appSdkDirectory = resolve(import.meta.dirname, "../packages/app-sdk");
 export const appSdkCallsDeclarationPath = resolve(appSdkDirectory, "calls.d.ts");
-const sdkTypeEntrypoints = ["sdk.ts", "helpers.ts", "testing.ts", "module-entry.ts", "preview.ts", "process.ts", "transport.ts"] as const;
+const sdkTypeEntrypoints = ["sdk.ts", "helpers.ts", "testing.ts", "module-entry.ts", "storage.ts", "preview.ts", "process.ts", "transport.ts"] as const;
 
 /** Public declarations only: do not import host registration, Agent or application runtimes here. */
 export function generateContractSchemas() {

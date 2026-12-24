@@ -1,4 +1,4 @@
-import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
+import { seedTestGeneration, installTestModuleVersion } from "../__testing__/module-release-test-fixture";
 import { agent } from "../system/agent";
 import { afterEach, expect, test } from "bun:test";
 import "../modules/module-effects";
@@ -75,8 +75,8 @@ async function fixture(selectedTargets: AgentRunTool[] | ((moduleId: string) => 
     await moduleSupervisor(ports).stop(); await db.$disconnect();
     await rm(dataDir, { recursive: true, force: true }); await rm(dirname(database), { recursive: true, force: true });
   });
-  const origin = await db.module.create({ data: { workspaceId, name: "context-origin", status: "active", activeHash: "context-origin-v1" } });
-  const other = await db.module.create({ data: { workspaceId, name: "context-peer", status: "active", activeHash: "context-peer-v1" } });
+  const origin = await db.module.create({ data: { workspaceId, name: "context-origin", status: "active" } });
+  const other = await db.module.create({ data: { workspaceId, name: "context-peer", status: "active" } });
   for (const [module, tools] of [[origin, [
     tool("observe"), tool("self"), { ...tool("bounce"), agentTool: true }, tool("unselected"),
     { ...tool("mutate", ["owner"]), agentTool: false }, { ...tool("capture"), agentTool: false },
@@ -118,6 +118,7 @@ test.each(["new", "registered", "active"])("a tool explicitly marked ask still c
   const existing = kind === "new" ? null : await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "mail" } });
   const baseline = existing && kind === "active" ? await installTestModuleVersion(f.ports, existing,
     moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "mail", entry: "index.ts", effects: [], tools: [], keepAlive: true })) : null;
+  if (baseline) await seedTestGeneration(f.ports, f.workspaceId, ["context-origin", "context-peer", "author", "mail"]);
   const content = join(f.ports.dataDir, "platform", "content", submitter.id), dir = "mail";
   await mkdir(join(content, dir), { recursive: true });
   await writeFile(join(content, dir, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name: "mail", entry: "index.ts", effects: [], tools: [], keepAlive: true }));
@@ -336,7 +337,7 @@ test("ordinary tools default to allow and governance still requires admin", asyn
 
 test("[KERNEL-063] admin does not expose lifecycle, approval decisions, or material writes to Runs", async () => {
   const f = await fixture([], undefined, true);
-  const governance = ["modules.enable", "modules.disable", "modules.rollback", "modules.remove", "modules.operation",
+  const governance = ["modules.enable", "modules.disable", "modules.switch", "modules.remove", "modules.operation",
     "modules.admit", "modules.source", "modules.submit", "approvals.resolve", "approvals.withdraw", "settings.update", "activity.consumer", "secrets.get"] as const;
   for (const target of governance) {
     await expect(selectContextTools(f.ports, f.principal, [target])).rejects.toMatchObject({ code: "forbidden" });
@@ -503,6 +504,16 @@ test("approvals.request is available to applications but cannot be selected or d
   await expect(contextRunTools(f.ports, f.run)).rejects.toMatchObject({ code: "forbidden" });
 });
 
+test("[KERNEL-245] Agent tools require a live generation even with an empty catalog", async () => {
+  const f = await fixture([], undefined, true);
+  expect((await contextRunTools(f.ports, f.run))?.catalog).toEqual([]);
+  await f.db.module.update({ where: { id: f.origin.id }, data: { runtimeHold: "restore" } });
+  await expect(contextRunTools(f.ports, f.run)).rejects.toMatchObject({ code: "forbidden" });
+  await f.db.module.update({ where: { id: f.origin.id }, data: { runtimeHold: null } });
+  await f.db.workspace.update({ where: { id: f.workspaceId }, data: { publicationId: null } });
+  await expect(contextRunTools(f.ports, f.run)).rejects.toMatchObject({ code: "forbidden" });
+});
+
 test("an ordinary module can delegate its own tool for one synchronous call", async () => {
   registerToolDelegations();
   const f = await fixture([]), origin = kernelOrigin(f.workspaceId);
@@ -565,7 +576,7 @@ test("the Provider manifest restricts direct calls before registration while the
   } finally { grant.release(); }
 });
 
-test("a Run cancelled during application startup cannot first deliver its tool", async () => {
+test("[KERNEL-248] a Run cancelled during application startup cannot first deliver its tool", async () => {
   const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const f = await fixture(["context-origin.capture"], async () => { started.resolve(); await release.promise; });
   const result = f.invoke("m_context_origin_capture");
@@ -574,7 +585,8 @@ test("a Run cancelled during application startup cannot first deliver its tool",
     await f.db.run.update({ where: { id: f.run.id }, data: { cancelRequestedAt: new Date() } });
   } finally { release.resolve(); }
   await expect(result).rejects.toThrow("Agent run is no longer active");
-  expect(await f.db.moduleInvocation.findFirst({ where: { tool: "capture" } })).toMatchObject({ status: "failed" });
+  expect(await f.db.moduleInvocation.findFirst({ where: { tool: "capture" } })).toBeNull();
+  expect(await f.db.runEvent.findFirstOrThrow({ where: { runId: f.run.id, kind: "tool-result" } })).toMatchObject({ payload: { value: { status: "failed" } } });
 });
 
 test("keyless system reads in an admitted Run return live results without invocation or tool-result rows", async () => {
@@ -586,7 +598,7 @@ test("keyless system reads in an admitted Run return live results without invoca
   expect(await f.db.runEvent.count({ where: { runId: f.run.id, kind: "tool-result" } })).toBe(before);
 });
 
-test("detached entry preserves the original principal for self-owned and cross-module tools", async () => {
+test("[KERNEL-248] detached entry preserves the original principal for self-owned and cross-module tools", async () => {
   const f = await fixture();
   const caller = { ...f.principal.caller, module: f.origin.name };
   expect(f.run).toMatchObject({ deadlineAt: null, leaseUntil: null });
@@ -594,8 +606,8 @@ test("detached entry preserves the original principal for self-owned and cross-m
   expect(await f.invoke("m_context_origin_observe")).toEqual({ result: { caller } });
   // The peer can call back into the original module: that module has no waiting event.
   expect(await f.invoke("m_context_peer_back")).toMatchObject({ result: { result: { output: { caller: { kind: "module", moduleId: f.other.id, module: f.other.name, hash: f.other.activeHash } } } } });
-  const row = await f.db.moduleInvocation.findFirstOrThrow({ where: { callerModuleId: f.origin.id, target: f.origin.name, tool: "observe" } });
-  expect(row).toMatchObject({ caller: `module:${f.origin.id}`, callerHash: f.origin.activeHash, chain: [], status: "succeeded" });
+  expect(await f.db.moduleInvocation.count({ where: { runId: f.run.id } })).toBe(0);
+  expect(await f.db.runEvent.count({ where: { runId: f.run.id, kind: "tool-result" } })).toBe(3);
 });
 
 test("a Run ID cannot change ordinary sync routing; nested self and cross-module cycles remain blocked", async () => {
@@ -656,13 +668,14 @@ test("ended, unclaimed, expired and cancelled Runs cannot admit detached tools",
   expect(await f.db.moduleInvocation.count()).toBe(0);
 });
 
-test("audit retention does not change context ownership, admitted tools or fixed command receipts", async () => {
+test("[KERNEL-248] audit retention does not change context ownership, admitted tools or fixed command receipts", async () => {
   const f = await fixture();
   await f.db.audit.deleteMany();
   const replay = await admitContextPrimitive(f.ports, f.principal, "context", { requestKey: "context" });
   expect(replay).toEqual({ contextId: f.run.sessionId });
   expect((await contextRunTools(f.ports, f.run))?.caller).toEqual(f.context.caller);
   expect(await f.invoke("m_context_origin_observe")).toMatchObject({ result: { caller: f.context.caller } });
+  expect(await f.db.moduleInvocation.count({ where: { runId: f.run.id } })).toBe(0);
   const event = await f.db.runEvent.findFirstOrThrow({ where: { runId: f.run.id, kind: "tool-result" } });
   expect(runToolResultSchema.safeParse((event.payload as { value: unknown }).value).success).toBe(true);
   expect(event.payload).toMatchObject({ type: "tool-result", value: { runId: f.run.id, target: { moduleId: f.origin.id, tool: "observe" }, moduleId: f.origin.id, hash: f.origin.activeHash, status: "succeeded", outputState: "complete", output: { caller: f.context.caller } } });
@@ -670,7 +683,7 @@ test("audit retention does not change context ownership, admitted tools or fixed
   expect(page.items).toEqual([expect.objectContaining({ sequence: event.sequence, payload: event.payload })]);
 });
 
-test("a receipt persistence failure cannot turn an executed tool into retryable failure or fabricated success", async () => {
+test("[KERNEL-064] [KERNEL-248] a receipt persistence failure cannot turn an executed tool into retryable failure or fabricated success", async () => {
   const f = await fixture();
   await f.db.$executeRawUnsafe("CREATE TRIGGER fail_tool_receipt BEFORE INSERT ON RunEvent BEGIN SELECT RAISE(ABORT, 'Synthetic event storage failure'); END");
   await expect(f.invoke("m_context_origin_observe")).rejects.toMatchObject({ code: "unknown" });
@@ -679,6 +692,6 @@ test("a receipt persistence failure cannot turn an executed tool into retryable 
   await f.db.$executeRawUnsafe("DROP TRIGGER fail_tool_receipt");
   await createRuns(f.ports, f.workspaceId).finish(f.run.id, { outcome: "failed", sessionId: null, error: "Provider disconnected" }, { stopEvidence: "provider_exited" });
   expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: call.id } })).toMatchObject({ status: "unknown" });
-  expect(await f.db.moduleRun.count({ where: { moduleId: f.origin.id, triggerId: "tool:observe" } })).toBe(1);
+  expect(await f.db.moduleRun.count({ where: { moduleId: f.origin.id, triggerId: "tool:observe" } })).toBe(0);
   expect(await f.db.runEvent.findFirstOrThrow({ where: { runId: f.run.id, kind: "tool-result" } })).toMatchObject({ payload: { value: { callId: call.id, status: "unknown", outputState: "omitted" } } });
 });

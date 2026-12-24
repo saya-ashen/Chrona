@@ -1,4 +1,4 @@
-import { fenceAgentModule, fenceAgentVersionChange } from "../agent/module-drain";
+import { fenceAgentModule } from "../agent/module-drain";
 import { z } from "zod";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { assertExternalModule, moduleIdentity } from "./module-identity";
@@ -9,12 +9,12 @@ import type { ApprovedAction } from "../ports";
 import { checkoutModule } from "./module-files";
 import { StewardError } from "../errors";
 import { requestStatus, setStatusIn } from "./module-status";
-import { requestRemove } from "./module-remove";
+import { reinstallIn } from "./module-generation";
+import { detachModule, requestRemove } from "./module-remove";
 import { moduleContext, moduleVersionGit, requireModule, type ModuleContext, type ModuleSource } from "./module-context";
 import { propose } from "./module-proposal";
 import { buildPending, type BuildProgress } from "./module-build";
-import { onApproved, rollback } from "./module-activation";
-import { activateIn } from "./module-generation";
+import { onApproved } from "./module-activation";
 import { recoverMigrations } from "./module-migration";
 import { ensureVersionMaterial, readVersionMaterial } from "./module-source";
 import { callModuleTool, moduleToolsets, moduleToolCatalog } from "./module-tools";
@@ -178,24 +178,27 @@ export function createModules(ports: StewardPorts, workspaceId: string) {
     propose: (input: Parameters<typeof propose>[1], source: ModuleSource) => propose(context, input, source),
     buildPending: (now = ports.now(), progress?: BuildProgress) => reconcile(buildPending(context, now, progress)),
     recoverMigrations: (now = ports.now()) => reconcile(recoverMigrations(context, now)),
-    activate: (moduleId: string, hash: string, reason: "activate" | "rollback") => reconcile((async () => {
-      await assertExternalModule(ports.db, workspaceId, moduleId, reason);
+    prepare: async (moduleId: string, hash: string, buildTarget?: ReadonlyMap<string, string>) => {
+      await assertExternalModule(ports.db, workspaceId, moduleId, "build");
       const version = await ports.db.moduleVersion.findFirst({ where: { moduleId, hash, status: "approved" } });
       if (!version) throw new StewardError("conflict", "Module version is not approved");
-      await ensureVersionMaterial(context, version);
-      await fenceAgentVersionChange(ports, workspaceId, moduleId, hash);
-      return ports.db.$transaction(tx => activateIn(context, tx, { moduleId, hash, reason }));
-    })()),
+      await ensureVersionMaterial({ ...context, buildTarget }, version);
+      return { moduleId, hash, status: "prepared" };
+    },
     install: (request: Parameters<typeof installExternal>[2]) => installExternal(ports, workspaceId, request),
     catalog: () => externalPackageCatalog(ports, workspaceId),
     onApproved: (action: ApprovedAction) => reconcile(onApproved(context, action)),
-    rollback: (moduleId: string, hash: string) => reconcile(rollback(context, moduleId, hash)),
     disable: (moduleId: string, source: "cli") => reconcile((async () => { await fenceAgentModule(ports, workspaceId, moduleId);
       return ports.db.$transaction(tx => setStatusIn(context, tx, moduleId, "paused", source)); })()),
-    /** User lifecycle actions apply directly; Provider removal always requests approval. */
+    /** Removing the declaration preserves data unless deletion is explicitly requested and approved. */
     lifecycle: (name: string, moduleId: string, args: Record<string, unknown>, asUser: boolean) => {
-      if (name === "rollback") return reconcile(rollback(context, moduleId, args.commit ? { commit: String(args.commit) } : String(args.hash)));
-      if (name === "remove") return requestRemove(context, moduleId, String(args.reason ?? ""));
+      if (!["enable", "disable", "remove"].includes(name)) throw new StewardError("not_found", "Unknown lifecycle action");
+      if (name === "remove") return args.deleteData === true ? requestRemove(context, moduleId, String(args.reason ?? ""))
+        : reconcile(detachModule(context, moduleId));
+      if (name === "enable" && asUser && typeof args.installHash === "string") {
+        const hash = args.installHash;
+        return reconcile(ports.db.$transaction(tx => reinstallIn(context, tx, moduleId, hash)));
+      }
       const status = name === "disable" ? "paused" : "active";
       return asUser ? reconcile((async () => { if (status === "paused") await fenceAgentModule(ports, workspaceId, moduleId);
         return ports.db.$transaction(tx => setStatusIn(context, tx, moduleId, status, { source: "owner",

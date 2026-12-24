@@ -25,10 +25,12 @@ export async function startChrona(options: ChronaStartOptions = {}, confirm?: ()
       onError: error => log.error("steward tick failed", { code: "STEWARD_TICK_FAILED",
         message: redactSensitiveText(error instanceof Error ? error.message : String(error)) }),
     });
+    runtime.steward.ports.configDir = (await import("./config")).configRoot();
     let closeUpdates: (() => void) | undefined;
     let http: { stop(): void; drain(): Promise<void>; idle(): boolean }, setupUrl: string | false | undefined;
     try {
-      setupUrl = await prepareBrowserSetup(runtime, chronaLocalUrl(env.HOST, resolvePort(env)), options, confirm);
+      const localUrl = chronaLocalUrl(env.HOST, resolvePort(env));
+      setupUrl = await prepareBrowserSetup(runtime, localUrl, options, confirm);
       if (setupUrl === false) {
         await runtime.stop();
         return false;
@@ -42,11 +44,13 @@ export async function startChrona(options: ChronaStartOptions = {}, confirm?: ()
         return setupUrl;
       }
       const { startBunHttp } = await import("@server/index.bun");
-      closeUpdates = await attachUpdater(runtime, env.DATABASE_URL, () => {
-        closeUpdates?.();
-        return http.drain();
-      }, () => http.idle());
       http = await startBunHttp(runtime.steward, env);
+      try {
+        closeUpdates = await attachUpdater(runtime, { databaseUrl: env.DATABASE_URL, localUrl }, () => {
+          closeUpdates?.();
+          return http.drain();
+        }, () => http.idle(), () => shutdown("manager"));
+      } catch (error) { http.stop(); throw error; }
       trial?.commit();
     }
     catch (error) {
@@ -56,10 +60,14 @@ export async function startChrona(options: ChronaStartOptions = {}, confirm?: ()
       throw error;
     }
     runtime.steward.start();
+    const { scheduleConfigHistory, moduleContext } = await import("@chrona/kernel");
+    const stopHistory = scheduleConfigHistory(moduleContext(runtime.steward.ports, "ws_default"), error =>
+      log.error("configuration history save failed", { message: redactSensitiveText(String(error)) }));
     let stopping = false;
     async function shutdown(signal: string) {
       if (stopping) return;
       stopping = true;
+      stopHistory();
       closeUpdates?.();
       log.info("shutdown started", { signal });
       const deadline = setTimeout(() => { log.error("shutdown timed out; interrupted work will require recovery", {

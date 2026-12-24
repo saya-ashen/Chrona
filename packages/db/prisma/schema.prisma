@@ -23,6 +23,9 @@ model Workspace {
   invocations ModuleInvocation[]
   audits Audit[]
   stewardState StewardState?
+  generations Generation[]
+  publicationId String?
+  stableGenerationId String?
   agentCommands AgentCommand[]
   agentProviders AgentProvider[]
   kernelFacts KernelFact[]
@@ -38,6 +41,7 @@ model Module {
   workspaceId String
   name String
   activeHash String?
+  runtimeHold String?
   activationId String @default(uuid())
   executionFenceAt DateTime?
   dataSchema Int?
@@ -142,7 +146,6 @@ model ModuleInvocation {
   targetBound Boolean @default(false)
   targetModuleId String?
   targetHash String?
-  targetContractHash String?
   callbackId String?
   tool String
   args Json
@@ -266,6 +269,32 @@ model Audit {
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   @@index([workspaceId, createdAt])
   @@index([workspaceId, subjectId, createdAt])
+}
+
+model Generation {
+  id String
+  @@id([workspaceId, id])
+  workspaceId String
+  revision String
+  digest String
+  manifest Json
+  createdAt DateTime @default(now())
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  publications Publication[]
+  @@index([workspaceId, createdAt])
+}
+
+model Publication {
+  id String @id
+  workspaceId String
+  generationId String
+  generation Generation @relation(fields: [workspaceId, generationId], references: [workspaceId, id], onDelete: Cascade)
+  previousId String?
+  baseline String
+  details Json
+  observed Json @default(dbgenerated("'{}'"))
+  createdAt DateTime @default(now())
+  @@index([generationId, createdAt])
 }
 
 model StewardState {

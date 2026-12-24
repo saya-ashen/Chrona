@@ -1,3 +1,7 @@
+import { backupConfig, backupGit, stageConfig, validRestoreConfig } from "./backup-config";
+import { verifyGenerations } from "./backup-generations";
+import { inspectBackup, quarantineRestoredWork, writeBackupManifest } from "./backup-manifest";
+export { inspectBackup } from "./backup-manifest";
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -5,6 +9,7 @@ import {
   existsSync,
   fsyncSync,
   lstatSync,
+  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -19,7 +24,7 @@ import { Database } from "bun:sqlite";
 import { acquireSqliteRuntimeLock, resumeSqliteRuntimeLock, type SqliteRuntimeLock } from "./sqlite-runtime-lock";
 import { ensurePrivateDirectory, secureGeneratedPrivateFile, sqlitePathFromFileUrl } from "./sqlite-url";
 
-import { backupDataFiles, backupDataRoots, recoverDataFiles, replaceDataFiles, stageDataFiles, type RestoreDataFiles } from "./sqlite-backup-files";
+import { backupDataFiles, backupDataRoots, cleanupRestoreFiles, preserveWebState, recoverDataFiles, replaceDataFiles, selectedDataRoots, stageDataFiles, type RestoreDataFiles } from "./sqlite-backup-files";
 
 const RESTORE_MARKER_VERSION = 2;
 
@@ -41,6 +46,9 @@ type RestoreMarker = {
 
 type RestoreOptions = {
   force?: boolean;
+  preserveSecrets?: boolean;
+  verifyManifest?: boolean;
+  configDir?: string;
   dataDir?: string;
   /** Test seam for replacement failures; production uses renameSync. */
   rename?: (from: string, to: string) => void;
@@ -100,7 +108,7 @@ function assertOutsideDataRoots(dataDir: string, ...paths: string[]): void {
   for (const root of backupDataRoots) {
     const directory = resolve(dataDir, root);
     if (paths.some(path => path === directory || path.startsWith(`${directory}${sep}`))) {
-      throw new Error("Database and backup paths must be outside platform, sessions and secrets directories.");
+      throw new Error("Database and backup paths must be outside platform, sessions and secrets directories, and kernels.");
     }
   }
 }
@@ -130,7 +138,15 @@ function maintenanceLock(url: string, held?: SqliteRuntimeLock) {
   return null;
 }
 
-export function backupSqliteDatabase(databaseUrl: string, outputPath: string, dataDir?: string, held?: SqliteRuntimeLock): SqliteBackupResult {
+function checkBackupDestination(source: string, output: string, dataDir: string | undefined, manifest: boolean, preserveSecrets: boolean) {
+  if (existsSync(restoreMarkerPath(source))) throw new Error("Recover the interrupted restore before creating a backup.");
+  if (dataDir) assertPrivateProcessesStopped(dataDir);
+  if (dataDir && existsSync(output + ".tar")) throw new Error("Backup archive already exists.");
+  if (manifest && (!dataDir || !preserveSecrets || existsSync(output + ".manifest.json"))) throw new Error("Invalid or occupied backup manifest path");
+}
+
+export function backupSqliteDatabase(databaseUrl: string, outputPath: string, dataDir?: string, held?: SqliteRuntimeLock,
+  { preserveSecrets = false, manifest = false, configDir }: { preserveSecrets?: boolean; manifest?: boolean; configDir?: string } = {}): SqliteBackupResult {
   const sourcePath = requireFilePath(databaseUrl);
   const backupPath = resolve(outputPath);
   if (!existsSync(sourcePath)) {
@@ -144,15 +160,25 @@ export function backupSqliteDatabase(databaseUrl: string, outputPath: string, da
   createPrivateDirectory(dirname(backupPath));
   const lock = dataDir ? maintenanceLock(databaseUrl, held) : null;
   try {
-    if (existsSync(restoreMarkerPath(sourcePath))) throw new Error("Recover the interrupted restore before creating a backup.");
-    if (dataDir) assertPrivateProcessesStopped(dataDir);
-    if (dataDir && existsSync(`${backupPath}.tar`)) throw new Error("Backup archive already exists.");
+    checkBackupDestination(sourcePath, backupPath, dataDir, manifest, preserveSecrets);
     vacuumInto(sourcePath, backupPath);
-    const omitted = dataDir ? backupDataFiles(dataDir, `${backupPath}.tar`) : [];
+    const omitted = manifest ? backupWholeInstance(backupPath, dataDir!, configDir)
+      : dataDir ? backupDataFiles(dataDir, `${backupPath}.tar`, preserveSecrets, backupPath) : [];
     return { sourcePath, backupPath, omitted };
   } finally {
     lock?.release();
   }
+}
+
+function backupWholeInstance(path: string, dataDir: string, configDir?: string) {
+  const stage = mkdtempSync(resolve(dirname(path), ".backup-config-"));
+  try {
+    const retained = verifyGenerations(path, dataDir, false);
+    const config = backupConfig(stage, configDir, retained.commits);
+    const omitted = backupDataFiles(dataDir, path + ".tar", true, path, stage);
+    writeBackupManifest(path, omitted, retained, config);
+    return omitted;
+  } finally { rmSync(stage, { recursive: true, force: true }); }
 }
 
 function restoreMarkerPath(databasePath: string): string {
@@ -174,9 +200,11 @@ function writeRestoreMarker(databasePath: string, marker: RestoreMarker): void {
 }
 
 function validRestoreFiles(files: RestoreDataFiles): boolean {
+  if (files.config !== undefined && !validRestoreConfig(files.config)) return false;
   return typeof files.dataDir === "string" && files.dataDir === resolve(files.dataDir)
     && typeof files.stage === "string" && dirname(files.stage) === files.dataDir
     && files.stage.startsWith(resolve(files.dataDir, ".restore-files-"))
+    && (files.preserveSecrets === undefined || typeof files.preserveSecrets === "boolean")
     && Array.isArray(files.originalRoots) && files.originalRoots.every(root => backupDataRoots.includes(root))
     && new Set(files.originalRoots).size === files.originalRoots.length;
 }
@@ -240,7 +268,7 @@ export function recoverInterruptedSqliteRestore(databaseUrl: string, onRestoreSt
   }
   if (marker.phase === "replaced" || marker.recoveryPath) assertHealthySqliteDatabase(databasePath);
   if (marker.stagedPath) rmSync(marker.stagedPath, { force: true });
-  if (marker.files) rmSync(marker.files.stage, { recursive: true, force: true });
+  if (marker.files) cleanupRestoreFiles(marker.files);
   onRestoreStep?.("cleaned");
   rmSync(restoreMarkerPath(databasePath), { force: true });
 }
@@ -288,10 +316,11 @@ function prepareRestore(
   };
 }
 
-function stageRestore(prepared: PreparedRestore): void {
+function stageRestore(prepared: PreparedRestore, quarantine: boolean): void {
   copyFileSync(prepared.sourcePath, prepared.stagedPath);
   assertHealthySqliteDatabase(prepared.stagedPath);
   secureGeneratedFile(prepared.stagedPath);
+  if (quarantine) quarantineRestoredWork(prepared.stagedPath);
   if (prepared.recoveryPath) vacuumInto(prepared.databasePath, prepared.recoveryPath);
   writeRestoreMarker(prepared.databasePath, prepared.marker);
 }
@@ -327,8 +356,21 @@ function replaceStagedDatabase(
   prepared.marker = { ...prepared.marker, phase: "replaced", stagedPath: null };
   writeRestoreMarker(prepared.databasePath, prepared.marker);
   options.onRestoreStep?.("replaced");
-  if (prepared.marker.files) rmSync(prepared.marker.files.stage, { recursive: true, force: true });
+  if (prepared.marker.files) cleanupRestoreFiles(prepared.marker.files);
   rmSync(restoreMarkerPath(prepared.databasePath), { force: true });
+}
+
+function restoreConfiguration(prepared: PreparedRestore, files: RestoreDataFiles, options: RestoreOptions) {
+  const retained = verifyGenerations(prepared.sourcePath, files.stage, true);
+  const root = resolve(files.stage, "config");
+  for (const commit of retained.commits) backupGit(root, ["cat-file", "-e", `${commit}^{commit}`]);
+  if (existsSync(root) && options.configDir) {
+    const target = resolve(options.configDir);
+    assertOutsideDataRoots(files.dataDir, target);
+    const paths = [files.dataDir, prepared.databasePath, prepared.sourcePath];
+    if (paths.some(path => path === target || path.startsWith(target + sep))) throw new Error("Configuration overlaps the database, data or backup");
+  }
+  return stageConfig(root, options.configDir, options.force);
 }
 
 function restoreWithLock(
@@ -342,16 +384,19 @@ function restoreWithLock(
   try {
     if (options.dataDir) {
       const dataDir = resolve(options.dataDir);
-      const originalRoots = backupDataRoots.filter(root => lstatSync(resolve(dataDir, root), { throwIfNoEntry: false }) !== undefined);
+      const originalRoots = selectedDataRoots(options.preserveSecrets, options.verifyManifest)
+        .filter(root => lstatSync(resolve(dataDir, root), { throwIfNoEntry: false }) !== undefined);
       if (!options.force && originalRoots.some(root => {
         const path = resolve(dataDir, root);
         return !lstatSync(path).isDirectory() || readdirSync(path).length > 0;
-      })) throw new Error("Chrona platform, sessions or secrets directories are non-empty or unsafe. Pass --force to replace them.");
+      })) throw new Error("Chrona platform, sessions, secrets or kernels directories are non-empty or unsafe. Pass --force to replace them.");
       const stage = stageDataFiles(dataDir, `${prepared.sourcePath}.tar`);
-      prepared.marker.files = { dataDir, stage, originalRoots };
+      prepared.marker.files = { dataDir, stage, originalRoots, preserveSecrets: options.preserveSecrets, transfer: options.verifyManifest };
+      if (options.verifyManifest) prepared.marker.files.config = restoreConfiguration(prepared, prepared.marker.files, options);
+      if (options.preserveSecrets) preserveWebState(prepared.marker.files, prepared.sourcePath, prepared.databasePath);
       stampRestoredAppDirectories(stage);
     }
-    stageRestore(prepared);
+    stageRestore(prepared, !!options.verifyManifest);
     options.onRestoreStep?.("staged");
     replaceStagedDatabase(prepared, rename, options);
   } catch (error) {
@@ -360,7 +405,7 @@ function restoreWithLock(
         if (existsSync(restoreMarkerPath(prepared.databasePath))) recoverInterruptedSqliteRestore(databaseUrl);
         else {
           rmSync(prepared.stagedPath, { force: true });
-          rmSync(prepared.marker.files.stage, { recursive: true, force: true });
+          cleanupRestoreFiles(prepared.marker.files);
         }
       } catch (recoveryError) {
         throw new AggregateError([error, recoveryError], "Chrona restore failed; recovery is pending in the restore marker.", { cause: recoveryError });
@@ -395,6 +440,12 @@ export function restoreSqliteDatabase(
   const lock = held ? resumeSqliteRuntimeLock(databaseUrl, held.createdAt) : acquireSqliteRuntimeLock(databaseUrl);
   try {
     if (options.dataDir) assertPrivateProcessesStopped(options.dataDir);
+    if (options.verifyManifest) {
+      if (!options.dataDir || !options.preserveSecrets) throw new Error("Whole restore requires a data directory and local credentials");
+      const record = inspectBackup(resolve(inputPath));
+      if (record.missing?.length) throw new Error("Backup omits unclassified files. Review --preview and supply a complete backup.");
+      if (record.platform !== record.targetPlatform) throw new Error("Cross-platform restore requires rebuilding native materials");
+    }
     return restoreWithLock(lock, databaseUrl, inputPath, options);
   } finally {
     if (!held) lock.release();

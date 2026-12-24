@@ -7,6 +7,7 @@ import { ensurePrivateDirectory, secureGeneratedPrivateFile } from "@chrona/db/s
 import { installGitBase, setupProgress } from "./setup-git";
 import { bundledNames, setupNames, type SetupOptions } from "./setup-pins";
 import type { prepareChronaRuntime } from "./runtime";
+import { waitUntilReady } from "./start-server";
 
 type SetupCandidate = { name: string; hash: string; approvalId: string; detail: string };
 type SetupApproval = (candidate: SetupCandidate) => Promise<boolean>;
@@ -102,7 +103,7 @@ function setupHostConfig(origin: string) {
   return { publicUrl: origin, requireSetupLink: true };
 }
 
-async function setSetupOrigin(directory: string, target: URL) {
+async function setSetupOrigin(directory: string, target: URL, useConfigured = false) {
   const configPath = join(directory, "web-host.json");
   const marker = "web-setup-origin.json";
   if (!existsSync(configPath)) {
@@ -111,12 +112,44 @@ async function setSetupOrigin(directory: string, target: URL) {
     return;
   }
   const existing = JSON.parse(await readFile(configPath, "utf8"));
-  const origin = existing.publicUrl && new URL(existing.publicUrl).origin;
+  const origin = existing.publicUrl ? new URL(existing.publicUrl).origin : undefined;
   if (!origin || origin === target.origin) return;
   const owned = existsSync(join(directory, marker)) && JSON.parse(await readFile(join(directory, marker), "utf8")).origin === origin;
+  if (!owned && useConfigured) return origin;
   if (!owned) throw new Error(`Web 首登链接使用已配置的地址 ${origin}。请用该地址启动。`);
   await writeWebConfig(directory, "web-host.json", { ...existing, publicUrl: target.origin }, true);
   await writeWebConfig(directory, marker, { origin: target.origin }, true);
+}
+
+export type ManagedWeb = { directory: string; localUrl: string; origin: string };
+
+// Web reads web-host.json once, before it starts serving browser requests.
+export async function prepareManagedWeb(runtime: SetupRuntime, localUrl: string): Promise<ManagedWeb | undefined> {
+  if (!process.env.CHRONA_MANAGER_KERNEL) return;
+  const { ports, service } = runtime.steward;
+  const web = await activeModule(service.forWorkspace("ws_default"), "web");
+  if (!web) return;
+  const directory = join(ports.dataDir, "platform", "data", web.id);
+  const target = new URL(ports.publicUrl ?? localUrl);
+  try {
+    const configured = await setSetupOrigin(directory, target, true);
+    return { directory, localUrl, origin: configured ?? target.origin };
+  } catch (error) {
+    console.error(JSON.stringify({ component: "cli", event: "web.configuration_failed", error: String(error) }));
+  }
+}
+
+export async function showManagedWeb(web?: ManagedWeb) {
+  if (!web) return console.log("Web 未启用或不可用，请检查应用状态和 chrona logs。");
+  console.log(`Web: ${web.origin}`);
+  if (!await waitUntilReady(web.localUrl)) return console.log("Web 尚未就绪，请运行 chrona logs web 查看日志。");
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return;
+  try {
+    const link = await issueLoginLink(web.directory, new URL("/onboarding", web.origin), false);
+    if (new URL(link).hash) process.stdout.write(`在浏览器设置登录密码（链接 15 分钟内有效）\n${link}\n`);
+  } catch (error) {
+    console.error(JSON.stringify({ component: "cli", event: "web.login_link_failed", error: String(error) }));
+  }
 }
 
 async function issueLoginLink(directory: string, target: URL, reissue: boolean) {
@@ -150,12 +183,21 @@ async function missingBase(runtime: SetupRuntime, base: readonly (typeof bundled
 }
 
 async function prepareCache(runtime: SetupRuntime, root?: string) {
-  if (root && !await Bun.file(join(root, "git/bin/git")).exists()) {
-    await cp(join(root, "cache"), join(runtime.steward.ports.dataDir, "module-dependencies"),
+  if (root && existsSync(join(root, "build-cache"))) {
+    await cp(join(root, "build-cache"), join(runtime.steward.ports.dataDir, "build-cache"),
       { recursive: true, force: false, verbatimSymlinks: true });
   }
 }
 
+async function selectInitialKernel(runtime: SetupRuntime) {
+  const { ports } = runtime.steward;
+  if (ports.configDir && !await ports.db.publication.count()) {
+    if (existsSync(join(ports.configDir, "chrona.config.ts"))) throw new Error("已有配置，请使用 chrona apply 部署该目录。");
+    const prepared = process.env.CHRONA_PREPARED_KERNEL;
+    delete process.env.CHRONA_PREPARED_KERNEL;
+    ports.kernelLock = await (await import("./manager-kernel")).prepareKernel(ports.configDir, {}, prepared && JSON.parse(prepared), false);
+  }
+}
 async function bootstrapBase(runtime: SetupRuntime, target: URL, options: SetupOptions, confirm?: () => Promise<boolean>) {
   const pins = options.setupPins;
   const full = pins && "chat" in pins;
@@ -166,16 +208,12 @@ async function bootstrapBase(runtime: SetupRuntime, target: URL, options: SetupO
   assertLinkOrigin(target);
   if (!await confirmInstallation(options, confirm)) return false;
   const root = full ? options.setupRoot : undefined;
+  await selectInitialKernel(runtime);
   await prepareCache(runtime, root);
   if (!pins) return bootstrapLocal(runtime, target, missing, options.retry === true);
-  for (const name of missing) {
-    const commit = (pins as Partial<Record<typeof name, string>>)[name];
-    if (!commit) throw new Error(`缺少 ${name} 的发行提交。`);
-    await installGitBase(runtime, name, commit, { retry: options.retry === true, root }, async id => {
-      if (name === "web") await setSetupOrigin(join(runtime.steward.ports.dataDir, "platform", "data", id), target);
-    });
-  }
-  return true;
+  return installGitBase(runtime, missing, options, async id => {
+    await setSetupOrigin(join(runtime.steward.ports.dataDir, "platform", "data", id), target);
+  });
 }
 
 async function bootstrapLocal(runtime: SetupRuntime, target: URL, missing: Awaited<ReturnType<typeof missingBase>>, retry: boolean) {

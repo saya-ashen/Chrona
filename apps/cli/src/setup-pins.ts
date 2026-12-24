@@ -24,9 +24,9 @@ declare const CHRONA_RELEASE_PINS: unknown;
 export function loadSetupPins(resources: string, embedded: unknown = typeof CHRONA_RELEASE_PINS === "undefined" ? null : CHRONA_RELEASE_PINS) {
   const file = join(resources, "setup-pins.json");
   if (embedded) {
-    const expected = fullPins.parse(embedded);
-    const supplied = existsSync(file) && fullPins.parse(JSON.parse(readFileSync(file, "utf8")));
-    if (!supplied || bundledNames.some(name => supplied[name] !== expected[name])) {
+    const expected = pins.parse(embedded);
+    const supplied = existsSync(file) && pins.parse(JSON.parse(readFileSync(file, "utf8")));
+    if (!supplied || JSON.stringify(supplied) !== JSON.stringify(expected)) {
       throw new Error("基础应用提交与当前发行包不符。请重新解压同一份完整发行包。");
     }
     return expected;

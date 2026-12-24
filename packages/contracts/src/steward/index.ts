@@ -9,10 +9,12 @@ import { THINKING_LEVELS } from "./agent";
 import { manifestFields, registrationCompatible } from "./module-compatibility";
 export * from "./module-compatibility";
 import { slug, moduleToolSchema } from "./module-tool";
+import { settingsSchema as moduleSettingsSchema, validateSettings } from "./module-settings";
+export { settingsSchema as moduleSettingsSchema, validateSettings, resolveSettings } from "./module-settings";
 import { moduleEntrySchema } from "./module-entry";
 export { moduleEntrySchema, type ModuleEntry } from "./module-entry";
 export { slug, TOOL_VISIBILITY, type ModuleTool } from "./module-tool";
-import { moduleOriginSchema, moduleCapabilitiesSchema, moduleVersionHashSchema } from "./module-lifecycle";
+import { moduleOriginSchema, moduleCapabilitiesSchema } from "./module-lifecycle";
 export * from "./module-lifecycle";
 export * from "./kernel-update";
 export { moduleToolParameterSchema, type ModuleToolParameter } from "./module-input";
@@ -95,6 +97,31 @@ export const secretSpecSchema = z.object({
 export type SecretSpec = z.infer<typeof secretSpecSchema>;
 export type ModuleIdentity = { readonly moduleId: string; readonly name: string; readonly hash: string };
 
+const resourceName = slug.refine(value => !/^(con|prn|aux|nul|com[1-9]|lpt[1-9]|constructor)$/.test(value));
+export const storageSchema = z.record(resourceName, z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.enum(["kv", "sqlite", "blob", "cache", "temporary"]) }),
+  z.strictObject({ kind: z.literal("tree"), area: z.enum(["data", "content"]) }),
+  z.strictObject({ kind: z.literal("derived"), sources: z.array(resourceName).min(1).max(32), rebuild: slug, version: z.int().positive() }),
+])).superRefine((resources, ctx) => {
+  const keys = Object.keys(resources);
+  if (keys.some(key => !resourceName.safeParse(key).success)) return;
+  if (keys.length > 128) { ctx.addIssue({ code: "custom", message: "Too many resources" }); return; }
+  const visiting = new Set<string>(), checked = new Set<string>();
+  function check(name: string) {
+    if (checked.has(name)) return;
+    visiting.add(name);
+    const spec = resources[name]!;
+    if (spec.kind === "derived") for (const key of spec.sources) {
+      if (!Object.hasOwn(resources, key) || visiting.has(key) || ["temporary", "cache"].includes(resources[key]!.kind)) {
+        ctx.addIssue({ code: "custom", path: [name, "sources"], message: "Unknown, volatile or self-referencing resource" });
+      } else check(key);
+    }
+    visiting.delete(name);
+    checked.add(name);
+  }
+  for (const name of keys) check(name);
+});
+
 export const moduleManifestSchema = z.object({
   ...manifestFields,
   name: slug,
@@ -112,6 +139,9 @@ export const moduleManifestSchema = z.object({
   register: z.boolean().optional().describe("Repeat idempotent registration after startup or dependency changes."),
   /** A private file directory at `chrona.paths.content`, kept with the module's data (v2-8: no longer shown to the user or the Provider; expose files through tools). */
   content: z.boolean().default(false),
+  stateless: z.literal(true).optional(),
+  storage: storageSchema.optional(),
+  settingsSchema: moduleSettingsSchema.optional(),
   /**
    * Serves HTTP under this path (v2-4 entry modules):
    * `chrona.serve` binds authenticated HTTP on an ephemeral IPv4 loopback port and reports it over the module channel
@@ -145,6 +175,23 @@ export const moduleManifestSchema = z.object({
   tests: z.array(z.string().regex(/^[A-Za-z0-9_-]+\.(ts|py|sh)$/)).max(10).default([]),
 }).strict().superRefine((manifest, ctx) => {
   const issue = (path: (string | number)[], message: string) => ctx.addIssue({ code: "custom", path, message });
+  if (manifest.stateless) {
+    const exclusive = [manifest.keepAlive, manifest.listen, manifest.register, manifest.activated, manifest.content, manifest.admin,
+      manifest.beforeAgentStart, manifest.model, manifest.storage, manifest.data.migrate, manifest.data.schema !== 1, manifest.effects.length,
+      manifest.secrets.length, manifest.packages.length, manifest.uses.length, Object.keys(manifest.requires ?? {}).length,
+      Object.keys(manifest.optional ?? {}).length, manifest.tools.some(tool => !tool.readOnly)];
+    if (exclusive.some(Boolean) || typeof manifest.entry !== "string" || !/\.(ts|js)$/.test(manifest.entry)) {
+      issue(["stateless"], "Stateless execution requires independent read-only Bun tools without durable resources");
+    }
+  }
+  if (manifest.settingsSchema) {
+    try { validateSettings(manifest.settingsSchema, {}); }
+    catch (error) { issue(["settingsSchema"], String(error)); }
+    if (Object.keys(manifest.settingsSchema).some(key => Object.hasOwn(manifest.params, key))) issue(["settingsSchema"], "Setting duplicates a fixed parameter");
+  }
+  if (!manifest.content && Object.values(manifest.storage ?? {}).some(item => item.kind === "blob" || item.kind === "tree" && item.area === "content")) {
+    issue(["content"], "Blob and content tree resources require content access");
+  }
   if (manifest.name === "kernel") issue(["name"], "Reserved contract namespace");
   for (const key of Object.keys(manifest.optional ?? {})) if (manifest.requires?.[key]) issue(["optional", key], "Already required");
   if (manifest.register && !registrationCompatible(manifest.requires?.["kernel.lifecycle"])) {
@@ -311,6 +358,9 @@ export const settingsSchema = z.object({
   /** null: modules cannot use the `model` effect (builds declaring it fail). */
   moduleModel: moduleModelSettingsSchema.nullable(),
 }).strict();
+export function resolveKernelSettings(input: unknown) {
+  return settingsSchema.parse({ timezone: "Asia/Shanghai", moduleModel: null, ...updateSettingsSchema.parse(input) });
+}
 export const healthSchema = z.object({
   provider: z.object({ name: short, available: z.boolean(), sandboxed: z.boolean(), lastError: z.string().max(500).nullable() }).strict(),
   /** Modules and the Provider run inside bubblewrap; false means they run unisolated as the Chrona user. */
@@ -331,7 +381,6 @@ export const modulesToolInputSchemas = {
     z.strictObject({ name: slug, observationInventory: z.boolean().optional() }),
   ]).meta({ type: "object" }),
   tools: pageInput.extend({ target: routedTargetSchema.optional(), query: z.string().optional(), audience: z.enum(["caller", "user"]).default("caller"), detail: z.boolean().optional() }),
-  rollback: z.object({ moduleId: z.string().min(1), hash: moduleVersionHashSchema, reason: z.string().min(1) }).strict(),
 } as const;
 
 export * from "./local-runtime";

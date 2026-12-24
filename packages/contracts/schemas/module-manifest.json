@@ -307,6 +307,174 @@
       "default": false,
       "type": "boolean"
     },
+    "stateless": {
+      "type": "boolean",
+      "const": true
+    },
+    "storage": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{1,40}$"
+      },
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "kv",
+                  "sqlite",
+                  "blob",
+                  "cache",
+                  "temporary"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "tree"
+              },
+              "area": {
+                "type": "string",
+                "enum": [
+                  "data",
+                  "content"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "area"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "derived"
+              },
+              "sources": {
+                "minItems": 1,
+                "maxItems": 32,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9-]{1,40}$"
+                }
+              },
+              "rebuild": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{1,40}$"
+              },
+              "version": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "kind",
+              "sources",
+              "rebuild",
+              "version"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      }
+    },
+    "settingsSchema": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "boolean",
+              "string",
+              "number"
+            ]
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "module",
+              "workspace",
+              "device"
+            ]
+          },
+          "default": {
+            "type": [
+              "boolean",
+              "string",
+              "number"
+            ]
+          },
+          "example": {
+            "type": [
+              "boolean",
+              "string",
+              "number"
+            ]
+          },
+          "apply": {
+            "type": "string",
+            "enum": [
+              "immediate",
+              "next-task",
+              "reload",
+              "restart",
+              "rebuild",
+              "migrate",
+              "maintenance"
+            ]
+          },
+          "min": {
+            "type": "number"
+          },
+          "max": {
+            "type": "number"
+          },
+          "choices": {
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "type",
+          "description",
+          "scope",
+          "default",
+          "apply"
+        ],
+        "additionalProperties": false
+      }
+    },
     "listen": {
       "anyOf": [
         {

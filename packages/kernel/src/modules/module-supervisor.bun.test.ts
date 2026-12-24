@@ -33,11 +33,11 @@ function clock() {
     pending: () => [...tasks.values()].map(task => task.at - time),
     advance(ms: number) { time += ms; for (const [id, task] of [...tasks]) if (task.at <= time) { tasks.delete(id); task.fn(); } } };
 }
-async function fixture({ shared = false, keepAlive = false, idleMs, listen, uses = ["notify.send", "provider.wake"], handler = async () => ({}) }: { shared?: boolean; keepAlive?: boolean; idleMs?: number; listen?: string; uses?: string[]; handler?: Parameters<typeof testModuleProcess>[0] } = {}) {
+async function fixture({ activated, settingsSchema, stateless, shared = false, keepAlive = false, idleMs, listen, uses = ["notify.send", "provider.wake"], handler = async () => ({}) }: { activated?: boolean; settingsSchema?: unknown; stateless?: true; shared?: boolean; keepAlive?: boolean; idleMs?: number; listen?: string; uses?: string[]; handler?: Parameters<typeof testModuleProcess>[0] } = {}) {
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp("/tmp/cms-test-");
   const workspace = await db.workspace.create({ data: { name: "supervisor" } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", activeHash: "v1" } });
-  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "example", entry: "index.ts", tests: ["test.ts"], keepAlive, listen, effects: [], uses, tools: [{ name: "daily", description: "Ordinary application operation", visibility: ["owner"], parameters: { type: "object", properties: {} },
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "example", entry: "index.ts", tests: ["test.ts"], keepAlive, listen, effects: [], activated, settingsSchema, stateless, uses: stateless ? [] : uses, tools: [{ readOnly: stateless, name: "daily", description: "Ordinary application operation", visibility: ["owner"], parameters: { type: "object", properties: {} },
       output: {}
 }] });
   const hash = await installTestModuleVersion({ db, dataDir }, module, manifest);
@@ -210,13 +210,14 @@ test("ordinary tool delivery records observed behavior without readiness claims"
   expect((await moduleEvolutionOutcomes(f.db, f.module.workspaceId, f.module.id))[0]).toMatchObject({ observedCapabilities: ["tool:daily"] });
 });
 
-test.each([false, true] as const)("start failure rolls back once before delivery; rollback target failure does not bounce (oldFails=%s)", async oldFails => {
+test.each([false, true] as const)("start failure cannot rewrite a member selection (oldFails=%s)", async oldFails => {
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp("/tmp/cms-auto-rollback-");
   const workspace = await db.workspace.create({ data: { name: "auto rollback" } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", activeHash: "v2", dataSchema: 1 } });
   const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "example", entry: "index.ts", keepAlive: true, tests: ["test.ts"], listen: "/api/example", effects: ["network"] });
 
-  const ports: StewardPorts = { db, dataDir, now: () => new Date("2026-10-30T12:00:00Z"), publicUrl: null,
+  const ports: StewardPorts = { db, dataDir,
+    now: () => new Date("2026-10-30T12:00:00Z"), publicUrl: null,
     sandbox: { available: true, isolated: true, startModule: (() => {
       const peer = testModuleProcess(async () => ({}));
       return input => input.codeDir.endsWith("/" + hash) || oldFails ? (() => { throw new Error("synthetic start failure"); })() : peer.startModule(input);
@@ -228,11 +229,9 @@ test.each([false, true] as const)("start failure rolls back once before delivery
   const supervisor = createModuleSupervisor(ports);
   cleanups.push(async () => { await supervisor.stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   await supervisor.reconcile();
-  expect(await db.module.findUniqueOrThrow({ where: { id: module.id } })).toMatchObject({ activeHash: previousHash, status: "active" });
-  expect((await moduleEvolutionOutcomes(db, workspace.id, module.id)).find(item => item.activationId === outcome.activationId)).toMatchObject({ status: "rolled-back", rollback: { attempted: true, result: "succeeded" } });
-  const current = (await moduleEvolutionOutcomes(db, workspace.id, module.id))[0]!;
-  expect(current).toMatchObject({ candidateHash: previousHash, rollback: oldFails ? { result: "blocked", reason: expect.stringContaining("恢复目标不会自动继续回滚") } : { result: "blocked" } });
-  expect(await db.moduleRun.count()).toBe(oldFails ? 2 : 1);
+  expect(await db.module.findUniqueOrThrow({ where: { id: module.id } })).toMatchObject({ activeHash: hash });
+  expect((await moduleEvolutionOutcomes(db, workspace.id, module.id))[0]).toMatchObject({ activationId: outcome.activationId, status: "failed" });
+  expect(await db.moduleRun.count()).toBe(1);
 });
 
 test.each(["handler", "lost"] as const)("post-delivery %s failures never trigger automatic code rollback", async stage => {
@@ -305,12 +304,10 @@ test("lazy start uses per-instance loopback credentials, idle stop and restart",
 });
 test("lifecycle barriers drain tools and cannot leave an idle timer closing later work", async () => {
   const gates: (() => void)[] = [], entered: string[] = [];
-  const f = await fixture({ idleMs: 1000, handler: async event => {
+  const f = await fixture({ activated: true, idleMs: 1000, handler: async event => {
     entered.push(event.trigger.kind);
     await new Promise<void>(resolve => { gates.push(resolve); }); return {};
   } });
-  const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.module.id, hash: f.hash } } });
-  await f.db.moduleVersion.update({ where: { id: version.id }, data: { manifest: { ...f.manifest, activated: true } } });
   const first = f.deliver();
   await until(() => gates.length === 1);
   const lifecycle = f.supervisor.deliver(f.module.id, f.hash, {
@@ -466,6 +463,140 @@ test("one real exit seen by both the socket and process observers counts once", 
   expect(await moduleFailurePolicy(f.db, { workspaceId: f.module.workspaceId, moduleId: f.module.id, hash: f.hash, activationId: f.activation.activationId })).toMatchObject({ consecutiveFailures: 1 });
 });
 
+test("[KERNEL-239] repeated failure selects the complete stable generation, not an unverified predecessor", async () => {
+  const f = await fixture({ stateless: true, handler: async () => ({ result: "ok" }) });
+  const { storeTestModuleMaterial } = await import("../__testing__/module-release-test-fixture");
+  const { activateIn, installedGeneration } = await import("./module-generation");
+  const { recordModuleExecution } = await import("./module-failure-policy");
+  const { pauseFailedModule } = await import("./module-effects");
+  const { workspaceId, id: moduleId } = f.module, context = moduleContext(f.ports, workspaceId);
+  const stable = await installedGeneration(f.db, workspaceId);
+  await f.deliver();
+  async function select(label: string) {
+    const hash = await storeTestModuleMaterial(context.platform, f.manifest, label);
+    await f.db.moduleVersion.create({ data: { moduleId, hash, manifest: f.manifest, status: "approved", source: "user", intent: {}, report: {} } });
+    return f.db.$transaction(tx => activateIn(context, tx, { moduleId, hash, reason: "activate" }));
+  }
+  await select("unverified");
+  const { activationId, candidateHash: hash } = await select("failed");
+  const execution = { workspaceId, moduleId, hash, activationId, triggerId: "process", firedAt: f.ports.now() };
+  for (const resultId of ["one", "two", "three"]) {
+    await recordModuleExecution(f.db, { ...execution, now: f.ports.now(), resultId, outcome: "failure" });
+    await pauseFailedModule(f.ports, execution, resultId);
+  }
+  expect(await installedGeneration(f.db, workspaceId)).toMatchObject({ generationId: stable.generationId, modules: [{ activeHash: f.hash, status: "active" }] });
+  expect(await f.db.generation.count()).toBe(3);
+  expect(await f.db.publication.count()).toBe(4);
+});
+
+test("[KERNEL-245] a workspace with no publications cannot run projected rows", async () => {
+  const f = await fixture({ keepAlive: true, listen: "/api/example" });
+  await f.db.workspace.update({ where: { id: f.module.workspaceId }, data: { publicationId: null } });
+  await f.db.publication.deleteMany();
+  await f.supervisor.reconcile();
+  await expect(f.deliver()).rejects.toThrow("not active");
+  expect(await f.supervisor.listener("/api/example")).toBeNull();
+  expect(await f.supervisor.knownListener("/api/example")).toBe(false);
+  expect(f.processes).toHaveLength(0);
+  expect(await f.db.moduleRun.count()).toBe(0);
+});
+
+test("[KERNEL-245] repair restores only declared software and settings and never releases holds or fences", async () => {
+  const f = await fixture({ keepAlive: true }), id = f.module.id, workspaceId = f.module.workspaceId;
+  const fence = f.ports.now();
+  const original = await f.db.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+  await f.db.workspace.update({ where: { id: workspaceId }, data: { settings: { timezone: "UTC", moduleSettings: { stale: {} } } } });
+  await f.db.module.update({ where: { id }, data: { activeHash: null, status: "paused" } });
+  await f.supervisor.reconcile();
+  expect(f.processes).toHaveLength(1);
+  expect(await f.db.workspace.findUniqueOrThrow({ where: { id: workspaceId } })).toMatchObject({ settings: original.settings, publicationId: original.publicationId });
+  for (const runtimeHold of ["fault", "restore", "remove"]) {
+    await f.db.module.update({ where: { id }, data: { status: "active", activeHash: "b".repeat(64), runtimeHold, executionFenceAt: fence } });
+    await f.supervisor.reconcile();
+    expect(await f.db.module.findUniqueOrThrow({ where: { id } })).toMatchObject({ activeHash: f.hash, status: "paused", runtimeHold, executionFenceAt: fence });
+    await expect(f.deliver()).rejects.toThrow("not active");
+  }
+  await f.db.module.update({ where: { id }, data: { status: "migrating", activeHash: null } });
+  await f.supervisor.reconcile();
+  expect((await f.db.module.findUniqueOrThrow({ where: { id } })).activeHash).toBeNull();
+  expect(await f.db.publication.count()).toBe(1);
+});
+
+test("[KERNEL-245] a projected active row cannot run outside the selected generation", async () => {
+  const f = await fixture({ handler: async () => ({ result: "ok" }) });
+  const { installedGeneration } = await import("./module-generation");
+  const workspaceId = f.module.workspaceId;
+  const initial = await installedGeneration(f.db, workspaceId);
+  await f.deliver();
+  expect((await f.db.workspace.findUniqueOrThrow({ where: { id: workspaceId } })).stableGenerationId).toBe(initial.generationId);
+  await f.db.module.update({ where: { id: f.module.id }, data: { dataSchema: 2 } });
+  await f.supervisor.reconcile();
+  await expect(f.deliver()).rejects.toThrow("not active");
+  expect(await f.db.publication.count()).toBe(1);
+  await f.db.module.update({ where: { id: f.module.id }, data: { dataSchema: 1 } });
+  await f.db.workspace.update({ where: { id: workspaceId }, data: { publicationId: null } });
+  await expect(f.deliver()).rejects.toThrow("not active");
+});
+
+test("[KERNEL-243] [KERNEL-241] only a successful business event sent with new settings verifies that revision", async () => {
+  const { activateGeneration } = await import("./module-generation");
+  const { buildGeneration } = await import("./generation-store");
+  const { generationHistory } = await import("./generation-preview");
+  let entered = false, finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const f = await fixture({ settingsSchema: { count: { type: "number", scope: "module", apply: "next-task", default: 3, description: "Count" } },
+    handler: async ({ params }) => { if (params.count === 3) { entered = true; await gate; } return { result: params.count }; } });
+  const { workspaceId } = f.module, context = moduleContext(f.ports, workspaceId);
+  const history = async () => (await generationHistory(f.db, workspaceId)).slice(0, 1);
+  const old = f.deliver();
+  try {
+    await until(() => entered);
+    await f.db.module.update({ where: { id: f.module.id }, data: { dataSchema: f.manifest.data.schema } });
+    const source = "export const systemConfig = {modules:{example:{settings:{count:7}}}};";
+    const target = await buildGeneration(context, { sources: { "chrona.config.ts": source } }, { example: f.hash });
+    await activateGeneration(context, target.id);
+  } finally { finish(); }
+  expect(await old).toMatchObject({ result: { result: 3 } });
+  expect(await history()).toMatchObject([{ status: "awaiting-verification" }]);
+  await f.supervisor.deliver(f.module.id, f.hash, event, { validateResult: () => "invalid" });
+  expect(await history()).toMatchObject([{ status: "awaiting-verification" }]);
+  const state = () => f.db.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+  expect((await state()).stableGenerationId).toBeNull();
+  expect(await f.deliver()).toMatchObject({ result: { result: 7 } });
+  expect(await history()).toMatchObject([{ status: "observed", observations: [{ name: "example", status: "verified" }] }]);
+  await f.deliver();
+  const stable = await f.db.publication.findFirstOrThrow({ where: { id: (await state()).publicationId! } });
+  expect(stable.observed).toEqual({ example: f.hash });
+  expect((await state()).stableGenerationId).toBe(stable.generationId);
+  const sources = { "chrona.config.ts": "export const systemConfig = {modules:{example:{settings:{count:9}}}};" };
+  const next = await buildGeneration(context, { sources }, { example: f.hash });
+  await activateGeneration(context, next.id);
+  expect((await state()).stableGenerationId).toBe(stable.generationId);
+  expect(next.id).not.toBe(stable.generationId);
+  expect(f.processes).toHaveLength(1);
+});
+test("[KERNEL-221] independent tools finish on their own versions before the old material is released", async () => {
+  let finish!: () => void, entered = false;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const f = await fixture({ stateless: true, handler: async (_event, _call, input) => {
+    if (input.codeDir.endsWith(f.hash)) { entered = true; await gate; }
+    return { result: input.codeDir };
+  } });
+  for (const change of [{ content: true }, { uses: ["notify.send"] }, { storage: { items: { kind: "kv" } } }]) {
+    expect(moduleManifestSchema.safeParse({ ...f.manifest, ...change }).success).toBe(false);
+  }
+  const old = f.deliver();
+  try {
+    await until(() => entered);
+    const next = await installTestModuleVersion(f.ports, f.module, f.manifest, "v2");
+    const reply = await f.supervisor.deliver(f.module.id, next, event);
+    expect(reply).toMatchObject({ result: { result: expect.stringContaining(next) } });
+    expect(f.supervisor.liveHashes()).toEqual(new Set([f.hash, next]));
+    expect(f.processes[0]!.socket.destroyed).toBe(false);
+  } finally { finish(); }
+  expect(await old).toMatchObject({ result: { result: expect.stringContaining(f.hash) } });
+  await until(() => !f.supervisor.liveHashes().has(f.hash));
+});
 test("version switch waits for the old event to drain and process stop before delivering new events", async () => {
   let finish!: () => void, entered = false, settled = false, nextSettled = false;
   const gate = new Promise<void>(resolve => { finish = resolve; });
@@ -509,11 +640,7 @@ test.each(["same activation", "new hash", "new activation"])("rejected exit reta
   expect(errors.mock.calls.some(([line]) => String(line).includes('"event":"reconcile.module_failed"') && String(line).includes(unknown.message))).toBe(true);
   errors.mockRestore();
   expect(f.processes).toHaveLength(1);
-  const hash = replacement === "new hash" ? "v2" : f.hash;
-  if (replacement === "new hash") {
-    await f.db.moduleVersion.create({ data: { moduleId: f.module.id, hash, manifest: f.manifest, source: "user", intent: {}, report: {}, status: "approved" } });
-    await f.db.module.update({ where: { id: f.module.id }, data: { activeHash: hash } });
-  }
+  const hash = replacement === "new hash" ? await installTestModuleVersion(f.ports, f.module, f.manifest, "v2") : f.hash;
   if (replacement !== "same activation") await f.db.$transaction(tx => recordModuleActivation(moduleContext(f.ports, f.module.workspaceId), tx, { moduleId: f.module.id, previousHash: f.hash, hash }));
   await expect(f.supervisor.deliver(f.module.id, hash, event)).rejects.toMatchObject({ stage: "unavailable", message: unknown.message });
   await expect(f.supervisor.settleModule(f.module.id)).rejects.toBe(unknown);
@@ -561,11 +688,11 @@ test("in-flight exit rejection reports lost delivery and retains ownership witho
 
 test("stop aggregates every unknown owner while still stopping healthy modules", async () => {
   const f = await fixture({ keepAlive: true });
-  const others: { id: string }[] = [];
+  const others: { id: string; hash: string }[] = [];
   for (const name of ["second", "healthy"]) {
     const module = await f.db.module.create({ data: { workspaceId: f.module.workspaceId, name, activeHash: f.hash } });
-    await f.db.moduleVersion.create({ data: { moduleId: module.id, hash: f.hash, manifest: { ...f.manifest, name }, source: "user", intent: {}, report: {}, status: "approved" } });
-    others.push(module);
+    const hash = await installTestModuleVersion(f.ports, module, { ...f.manifest, name });
+    others.push({ id: module.id, hash });
   }
   const unknowns = [new Error("synthetic first stop unknown"), new Error("synthetic second stop unknown")];
   f.expectStopErrors(...unknowns);
@@ -582,9 +709,10 @@ test("stop aggregates every unknown owner while still stopping healthy modules",
   const logging = spyOn(console, "error").mockImplementation(line => { logs.push(String(line)); });
   try { await expect(f.supervisor.stop()).rejects.toBeInstanceOf(AggregateError); }
   finally { logging.mockRestore(); }
-  expect(logs.map(line => JSON.parse(line)).filter(item => item.event === "module.shutdown.failed")).toEqual([
+  const failures = logs.map(line => JSON.parse(line)).filter(item => item.event === "module.shutdown.failed");
+  expect(failures.sort((a, b) => a.module.localeCompare(b.module))).toEqual([
     { component: "module-supervisor", event: "module.shutdown.failed", module: "example", moduleId: f.module.id, hash: f.hash, pid: f.processes.indexOf(first) + 1, error: String(unknowns[0]) },
-    { component: "module-supervisor", event: "module.shutdown.failed", module: "second", moduleId: others[0]!.id, hash: f.hash, pid: f.processes.indexOf(second) + 1, error: String(unknowns[1]) },
+    { component: "module-supervisor", event: "module.shutdown.failed", module: "second", moduleId: others[0]!.id, hash: others[0]!.hash, pid: f.processes.indexOf(second) + 1, error: String(unknowns[1]) },
   ]);
   expect(healthy.socket.destroyed).toBe(true);
   for (const moduleId of [f.module.id, others[0]!.id]) expect(f.supervisor.status(moduleId, f.hash, true)).toMatchObject({ state: "unknown" });
@@ -1105,9 +1233,7 @@ test("[KERNEL-016] retirement waiting rejects a cycle back through the app activ
 
 
 test.each(["handler", "lost", "lost-without-diagnostics"] as const)("unconfirmed activation (%s) never records success or replays after restart", async failure => {
-  const f = await fixture();
-  const version = await f.db.moduleVersion.findFirstOrThrow({ where: { moduleId: f.module.id, hash: f.hash } });
-  await f.db.moduleVersion.update({ where: { id: version.id }, data: { manifest: { ...f.manifest, activated: true } } });
+  const f = await fixture({ activated: true });
   if (failure === "lost-without-diagnostics") {
     await f.db.$executeRawUnsafe("CREATE TRIGGER fail_activation_diagnostic BEFORE INSERT ON Audit BEGIN SELECT RAISE(ABORT, 'Synthetic diagnostic failure'); END");
   }
@@ -1142,8 +1268,7 @@ test.each(["handler", "lost", "lost-without-diagnostics"] as const)("unconfirmed
 
 test("[KERNEL-205] late activation check after an unsent timeout cannot suppress the next announcement", async () => {
   let handled = 0;
-  const f = await fixture({ handler: async () => { handled++; return {}; } });
-  await f.db.moduleVersion.updateMany({ where: { moduleId: f.module.id }, data: { manifest: { ...f.manifest, activated: true } } });
+  const f = await fixture({ activated: true, handler: async () => { handled++; return {}; } });
   const modules = await f.db.module.findMany();
   const announcements = new ModuleActivationAnnouncements(f.ports, f.supervisor.deliver.bind(f.supervisor), () => false);
   const lookup = f.db.module.findUniqueOrThrow.bind(f.db.module);
@@ -1168,9 +1293,7 @@ test("[KERNEL-205] late activation check after an unsent timeout cannot suppress
 });
 
 test("activation failures proven unsent remain retryable without recording success", async () => {
-  const f = await fixture();
-  const version = await f.db.moduleVersion.findFirstOrThrow({ where: { moduleId: f.module.id, hash: f.hash } });
-  await f.db.moduleVersion.update({ where: { id: version.id }, data: { manifest: { ...f.manifest, activated: true } } });
+  const f = await fixture({ activated: true });
   f.ports.sandbox = { available: false, isolated: true };
   const logs = spyOn(console, "error").mockImplementation(() => {});
   const failures = () => logs.mock.calls.filter(([line]) => String(line).includes('"event":"activation.failed"')).length;
@@ -1200,13 +1323,14 @@ test("internal delivery fence rejects before execution and never sends an event"
 test.each(["user", "build"])("approved ordinary Pi from %s runs from store without a privileged host binding", async source => {
   const f = await fixture({ keepAlive: true });
   const manifest = moduleManifestSchema.parse({ ...f.manifest, name: "pi" });
-  const hash = await installTestModuleVersion(f.ports, f.module, manifest, source);
-  await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: f.module.id, hash } }, data: { source } });
-  await f.db.module.update({ where: { id: f.module.id }, data: { name: "pi" } });
-  await f.db.$transaction(tx => recordModuleActivation(moduleContext(f.ports, f.module.workspaceId), tx, { moduleId: f.module.id, hash, previousHash: f.hash }));
+  const pi = await f.db.module.create({ data: { workspaceId: f.module.workspaceId, name: "pi" } });
+  const hash = await installTestModuleVersion(f.ports, pi, manifest, source);
+  await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: pi.id, hash } }, data: { source } });
+  await f.db.module.update({ where: { id: f.module.id }, data: { status: "paused", runtimeHold: "fault" } });
+  await f.db.$transaction(tx => recordModuleActivation(moduleContext(f.ports, f.module.workspaceId), tx, { moduleId: pi.id, hash, previousHash: null }));
   await f.supervisor.reconcile();
   expect(f.processes.map(process => process.input.codeDir)).toEqual([join(f.ports.dataDir, "platform/store", hash)]);
-  expect(await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).toMatchObject({ activeHash: hash, status: "active" });
+  expect(await f.db.module.findUniqueOrThrow({ where: { id: pi.id } })).toMatchObject({ activeHash: hash, status: "active" });
 });
 
 test("audit retention cannot reset activation ownership, failure streak or receipt deduplication", async () => {
@@ -1228,7 +1352,7 @@ test("public health preserves stopping evidence while configured status is pause
   const delivery = f.deliver();
   try {
     await until(() => entered);
-    await f.db.module.update({ where: { id: f.module.id }, data: { status: "paused" } });
+    await f.db.module.update({ where: { id: f.module.id }, data: { status: "paused", runtimeHold: "fault" } });
     await f.supervisor.reconcile();
     const result = await callSync(f.ports, { ...kernelOrigin(f.module.workspaceId), caller: { kind: "owner", via: null } }, "modules.health", { moduleId: f.module.id });
     expect(result.output).toMatchObject({ items: [{ configuredStatus: "paused", runtime: { state: "stopping", pid: 1 } }] });
@@ -1241,7 +1365,7 @@ test("public health retains unknown process ownership after the application is p
   f.expectStopErrors(unknown); await f.deliver();
   f.processes[0]!.rejectExit(unknown);
   await until(() => f.supervisor.status(f.module.id, f.hash, false).state === "unknown");
-  await f.db.module.update({ where: { id: f.module.id }, data: { status: "paused" } });
+  await f.db.module.update({ where: { id: f.module.id }, data: { status: "paused", runtimeHold: "fault" } });
   const result = await callSync(f.ports, { ...kernelOrigin(f.module.workspaceId), caller: { kind: "owner", via: null } }, "modules.health", { moduleId: f.module.id });
   expect(result.output).toMatchObject({ items: [{ configuredStatus: "paused", runtime: { state: "unknown", pid: 1, error: expect.stringContaining(unknown.message) } }] });
 });

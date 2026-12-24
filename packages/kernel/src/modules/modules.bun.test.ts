@@ -1,6 +1,9 @@
+import { migrateTestData } from "./module-migration-crash.fixture";
+import { activateGeneration, installedGeneration } from "./module-generation";
 import { seedTestModuleRelease } from "../__testing__/module-release-test-fixture";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { BunSqliteAdapter } from "prisma-adapter-bun-sqlite";
+import * as fsPromises from "node:fs/promises";
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -322,7 +325,8 @@ async function rollbackFixture() {
   };
   const second = await f.propose(); await f.approve(second.approvalId!);
   const moduleId = f.first.moduleId!, snapshots = join(f.dataDir, "platform/snapshots", moduleId);
-  return { ...f, second, moduleId, snapshots };
+  const confirm = (id: string) => f.service.approvals.resolve(id, { decision: "approve" }, "cli");
+  return { ...f, second, moduleId, snapshots, confirm };
 }
 
 test("cross-schema rollback fences execution while awaiting approval, restores data, and can roll forward again", async () => {
@@ -330,7 +334,7 @@ test("cross-schema rollback fences execution while awaiting approval, restores d
   await writeFile(join(f.live, "nested/state"), "new writes");
   const before = await f.db.module.findFirstOrThrow(), schedules = await f.db.timer.findMany(), activations = await moduleEvolutionOutcomes(f.db, f.workspace.id, f.first.moduleId!);
   expect(before.executionFenceAt).toBeNull();
-  const request = () => f.service.modules.rollback(f.moduleId, f.first.hash);
+  const request = () => migrateTestData(moduleContext(f.ports, f.workspace.id), f.moduleId, f.first.hash);
   const firstFenceAt = new Date(f.ports.now().getTime() + 60_000);
   f.ports.now = () => firstFenceAt;
   const older = await request();
@@ -349,9 +353,10 @@ test("cross-schema rollback fences execution while awaiting approval, restores d
   expect(await readdir(f.snapshots)).toEqual(["schema-1"]);
   const approval = await f.db.approval.findUniqueOrThrow({ where: { id: pending.approvalId } });
   const at = (await stat(join(f.snapshots, "schema-1"))).mtime.toISOString();
-  expect(approval.payload).toEqual({ kind: "activate_module", moduleId: f.moduleId, hash: f.first.hash, restore: { schema: 1, snapshotAt: at } });
+  expect(approval.payload).toMatchObject({ kind: "activate_module", moduleId: f.moduleId, hash: f.first.hash, restore: { schema: 1, snapshotAt: at } });
   expect(approval.preview).toContain(`将恢复 ${at} 的数据，此后写入的数据会丢失；当前数据会另存为 before-rollback-<iso>`);
-  await f.approve(pending.approvalId);
+  await expect(f.approve(pending.approvalId)).rejects.toThrow("stopped");
+  await f.confirm(pending.approvalId);
   expect(await f.db.module.findFirstOrThrow()).toMatchObject({ activeHash: f.first.hash, dataSchema: 1, status: "active", executionFenceAt: null });
   expect(await readFile(join(f.live, "nested/state"))).toEqual(Buffer.from([0, 255, 1, 2]));
   const backup = (await readdir(f.snapshots)).find(name => name.startsWith("before-rollback-"))!;
@@ -367,7 +372,7 @@ test("cross-schema rollback fences execution while awaiting approval, restores d
     await writeFile(join(input.dataDir, "nested/state"), "forward again");
     return { status: "succeeded", exitCode: 0, output: "migrated", error: null };
   };
-  expect(await f.service.modules.rollback(f.moduleId, f.second.hash)).toMatchObject({ status: "active" });
+  expect(await migrateTestData(moduleContext(f.ports, f.workspace.id), f.moduleId, f.second.hash)).toMatchObject({ status: "awaiting-verification" });
   expect(migrated).toBe(true);
   expect(await f.db.module.findFirstOrThrow()).toMatchObject({ activeHash: f.second.hash, dataSchema: 2, status: "active" });
   expect(await readFile(join(f.live, "nested/state"), "utf8")).toBe("forward again");
@@ -378,13 +383,13 @@ test("snapshot restore retains only the newest three before-rollback backups", a
   const f = await rollbackFixture();
   for (let i = 0; i < 5; i++) {
     await writeFile(join(f.live, "nested/state"), `writes ${i}`);
-    const result = await f.service.modules.rollback(f.moduleId, f.first.hash);
+    const result = await migrateTestData(moduleContext(f.ports, f.workspace.id), f.moduleId, f.first.hash);
     if (result.status !== "pending_approval") throw new Error("Expected approval");
-    await f.approve(result.approvalId);
+    await f.confirm(result.approvalId);
     const backups = (await readdir(f.snapshots)).filter(name => name.startsWith("before-rollback-")).sort();
     expect(backups).toHaveLength(Math.min(i + 1, 3));
     for (let j = 0; j < backups.length; j++) expect(await readFile(join(f.snapshots, backups[j]!, "nested/state"), "utf8")).toBe(`writes ${i - backups.length + 1 + j}`);
-    await f.service.modules.rollback(f.moduleId, f.second.hash);
+    await migrateTestData(moduleContext(f.ports, f.workspace.id), f.moduleId, f.second.hash);
   }
 });
 
@@ -397,9 +402,9 @@ test.each(["no snapshot", "migrating", "missing snapshot", "changed snapshot", "
   const fenceAt = new Date(f.ports.now().getTime() + 60_000);
   f.ports.now = () => fenceAt;
   if (kind === "no snapshot" || kind === "migrating") {
-    await expect(f.service.modules.rollback(f.moduleId, f.first.hash)).rejects.toThrow(kind === "no snapshot" ? "没有 schema 1 的数据快照，无法回滚到该版本" : "Module is migrating");
+    await expect(migrateTestData(moduleContext(f.ports, f.workspace.id), f.moduleId, f.first.hash)).rejects.toThrow(kind === "no snapshot" ? "没有 schema 1 的数据快照，无法回滚到该版本" : "Module is migrating");
   } else {
-    const result = await f.service.modules.rollback(f.moduleId, f.first.hash);
+    const result = await migrateTestData(moduleContext(f.ports, f.workspace.id), f.moduleId, f.first.hash);
     if (result.status !== "pending_approval") throw new Error("Expected approval");
     if (kind === "missing snapshot") await rm(join(f.snapshots, "schema-1"), { recursive: true });
     if (["schema", "shape", "changed snapshot"].includes(kind)) {
@@ -413,7 +418,8 @@ test.each(["no snapshot", "migrating", "missing snapshot", "changed snapshot", "
     if (kind === "pending version") await f.db.moduleVersion.updateMany({ where: { moduleId: f.moduleId, hash: f.first.hash }, data: { status: "pending_review" } });
     if (kind === "copy failure") await symlink(join(f.snapshots, "schema-1/nested/state"), join(f.snapshots, "schema-1/nested/link"));
     if (["copy failure", "forward failure"].includes(kind)) {
-      await f.approve(result.approvalId);
+      if (kind === "copy failure") await expect(f.confirm(result.approvalId)).rejects.toThrow("Data restore failed");
+      else await f.confirm(result.approvalId);
       if (kind === "forward failure") {
         const restored = await f.db.module.findFirstOrThrow(), restoredSchedules = await f.db.timer.findMany(), restoredActivations = await moduleEvolutionOutcomes(f.db, f.workspace.id, f.moduleId);
         expect(restored.executionFenceAt).toBeNull();
@@ -425,7 +431,7 @@ test.each(["no snapshot", "migrating", "missing snapshot", "changed snapshot", "
           await writeFile(join(input.dataDir, "nested/state"), "partial");
           return { status: "failed", exitCode: 1, output: "public failure", error: null };
         };
-        await expect(f.service.modules.rollback(f.moduleId, f.second.hash)).rejects.toThrow("数据迁移失败");
+        await expect(migrateTestData(moduleContext(f.ports, f.workspace.id), f.moduleId, f.second.hash)).rejects.toThrow("数据迁移失败");
         expect(duringMigration).toEqual({ ...restored, status: "migrating", executionFenceAt: forwardFenceAt });
         expect(await f.db.module.findFirstOrThrow()).toEqual({ ...restored, executionFenceAt: forwardFenceAt });
         expect(await f.db.timer.findMany()).toEqual(restoredSchedules);
@@ -436,7 +442,7 @@ test.each(["no snapshot", "migrating", "missing snapshot", "changed snapshot", "
         return;
       }
       expect(await notice(f.db)).toMatchObject({ kind: "module-migration-failed", fact: { app: "price-watch", restore: true } });
-    } else await expect(f.approve(result.approvalId)).rejects.toThrow();
+    } else await expect(f.confirm(result.approvalId)).rejects.toThrow();
   }
   // Lifecycle failure preserves the committed fence and every other module field.
   expect(await f.db.module.findFirstOrThrow()).toEqual({ ...before, executionFenceAt: fenceAt });
@@ -445,12 +451,14 @@ test.each(["no snapshot", "migrating", "missing snapshot", "changed snapshot", "
   expect(await readFile(join(f.live, "nested/state"), "utf8")).toBe("schema 2");
 });
 
-test.each(["empty", "missing", "same schema"])('rollback switches directly with %s data', async kind => {
+test.each(["empty", "missing", "same schema"])('a reviewed %s selection does not run a data migration', async kind => {
   const f = await rollbackFixture();
   if (kind !== "same schema") { await rm(f.live, { recursive: true }); if (kind === "empty") await mkdir(f.live); }
   const hash = kind === "same schema" ? f.second.hash : f.first.hash;
   const count = await f.db.approval.count();
-  expect(await f.service.modules.rollback(f.moduleId, hash)).toMatchObject({ status: "active", activeHash: hash });
+  const switchTarget = migrateTestData(moduleContext(f.ports, f.workspace.id), f.moduleId, hash);
+  if (kind === "same schema") await expect(switchTarget).rejects.toThrow("select a generation");
+  else await switchTarget;
   expect(await f.db.module.findFirstOrThrow()).toMatchObject({ dataSchema: kind === "same schema" ? 2 : 1, activeHash: hash });
   expect(await f.db.approval.count()).toBe(count);
   expect((await moduleEvolutionOutcomes(f.db, f.workspace.id, f.moduleId))[0]).toMatchObject({ candidateHash: hash });
@@ -466,7 +474,7 @@ test("[KERNEL-096] concurrent approval and recovery share one migration", async 
   expect(await f.db.moduleMigration.count({ where: { moduleId: f.first.moduleId!, hash: next.hash } })).toBe(1);
 });
 
-test("activation snapshots and migrates current data, then the next routed tool reads schema 2", async () => {
+test("[KERNEL-248] activation snapshots and migrates current data, then the next routed tool reads schema 2", async () => {
   const f = await dataFixture();
   await f.schema(2, "migrate.ts");
   let migrations = 0, liveReads = 0;
@@ -475,7 +483,7 @@ test("activation snapshots and migrates current data, then the next routed tool 
     if (/chrona-module-(probe|smoke)-/.test(input.dataDir)) return f.original(input);
     if (input.entry === "migrate.ts") {
       migrations++;
-      expect(input).toMatchObject({ network: false, timeoutMs: 60_000, maxOutputBytes: 64 * 1024, input: { migrate: { from: 1, to: 2 }, now: f.ports.now().toISOString() } });
+      expect(input).toMatchObject({ network: false, timeoutMs: 15 * 60_000, maxOutputBytes: 64 * 1024, input: { migrate: { from: 1, to: 2 }, now: f.ports.now().toISOString() } });
       expect(input.dataDir).not.toBe(f.live);
       if (migrations === 1) expect((await f.db.module.findFirstOrThrow()).status).toBe("migrating");
       await writeFile(join(input.dataDir, "nested/state"), "schema 2");
@@ -500,7 +508,7 @@ test("activation snapshots and migrates current data, then the next routed tool 
   expect(await f.db.audit.findFirst({ where: { kind: "module_migration_started" } })).toMatchObject({ details: { hash: result.hash, from: 1, to: 2 } });
   await f.service.modules.callTool("m_price_watch_inspect", {});
   expect(liveReads).toBe(1);
-  expect((await f.db.moduleRun.findFirstOrThrow({ orderBy: { createdAt: "desc" } })).error).toBeNull();
+  expect(await f.db.moduleRun.count({ where: { moduleId: f.first.moduleId! } })).toBe(0);
   await expect(stat(join(f.dataDir, "platform/data-old", f.first.moduleId!))).rejects.toMatchObject({ code: "ENOENT" });
 });
 
@@ -516,7 +524,36 @@ test.each(["empty", "missing"])("activation with %s data records schema without 
   expect(await f.db.audit.count({ where: { kind: "module_migration_started" } })).toBe(0);
 });
 
-test.each(["failed", "timeout", "unavailable", "throw", "output", "bytes", "symlink"])("activation migration failure preserves old data and schedules: %s", async kind => {
+test("[KERNEL-211] upgrade and restore data over 50 MiB and 5000 files without sharing writes", async () => {
+  const f = await dataFixture();
+  await f.schema(2, "migrate.ts");
+  const large = join(f.live, "large"), records = join(f.live, "records");
+  await writeFile(large, "original");
+  const size = 51 * 1024 * 1024;
+  await truncate(large, size);
+  await mkdir(records);
+  for (let i = 0; i < 5001; i++) await writeFile(join(records, String(i)), String(i));
+  const result = await f.propose();
+  f.ports.sandbox!.runModule = async input => {
+    if (input.entry !== "migrate.ts") return f.original(input);
+    expect((await stat(join(input.dataDir, "large"))).size).toBe(size);
+    expect(await readdir(join(input.dataDir, "records"))).toHaveLength(5001);
+    await writeFile(join(input.dataDir, "large"), "converted");
+    await writeFile(join(input.dataDir, "records/5000"), "changed");
+    return { status: "succeeded", exitCode: 0, output: "", error: null };
+  };
+  await f.approve(result.approvalId!);
+  expect(await readFile(large, "utf8")).toBe("converted");
+  const rollback = await migrateTestData(moduleContext(f.ports, f.workspace.id), f.first.moduleId!, f.first.hash);
+  if (rollback.status !== "pending_approval") throw new Error("Expected rollback approval");
+  await f.service.approvals.resolve(rollback.approvalId, { decision: "approve" }, "cli");
+  expect((await stat(large)).size).toBe(size);
+  expect(await Bun.file(large).slice(0, 8).text()).toBe("original");
+  expect(await readdir(records)).toHaveLength(5001);
+  expect(await readFile(join(records, "5000"), "utf8")).toBe("5000");
+}, 60_000);
+
+test.each(["failed", "timeout", "unavailable", "throw", "output", "space", "expired", "symlink"])("[KERNEL-211] activation migration failure preserves old data and schedules: %s", async kind => {
   const f = await dataFixture();
   await f.schema(2, "migrate.ts");
   let activation = false;
@@ -533,7 +570,17 @@ test.each(["failed", "timeout", "unavailable", "throw", "output", "bytes", "syml
   const result = await f.propose();
   const schedules = await f.db.timer.findMany(), activations = await moduleEvolutionOutcomes(f.db, f.workspace.id, f.first.moduleId!);
   await writeFile(join(f.live, "nested/state"), "changed after build");
-  if (kind === "bytes") { await writeFile(join(f.live, "large"), ""); await truncate(join(f.live, "large"), 50 * 1024 * 1024 + 1); }
+  const copy = fsPromises.copyFile, start = f.ports.now();
+  if (kind === "space" || kind === "expired") {
+    const spy = spyOn(fsPromises, "copyFile").mockImplementation(async (source, target, flags) => {
+      if (String(source) === join(f.live, "nested/state")) {
+        if (kind === "space") throw Object.assign(new Error("private host diagnostic"), { code: "ENOSPC" });
+        f.ports.now = () => new Date(start.getTime() + 15 * 60_000 + 1);
+      }
+      return copy(source, target, flags);
+    });
+    cleanups.push(async () => spy.mockRestore());
+  }
   if (kind === "symlink") await symlink(join(f.live, "nested/state"), join(f.live, "link"));
   if (kind === "unavailable") f.ports.sandbox!.available = false;
   activation = true;
@@ -545,7 +592,10 @@ test.each(["failed", "timeout", "unavailable", "throw", "output", "bytes", "syml
   const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.first.moduleId!, hash: result.hash } } });
   expect(version.status).toBe("rejected");
   expect(JSON.stringify(version.report)).not.toContain("private host diagnostic");
-  if (["failed", "timeout", "output"].includes(kind)) expect(version.report).toMatchObject({ migration: { stdout: expect.stringContaining(""), stderr: "public migration stderr" } });
+  if (kind === "timeout" || kind === "expired") expect(version.report).toMatchObject({ migration: { stderr: expect.stringContaining("超时") } });
+  if (kind === "space") expect(version.report).toMatchObject({ migration: { stderr: expect.stringContaining("空间") } });
+  if (kind === "symlink") expect(version.report).toMatchObject({ migration: { stderr: expect.stringContaining("文件类型") } });
+  if (["failed", "output"].includes(kind)) expect(version.report).toMatchObject({ migration: { stdout: expect.stringContaining(""), stderr: "public migration stderr" } });
   expect(await f.db.approval.findUniqueOrThrow({ where: { id: result.approvalId! } })).toMatchObject({ status: "approved" });
   expect(await notice(f.db)).toMatchObject({ kind: "module-migration-failed", fact: { app: "price-watch", restore: false }, idempotencyKey: `module-migration-failed:${version.id}` });
   const started = await f.db.moduleMigration.findUniqueOrThrow({ where: { moduleId: f.first.moduleId! } });
@@ -562,7 +612,7 @@ test.each(["failed", "timeout", "unavailable", "throw", "output", "bytes", "syml
   expect(oldRan).toBe(true);
 });
 
-test.each(["live", "rename-back", "swapped", "recent"])("tick skips migrating modules and recovers stale migrations: %s", async kind => {
+test.each(["live", "rename-back", "swapped", "recent"])("[KERNEL-248] tick skips migrating modules and recovers stale migrations: %s", async kind => {
   const f = await dataFixture(), moduleId = f.first.moduleId!;
   const now = new Date("2026-10-22T01:00:00Z"), old = join(f.dataDir, "platform/data-old", moduleId);
   const startedAt = new Date(now.getTime() - (kind === "recent" ? 14 : 30) * 60_000);
@@ -581,7 +631,7 @@ test.each(["live", "rename-back", "swapped", "recent"])("tick skips migrating mo
   };
   await expect(f.service.modules.callTool("m_price_watch_inspect", {})).rejects.toMatchObject({ code: "not_found" });
   expect(ran).toBe(false);
-  expect(await f.db.moduleRun.count()).toBe(1);
+  expect(await f.db.moduleRun.count()).toBe(0);
   const tick = createTick(f.ports);
   expect(await tick(now)).toEqual({ failures: [] }); await tick.settled();
   expect(await f.db.module.findFirstOrThrow()).toMatchObject({ status: kind === "recent" ? "migrating" : "active", activeHash: f.first.hash, dataSchema: 1 });
@@ -828,27 +878,26 @@ test("a large first-install manifest reaches approval with its exact hash and au
   expect((await f.service.modules.list())[0]!.activeHash).toBe(candidate.hash);
 });
 
-test("approval switches approved hashes atomically and rollback preserves single-app activation history", async () => {
+test("[KERNEL-213] historical activation selects the previously approved declaration", async () => {
   const f = await fixture(), first = await f.propose();
   await f.approve(first.approvalId!);
   await f.write(2);
   const second = await f.propose();
   expect(second.hash).not.toBe(first.hash);
   expect((await f.service.modules.list())[0]!.activeHash).toBe(first.hash);
-  await expect(f.service.modules.rollback(first.moduleId!, second.hash)).rejects.toThrow("not approved");
+  const prior = await installedGeneration(f.db, f.workspace.id);
+  expect(await f.db.generation.count()).toBe(1);
   await f.approve(second.approvalId!);
   expect((await f.service.modules.list())[0]!.activeHash).toBe(second.hash);
-  await f.service.modules.rollback(first.moduleId!, first.hash);
+  await activateGeneration(moduleContext(f.ports, f.workspace.id), prior.generationId!);
   expect((await f.service.modules.list())[0]!.activeHash).toBe(first.hash);
   expect(await f.db.timer.count()).toBe(0);
   const activations = await moduleEvolutionOutcomes(f.db, f.workspace.id, first.moduleId!);
-  expect(activations.map(row => [row.previousHash, row.candidateHash, row.status])).toEqual([
-    [second.hash, first.hash, "awaiting-verification"], [first.hash, second.hash, "rolled-back"], [null, first.hash, "awaiting-verification"],
-  ]);
+  expect(activations.map(row => [row.previousHash, row.candidateHash])).toEqual([[second.hash, first.hash], [first.hash, second.hash], [null, first.hash]]);
   expect(new Set(activations.map(row => row.activationId)).size).toBe(3);
   expect(f.forwarded).toEqual([]);
-
-  expect(await f.db.audit.count({ where: { kind: "module_rollback" } })).toBe(1);
+  expect(await f.db.generation.count()).toBe(2);
+  expect(await f.db.publication.count()).toBe(3);
 });
 
 test.each(["list", "update", "create"])("removed public schedules.%s cannot change private legacy rows", async tool => {
@@ -1000,7 +1049,7 @@ test("invalid manifests reject without inventing a module identity or leaking pa
 
 test("pending versions cannot activate directly", async () => {
   const f = await fixture(), result = await f.propose();
-  await expect(f.service.modules.activate(result.moduleId!, result.hash, "activate")).rejects.toThrow("not approved");
+  expect(f.service.modules).not.toHaveProperty("activate");
   expect((await f.db.moduleVersion.findFirstOrThrow()).status).toBe("pending_review");
   expect((await f.db.module.findFirstOrThrow()).activeHash).toBeNull();
   expect(await moduleEvolutionOutcomes(f.db, f.workspace.id, result.moduleId!)).toEqual([]);
@@ -1013,7 +1062,7 @@ test("workspace isolation, independent application activation, last five run sum
   const other = await f.db.workspace.create({ data: { name: "other" } });
   const foreign = createModules(f.ports, other.id);
   expect(await foreign.list()).toEqual([]);
-  await expect(foreign.rollback(first.moduleId!, first.hash)).rejects.toThrow("not found");
+  expect(foreign).not.toHaveProperty("rollback");
   await expect(foreign.checkout(first.moduleId!, first.hash, "copy", f.root)).rejects.toThrow("not found");
   const pending = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "another" } });
   await f.approve(first.approvalId!);
@@ -1107,7 +1156,7 @@ test("removing an app asks once from any entry and backs up data and code", asyn
   const moduleId = result.moduleId!, data = join(f.dataDir, "platform", "data", moduleId);
   await mkdir(data, { recursive: true });
   await writeFile(join(data, "prices.json"), "[1]");
-  const request = await f.service.modules.lifecycle("remove", moduleId, { reason: "三个月没用过" }, false);
+  const request = await f.service.modules.lifecycle("remove", moduleId, { deleteData: true, reason: "三个月没用过" }, false);
   const approvalId = "approvalId" in request ? request.approvalId : undefined;
   if (!approvalId) throw new Error("expected an approval");
   expect(await f.db.approval.findUniqueOrThrow({ where: { id: approvalId } })).toMatchObject({ action: "delete_data", moduleId: null });
@@ -1168,7 +1217,7 @@ test("proposals omit local Git metadata from the committed source", async () => 
 test("[KERNEL-208] registered module routes retain fixed materials and reject removed upstream authority", async () => {
   const f = await fixture(false), proposal = await f.propose();
   const system = listSystemModules().find(module => module.name === "modules")!;
-  expect(system.tools.map(tool => tool.name)).toEqual(["compatibility", "list", "describe", "tools", "health", "admit", "source", "submit", "receipt", "register", "enable", "disable", "rollback", "remove", "operation"]);
+  expect(system.tools.map(tool => tool.name)).toEqual(["switch", "compatibility", "list", "describe", "tools", "health", "admit", "source", "submit", "receipt", "register", "enable", "disable", "remove", "operation"]);
   const scope = { workspaceId: f.workspace.id, caller: { kind: "owner" as const, via: null }, chain: [], path: [] };
   const compact = (await callSync(f.ports, scope, "modules.list", { name: "price-watch" })).output as { items: object[] };
   expect(compact.items).toHaveLength(1);

@@ -11,7 +11,8 @@ import { assertDynamicModuleActivation } from "./modules/module-context";
 import { assertExternalModule } from "./modules/module-identity";
 import { moduleRemovePayloadSchema } from "./modules/module-remove-payload";
 import { drainCalls } from "./modules/module-calls";
-const inputSchema = approvalSchema.pick({ action: true, title: true, detail: true, preview: true }).extend({ moduleId: z.string().min(1).optional(), payload: z.json() }).strict();
+const inputSchema = approvalSchema.pick({ action: true, title: true, detail: true, preview: true }).extend({
+  moduleId: z.string().min(1).optional(), payload: z.json() }).strict();
 /** Module activation must still pass its current identity and payload guards. */
 async function approve(tx: Prisma.TransactionClient, workspaceId: string, row: Parameters<typeof toApproval>[0]) {
   if (row.action === "activate_module") await assertDynamicModuleActivation(tx, workspaceId, row.moduleId);
@@ -111,12 +112,14 @@ async function pendingModuleEffect(tx: Prisma.TransactionClient, workspaceId: st
   if (payload.kind === "module_remove") return !await tx.moduleRemoval.findFirst({ where: { workspaceId, moduleId: payload.moduleId } });
   const module = await tx.module.findFirst({ where: { workspaceId, id: payload.moduleId } });
   if (!module || module.status === "migrating" || module.activeHash === payload.hash && module.status === "active") return false;
+  if (!payload.restore && await tx.moduleVersion.findFirst({ where: { moduleId: module.id, hash: payload.hash, status: "approved" } })) return false;
   const newer = await tx.moduleActivation.findFirst({ where: {
     moduleId: payload.moduleId, activatedAt: { gt: row.resolvedAt.toISOString() }, module: { workspaceId },
   } });
   return !newer;
 }
-async function afterResolve<T extends { payload: Prisma.JsonValue | null; request: boolean }>(result: T, id: string, workspaceId: string, ports: StewardPorts | undefined, onApproved: OnApproved | undefined): Promise<T> {
+async function afterResolve<T extends { payload: Prisma.JsonValue | null; request: boolean }>(result: T, id: string, workspaceId: string,
+  ports: StewardPorts | undefined, onApproved: OnApproved | undefined): Promise<T> {
   if (onApproved && !result.request && result.payload !== null) await onApproved({ workspaceId, approvalId: id, payload: result.payload });
   if (ports && result.request) void drainCalls(ports, workspaceId).catch(error => console.error(JSON.stringify({ component: "approvals", event: "drain_calls.failed", workspaceId: workspaceId, error: String(error).slice(0, 2000) })));
   return result;
@@ -162,30 +165,43 @@ export function createApprovals(context: RecordContext & { ports?: StewardPorts 
       await audit(tx, { workspaceId, actor: "chrona", kind: "approval_created", subjectId: row.id, details: { action: input.action } });
       return toApproval(row);
     }),
-    resolve: (id: string, raw: unknown, source: string = "entry") => db.$transaction(async tx => {
-      const input = parseInput(resolveApprovalSchema, raw);
-      const status = input.decision === "approve" ? "approved" : "denied";
-      const row = await tx.approval.findFirst({ where: { workspaceId, id } });
-      if (!row) throw new StewardError("not_found", "Approval not found");
-      assertDecisionAvailable(row, status, now());
-      if (row.status !== "open") {
-        const replay = input.decision === "approve" && await pendingModuleEffect(tx, workspaceId, row);
-        if (replay) await audit(tx, { workspaceId, actor: "user", kind: "approval_replayed", subjectId: id, details: { source } });
-        return { approval: toApproval(row), payload: replay ? row.payload : null, request: isModuleRequest(row.payload) };
-      }
-      if (input.decision === "approve") await approve(tx, workspaceId, row);
-      const decisionAt = now();
-      assertDecisionAvailable(row, status, decisionAt);
-      const changed = await tx.approval.updateMany({ where: { workspaceId, id, status: "open" }, data: { status, resolvedAt: decisionAt } });
-      if (!changed.count) throw new StewardError("conflict", "Approval already resolved");
-      await recordWithdrawal(tx, workspaceId, `approval:${id}`, decisionAt);
-      await audit(tx, { workspaceId, actor: "user", kind: "approval_resolved", subjectId: id, details: { ...input, source } });
-      // The decision can arrive after approval creation but before AwaitUser enters waiting.
-      if (isModuleRequest(row.payload)) await tx.moduleInvocation.updateMany({
-        where: { ...requestInvocation(workspaceId, row.moduleId, row.payload), status: { in: ["running", "waiting"] } },
-        data: { status: "succeeded", output: { approval: id, decision: status }, error: null, finishedAt: decisionAt, leaseToken: null, leaseUntil: null },
-      });
-      return { approval: toApproval(await tx.approval.findUniqueOrThrow({ where: { id } })), payload: input.decision === "approve" ? row.payload : null, request: isModuleRequest(row.payload) };
-    }).then(result => afterResolve(result, id, workspaceId, ports, onApproved)),
+    resolve: (id: string, raw: unknown, source: string = "entry") => db.$transaction(tx => resolveApprovalIn(tx, context, id, raw, source))
+      .then(result => afterResolve(result, id, workspaceId, ports, onApproved)),
   };
+}
+
+async function checkRestoreDecision(tx: Prisma.TransactionClient, row: Parameters<typeof toApproval>[0], source: string, decision: string) {
+  if (row.action !== "activate_module" || !(row.payload as Prisma.JsonObject | null)?.restore) return;
+  if (source !== "cli") throw new StewardError("conflict", "Confirm data recovery with Chrona stopped using chrona admin");
+  if (decision === "deny" && row.status === "open" && row.moduleId) {
+    await tx.module.updateMany({ where: { id: row.moduleId, workspaceId: row.workspaceId, executionFenceAt: row.createdAt },
+      data: { executionFenceAt: null } });
+  }
+}
+
+export async function resolveApprovalIn(tx: Prisma.TransactionClient, { workspaceId, now }: RecordContext, id: string, raw: unknown, source: string) {
+  const input = parseInput(resolveApprovalSchema, raw);
+  const status = input.decision === "approve" ? "approved" : "denied";
+  const row = await tx.approval.findFirst({ where: { workspaceId, id } });
+  if (!row) throw new StewardError("not_found", "Approval not found");
+  assertDecisionAvailable(row, status, now());
+  await checkRestoreDecision(tx, row, source, input.decision);
+  if (row.status !== "open") {
+    const replay = input.decision === "approve" && await pendingModuleEffect(tx, workspaceId, row);
+    if (replay) await audit(tx, { workspaceId, actor: "user", kind: "approval_replayed", subjectId: id, details: { source } });
+    return { approval: toApproval(row), payload: replay ? row.payload : null, request: isModuleRequest(row.payload) };
+  }
+  if (input.decision === "approve") await approve(tx, workspaceId, row);
+  const decisionAt = now();
+  assertDecisionAvailable(row, status, decisionAt);
+  const changed = await tx.approval.updateMany({ where: { workspaceId, id, status: "open" }, data: { status, resolvedAt: decisionAt } });
+  if (!changed.count) throw new StewardError("conflict", "Approval already resolved");
+  await recordWithdrawal(tx, workspaceId, `approval:${id}`, decisionAt);
+  await audit(tx, { workspaceId, actor: "user", kind: "approval_resolved", subjectId: id, details: { ...input, source } });
+  // The decision can arrive after approval creation but before AwaitUser enters waiting.
+  if (isModuleRequest(row.payload)) await tx.moduleInvocation.updateMany({
+    where: { ...requestInvocation(workspaceId, row.moduleId, row.payload), status: { in: ["running", "waiting"] } },
+    data: { status: "succeeded", output: { approval: id, decision: status }, error: null, finishedAt: decisionAt, leaseToken: null, leaseUntil: null },
+  });
+  return { approval: toApproval(await tx.approval.findUniqueOrThrow({ where: { id } })), payload: input.decision === "approve" ? row.payload : null, request: isModuleRequest(row.payload) };
 }

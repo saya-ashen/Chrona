@@ -17,7 +17,7 @@ const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 afterAll(async () => { await rm(databaseRoot, { recursive: true, force: true }); });
 
-async function fixture(python = false) {
+async function fixture(python = false, realPython = false) {
   const root = await mkdtemp(join(tmpdir(), "chrona-source-recovery-")), db = testDb();
   cleanups.push(async () => { await db.$disconnect(); await rm(root, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "recovery" } });
@@ -28,6 +28,13 @@ async function fixture(python = false) {
     "index.ts": "import { value } from 'recovered'; if (value !== 42) throw new Error('dependency missing');\n",
     "package.json": JSON.stringify({ dependencies: { recovered: "1.0.0" } }), "bun.lock": "frozen lock bytes",
   };
+  if (realPython) {
+    inputs["index.py"] = "import sys; print(sys.prefix)\n";
+    await writeFile(join(root, "pyproject.toml"), inputs["pyproject.toml"]!);
+    const lock = Bun.spawnSync(["uv", "lock", "--offline", "--no-python-downloads", "--python", Bun.which("python3")!], { cwd: root });
+    expect(lock.exitCode).toBe(0);
+    inputs["uv.lock"] = await readFile(join(root, "uv.lock"), "utf8");
+  }
   const source = { "module.json": JSON.stringify(manifest), "test.ts": "export {};", ...inputs };
   const record = { schema: 1, source: Object.keys(source), artifacts: [{ path: "bin/program", sha256: createHash("sha256").update(binary).digest("hex"), executable: true }], build: { commands: ["exit 99"], toolchain: "offline fixture", target: "fixture" } };
   const files = [...Object.entries(source).map(([path, text]) => ({ path, bytes: Buffer.from(text) })), { path: "chrona-material.json", bytes: Buffer.from(JSON.stringify(record)) }, { path: "bin/program", bytes: binary, executable: true }];
@@ -76,7 +83,7 @@ test.each(["absent", "empty", "nonempty"] as const)("publication from a differen
   }
 });
 
-test.each([false, true])("ordinary restart installs dependencies before launching missing material (python=%s)", async python => {
+test.each([false, true])("[KERNEL-214] ordinary restart leaves missing material untouched until explicit preparation (python=%s)", async python => {
   const f = await fixture(python);
   await import("./module-effects");
   const { createModuleSupervisor } = await import("./module-supervisor");
@@ -93,15 +100,56 @@ test.each([false, true])("ordinary restart installs dependencies before launchin
     launched = true;
     return peer.startModule(input);
   };
-  await f.db.module.update({ where: { id: f.module.id }, data: { activeHash: f.version.hash } });
+  const { selectTestVersion } = await import("../__testing__/module-release-test-fixture");
+  await ensureVersionMaterial(f.context, f.version);
+  await selectTestVersion(f.ports, f.module.id, f.version.hash);
+  await rm(f.final, { recursive: true });
+  f.calls.length = 0;
   const supervisor = createModuleSupervisor({ ...f.ports, sandbox: { available: true, isolated: false, startModule } });
   cleanups.push(() => supervisor.stop());
   await supervisor.reconcile();
+  expect(launched).toBe(false);
+  expect(f.calls).toHaveLength(0);
+  expect(existsSync(f.final)).toBe(false);
+  await supervisor.stop();
+  await ensureVersionMaterial(f.context, f.version);
+  const restarted = createModuleSupervisor({ ...f.ports, sandbox: { available: true, isolated: false, startModule } });
+  cleanups.push(() => restarted.stop());
+  await restarted.reconcile();
   expect(launched).toBe(true);
   expect(f.calls[0]).not.toBe(f.final);
   expect((await stat(f.final)).mode & 0o777).toBe(0o700);
   expect((await stat(join(f.final, "bin/program"))).mode & 0o777).toBe(0o555);
   expect((await stat(join(f.final, "module.json"))).mode & 0o777).toBe(0o444);
+  await f.immutable();
+});
+
+test.skipIf(!Bun.which("uv") || !Bun.which("python3") || process.platform === "win32")("[KERNEL-218] uv repairs a relocated checkout and executes it without build tools", async () => {
+  const f = await fixture(true, true);
+  const { createModulePackages } = await import("../../../host/src/packages/module-packages");
+  Object.assign(f.packages, createModulePackages());
+  await ensureVersionMaterial(f.context, f.version);
+  const environment = join(f.final, ".venv");
+  await rm(environment, { recursive: true });
+  await expect(ensureVersionMaterial(f.context, f.version, { prepare: false })).rejects.toThrow("python dependencies need preparation");
+  await ensureVersionMaterial(f.context, f.version);
+  await ensureVersionMaterial(f.context, f.version, { prepare: false });
+  const result = Bun.spawnSync([join(environment, "bin/python"), "index.py"], { cwd: f.final, env: { PATH: "/no-build-tools" } });
+  expect(result.exitCode).toBe(0);
+  expect(result.stdout.toString().trim()).toBe(environment);
+  await f.immutable();
+}, 30_000);
+
+test("[KERNEL-218] a restored Python checkout needs explicit preparation before restart", async () => {
+  const f = await fixture(true);
+  f.packages.installedPythonDependencies = dir => existsSync(join(dir, ".venv/recovered/index.js"));
+  await ensureVersionMaterial(f.context, f.version);
+  await rm(join(f.final, ".venv"), { recursive: true });
+  await expect(ensureVersionMaterial(f.context, f.version, { prepare: false })).rejects.toThrow("python dependencies need preparation");
+  expect(f.calls).toHaveLength(1);
+  await ensureVersionMaterial(f.context, f.version);
+  expect(f.calls).toHaveLength(2);
+  await ensureVersionMaterial(f.context, f.version, { prepare: false });
   await f.immutable();
 });
 
@@ -120,27 +168,25 @@ test("an existing approved checkout repairs missing npm dependencies once before
   await f.immutable();
 });
 
-test("rollback restores npm dependencies before selecting the approved version", async () => {
+test("explicit preparation restores npm dependencies without selecting the approved version", async () => {
   const f = await fixture(), install = f.packages.install;
-  const { rollback } = await import("./module-activation");
   f.packages.installedNpmDependencies = dir => existsSync(join(dir, "node_modules/recovered/index.js"));
   await ensureVersionMaterial(f.context, f.version);
   await rm(join(f.final, "node_modules"), { recursive: true });
   f.packages.install = async () => { throw new Error("dependency unavailable"); };
-  await expect(rollback(f.context, f.module.id, f.version.hash)).rejects.toThrow("dependency unavailable");
+  await expect(ensureVersionMaterial(f.context, f.version)).rejects.toThrow("dependency unavailable");
   expect((await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).activeHash).toBeNull();
   f.packages.install = install;
-  expect(await rollback(f.context, f.module.id, f.version.hash)).toMatchObject({ status: "active", activeHash: f.version.hash });
+  await ensureVersionMaterial(f.context, f.version);
+  expect((await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).activeHash).toBeNull();
   expect(f.packages.installedNpmDependencies(f.final)).toBe(true);
 });
 
 test.each([
-  ["approved activation", false], ["approved activation", true], ["automatic rollback", false], ["automatic rollback", true],
-] as const)("%s prepares missing npm outside a write transaction (failure=%s)", async (operation, fail) => {
+  ["approved activation", false], ["approved activation", true],
+] as const)("[KERNEL-214] %s handles missing npm without installing during runtime (installer failure=%s)", async (operation, fail) => {
   const f = await fixture(), install = f.packages.install;
   const { onApproved } = await import("./module-activation");
-  const { recordModuleActivation, updateModuleEvolution } = await import("./module-evolution");
-  const { rollbackFailedStart } = await import("./module-generation");
   const current = "current";
   await f.db.module.update({ where: { id: f.module.id }, data: { activeHash: current, dataSchema: 1 } });
   await ensureVersionMaterial(f.context, f.version);
@@ -162,14 +208,6 @@ test.each([
     const applied = onApproved(f.context, { workspaceId: f.workspace.id, approvalId: approval.id, payload });
     if (fail) await expect(applied).rejects.toThrow("cold dependency unavailable");
     else await applied;
-  } else {
-    await f.db.moduleVersion.create({ data: { moduleId: f.module.id, hash: current, manifest: { ...JSON.parse(JSON.stringify(f.version.manifest)) },
-      source: "user", status: "approved", intent: {}, report: { tests: [] } } });
-    const activation = await f.db.$transaction(tx => recordModuleActivation(f.context, tx, {
-      moduleId: f.module.id, previousHash: f.version.hash, hash: current }));
-    await updateModuleEvolution(f.db, { workspaceId: f.workspace.id, moduleId: f.module.id, activationId: activation.activationId,
-      hash: current, status: "failed", now: f.ports.now() });
-    expect(await rollbackFailedStart(f.context, f.module.id, current, activation.activationId)).toMatchObject({ rolledBack: !fail });
   }
   expect(f.calls).toHaveLength(fail ? 1 : 2);
   expect((await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).activeHash).toBe(fail ? current : f.version.hash);
@@ -186,7 +224,7 @@ test("recovering a checked candidate prepares missing dependencies before automa
     return install(input);
   };
   await f.db.moduleVersion.update({ where: { id: f.version.id }, data: { status: "pending_review",
-    report: { tests: [], continuity: { status: "skipped" } } } });
+    intent: { changes: ["Restore dependencies and activate"] }, report: { tests: [], continuity: { status: "skipped" } } } });
   await recoverReviews(f.context);
   expect(f.calls).toHaveLength(1);
   expect((await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).activeHash).toBe(f.version.hash);

@@ -15,7 +15,7 @@ export type StewardPorts = {
     list(workspaceId: string): import("./system/resource-contract").ResourceInstance[];
     sample(items: import("./system/resource-contract").ResourceInstance[], includeService: boolean): import("./system/resource-contract").ResourceSnapshot;
   };
-  db: PrismaClient; now(): Date; dataDir: string; publicUrl: string | null;
+  db: PrismaClient; now(): Date; dataDir: string; configDir?: string; kernelLock?: Record<string, unknown>; publicUrl: string | null;
   /** Loopback kernel HTTP origin for application-owned Provider tool bridges. */
   kernelUrl?: string;
   /** Optional host-private credential defaults, used only for approved declared reads when no saved vault value exists. */
@@ -24,9 +24,11 @@ export type StewardPorts = {
   secretConfigured?(name: string): Promise<boolean>;
   /** v2-6 dependency installer: lockfile libraries and host system programs, into a staging module directory. */
   packages?: {
+    build?(root: string, output: string, declaration: ReturnType<typeof import("@chrona/runtime-config/plan").moduleDeclaration>, webSdk?: string): Promise<void>;
     installedNpmDependencies?(dir: string): boolean;
+    installedPythonDependencies?(dir: string): boolean;
     collectUnusedNpmDependencies?(restoring: ReadonlySet<string>, now: Date): Promise<number>;
-    install(input: { dir: string; packages: string[]; only?: "npm" }): Promise<{
+    install(input: { dir: string; packages: string[]; only?: "npm" | "python" }): Promise<{
       errors: string[]; installed: { npm: boolean; python: boolean; packages: Record<string, string[]> };
     }>;
   };
@@ -49,8 +51,9 @@ export type StewardPorts = {
     available: boolean;
     /** Legacy health projection; trusted local execution uses OS permissions. */
     isolated: boolean;
-    startModule?(input: { workspaceId?: string; codeDir: string; dataDir: string; contentDir?: string; env?: Record<string, string>; entry: ModuleEntry; ipcEndpoint: string; ipcToken: string; identity: import("@chrona/contracts/steward").ModuleIdentity; network?: boolean }): { pid: number; exited: Promise<{ code: number | null; signal: string | null }>; stderr(): string; kill(): void };
-    runModule?(input: { codeDir: string; dataDir: string; contentDir?: string; entry: string; input: unknown; network?: boolean; timeoutMs?: number; maxOutputBytes?: number }): Promise<{ status: "succeeded" | "failed" | "timed_out" | "unavailable"; output: string; error: string | null; exitCode?: number }>;
+    isolatedTrial?: boolean;
+    startModule?(input: { trial?: boolean; stateless?: boolean; workspaceId?: string; codeDir: string; dataDir: string; contentDir?: string; env?: Record<string, string>; entry: ModuleEntry; ipcEndpoint: string; ipcToken: string; identity: import("@chrona/contracts/steward").ModuleIdentity; network?: boolean }): { pid: number; exited: Promise<{ code: number | null; signal: string | null }>; stderr(): string; kill(): void };
+    runModule?(input: { resources?: import("@chrona/contracts/steward").ModuleManifest["storage"]; codeDir: string; dataDir: string; contentDir?: string; entry: string; input: unknown; network?: boolean; timeoutMs?: number; maxOutputBytes?: number }): Promise<{ status: "succeeded" | "failed" | "timed_out" | "unavailable"; output: string; error: string | null; exitCode?: number }>;
   };
 
 };

@@ -9,6 +9,7 @@ import { registerAgentProvider, type ProviderBinding } from "../agent/agent-prov
 import { assertExecutionModuleIdle } from "./execution-module-guard";
 import type { StewardPorts } from "../ports";
 import { createRuns } from "./runs";
+import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
 import { testDb } from "../__testing__/test-db";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -21,10 +22,10 @@ async function fixture() {
   const workspaceId = (await db.workspace.create({ data: { name: "provider drain" } })).id;
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-13T00:00:00Z") };
   async function install(name: string, tools: unknown[] = []) {
-    const module = await db.module.create({ data: { workspaceId, name, status: "active", activeHash: `${name}-v1` } });
+    const module = await db.module.create({ data: { workspaceId, name, status: "active" } });
     const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], uses: tools.length ? ["agent.register"] : [], keepAlive: true, tools });
-    await db.moduleVersion.create({ data: { moduleId: module.id, hash: module.activeHash!, manifest, source: "user", status: "approved", intent: {}, report: {} } });
-    return module;
+    const activeHash = await installTestModuleVersion(ports, module, manifest);
+    return { ...module, activeHash };
   }
   async function provider(name: string, id = name) {
     const declaration: AgentProviderRegistration = {

@@ -7,6 +7,7 @@ import { callSync, registerSystemModule, type Caller } from "../modules/module-c
 import type { StewardPorts } from "../ports";
 import { createSecrets } from "../secrets/secrets";
 import { secrets } from "./secrets";
+import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
 import { testDb } from "../__testing__/test-db";
 
 const cleanups: (() => Promise<unknown>)[] = [];
@@ -19,14 +20,28 @@ async function fixture(name: string) {
   const workspaceId = (await db.workspace.create({ data: { name: "secrets" } })).id;
   const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "consumer", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["secrets.get"], secrets: [name] });
   const module = await db.module.create({ data: { workspaceId, name: manifest.name, activeHash: "v1" } });
-  const where = { moduleId_hash: { moduleId: module.id, hash: "v1" } };
-  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", manifest, source: "provider", intent: {}, report: {}, status: "approved" } });
-  const caller: Extract<Caller, { kind: "module" }> = { kind: "module", moduleId: module.id, module: manifest.name, hash: "v1" };
   const ports: StewardPorts = { db, dataDir, now: () => new Date(), publicUrl: null };
+  const hash = await installTestModuleVersion(ports, module, manifest);
+  const where = { moduleId_hash: { moduleId: module.id, hash } };
+  const caller: Extract<Caller, { kind: "module" }> = { kind: "module", moduleId: module.id, module: manifest.name, hash };
   const direct = (identity: Caller = caller, tool = "get", args: Record<string, unknown> = { name }, workspace = workspaceId) => secrets.handle({ ports, workspaceId: workspace, caller: identity }, tool, args).then(value => tool === "list" ? (value as { items: unknown }).items : value);
   const routed = (tool = "get", args: Record<string, unknown> = { name }, identity: Caller = caller) => callSync(ports, { workspaceId, caller: identity, chain: [], path: [] }, `secrets.${tool}`, args);
   return { db, ports, dataDir, workspaceId, module, manifest, where, caller, direct, routed, store: createSecrets(dataDir) };
 }
+
+test("[KERNEL-245] unselected or held callers cannot use an approved secret declaration", async () => {
+  const f = await fixture("service");
+  await f.store.write("service", { value: "fixture" });
+  const where = { id: f.module.id };
+  await f.db.module.update({ where, data: { runtimeHold: "restore" } });
+  await expect(f.routed()).rejects.toMatchObject({ code: "forbidden" });
+  await f.db.module.update({ where, data: { runtimeHold: null } });
+  await f.db.moduleVersion.update({ where: f.where, data: { manifest: { ...f.manifest, admin: true } } });
+  await expect(f.direct()).rejects.toMatchObject({ code: "forbidden" });
+  await f.db.moduleVersion.update({ where: f.where, data: { manifest: f.manifest } });
+  await f.db.workspace.update({ where: { id: f.workspaceId }, data: { publicationId: null } });
+  await expect(f.direct()).rejects.toMatchObject({ code: "forbidden" });
+});
 
 for (const name of ["qq_bot", "other_service"]) {
   test(`${name}: approved declarations read host defaults, saved values win, and list reads presence only`, async () => {
@@ -63,7 +78,7 @@ for (const name of ["qq_bot", "other_service"]) {
       await f.db.module.update({ where: { id: f.module.id }, data });
       await expect(f.direct()).rejects.toMatchObject({ code: "forbidden" });
     }
-    await f.db.module.update({ where: { id: f.module.id }, data: { status: "active", activeHash: "v1" } });
+    await f.db.module.update({ where: { id: f.module.id }, data: { status: "active", activeHash: f.caller.hash } });
     await f.db.moduleVersion.update({ where: f.where, data: { status: "candidate" } });
     await expect(f.direct()).rejects.toMatchObject({ code: "forbidden" });
     expect(await f.direct({ kind: "owner", via: null }, "list", {})).toEqual([]);
@@ -79,14 +94,13 @@ for (const name of ["qq_bot", "other_service"]) {
 
 test("credential declarations and exact uses do not grant owner management authority", async () => {
   const f = await fixture("qq_bot");
-  await f.db.moduleVersion.update({ where: f.where, data: { manifest: { ...f.manifest, uses: ["secrets.set", "secrets.list", "secrets.remove", "chat.send"], listen: "/" } } });
+  f.caller.hash = await installTestModuleVersion(f.ports, f.module, { ...f.manifest,
+    uses: ["secrets.set", "secrets.list", "secrets.remove", "chat.send"], listen: "/" });
   const cases: [string, Record<string, unknown>][] = [["set", { name: "qq_bot", value: { key: "private" } }], ["remove", { name: "qq_bot" }], ["list", {}]];
   for (const [tool, args] of cases) {
     await expect(f.routed(tool, args)).rejects.toMatchObject({ code: "forbidden" });
   }
-  await f.db.moduleVersion.update({ where: f.where, data: { manifest: { ...f.manifest, uses: ["*"],
-      admin: true
-} } });
+  f.caller.hash = await installTestModuleVersion(f.ports, f.module, { ...f.manifest, uses: ["*"], admin: true });
   await f.routed("set", { name: "qq_bot", value: { key: "private" } });
   expect((await f.routed()).output).toEqual({ value: { key: "private" } });
 });

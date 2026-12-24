@@ -46,7 +46,7 @@ export function providerJournal(db: PrismaClient, runId: string, now: () => Date
     return writing;
   }
   return {
-    write(kind: "progress" | "usage" | "resources" | "raw" | "output", value: Prisma.InputJsonValue) {
+    write(kind: "session" | "progress" | "usage" | "resources" | "raw" | "output", value: Prisma.InputJsonValue) {
       if (failure) throw failure;
       if (kind === "progress" && ++progress > 300) return;
       if (kind === "raw" && ++raw > 300) {

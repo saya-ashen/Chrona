@@ -2,10 +2,11 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { moduleManifestSchema, type ModuleEvent, type ModuleManifest } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
+import { currentModuleEvolution } from "./module-evolution";
 import { diagnosticText } from "./module-diagnostics";
-import type { DeliveryOptions, DeliveryStage, Reply } from "./module-supervisor-state";
+import { eventLimits, promoteStable, type DeliveryOptions, type DeliveryStage, type Reply } from "./module-supervisor-state";
 
-type Active = { id: string; name: string; activeHash: string | null; activationId: string };
+type Active = { id: string; workspaceId: string; name: string; activeHash: string | null; activationId: string };
 type Registration = { signature: string; hash: string; state: "running" | "ready" | "retrying" | "failed";
   attempts: number; at: string; nextAt?: string; reason?: string };
 const delays = [30_000, 60_000, 120_000];
@@ -44,9 +45,10 @@ export class ModuleActivationAnnouncements {
     if (retry && (!prior.nextAt || prior.nextAt > now)) return;
     const row: Registration = { signature, hash, state: "running", at: now, attempts: retry ? prior.attempts + 1 : 1 };
     this.registrations.set(id, row);
+    await this.persistRegistration(module, row);
     try {
       await this.deliver(id, hash, { trigger: { kind: "register", id: "register", firedAt: now }, now, params: {} }, {
-        beforeDelivery: async () => {
+        retainHistory: false, beforeDelivery: async () => {
           if (!await this.ports.db.module.findFirst({ where: { id, activationId, activeHash: hash, status: "active" } })) throw new Error("Registration superseded");
         },
       });
@@ -58,6 +60,20 @@ export class ModuleActivationAnnouncements {
       if (row.state === "retrying") row.nextAt = new Date(this.ports.now().getTime() + delay!).toISOString();
     }
     row.at = this.ports.now().toISOString();
+    await this.persistRegistration(module, row);
+  }
+  private async persistRegistration(module: Active, row: Registration) {
+    const { id, activationId } = module;
+    await this.ports.db.$transaction(async tx => {
+      const current = await tx.module.findFirst({ where: { id, activationId, activeHash: row.hash, status: "active" } });
+      if (!current) return;
+      const outcome = await currentModuleEvolution(tx, current.workspaceId, id, row.hash);
+      if (!outcome) return;
+      const { signature: _, hash: __, ...registration } = row;
+      await tx.moduleActivation.update({ where: { activationId: outcome.activationId },
+        data: { checks: { ...outcome.checks, registration }, updatedAt: this.ports.now() } });
+      if (row.state === "ready") await promoteStable(tx, current.workspaceId);
+    }).catch(() => console.error(JSON.stringify({ component: "registration", event: "registration.persist_failed", moduleId: id })));
   }
   constructor(private readonly ports: StewardPorts,
     private readonly deliver: (moduleId: string, hash: string, event: ModuleEvent, options: DeliveryOptions) => Promise<Reply>,
@@ -87,7 +103,15 @@ export class ModuleActivationAnnouncements {
       return `${name}@${identity}`;
     })].join(" ");
     if (manifest.activated) await this.activate(file, module, manifest.register ? hash : signature);
-    if (manifest.register && !this.isStopped()) await this.register(module, module.activationId + " " + signature);
+    if (!manifest.register || this.isStopped()) return;
+    const settings = await this.reloadSettings(module, manifest);
+    await this.register(module, `${module.activationId} ${this.connections.get(module.id) ?? 0} ${signature} ${settings}`);
+  }
+  private async reloadSettings(module: Active, manifest: ModuleManifest) {
+    const reload = Object.entries(manifest.settingsSchema ?? {}).filter(([, spec]) => spec.apply === "reload");
+    if (!reload.length) return "";
+    const { params } = await eventLimits(this.ports, manifest, module.workspaceId);
+    return JSON.stringify(reload.map(([key]) => params[key]));
   }
   private async activate(file: string, module: Active, signature: string) {
     const hash = module.activeHash!;

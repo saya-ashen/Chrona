@@ -4,12 +4,15 @@ import { Database } from "bun:sqlite";
 import { backupSqliteDatabase, restoreSqliteDatabase } from "@chrona/db/sqlite-backup";
 import { resumeSqliteRuntimeLock, type SqliteRuntimeLock } from "@chrona/db/sqlite-runtime-lock";
 import { sqlitePathFromFileUrl } from "@chrona/db/sqlite-url";
-import { kernelUpdateInput, updatePreferences, type UpdateRequest, type UpdateStatus } from "@chrona/contracts/steward";
+import { kernelUpdateInput, moduleManifestSchema, secretNames, updatePreferences, type UpdateRequest, type UpdateStatus } from "@chrona/contracts/steward";
+import { createSecrets, moduleSupervisor } from "@chrona/kernel";
+import { version } from "../package.json";
 import { migrationCheck, summarizeDataState, assertKernelCompatibility } from "../../../scripts/deployment-controls";
 import { verifyReleaseIdentity } from "../../../scripts/build/release-identity";
 import { createKernelUpdater, readRecord, saveRecord } from "./kernel-update";
 import { buildIdentity } from "./update-source";
 import { getChronaDataDir, type ChronaStartOptions } from "./start-server";
+import { prepareManagedWeb } from "./setup";
 import type { prepareChronaRuntime } from "./runtime";
 
 type Runtime = Awaited<ReturnType<typeof prepareChronaRuntime>>;
@@ -26,7 +29,7 @@ export function inheritedLock(url: string) {
   return stamp ? resumeSqliteRuntimeLock(url, stamp) : undefined;
 }
 function launch(dir: string, held?: SqliteRuntimeLock): never {
-  const binary = join(dir, "chrona"), resources = join(dir, "resources");
+  const binary = join(dir, "chrona-kernel"), resources = join(dir, "resources");
   const env = { ...process.env, ...(held && { CHRONA_TRIAL_LOCK: held.createdAt }),
     CHRONA_RESOURCE_DIR: resources, CHRONA_MIGRATIONS_DIR: join(resources, "prisma/migrations") };
   exec!(binary, [binary, "start", "--no-open"], env);
@@ -70,7 +73,7 @@ function retireOldRelease(last: { release: string; previous?: string; backup?: s
   } catch (error) { console.error("Unable to retire old kernel files", error); }
 }
 function rollback(url: string, held: SqliteRuntimeLock, trial: { previous: string; backup: string; digest: string }) {
-  restoreSqliteDatabase(url, trial.backup, { dataDir: getChronaDataDir(), force: true }, held);
+  restoreSqliteDatabase(url, trial.backup, { dataDir: getChronaDataDir(), force: true, preserveSecrets: true }, held);
   recordFailure(trial.previous, trial.digest, "Startup failed. Previous kernel restored.");
   rmSync(trialPath());
   launch(trial.previous, held);
@@ -121,7 +124,7 @@ async function switchRelease(runtime: Runtime, http: { stop(): Promise<void>; id
   try {
     if (!idleDatabase(url, release, true)) throw new Error("New work arrived during shutdown");
     const backup = join(dirname(release), "backup.db");
-    backupSqliteDatabase(url, backup, getChronaDataDir(), runtime.databaseLock);
+    backupSqliteDatabase(url, backup, getChronaDataDir(), runtime.databaseLock, { preserveSecrets: true });
     saveRecord(trialPath(), { pid: process.pid, release, digest, backup, previous: active });
     launch(release, runtime.databaseLock);
   } catch (error) {
@@ -137,17 +140,85 @@ function parseCommand(raw: unknown): UpdateRequest {
   }
   return kernelUpdateInput.parse(raw);
 }
-export async function attachUpdater(runtime: Runtime, url: string, stopHttp: () => Promise<void>, httpIdle: () => boolean) {
+async function applyLocalConfiguration(runtime: Runtime, input: { expected?: string; commit?: string; revision?: string; op?: string; name?: string }) {
+  const { ports } = runtime.steward;
+  const { generationPreview, moduleContext, applySettings, restoreVersion } = await import("@chrona/kernel");
+  const workspaceId = "ws_default", context = moduleContext(ports, workspaceId);
+  const { op, name } = input;
+  if (name && (op === "enable" || op === "disable" || op === "remove")) {
+    const api = runtime.steward.service.forWorkspace(workspaceId);
+    const result = await (await import("./admin")).changeModule(ports.db, api, op, [name]);
+    return Response.json(result);
+  }
+  if (input.commit && input.revision) {
+    const result = await restoreVersion(context, input.commit, input.revision);
+    return Response.json(result);
+  }
+  const root = ports.configDir!;
+  const { inspectConfig, prepareSwitch } = await import("./config");
+  const catalog = await generationPreview(ports, workspaceId, "catalog");
+  const preview = await inspectConfig("plan", root, {}, catalog);
+  if (!("planId" in preview) || preview.changes.some(item => item.before !== item.after)) {
+    return new Response("Software changes require chrona apply", { status: 409 });
+  }
+  const { record, baseline } = await prepareSwitch(root, {}, catalog, input.expected ?? preview.planId);
+  const { plan } = record;
+  const result = await applySettings(context, record.snapshot, plan.lock!, baseline, { planId: plan.planId, draft: record.draft,
+    restart: plan.impacts.filter(item => item.apply === "restart").map(item => item.module) });
+  return Response.json(result);
+}
+async function kernelStatus(runtime: Runtime) {
+  const { service, ports } = runtime.steward;
+  const available = new Set((await createSecrets(ports.dataDir).list()).map(item => item.name));
+  const rows = await service.forWorkspace("ws_default").modules.list();
+  const modules = await Promise.all(rows.filter(row => row.activeHash).map(async row => {
+    const where = { moduleId_hash: { moduleId: row.id, hash: row.activeHash! } };
+    const selected = await ports.db.moduleVersion.findUniqueOrThrow({ where, select: { manifest: true } });
+    const manifest = moduleManifestSchema.parse(selected.manifest);
+    const { runtime, registration, activation, incident } = row.health;
+    return { name: row.name, version: manifest.version, status: row.status, runtime, registration, activation, incident,
+      missingCredentials: secretNames(manifest).filter(name => !available.has(name)) };
+  }));
+  return { status: "running", pid: process.pid, version, modules };
+}
+export async function attachUpdater(runtime: Runtime, { databaseUrl: url, localUrl }: { databaseUrl: string; localUrl: string },
+  stopHttp: () => Promise<void>, httpIdle: () => boolean, shutdown: () => Promise<void>) {
   const dir = location();
   const update = (release: string, state: UpdateStatus) => switchRelease(runtime, { stop: stopHttp, idle: httpIdle }, url, release, state);
   const updater = await createKernelUpdater(dir, active, managed() ? update : undefined);
   runtime.steward.ports.kernelUpdate = updater.request;
-  if (!managed()) return () => updater.stop();
+  if (!managed() && !process.env.CHRONA_MANAGER_KERNEL) return () => updater.stop();
   mkdirSync(dir, { mode: 0o700, recursive: true });
   const socket = join(dir, "control.sock");
   rmSync(socket, { force: true });
+  const idle = () => httpIdle() && idleDatabase(url) && runtime.steward.tryQuiesce();
+  let web = await prepareManagedWeb(runtime, localUrl);
+  async function configure(request: Request) {
+    const response = await applyLocalConfiguration(runtime, await request.json());
+    if (response.ok) {
+      web = await prepareManagedWeb(runtime, localUrl);
+      await moduleSupervisor(runtime.steward.ports).reconcile();
+    }
+    return response;
+  }
   const server = Bun.serve({ unix: socket, maxRequestBodySize: 4096, async fetch(request) {
+    const { pathname: path, searchParams } = new URL(request.url);
+    if (path === "/status" && request.method === "GET") {
+      const status = await kernelStatus(runtime);
+      return Response.json(searchParams.has("web") ? { ...status, web } : status);
+    }
     if (request.method !== "POST") return new Response(null, { status: 405 });
+    if (path === "/config") {
+      try { return await configure(request); }
+      catch (error) { return new Response(String(error), { status: 400 }); }
+    }
+    if (path === "/stop" || path === "/maintenance") {
+      if (path === "/maintenance" && !idle()) {
+        return new Response("Kernel still has active work. Retry after it drains.", { status: 409 });
+      }
+      setImmediate(() => void shutdown());
+      return Response.json({ status: "stopping" });
+    }
     try { return Response.json(await updater.request(parseCommand(await request.json()))); }
     catch (error) { return new Response(String(error), { status: 400 }); }
   } });

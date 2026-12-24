@@ -1,4 +1,4 @@
-import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
+import { installTestModuleVersion, storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
 import { ensureVersionMaterial } from "./module-source";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm, stat } from "node:fs/promises";
@@ -15,7 +15,7 @@ import { testModuleProcess } from "../__testing__/module-test-process";
 import { moduleSupervisor } from "./module-supervisor";
 import { createApprovals, expireModuleRequests } from "../approvals";
 import { moduleContext } from "./module-context";
-import { switchActiveIn } from "./module-generation";
+import { activateIn } from "./module-generation";
 import { requestRemove, removeApproved } from "./module-remove";
 
 const cleanups: (() => Promise<unknown>)[] = [];
@@ -175,15 +175,16 @@ test('switching versions and back withdraws the original request before the next
   const f = await fixture();
   const app = await f.moduleNamed('requester', { uses: ['approvals.request'] });
   const originalHash = app.module.activeHash!;
-  const nextHash = await installTestModuleVersion(f.ports, app.module, app.manifest, 'next-version');
-  await f.db.module.update({ where: { id: app.module.id }, data: { activeHash: originalHash } });
+  const nextHash = await storeTestModuleMaterial(join(f.dataDir, "platform"), app.manifest, "next-version");
+  await f.db.moduleVersion.create({ data: { moduleId: app.module.id, hash: nextHash, manifest: app.manifest,
+    source: "user", status: "approved", intent: {}, report: {} } });
   const pending = await app.call('approvals.request', { title: 'Connect channel' }, { key: 'obsolete' });
   await f.settle();
   const [card] = await f.api.approvals.list('open');
   const context = moduleContext(f.ports, f.w);
   for (const hash of [nextHash, originalHash]) {
     await ensureVersionMaterial(context, await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: app.module.id, hash } } }));
-    await f.db.$transaction(tx => switchActiveIn(context, tx, app.module.id, hash));
+    await f.db.$transaction(tx => activateIn(context, tx, { moduleId: app.module.id, hash: hash, reason: "activate" }));
   }
   await expect(f.api.approvals.resolve(card!.id, { decision: 'approve' })).rejects.toMatchObject({ code: 'conflict' });
   expect(await f.api.approvals.list('withdrawn')).toMatchObject([{ id: card!.id }]);

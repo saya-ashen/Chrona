@@ -16,12 +16,99 @@ async function fixture(name = "example", status = "active") {
   const db = testDb(), dataDir = await mkdtemp("/tmp/chrona-generation-");
   cleanup.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "activation" } });
-  const module = await db.module.create({ data: { workspaceId: workspace.id, name, status } });
+  const module = await db.module.create({ data: { workspaceId: workspace.id, name, status, runtimeHold: status === "paused" ? "fault" : null } });
   const context = moduleContext({ db, dataDir, publicUrl: null, now: () => new Date("2026-11-04T12:00:00Z") }, workspace.id);
   const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] });
   const hash = await storeTestModuleMaterial(context.platform, manifest);
   return { db, workspace, module, context, manifest, hash };
 }
+
+test("[KERNEL-244] a fault hold preserves declared dependencies and routes until an explicit disable", async () => {
+  const { db, context, module, manifest, workspace } = await fixture();
+  const { setStatusIn } = await import("./module-status");
+  const { compatibilityError } = await import("./module-compatibility");
+  const admit = async (id: string, spec: typeof manifest) => {
+    const hash = await storeTestModuleMaterial(context.platform, spec);
+    await db.moduleVersion.create({ data: { moduleId: id, hash, manifest: spec, status: "approved", source: "user", intent: {}, report: {} } });
+    return db.$transaction(tx => activateIn(context, tx, { moduleId: id, hash, reason: "activate" }));
+  };
+  await admit(module.id, { ...manifest, provides: { api: "1.0.0" } });
+  const add = (name: string) => db.module.create({ data: { workspaceId: workspace.id, name } });
+  const consumer = await add("consumer"), other = await add("other");
+  const listener = { ...manifest, name: other.name, listen: "/api/held" };
+  await admit(consumer.id, { ...listener, name: consumer.name, requires: { "example.api": "^1" } });
+  const pause = (id: string, reason: string) => db.$transaction(tx => setStatusIn(context, tx, id, "paused", reason));
+  await pause(consumer.id, "automatic");
+  expect(await compatibilityError(db, workspace.id, module.name)).toContain("example.api");
+  await expect(pause(module.id, "owner")).rejects.toThrow("example.api");
+  await expect(admit(other.id, listener)).rejects.toThrow("/api/held");
+  expect(await db.publication.count()).toBe(2);
+  await pause(consumer.id, "owner");
+  await pause(module.id, "owner");
+  expect(await db.publication.count()).toBe(2);
+  expect(await db.generation.count()).toBe(2);
+  expect(await db.module.findUniqueOrThrow({ where: { id: consumer.id } })).toMatchObject({ status: "paused", runtimeHold: null });
+  for (const id of [module.id, consumer.id]) await db.$transaction(tx => setStatusIn(context, tx, id, "active", "owner"));
+  expect(await db.module.findUniqueOrThrow({ where: { id: consumer.id } })).toMatchObject({ status: "active", runtimeHold: null });
+});
+
+test("[KERNEL-244] managed admission cannot skip an unchanged revoked member or publish a partial selection", async () => {
+  const f = await fixture();
+  const add = async (moduleId: string, name: string) => {
+    const manifest = { ...f.manifest, name };
+    const hash = await storeTestModuleMaterial(f.context.platform, manifest);
+    await f.db.moduleVersion.create({ data: { moduleId, hash, manifest, status: "approved", source: "user", intent: {}, report: {} } });
+    return () => f.db.$transaction(tx => activateIn(f.context, tx, { moduleId, hash, reason: "activate" }));
+  };
+  const first = await add(f.module.id, f.module.name);
+  await first();
+  const other = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "other" } });
+  const second = await add(other.id, other.name);
+  await f.db.moduleVersion.updateMany({ where: { moduleId: f.module.id }, data: { status: "rejected" } });
+  await expect(second()).rejects.toThrow("not approved");
+  expect(await f.db.publication.count()).toBe(1);
+  expect(await f.db.module.findUniqueOrThrow({ where: { id: other.id } })).toMatchObject({ activeHash: null, dataSchema: null });
+  await f.db.moduleVersion.updateMany({ where: { moduleId: f.module.id }, data: { status: "approved" } });
+  await second();
+  expect(await f.db.publication.count()).toBe(2);
+  const { setStatusIn } = await import("./module-status");
+  await f.db.$transaction(tx => setStatusIn(f.context, tx, f.module.id, "paused", "automatic"));
+  await f.db.$transaction(tx => setStatusIn(f.context, tx, f.module.id, "active", "owner"));
+  expect(await f.db.publication.count()).toBe(2);
+});
+
+test("[KERNEL-244] managed edits cannot adopt projection drift, revive another failure or enable a disabled update", async () => {
+  const f = await fixture(), { db, context } = f, moduleId = f.module.id;
+  const { setStatusIn } = await import("./module-status");
+  const { currentRelease } = await import("./generation-store");
+  const choose = (hash: string) => db.$transaction(tx => activateIn(context, tx, { moduleId, hash, reason: "activate" }));
+  const status = (value: "active" | "paused") => db.$transaction(tx => setStatusIn(context, tx, moduleId, value, "owner"));
+  const next = await storeTestModuleMaterial(context.platform, f.manifest, "next");
+  for (const hash of [f.hash, next]) await db.moduleVersion.create({ data: { moduleId, hash, manifest: f.manifest,
+    source: "user", status: "approved", intent: {}, report: {} } });
+  await choose(f.hash);
+  await db.module.update({ where: { id: moduleId }, data: { activeHash: next } });
+  await expect(status("paused")).rejects.toThrow("current generation");
+  await expect(status("active")).rejects.toThrow("current generation");
+  expect(await db.publication.count()).toBe(1);
+  await db.module.update({ where: { id: moduleId }, data: { activeHash: f.hash } });
+  await status("paused");
+  const updated = await choose(next);
+  const { generationHistory } = await import("./generation-preview");
+  expect(updated.candidateHash).toBe(next);
+  expect((await generationHistory(db, f.workspace.id))[0]).toMatchObject({ status: "configured", observations: [],
+    details: { activations: {}, registrations: [], configured: [] } });
+  expect((await currentRelease(db, f.workspace.id))?.manifest.selected).toMatchObject([{ enabled: false, hash: next }]);
+  expect(await db.module.findUniqueOrThrow({ where: { id: moduleId } })).toMatchObject({ status: "paused", activeHash: next });
+  await status("active");
+  await db.$transaction(tx => setStatusIn(context, tx, moduleId, "paused", "automatic"));
+  const other = await db.module.create({ data: { workspaceId: f.workspace.id, name: "other" } });
+  const manifest = { ...f.manifest, name: other.name }, hash = await storeTestModuleMaterial(context.platform, manifest);
+  await db.moduleVersion.create({ data: { moduleId: other.id, hash, manifest, source: "user", status: "approved", intent: {}, report: {} } });
+  await db.$transaction(tx => activateIn(context, tx, { moduleId: other.id, hash, reason: "activate" }));
+  expect((await currentRelease(db, f.workspace.id))?.manifest.selected[0]).toMatchObject({ name: f.module.name, hash: next, enabled: true });
+  expect(await db.module.findUniqueOrThrow({ where: { id: moduleId } })).toMatchObject({ status: "paused", runtimeHold: "fault" });
+});
 
 test("approved application activation returns its own activation without creating calendar work", async () => {
   const f = await fixture();
@@ -49,8 +136,8 @@ test("activation preserves app and timer pause without parsing a dormant rule", 
 
 test("removing calendar setup retains the approved-version guard", async () => {
   const f = await fixture();
-  await f.db.moduleVersion.create({ data: { moduleId: f.module.id, hash: "candidate", manifest: f.manifest, source: "user", status: "pending_review", intent: {}, report: {} } });
-  await expect(f.db.$transaction(tx => activateIn(f.context, tx, { moduleId: f.module.id, hash: "candidate", reason: "activate" }))).rejects.toThrow("not approved");
+  await f.db.moduleVersion.create({ data: { moduleId: f.module.id, hash: f.hash, manifest: f.manifest, source: "user", status: "pending_review", intent: {}, report: {} } });
+  await expect(f.db.$transaction(tx => activateIn(f.context, tx, { moduleId: f.module.id, hash: f.hash, reason: "activate" }))).rejects.toThrow("not approved");
   expect(await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).toMatchObject({ activeHash: null });
   expect(await moduleEvolutionOutcomes(f.db, f.workspace.id, f.module.id)).toEqual([]);
 });

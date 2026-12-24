@@ -1,6 +1,6 @@
 import { realpath } from "node:fs/promises";
 import type { ProviderAdapter, ProviderRunInput, RoutedTarget } from "@chrona/contracts/steward";
-import { beforeAgentStart } from "../agent/before-agent-start";
+import { beforeAgentStart, currentContributions } from "../agent/before-agent-start";
 import { runtimeOutcomeSchema, runtimeToolSchema } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { callSync, kernelOrigin, CallError } from "../modules/module-calls";
@@ -101,8 +101,9 @@ export async function startLocalProvider(ports: StewardPorts, workspaceId: strin
       const output = await (contributions ??= beforeAgentStart(ports, {
         workspaceId, runId: operationId, rawSource: __chronaTurnSource, text: input.prompt, assertActive,
       }));
+      const current = await currentContributions(ports, workspaceId, output);
       await assertActive();
-      return output;
+      return current;
     } });
   const release = () => { callback.release(); for (const grant of grants) grant.release(); };
   const { events: _events, callTool: _callTool, beforeAgentStart: _hook, token: _token, deadline, tools: _tools, ...request } = input;

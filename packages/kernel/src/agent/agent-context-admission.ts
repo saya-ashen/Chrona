@@ -1,7 +1,7 @@
 import { agentTurnSource } from "@chrona/contracts/steward";
 import { join } from "node:path";
 import { Prisma } from "@chrona/db";
-import { moduleManifestSchema, type agentRunInput, type providerAnswerSchema } from "@chrona/contracts/steward";
+import type { agentRunInput, providerAnswerSchema } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { CallError } from "../modules/module-call-error";
 import { createRuns } from "../execution/runs";
@@ -140,9 +140,7 @@ async function reserveCompletion(ports: StewardPorts, tx: Prisma.TransactionClie
   const { principal, args } = command;
   const { workspaceId } = principal;
   if (args.kind !== "completion") return;
-  const version = await tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: principal.caller.moduleId, hash: principal.caller.hash } } });
-  const manifest = version?.status === "approved" ? moduleManifestSchema.parse(version.manifest) : null;
-  if (!manifest) throw new CallError("forbidden", "Agent caller manifest is unavailable");
+  const { manifest } = await assertApprovedAgentPrincipal(tx, principal, false);
   const options = (args.providerOptions ?? {}) as Record<string, unknown>;
   const maxOutputTokens = options.maxOutputTokens === undefined ? 1024 : Number(options.maxOutputTokens);
   if (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > 32000) throw new CallError("invalid",

@@ -1,15 +1,15 @@
-import { createHash } from "node:crypto";
-import { moduleMaterialEntryPath, MODULE_MATERIAL_FILE, MODULE_SOURCE_MAX_BYTES, MODULE_SOURCE_MAX_FILES,
-  MODULE_ARTIFACT_MAX_BYTES, MODULE_ARTIFACT_MAX_FILE_BYTES, isModuleMaterialPath, type ModuleMaterial } from "../../../contracts/src/steward/module-material";
+import { declarationInputs, evaluateDeclarations } from "@chrona/runtime-config/declarations";
+import { moduleDeclaration } from "@chrona/runtime-config/plan";
+import { moduleMaterialEntryPath, MODULE_MATERIAL_FILE, MODULE_SOURCE_MAX_BYTES,
+  MODULE_ARTIFACT_MAX_BYTES, MODULE_ARTIFACT_MAX_FILE_BYTES, isModuleMaterialPath } from "../../../contracts/src/steward/module-material";
 import { manifestHeaderError, moduleManifestSchema } from "@chrona/contracts/steward";
 import { StewardError, parseInput } from "../errors";
 import type { ModuleContext } from "./module-context";
-import { moduleMaterialDigest, moduleMaterialRecord, moduleSourceFiles } from "./module-artifacts";
+import { moduleMaterialDigest, moduleMaterialRecord } from "./module-artifacts";
 import { assertGitCommit, assertPinnedCommit, moduleGit } from "./module-git";
 import type { ModuleFile } from "./module-files";
 
 const decode = new TextDecoder("utf-8", { fatal: true });
-const recordFile = (record: ModuleMaterial): ModuleFile => ({ path: MODULE_MATERIAL_FILE, bytes: Buffer.from(JSON.stringify(record)) });
 const treeLine = /^(100644|100755) blob ([a-f0-9]{40}|[a-f0-9]{64}) +([0-9]+)\t([^\0]+)$/;
 type Blob = { path: string; oid: string; size: number; executable: boolean };
 
@@ -71,26 +71,47 @@ export function materialManifest(files: ModuleFile[], name: string) {
   return manifest;
 }
 
-export async function readGitMaterial(repo: string, commit: string, { allowMissingArtifacts = false } = {}) {
-  const tree = await gitTree(repo, commit), descriptor = tree.get(MODULE_MATERIAL_FILE);
-  const original = descriptor ? (await readBlobs(repo, [descriptor], MODULE_SOURCE_MAX_BYTES))[0]! : null;
-  const record = original ? moduleMaterialRecord([original])! : { schema: 1 as const, source: [...tree.keys()].sort(),
-    artifacts: [], build: { commands: [], toolchain: "Git", target: "host" } };
-  if (record.source.length >= MODULE_SOURCE_MAX_FILES) throw new StewardError("invalid", "Git application exceeds source file limits");
-  const descriptorFile = original ?? recordFile(record);
-  const sourceFiles = [descriptorFile, ...await readBlobs(repo, selectBlobs(tree, record.source), MODULE_SOURCE_MAX_BYTES - descriptorFile.bytes.byteLength)];
-  const artifacts = record.artifacts.map(artifact => tree.get(artifact.path)).filter((blob): blob is Blob => !!blob);
-  const files = [...sourceFiles, ...await readBlobs(repo, artifacts, MODULE_ARTIFACT_MAX_BYTES, MODULE_ARTIFACT_MAX_FILE_BYTES)];
-  if (!record.build.commands.length && !allowMissingArtifacts) moduleSourceFiles(files);
-  return { files, sourceFiles, digest: moduleMaterialDigest(files) };
+async function gitDeclaration(repo: string, tree: Map<string, Blob>) {
+  if (!tree.has("module.config.ts")) throw new StewardError("invalid", "Missing module.config.ts. Select a Git commit with an application declaration.");
+  for (const file of ["module.json", "meta.json", MODULE_MATERIAL_FILE]) {
+    if (tree.has(file)) throw new StewardError("invalid", "Conflicting " + file + " and module.config.ts sources");
+  }
+  const sources: Record<string, string> = Object.create(null), inputs: Record<string, string> = Object.create(null);
+  const paths = new Set(["module.config.ts", ...["build.config.ts", "storage.config.ts", "settings.config.ts"].filter(path => tree.has(path))]);
+  const texts = new Set<string>(), files: ModuleFile[] = [];
+  let remaining = MODULE_SOURCE_MAX_BYTES;
+  while (paths.size > files.length) {
+    const pending = [...paths].slice(files.length);
+    for (const file of await readBlobs(repo, selectBlobs(tree, pending), remaining)) {
+      files.push(file);
+      remaining -= file.bytes.byteLength;
+      const source = sources[file.path] = decode.decode(file.bytes);
+      const edges = declarationInputs(file.path, source);
+      for (const path of edges.imports) paths.add(path);
+      for (const path of edges.texts) texts.add(path);
+    }
+  }
+  for (const file of await readBlobs(repo, selectBlobs(tree, [...texts]), remaining)) {
+    files.push(file);
+    inputs[file.path] = decode.decode(file.bytes);
+  }
+  const declaration = moduleDeclaration(evaluateDeclarations({ sources, inputs }).result);
+  return { declaration, files };
 }
 
-export async function readPinnedGitMaterial(context: ModuleContext, moduleId: string, commit: string, options?: Parameters<typeof readGitMaterial>[2]) {
-  const repo = await assertPinnedCommit(context, moduleId, commit);
-  return readGitMaterial(repo, commit, options);
+export async function readGitMaterial(repo: string, commit: string, name?: string) {
+  const tree = await gitTree(repo, commit);
+  const { declaration, files } = await gitDeclaration(repo, tree);
+  const { manifest, build, assets } = declaration;
+  if (name && manifest.name !== name) throw new StewardError("invalid", "Candidate manifest name mismatch");
+  if (!build.length) throw new StewardError("invalid", "Expected build.config.ts with a runtime step");
+  const paths = new Set(build.flatMap(step => step.inputs));
+  for (const asset of assets) if (!asset.npm) paths.add(asset.path);
+  for (const file of files) paths.delete(file.path);
+  const sourceFiles = [...files, ...await readBlobs(repo, selectBlobs(tree, [...paths]), MODULE_ARTIFACT_MAX_BYTES, MODULE_ARTIFACT_MAX_FILE_BYTES)];
+  return { files: sourceFiles, sourceFiles, declaration, manifest, digest: moduleMaterialDigest(sourceFiles) };
 }
 
-export function runtimeMaterialRecord(source: ModuleMaterial, outputs: ModuleFile[]) {
-  return recordFile({ ...source, artifacts: outputs.map(file => ({ path: file.path,
-    sha256: createHash("sha256").update(file.bytes).digest("hex"), ...(file.executable ? { executable: true } : {}) })) });
+export async function readPinnedGitMaterial(context: ModuleContext, moduleId: string, commit: string) {
+  return readGitMaterial(await assertPinnedCommit(context, moduleId, commit), commit);
 }

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { providerQuestionSchema, providerProgressSchema, providerUsageSchema, providerResourcesSchema, providerOutputSchema } from "./provider";
+import { sessionEventSchema, providerQuestionSchema, providerProgressSchema, providerUsageSchema, providerResourcesSchema, providerOutputSchema } from "./provider";
 import { subagentProjectionSchema } from "./subagent-projection";
 
 /** Local capability modules use the routed JSON contract; handles and callbacks stay inside their owner. */
@@ -58,6 +58,7 @@ export const runtimeStartSchema = z.object({
 }).strict();
 export const runtimeEventSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("output"), value: providerOutputSchema }).strict(),
+  z.strictObject({ kind: z.literal('session'), value: sessionEventSchema }),
   z.object({ kind: z.literal("raw"), value: z.record(z.string(), z.json()) }).strict(),
   z.object({ kind: z.literal("settled"), operationId: runtimeOperationSchema.shape.operationId, outcome: runtimeOutcomeSchema }).strict(),
   z.object({ kind: z.literal("progress"), value: providerProgressSchema }).strict(),

@@ -9,6 +9,7 @@
     "@chrona/domain": "workspace:*",
     "@chrona/logging": "workspace:*",
     "@chrona/process": "workspace:*",
+    "@chrona/runtime-config": "workspace:*",
     "chrona": "workspace:*"
   },
   "exports": {

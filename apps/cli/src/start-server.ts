@@ -75,6 +75,7 @@ function ensureDirs() {
 }
 
 function ensureEnv(resourceDir: string) {
+  if (process.env.CHRONA_MANAGER_KERNEL) return;
   const envPath = join(getChronaConfigDir(), ".env");
   if (!existsSync(envPath)) {
     const examplePath = join(resourceDir, ".env.example");
@@ -124,10 +125,12 @@ export function applyStartOptions(options: ChronaStartOptions) {
   }
 }
 
+export function installationResources(resources: string) { return process.env.CHRONA_OFFLINE_RESOURCES ?? resources; }
+
 function withSetupPins(options: ChronaStartOptions, resources: string, interactive: boolean): ChronaStartOptions {
   if (options.loginLink || !(options.setup || options.implicitSetup && interactive)) return options;
   const setupPins = loadSetupPins(resources);
-  return setupPins ? { ...options, setupPins, ...("chat" in setupPins && { setupRoot: join(resources, "setup") }) } : options;
+  return setupPins ? { ...options, setupPins, ...("chat" in setupPins && existsSync(join(resources, "setup/web.bundle")) && { setupRoot: join(resources, "setup") }) } : options;
 }
 
 export async function startChronaServer(bootServer: BootChronaServer, options: ChronaStartOptions = {}) {
@@ -137,7 +140,8 @@ export async function startChronaServer(bootServer: BootChronaServer, options: C
 
   const resourceDir = findResourceDir();
   const migrationsDir = resolveMigrationsDir(resourceDir);
-  const bundled = resolve(resourceDir, "modules");
+  const distribution = installationResources(resourceDir);
+  const bundled = resolve(distribution, "modules");
   if (existsSync(bundled)) process.env.CHRONA_BUNDLED_MODULE_RESOURCES = bundled;
   ensureEnv(resourceDir);
 
@@ -161,7 +165,7 @@ export async function startChronaServer(bootServer: BootChronaServer, options: C
   console.log("");
 
   const confirm = process.stdin.isTTY && process.stdout.isTTY ? confirmSetup : undefined;
-  const launch = withSetupPins(options, resourceDir, Boolean(confirm));
+  const launch = withSetupPins(options, distribution, Boolean(confirm));
   const booted = await bootServer(launch, confirm && launch.setupRoot ? () => confirmSetup(true) : confirm).catch(error => {
     throw startupError(error, port, options.setup ? "chrona setup" : "chrona start");
   });
@@ -213,7 +217,7 @@ async function showBrowserEntry(options: ChronaStartOptions, appUrl: string, set
   }
 }
 
-async function waitUntilReady(appUrl: string) {
+export async function waitUntilReady(appUrl: string) {
   let ready = false;
   const deadline = Date.now() + 10_000;
   do {

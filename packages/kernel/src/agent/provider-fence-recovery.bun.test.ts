@@ -79,7 +79,7 @@ async function fixture({ activated = false, stage = "unknown", fenceApplication 
     await ports.db.$disconnect();
     ports.db = new PrismaClient({ adapter: new PrismaBunSqlite({ url: `file:${databasePath}` }) });
   }
-  const backend = await db.module.create({ data: { workspaceId, name: "fenced-backend", status: "active", activeHash: "backend-v1", activationId: "original-activation" } });
+  const backend = await db.module.create({ data: { workspaceId, name: "fenced-backend", status: "active", activationId: "original-activation" } });
   const string = { type: "string" }, object = { type: "object", properties: {} };
   const startProperties = Object.fromEntries(["operationId", "runId", "token", "lane", "cwd", "sessionDir", "prompt", "systemPrompt", "resources", "callbacks", "model", "configurationRevision"].map(key => [key, string]));
   Object.assign(startProperties, { sessionId: { type: ["string", "null"] }, deadline: { type: ["string", "null"] }, providerOptions: object, searchTools: { type: "boolean" }, images: { type: "array", items: object }, tools: { type: "array", items: object }, hostPaths: { type: "array", items: string } });
@@ -93,9 +93,9 @@ async function fixture({ activated = false, stage = "unknown", fenceApplication 
   backend.activeHash = await installTestModuleVersion(ports, backend, manifest);
   const backendCaller = { kind: "module" as const, module: backend.name, moduleId: backend.id, hash: backend.activeHash! };
   await registerAgentProvider(ports, workspaceId, backendCaller, declaration);
-  const app = await db.module.create({ data: { workspaceId, name: "entry-app", activeHash: "app-v1" } });
+  const app = await db.module.create({ data: { workspaceId, name: "entry-app" } });
   const appManifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: app.name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["agent.run", "agent.stop"], model: { tier: "any", maxCalls: 2, maxOutputTokens: 20 } });
-  await db.moduleVersion.create({ data: { moduleId: app.id, hash: app.activeHash!, manifest: appManifest, source: "user", status: "approved", intent: {}, report: {} } });
+  app.activeHash = await installTestModuleVersion(ports, app, appManifest);
   const caller = { kind: "module" as const, module: app.name, moduleId: app.id, hash: app.activeHash! };
   const runs = createRuns(ports, workspaceId);
   const invoke = (name: string, args: Record<string, unknown>, key = name) => agent.handle({ ports, workspaceId, caller, call: { id: key, key } }, name, args);
@@ -174,7 +174,7 @@ test("fenced original operation remains controllable; normal enable waits for re
 
 test("fence never grants admission, health, new effects, or unbound controls", async () => {
   const f = await fixture(), before = f.requests.length;
-  await expect(assertProviderBinding(f.db, f.workspaceId, f.binding)).rejects.toMatchObject({ code: "forbidden" });
+  await expect(assertProviderBinding(f.ports.db, f.workspaceId, f.binding)).rejects.toMatchObject({ code: "forbidden" });
   await expect(selectAgentProvider(f.ports, f.workspaceId)).rejects.toMatchObject({ code: "unavailable" });
   await expect(registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration)).rejects.toMatchObject({ code: "forbidden" });
   for (const endpoint of ["health", "start", "complete", "inject", "native", "transcript"] as const) {
@@ -199,7 +199,7 @@ test.each(["changed hash", "paused", "removed", "deleted", "revoked", "changed c
   if (state === "deleted") await f.db.module.delete({ where: { id: f.backend.id } });
   if (state === "revoked") await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: f.backend.id, hash: f.binding.hash } }, data: { status: "revoked" } });
   if (state === "changed contract") await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: f.backend.id, hash: f.binding.hash } }, data: { manifest: { ...f.manifest, tools: f.manifest.tools.map(tool => tool.name === "status" ? { ...tool, output: { type: "string" } } : tool) } } });
-  for (const endpoint of ["status", "abort", "release"] as const) await expect(f.control(endpoint)).rejects.toMatchObject({ code: state === "changed contract" ? "conflict" : "forbidden" });
+  for (const endpoint of ["status", "abort", "release"] as const) await expect(f.control(endpoint)).rejects.toMatchObject({ code: "forbidden" });
   await reconcileAgentStops(f.ports, f.workspaceId);
   expect((await f.db.run.findUniqueOrThrow({ where: { id: f.run.id } })).stopStatus).toBe("unknown");
   expect(f.requests).toHaveLength(before);

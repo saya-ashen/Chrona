@@ -110,23 +110,23 @@ test("queued callbacks reject same-name reinstalls and invalid arguments but sur
     const manifest = moduleManifestSchema.parse({ ...fixtures.external.manifest, tools: [{ name: "receive", description: "Fixture", parameters: { type: "object", properties: {}, required: [] }, visibility: ["kernel"], idempotent: true,
         output: {}
     }] });
-    const row = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "alpha", activeHash: "a".repeat(64) } });
+    const row = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "alpha" } });
     row.activeHash = await installTestModuleVersion(f.ports, row, manifest);
     const call = await enqueueCall({ tx: f.db, ports: f.ports, origin: kernelOrigin(f.workspaceId), target: "alpha.receive", raw: {} }, { key: "callback-one" });
-    expect(await f.db.moduleInvocation.findUnique({ where: { id: call.callId } })).toMatchObject({ targetModuleId: row.id, targetContractHash: null });
+    expect(await f.db.moduleInvocation.findUnique({ where: { id: call.callId } })).toMatchObject({ targetModuleId: row.id });
     if (change === "reinstall") {
       await f.db.module.delete({ where: { id: row.id } });
-      const replacement = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "alpha", activeHash: row.activeHash } });
-      await f.db.moduleVersion.create({ data: { moduleId: replacement.id, hash: row.activeHash!, status: "approved", source: "user", manifest, intent: {}, report: {} } });
+      const replacement = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "alpha" } });
+      expect(await installTestModuleVersion(f.ports, replacement, manifest)).toBe(row.activeHash);
     } else {
       manifest.tools[0]!.description = "Updated callback description";
       manifest.tools[0]!.output = { type: "number" };
       if (change === "arguments") manifest.tools[0]!.parameters = { type: "object", properties: { value: { type: "string" } }, required: ["value"] };
-      await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: row.id, hash: row.activeHash! } }, data: { manifest } });
+      await installTestModuleVersion(f.ports, row, manifest, change);
     }
     await runDueCalls(f.ports, f.workspaceId);
     const result = await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: call.callId } });
-    if (change === "contract") expect(result).toMatchObject({ status: "succeeded", output: 42, error: null, targetModuleId: row.id, targetContractHash: null });
+    if (change === "contract") expect(result).toMatchObject({ status: "succeeded", output: 42, error: null, targetModuleId: row.id });
     else expect(result).toMatchObject({ status: "failed", error: expect.stringContaining(change === "reinstall" ? "conflict: queued callback target identity" : "Invalid tool arguments:") });
     if (change === "arguments") await expect(callSync(f.ports, kernelOrigin(f.workspaceId), "alpha.receive", {})).rejects.toMatchObject({ code: "invalid" });
     expect(starts).toBe(change === "contract" ? 1 : 0);
@@ -136,8 +136,8 @@ test("queued callbacks reject same-name reinstalls and invalid arguments but sur
 test("credential list exposes saved and adapter metadata without values or readiness claims", async () => {
   const f = await fixture();
   const manifest = moduleManifestSchema.parse({ ...fixtures.external.manifest, secrets: [{ name: "test_credential", label: "Fixture", fields: [{ name: "token", label: "Token" }] }] });
-  const module = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "alpha", activeHash: "a".repeat(64) } });
-  await f.db.moduleVersion.create({ data: { moduleId: module.id, hash: module.activeHash!, manifest, status: "approved", source: "user", intent: {}, report: {} } });
+  const module = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "alpha" } });
+  await installTestModuleVersion(f.ports, module, manifest);
   const credentials = () => secrets.handle({ ports: f.ports, workspaceId: f.workspaceId, caller: { kind: "owner", via: null } }, "list", {}) as Promise<{ items: { name: string; configured: boolean; updatedAt: string | null }[] }>;
   expect((await credentials()).items[0]).toMatchObject({ name: "test_credential", configured: false, updatedAt: null });
   f.ports.secretConfigured = async name => name === "test_credential";

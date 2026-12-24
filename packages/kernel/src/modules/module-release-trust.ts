@@ -2,7 +2,6 @@ import { join } from "node:path";
 import { moduleMaterialDigest, snapshotModuleMaterial } from "./module-artifacts";
 import { moduleVersionGit, type ModuleContext } from "./module-context";
 import { assertPinnedCommit, moduleGit, moduleGitHash } from "./module-git";
-import { readGitMaterial } from "./module-git-material";
 
 declare const CHRONA_RELEASE_PINS: { store: string; web: string } | null;
 
@@ -19,7 +18,7 @@ export async function releaseMaterialStatus(context: ModuleContext, name: string
   expected?: { moduleId: string; hash: string }) {
   try {
     const app = await context.db.module.findUnique({ where: { workspaceId_name: { workspaceId: context.workspaceId, name } } });
-    if (!app || app.status !== "active" || app.activeHash !== moduleGitHash(app.id, commit) ||
+    if (!app || app.status !== "active" || app.activeHash !== moduleGitHash(name, commit) ||
       !matchesSubmitter(app, expected)) return "identity";
     const version = await context.db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: app.id, hash: app.activeHash } } });
     const git = approvedGit(version);
@@ -32,12 +31,10 @@ async function verifyReleaseFiles(context: ModuleContext, app: { id: string; has
   const repo = await assertPinnedCommit(context, app.id, commit);
   if ((await moduleGit(repo, ["remote", "get-url", "upstream"])).toString().trim() !== url) return "source";
   if ((await moduleGit(repo, ["rev-parse", "--verify", "HEAD"])).toString().trim() !== commit || (await moduleGit(repo, ["status", "--porcelain", "--untracked-files=all"])).length) return "modified";
-  const original = await readGitMaterial(repo, commit);
-  const runtime = await snapshotModuleMaterial(context.platform, join("store", app.hash), { verifyTree: true });
-  if (!digest || moduleMaterialDigest(runtime) !== digest) return "runtime";
-  // Build output can have a regenerated descriptor. The executable bytes must still match the release.
-  const payload = (files: typeof runtime) => moduleMaterialDigest(files.filter(file => file.path !== "chrona-material.json"));
-  return payload(original.files) === payload(runtime) ? "matched" : "runtime";
+  try {
+    const runtime = await snapshotModuleMaterial(context.platform, join("store", app.hash), { verifyTree: true });
+    return digest && moduleMaterialDigest(runtime) === digest ? "matched" : "runtime";
+  } catch { return "runtime"; }
 }
 
 export async function storeReviewReason(context: ModuleContext, submitter: { moduleId: string; hash: string }) {

@@ -29,7 +29,8 @@ export function testModuleSandbox(runModule: NonNullable<NonNullable<StewardPort
     for (const effect of output.effects) {
       // As the SDK shorthands do: keys scoped to the event.
       const { type: _type, ...args } = effect, key = `${event.trigger.id}:${event.trigger.firedAt}:${effect.key}`;
-      await call("call", { target: "notify.send", args: { ...args, key }, mode: "async", key } as unknown as ModuleCall["params"]);
+      const reply = await call("call", { target: "notify.send", args: { ...args, key }, mode: "async", key } as unknown as ModuleCall["params"]);
+      if (reply && typeof reply === "object" && "error" in reply) throw new Error(JSON.stringify(reply.error));
     }
     return { ...(output.result === undefined ? {} : { result: output.result }) };
   });
@@ -44,7 +45,8 @@ export function testModuleProcess(handler: (event: ModuleEvent, call: (method: M
   const processes: { socket: Socket; httpReady(endpoint: string): void; kill(): void; rejectExit(error: Error): void; resolveExit(): void;
     input: Parameters<Start>[0] }[] = [];
   const startModule: Start = input => {
-    const socket = createConnection({ host: "127.0.0.1", port: Number(new URL(input.ipcEndpoint).port) });
+    const endpoint = new URL(input.ipcEndpoint);
+    const socket = endpoint.protocol === "unix:" ? createConnection(endpoint.pathname) : createConnection({ host: "127.0.0.1", port: Number(endpoint.port) });
     let finish!: (value: { code: number | null; signal: string | null }) => void;
     let rejectExit!: (error: Error) => void;
     const exited = new Promise<{ code: number | null; signal: string | null }>((resolve, reject) => { finish = resolve; rejectExit = reject; });

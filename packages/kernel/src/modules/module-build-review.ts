@@ -5,7 +5,6 @@ import { ExecutionModuleBusyError } from "../execution/execution-module-guard";
 import { isKernelOnlyTool } from "./module-call-admission";
 import { requiresCapabilityApproval } from "./module-owner";
 import { activationNotice } from "./module-activation-notice";
-import { fenceAgentVersionChange } from "../agent/module-drain";
 import { StewardError } from "../errors";
 import { ensureVersionMaterial, readVersionSource, versionSource } from "./module-source";
 import { assertExternalModule, ModuleIdentityError } from "./module-identity";
@@ -88,22 +87,14 @@ async function assertCheckedActivation(tx: Prisma.TransactionClient, version: Mo
   const stored = await tx.moduleVersion.findUnique({ where: { id: version.id } });
   if (stored?.status !== "pending_review") throw new StewardError("conflict", "Module candidate is no longer pending review");
   const report = stored.report as BuildReport;
-  const checked = report.checkedActivation ?? report.activationWait;
+  const checked = report.checkedActivation;
   if (checked && !sameActivation(checked, current)) throw new StaleActivationError();
 }
 
 /** Checks passed and nothing needs the owner: activate now and tell them afterwards. */
 async function activateChecked(context: ModuleContext, { version, module, report }: Review, update: boolean) {
-  const { hash } = version, manifest = moduleManifestSchema.parse(version.manifest);
+  const { hash } = version;
   await ensureVersionMaterial(context, version);
-  await fenceAgentVersionChange(context.ports, context.workspaceId, module.id, hash,
-    async (tx, current) => {
-      await assertCandidateVersionIn(context, tx, version);
-      await assertExactReleaseUpdateIn(context, tx, module.id, report, current);
-      if (!current || !sameActivation(current, module)) throw new StaleActivationError();
-      if (current.status === "migrating") throw new StewardError("conflict", "Module is migrating");
-      await assertCheckedActivation(tx, version, current);
-    });
   await context.db.$transaction(async tx => {
     const receipt = await assertCandidateVersionIn(context, tx, version);
     const current = await assertExternalModule(tx, context.workspaceId, module.id, "activate");
@@ -113,7 +104,6 @@ async function activateChecked(context: ModuleContext, { version, module, report
     if (current.status === "migrating") throw new StewardError("conflict", "Module is migrating");
     await expireModuleApprovals(context, module.id, tx);
     await tx.moduleVersion.update({ where: { id: version.id }, data: { status: "approved" } });
-    await tx.module.update({ where: { id: module.id }, data: { dataSchema: manifest.data.schema } });
     await activateIn(context, tx, { moduleId: module.id, hash, reason: "activate" });
     await audit(tx, { workspaceId: context.workspaceId, actor: "chrona", kind: "module_auto_activated", subjectId: module.id, details: {
       versionId: version.id, hash } });
@@ -128,7 +118,9 @@ async function reviewReasons(context: ModuleContext, review: Review, active: Mod
   const reasons = activationApprovalReasons(review, active, !!receipt);
   const reason = receipt && await storeReviewReason(context, receipt.submitter);
   if (reason) reasons.push(reason);
-  if ((receipt || report.git?.initialMaterialDigest) && intentSchema.parse(version.intent).requireApproval) reasons.push("提交者要求审批此版本");
+  const intent = intentSchema.parse(version.intent);
+  if (intent.prepare) reasons.push("只批准运行材料，等待完整代际切换");
+  else if ((receipt || report.git?.initialMaterialDigest) && intent.requireApproval) reasons.push("提交者要求审批此版本");
   return reasons;
 }
 
@@ -143,7 +135,7 @@ export async function requestReview(context: ModuleContext, review: Review): Pro
     try { await activateChecked(context, review, !!active); }
     catch (error) {
       if (error instanceof StaleActivationError) return rejectStaleActivation(context, version, report);
-      if (error instanceof ExecutionModuleBusyError) return rememberDrain(context, review);
+      if (error instanceof ExecutionModuleBusyError) return { moduleId: module.id, hash, status: "pending_review", report };
       throw error;
     }
     return { moduleId: module.id, hash, status: "approved", report };
@@ -153,14 +145,6 @@ export async function requestReview(context: ModuleContext, review: Review): Pro
     if (error instanceof StaleActivationError) return rejectStaleActivation(context, version, report);
     throw error;
   }
-}
-
-async function rememberDrain(context: ModuleContext, { version, module, report }: Review): Promise<Proposal> {
-  const activationWait = { activeHash: module.activeHash, activationId: module.activationId };
-  // The failed switch itself proves the wait. A new idle check would race with Provider exit.
-  await context.db.moduleVersion.updateMany({ where: { id: version.id, status: "pending_review", report: { equals: json(report) } },
-    data: { report: json({ ...report, activationWait }) } });
-  return { moduleId: module.id, hash: version.hash, status: "pending_review", report };
 }
 
 function activationApprovalReasons({ version, module, needsMigration }: Review, active: ModuleVersion | null, fixed: boolean) {
@@ -178,7 +162,8 @@ function activationApprovalReasons({ version, module, needsMigration }: Review, 
 async function createActivationReview(context: ModuleContext, review: Review, active: ModuleVersion | null, reasons: string[]): Promise<Proposal> {
   const { version, module, report } = review, { hash } = version;
   const preview = await reviewPreview(context, review, active);
-  const card = { moduleId: module.id, action: "activate_module" as const, title: `启用模块 ${module.name}`,
+  const title = intentSchema.parse(version.intent).prepare ? `批准模块材料 ${module.name}` : `启用模块 ${module.name}`;
+  const card = { moduleId: module.id, action: "activate_module" as const, title,
     detail: reasons.join("。"), payload: {
       kind: "activate_module" as const, moduleId: module.id, hash }, preview };
   await supersedeCandidates(context, module.id, hash);
@@ -211,10 +196,6 @@ async function rejectStaleActivation(context: ModuleContext, version: ModuleVers
   await refreshCandidateReceipt(context, version);
   return { moduleId: version.moduleId, hash: version.hash, status: "rejected", report: rejected };
 }
-function staleReview(report: BuildReport, module: Review["module"]) {
-  const checked = report.checkedActivation ?? report.activationWait;
-  return Boolean(checked && !sameActivation(checked, module)) || Boolean(report.activationWait && !module.executionFenceAt);
-}
 async function recoverReview(context: ModuleContext, version: ModuleVersion) {
   const { db, workspaceId } = context;
   const fixed = await refreshCandidateReceipt(context, version);
@@ -223,11 +204,10 @@ async function recoverReview(context: ModuleContext, version: ModuleVersion) {
   if (module.status === "migrating") return;
   const report = version.report as BuildReport;
   await assertExactReleaseUpdateIn(context, db, module.id, report, module);
-  if (staleReview(report, module)) {
+  if (report.checkedActivation && !sameActivation(report.checkedActivation, module)) {
     await rejectStaleActivation(context, version, report);
     return;
   }
-  if (version.status !== "pending_review") return;
   const approvals = await db.approval.findMany({ where: { workspaceId, action: "activate_module" } });
   const covering = approvals.filter(row => row.moduleId === version.moduleId && approvalCoversVersion(row.payload, version) && (!fixed ||
     row.id === fixed.approvalId));
@@ -255,19 +235,21 @@ function terminalReviewError(error: unknown): error is StewardError {
 }
 const recoveringReviews = new WeakMap<ModuleContext["db"], Set<string>>();
 /** Resume exact approved effects or repair never-created reviews; denied/expired cards stay resolved. */
-export async function recoverReviews(context: ModuleContext) {
+export async function recoverReviews(context: ModuleContext, versionId?: string) {
   const { db, workspaceId } = context;
   let running = recoveringReviews.get(db);
   if (!running) { running = new Set(); recoveringReviews.set(db, running); }
   if (running.has(workspaceId)) return;
   running.add(workspaceId);
   try {
-    const candidates = await db.moduleVersion.findMany({ where: { module: { workspaceId }, status: { in: ["pending_review", "rejected"] } } });
+    const candidates = await db.moduleVersion.findMany({ where: { id: versionId, module: { workspaceId },
+      status: { in: ["pending_review", "rejected"] } } });
     for (const version of candidates) {
       try {
         if (version.status === "rejected") { await refreshCandidateReceipt(context, version); continue; }
         await recoverReview(context, version);
       } catch (error) {
+        if (error instanceof ExecutionModuleBusyError) continue;
         if (terminalReviewError(error)) {
           console.error(JSON.stringify({ component: "module-build", event: "review.rejected", versionId: version.id, error: error.message }));
           await db.$transaction(async tx => {
@@ -287,9 +269,8 @@ export async function recoverReviews(context: ModuleContext) {
 }
 
 async function canRecoverReview(context: ModuleContext, version: ModuleVersion, module: Review["module"], fixed: boolean) {
-  const waiting = (version.report as BuildReport | null)?.activationWait;
   const latest = await context.db.moduleVersion.findFirst({ where: { moduleId: version.moduleId }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] });
-  if (!fixed && !waiting && latest?.id !== version.id) return false;
+  if (!fixed && latest?.id !== version.id) return false;
   if (module.activeHash === version.hash) return false;
   return true;
 }

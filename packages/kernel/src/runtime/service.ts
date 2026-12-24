@@ -11,11 +11,10 @@ import { registerLocalRuntime } from "../execution/local-runtime";
 // Registers what modules' own calls do with the supervisor (see module-supervisor).
 import "../modules/module-effects";
 /** Authenticated owner boundary. */
-export function createStewardService(inputPorts: StewardPorts) {
+export function createStewardService(ports: StewardPorts) {
   registerSystemModules();
   // Register run-bound Provider callbacks before accepting Agent commands.
   registerLocalRuntime();
-  const ports: StewardPorts = Object.create(inputPorts);
   const tick = createTick(ports);
   return { tools: createTools(ports), tick, forWorkspace(workspaceId: string) {
     const ctx = { db: ports.db, workspaceId, now: ports.now };

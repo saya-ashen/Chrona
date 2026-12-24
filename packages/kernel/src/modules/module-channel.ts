@@ -8,7 +8,7 @@ type CallReply = ReturnType<typeof moduleCallReplySchema.parse>;
 export class ModuleEventTimeout extends Error {
   constructor() { super("Module event timeout"); }
 }
-export async function createModuleChannel<Scope = unknown>({ onCall, timers = globalThis }: { onCall(call: ModuleCall,
+export async function createModuleChannel<Scope = unknown>({ onCall, unix, timers = globalThis }: { unix?: boolean; onCall(call: ModuleCall,
   scope?: Scope): Promise<CallReply>; timers?: Pick<typeof globalThis, "setTimeout" | "clearTimeout"> }) {
   let closed = false;
   const pending = new Map<string, { resolve(reply: EventReply): void; reject(error: Error): void; scope?: Scope }>();
@@ -61,7 +61,7 @@ export async function createModuleChannel<Scope = unknown>({ onCall, timers = gl
     if (request) request.resolve(result.data);
     else record("Unmatched event reply");
   }
-  const transport = await createLoopbackChannel({
+  const transport = await createLoopbackChannel({ unix,
     onMessage(value) { void message(value).catch(error => { record(`Module line failed: ${String(error)}`); }); },
     onDisconnect(error) { record(error.message); fail(new Error("Module disconnected")); },
   });

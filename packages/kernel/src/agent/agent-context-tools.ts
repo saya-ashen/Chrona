@@ -1,10 +1,10 @@
 import { z } from "zod";
 import { confirmationTimeoutSecondsSchema, type AgentRunTool } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
-import type { Prisma } from "@chrona/db";
 import { callSync, CallError, type Caller, type CallOrigin } from "../modules/module-calls";
+import type { Prisma } from "@chrona/db";
 import { runToolEntries, catalogEntry } from "../modules/module-tools";
-import { acceptsCallKey, admitted, discoveryAdmission } from "../modules/module-call-admission";
+import { acceptsCallKey, admitted, moduleAdmission } from "../modules/module-call-admission";
 import { assertApprovedAgentPrincipal, type ModulePrincipal } from "./agent-context-state";
 import { runExpired } from "../execution/run-finish";
 
@@ -33,12 +33,11 @@ function selectionPolicy(entry: ContextToolEntry, target: AgentRunTool) {
 }
 
 /** Bind explicitly requested tools under the originating module's authority, including tools hidden from user discovery. */
-type ToolLookup = { db: Prisma.TransactionClient };
-export async function selectContextTools(ports: ToolLookup, principal: ModulePrincipal, targets: AgentRunTool[]) {
-  const module = await ports.db.module.findUniqueOrThrow({ where: { id: principal.caller.moduleId }, select: { name: true } });
+export async function selectContextTools(ports: { db: Prisma.TransactionClient }, principal: ModulePrincipal, targets: AgentRunTool[]) {
+  const module = await assertApprovedAgentPrincipal(ports.db, principal, false);
   const caller = { ...principal.caller, module: module.name } satisfies Caller;
   const entries = await runToolEntries(ports, principal.workspaceId);
-  const canCall = await discoveryAdmission(ports.db, caller, principal.workspaceId);
+  const canCall = moduleAdmission(module.manifest);
   const selectedByName = new Map<string, (typeof entries)[number] & { confirmation?: ToolConfirmation; expectedHash?: string }>();
   for (const target of targets) {
     const entry = entries.find(entry => typeof target === "string" ? `${entry.module.name}.${entry.tool.name}` === target : entry.module.id === target.moduleId && entry.tool.name === target.tool);
@@ -58,7 +57,8 @@ export async function selectContextTools(ports: ToolLookup, principal: ModulePri
   const selected = [...selectedByName.values()];
   return { caller, entries: selected, catalog: selected.map(catalogEntry), runId: undefined as string | undefined, workspaceId: principal.workspaceId };
 }
-export async function contextRunTools(ports: ToolLookup, run: { id: string; sessionId: string | null; workspaceId: string }, name?: string) {
+export async function contextRunTools(ports: { db: Prisma.TransactionClient },
+  run: { id: string; sessionId: string | null; workspaceId: string }, name?: string) {
   if (!run.sessionId) return null;
   const context = await ports.db.agentContext.findFirst({ where: { id: run.sessionId, workspaceId: run.workspaceId } });
   if (!context) return null;
@@ -67,7 +67,6 @@ export async function contextRunTools(ports: ToolLookup, run: { id: string; sess
   const { hash, moduleId } = tools;
   if (moduleId !== context.moduleId) throw new CallError("forbidden", "Agent Run owner does not match its context");
   const principal: ModulePrincipal = { workspaceId: run.workspaceId, ownerId: context.ownerId, caller: { kind: "module", moduleId, hash } };
-  await assertApprovedAgentPrincipal(ports.db, principal, false);
   const { targets } = z.object({ targets: z.array(z.object({ target: z.string(), moduleId: z.string(),
     direct: z.boolean().optional(), contractHash: z.string().optional(), activeHash: z.string().nullable().optional(), expectedHash: z.string().optional(),
     launchHash: z.string().optional(),

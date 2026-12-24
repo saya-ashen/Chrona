@@ -65,6 +65,7 @@ export function createStewardRuntime(db: PrismaClient, options: RuntimeOptions =
     },
     /** HTTP socket of the module declaring `listen: path`, or null. */
     listener: (path: string) => moduleSupervisor(ports).listener(path),
+    knownListener: (path: string) => moduleSupervisor(ports).knownListener(path),
     async health() {
       let providerHealth = { name: "registered", available: false, sandboxed: false };
       try { providerHealth = await registeredProviderHealth(ports); }

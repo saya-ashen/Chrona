@@ -50,13 +50,14 @@ const approvalCases = [
   { mode: "sync", decision: "denied" }, { mode: "async", decision: "denied" },
   { mode: "sync", decision: "expired" }, { mode: "async", decision: "expired" },
 ] as const;
-test.each([...approvalCases])("$mode $decision operation queries preserve keyed submission and callStatus across DB reopen", async ({ mode, decision }) => {
+test.each([...approvalCases])("[KERNEL-248] $mode $decision operation queries preserve keyed submission and callStatus across DB reopen", async ({ mode, decision }) => {
   const f = await fixture(), app = await f.app("managed"), target = "modules.remove", key = "remove-once";
-  const args = { moduleId: app.row.id, reason: "unused" };
+  const args = { moduleId: app.row.id, deleteData: true, reason: "unused" };
   const input = { tx: f.db, ports: f.ports, origin: f.owner, target, raw: args };
   const submitted = mode === "sync" ? await callSync(f.ports, f.owner, target, args, { key }) : await enqueueCall(input, { key });
   if (mode === "async") expect(await runDueCalls(f.ports, f.workspace.id)).toBe(1);
   const original = await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: submitted.callId } });
+  expect(original.args).toEqual(mode === "sync" ? { moduleId: app.row.id } : args);
   const receipt = lifecycleOperationSchema.parse(original.output);
   expect(receipt).toMatchObject({ operationId: submitted.callId, moduleId: app.row.id, status: "pending_approval" });
   expect(typeof receipt.approvalId).toBe("string");
@@ -85,7 +86,7 @@ test.each([...approvalCases])("$mode $decision operation queries preserve keyed 
 
 test("concurrent lifecycle calls consume one key and create one approval", async () => {
   const f = await fixture(), app = await f.app("concurrent"), target = "modules.remove", key = "remove-once";
-  const args = { moduleId: app.row.id, reason: "unused" };
+  const args = { moduleId: app.row.id, deleteData: true, reason: "unused" };
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const first = callSync(f.ports, {
     ...f.owner,
@@ -118,7 +119,7 @@ test("concurrent lifecycle calls consume one key and create one approval", async
 
 test.each(["same", "different"] as const)("first keyed sync calls with %s arguments both miss before claiming the receipt", async scenario => {
   const f = await fixture(), { row } = await f.app("first-claim"), target = "modules.remove", key = "first-claim";
-  const args = { moduleId: row.id, reason: "unused" };
+  const args = { moduleId: row.id, deleteData: true, reason: "unused" };
   const requests = [args, scenario === "same" ? { ...args } : { ...args, reason: "changed" }];
   const bothMissed = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   let misses = 0;
@@ -163,7 +164,7 @@ test.each(["same", "different"] as const)("first keyed sync calls with %s argume
 
 test("concurrent enqueues with one key deliver only the original lifecycle request", async () => {
   const f = await fixture(), app = await f.app("queued"), target = "modules.remove", key = "remove-once";
-  const args = { moduleId: app.row.id, reason: "unused" };
+  const args = { moduleId: app.row.id, deleteData: true, reason: "unused" };
   const enqueue = (raw: typeof args) => enqueueCall({ tx: f.db, ports: f.ports, origin: f.owner, target, raw }, { key });
   const [a, b] = await Promise.all([enqueue(args), enqueue(args)]);
   expect(a.callId).toBe(b.callId);
@@ -184,7 +185,7 @@ test("concurrent enqueues with one key deliver only the original lifecycle reque
 test("operation selectors require the original identity and action", async () => {
   const f = await fixture(), chosen = await f.app("chosen"), other = await f.app("other");
   const key = "original";
-  const { callId, output } = await callSync(f.ports, f.owner, "modules.remove", { moduleId: chosen.row.id, reason: "unused" }, { key });
+  const { callId, output } = await callSync(f.ports, f.owner, "modules.remove", { moduleId: chosen.row.id, deleteData: true, reason: "unused" }, { key });
   const query = (selector: Record<string, unknown>, origin = f.owner) => callSync(f.ports, origin, "modules.operation", selector);
   const selector = { moduleId: chosen.row.id, action: "remove", key };
   expect((await query(selector)).output).toEqual(output);
@@ -192,7 +193,7 @@ test("operation selectors require the original identity and action", async () =>
   for (const invalid of [{}, { ...selector, operationId: callId }, { ...selector, action: "install" }]) {
     await expect(query(invalid)).rejects.toMatchObject({ code: "invalid" });
   }
-  for (const missing of [{ operationId: "" }, { ...selector, key: "" }, { ...selector, action: "rollback" }, { ...selector, moduleId: other.row.id }]) {
+  for (const missing of [{ operationId: "" }, { ...selector, key: "" }, { ...selector, action: "enable" }, { ...selector, moduleId: other.row.id }]) {
     await expect(query(missing)).rejects.toMatchObject({ code: "not_found" });
   }
   const workspace = await f.db.workspace.create({ data: { name: "other receipt workspace" } });
@@ -203,7 +204,7 @@ test("operation selectors require the original identity and action", async () =>
 
 test("an approval for the prior version cannot remove the current application", async () => {
   const f = await fixture(), app = await f.app("updated"), target = "modules.remove", key = "old-version";
-  const args = { moduleId: app.row.id, reason: "remove original version" };
+  const args = { moduleId: app.row.id, deleteData: true, reason: "remove original version" };
   const { callId, output } = await callSync(f.ports, f.owner, target, args, { key });
   const receipt = lifecycleOperationSchema.parse(output);
   const nextHash = await installTestModuleVersion(f.ports, app.row, app.manifest, "next version");
@@ -218,11 +219,10 @@ test("an approval for the prior version cannot remove the current application", 
   expect(await f.db.audit.count({ where: { workspaceId: f.workspace.id, kind: "module_removed", subjectId: app.row.id } })).toBe(0);
 });
 
-// A repeated approval dispatches removal again while the first backup is still in progress.
-test.skip("repeating a committed removal approval during backup copies data only once", async () => {
+test("[KERNEL-093] repeating a committed removal approval during backup copies data only once", async () => {
   const f = await fixture(), { row } = await f.app("repeated-approval"), moduleId = row.id;
   const target = "modules.remove", key = "remove-once";
-  const submitted = await callSync(f.ports, f.owner, target, { moduleId, reason: "unused" }, { key });
+  const submitted = await callSync(f.ports, f.owner, target, { moduleId, deleteData: true, reason: "unused" }, { key });
   const receipt = lifecycleOperationSchema.parse(submitted.output);
   if (receipt.status !== "pending_approval") throw new Error("Removal did not request approval");
   const { approvalId } = receipt, operationId = submitted.callId;
@@ -231,12 +231,6 @@ test.skip("repeating a committed removal approval during backup copies data only
   const source = join(f.ports.dataDir, "platform", "data", moduleId);
   await filesystem.mkdir(source, { recursive: true });
   await filesystem.writeFile(join(source, "state"), "original");
-  // Both removals still have application content to back up after copying data.
-  const content = join(f.ports.dataDir, "platform", "content", moduleId);
-  await filesystem.mkdir(content, { recursive: true });
-  for (let index = 0; index < 512; index++) {
-    await filesystem.writeFile(join(content, `asset-${index}`), "content");
-  }
   const copying = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const cp = filesystem.cp;
   let backups = 0;
@@ -247,18 +241,18 @@ test.skip("repeating a committed removal approval during backup copies data only
     await cp(from, to, options);
     backups++;
   });
+  const repeatedEntered = Promise.withResolvers<void>();
+  let repeating = false;
+  f.ports.db = f.db.$extends({ query: { approval: { async findFirst({ args, query }) {
+    const approval = await query(args);
+    if (repeating && args.where?.id === approvalId && approval?.status === "approved") repeatedEntered.resolve();
+    return approval;
+  } } } }) as typeof f.db;
   const first = approve();
   let repeated: ReturnType<typeof approve> | undefined;
   try {
     await Promise.race([copying.promise, first.then(() => { throw new Error("Removal missed the backup barrier"); })]);
-    const repeatedEntered = Promise.withResolvers<void>();
-    // Start observing after the first removal reaches its backup.
-    f.ports.db = f.db.$extends({ query: { approval: { async findFirst({ args, query }) {
-      const approval = await query(args);
-      if (args.where?.id === approvalId && approval?.status === "approved") repeatedEntered.resolve();
-      return approval;
-    } } } }) as typeof f.db;
-    // A later request gets its own timestamped backup destination.
+    repeating = true;
     f.ports.now = () => new Date("2026-11-10T12:00:01Z");
     repeated = approve();
     await Promise.race([repeatedEntered.promise, repeated.then(() => { throw new Error("Repeated approval missed its decision barrier"); })]);
@@ -280,7 +274,7 @@ test.skip("repeating a committed removal approval during backup copies data only
 
 test("approved removal stays done after restart and same-name reinstall without rewriting its pending receipt", async () => {
   const f = await fixture(), app = await f.app("removed"), target = "modules.remove", key = "remove";
-  const args = { moduleId: app.row.id, reason: "unused" };
+  const args = { moduleId: app.row.id, deleteData: true, reason: "unused" };
   const submitted = await callSync(f.ports, f.owner, target, args, { key });
   const receipt = lifecycleOperationSchema.parse(submitted.output);
   await createApprovals({ ...f.ports, workspaceId: f.workspace.id }, createModules(f.ports, f.workspace.id).onApproved).resolve(receipt.approvalId!, { decision: "approve" });
@@ -296,7 +290,7 @@ test("approved removal stays done after restart and same-name reinstall without 
 
 test("operation reads distinguish missing approval evidence, approved work, and completed effects", async () => {
   const f = await fixture(), app = await f.app("interrupted"), target = "modules.remove", key = "remove-once";
-  const args = { moduleId: app.row.id, reason: "unused" };
+  const args = { moduleId: app.row.id, deleteData: true, reason: "unused" };
   const submitted = await callSync(f.ports, f.owner, target, args, { key });
   const receipt = lifecycleOperationSchema.parse(submitted.output);
   const approvalId = receipt.approvalId!;
@@ -333,53 +327,53 @@ test.each(["sync", "async"] as const)("%s keyed write commits its receipt withou
   await f.db.$executeRawUnsafe(`CREATE TRIGGER fail_route_log BEFORE INSERT ON "ModuleCall" WHEN NEW.method = 'call' BEGIN SELECT RAISE(FAIL, 'private-database-error-payload'); END`);
   const diagnostic = spyOn(console, "error").mockImplementation(() => {});
   cleanup.push(() => { diagnostic.mockRestore(); });
-  const target = "settings.update", key = "private-request-key", args = { timezone: "UTC" };
+  const target = "timers.set", key = "private-request-key", args = { id: "receipt", schedule: { kind: "every", milliseconds: 120_000 } };
   const request = moduleCallSchema.parse({ id: "write", method: "call", params: { target, args, mode, key } });
   const response = await handleModuleCall(f.ports, { ...app.scope, eventKey: "private-event-key" }, request);
   expect(response).not.toHaveProperty("error");
-  if (mode === "sync") expect(response).toMatchObject({ result: { output: { timezone: "UTC" } } });
+  if (mode === "sync") expect(response).toMatchObject({ result: { output: { id: "receipt", status: "active" } } });
   else expect(response).toMatchObject({ result: { callId: expect.any(String), status: "queued" } });
   // Wait for the route's own delivery loop; manually draining here would hide a missed wake-up.
   await callsSettled(f.ports);
   const status = await callStatus(f.ports, app.origin, { target, key });
-  expect(status).toMatchObject({ status: "succeeded", output: { timezone: "UTC" } });
-  expect((await f.db.workspace.findUniqueOrThrow({ where: { id: f.workspace.id } })).settings).toMatchObject({ timezone: "UTC" });
+  expect(status).toMatchObject({ status: "succeeded", output: { id: "receipt", status: "active" } });
+  const timer = await f.db.timer.findFirstOrThrow({ where: { moduleId: app.row.id, timerId: "receipt" } });
   expect(await f.db.moduleCall.count()).toBe(0);
   expect(await handleModuleCall(f.ports, app.scope, { ...request, id: "replay" })).toMatchObject(mode === "sync" ? { result: { output: status.output } } : { result: { callId: status.callId, duplicate: true } });
   await callsSettled(f.ports);
-  expect(await f.db.audit.count({ where: { workspaceId: f.workspace.id, kind: "settings_updated" } })).toBe(1);
-  expect(await f.db.moduleInvocation.count({ where: { workspaceId: f.workspace.id, target: "settings", tool: "update", key } })).toBe(1);
+  expect(await f.db.timer.findUniqueOrThrow({ where: { id: timer.id } })).toEqual(timer);
+  expect(await f.db.moduleInvocation.count({ where: { workspaceId: f.workspace.id, target: "timers", tool: "set", key } })).toBe(1);
   expect(diagnostic).not.toHaveBeenCalled();
 });
 
-test("rejected-call diagnostics preserve the routing error when their insert fails", async () => {
+test("[KERNEL-248] rejected-call diagnostics preserve the routing error when their insert fails", async () => {
   const f = await fixture(), app = await f.app("entry", true);
   await f.db.$executeRawUnsafe(`CREATE TRIGGER fail_route_log BEFORE INSERT ON "ModuleCall" WHEN NEW.method = 'call' BEGIN SELECT RAISE(FAIL, 'private-database-error-payload'); END`);
   const diagnostic = spyOn(console, "error").mockImplementation(() => {});
   cleanup.push(() => { diagnostic.mockRestore(); });
-  const request = moduleCallSchema.parse({ id: "invalid", method: "call", params: { target: "settings.update", args: { unexpected: "private-argument" }, mode: "sync" } });
+  const request = moduleCallSchema.parse({ id: "invalid", method: "call", params: { target: "settings.update", args: { unexpected: "private-argument" }, mode: "sync", key: "invalid-operation" } });
   expect(await handleModuleCall(f.ports, app.scope, request)).toMatchObject({ error: { code: "invalid" } });
   expect(diagnostic).toHaveBeenCalledTimes(1);
   expect(JSON.parse(String(diagnostic.mock.calls[0]![0]))).toEqual({ component: "module-effects", event: "module_call.persist_failed", moduleId: app.row.id, method: "call", status: "rejected" });
   expect(JSON.stringify(diagnostic.mock.calls)).not.toContain("private-");
 });
 
-test("a confirmed rollback operation remains terminal after later version changes and DB reopen", async () => {
-  const f = await fixture(), app = await f.app("rollback-target");
-  const hash = "b".repeat(40), key = "rollback-once";
-  const approval = await f.db.approval.create({ data: { workspaceId: f.workspace.id, action: "activate_module", status: "approved", title: "restore", detail: "restore", preview: "restore", payload: {}, resolvedAt: f.ports.now() } });
-  const output = { operationId: "rollback-operation", moduleId: app.row.id, status: "pending_approval", approvalId: approval.id };
-  await f.db.moduleInvocation.create({ data: { id: output.operationId, workspaceId: f.workspace.id, caller: "owner", target: "modules", targetIdentity: "system:modules", tool: "rollback", args: { moduleId: app.row.id, hash, reason: "restore" }, key, mode: "sync", status: "succeeded", output } });
+test("a confirmed removal operation remains terminal after later version changes and DB reopen", async () => {
+  const f = await fixture(), app = await f.app("removal-target");
+  const hash = "b".repeat(40), key = "removal-once";
+  const approval = await f.db.approval.create({ data: { workspaceId: f.workspace.id, action: "remove_module", status: "approved", title: "remove", detail: "remove", preview: "remove", payload: {}, resolvedAt: f.ports.now() } });
+  const output = { operationId: "removal-operation", moduleId: app.row.id, status: "pending_approval", approvalId: approval.id };
+  await f.db.moduleInvocation.create({ data: { id: output.operationId, workspaceId: f.workspace.id, caller: "owner", target: "modules", targetIdentity: "system:modules", tool: "remove", args: { moduleId: app.row.id, hash, reason: "remove" }, key, mode: "sync", status: "succeeded", output } });
   await f.db.$transaction(async tx => {
-    await tx.module.update({ where: { id: app.row.id }, data: { activeHash: hash } });
+    await tx.moduleRemoval.create({ data: { moduleId: app.row.id, workspaceId: f.workspace.id, name: app.row.name, hash, createdAt: f.ports.now() } });
     await completeApprovedOperationsIn(tx, f.workspace.id, approval.id);
   });
   const persisted = (await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: output.operationId } })).operationOutput;
-  expect(persisted).toMatchObject({ status: "done", result: { activeHash: hash } });
+  expect(persisted).toMatchObject({ status: "done", result: { status: "removed" } });
   await f.db.module.update({ where: { id: app.row.id }, data: { activeHash: app.row.activeHash, status: "paused" } });
   const args = { operationId: output.operationId };
   const done = (await callSync(f.ports, f.owner, "modules.operation", args)).output;
-  expect(done).toMatchObject({ status: "done", result: { activeHash: hash } });
+  expect(done).toMatchObject({ status: "done", result: { status: "removed" } });
   await f.db.module.update({ where: { id: app.row.id }, data: { activeHash: app.row.activeHash } });
   await f.reopen();
   expect((await callSync(f.ports, f.owner, "modules.operation", args)).output).toEqual(done);

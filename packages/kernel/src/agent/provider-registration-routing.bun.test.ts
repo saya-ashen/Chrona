@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { moduleManifestSchema, type AgentProviderRegistration } from "@chrona/contracts/steward";
-import { pruneAgentProviders, registerAgentProvider, selectAgentProvider, assertProviderBinding, callProviderEndpoint, listAgentProviders } from "./agent-provider";
+import { providerSnapshot, providerDigest, pruneAgentProviders, registerAgentProvider, selectAgentProvider, assertProviderBinding, callProviderEndpoint, listAgentProviders } from "./agent-provider";
 import { admitContextPrimitive } from "./agent-context";
 import { moduleSupervisor } from "../modules/module-supervisor";
 import { testModuleProcess } from "../__testing__/module-test-process";
@@ -42,7 +42,7 @@ async function fixture() {
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, isolated: false, startModule: peer.startModule } };
   cleanups.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); await rm(dirname(databases.find(row => row.name === "main")!.file), { recursive: true, force: true }); });
   async function install(name: string, visibility: "kernel" | "modules" = "kernel", routed = false) {
-    const module = await db.module.create({ data: { workspaceId, name, status: "active", activeHash: `${name}-v1` } });
+    const module = await db.module.create({ data: { workspaceId, name } });
     const endpoints = [...Object.values(declaration().endpoints), ...(routed ? ["inspect", "transcript"] : [])];
     const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.register", "agent.prune"], tools: endpoints.map(endpoint => ({ name: endpoint, description: endpoint, visibility: [visibility], parameters: { type: "object", properties: {
       ...(endpoint === "start" ? { token: { type: "string" }, prompt: { type: "string" } } : {}),
@@ -54,7 +54,7 @@ async function fixture() {
   return { db, ports, workspaceId, install, requests, routedRequests, reply(value: Record<string, unknown>) { privateReply = value; }, reject(value: string) { privateError = value; } };
 }
 
-test("registered backend resolves through its actual module and a colliding application cannot take its id", async () => {
+test("[KERNEL-248] registered backend resolves through its actual module and a colliding application cannot take its id", async () => {
   const f = await fixture(), first = await f.install("backend-first"), second = await f.install("backend-second");
   await expect(selectAgentProvider(f.ports, f.workspaceId)).rejects.toMatchObject({ code: "unavailable" });
   const registered = await registerAgentProvider(f.ports, f.workspaceId, first.caller, declaration());
@@ -63,7 +63,7 @@ test("registered backend resolves through its actual module and a colliding appl
   await selectAgentProvider(f.ports, f.workspaceId);
   expect(f.requests).toContainEqual({ name: "health", caller: { kind: "kernel" } });
   expect(f.routedRequests).toEqual([{ name: "health", providerId: undefined }]);
-  expect(await f.db.moduleInvocation.findFirstOrThrow({ where: { targetModuleId: first.module.id, tool: "health" } })).toMatchObject({ caller: "kernel", targetHash: first.module.activeHash, status: "succeeded" });
+  expect(await f.db.moduleInvocation.count({ where: { targetModuleId: first.module.id, tool: "health" } })).toBe(0);
   await expect(registerAgentProvider(f.ports, f.workspaceId, second.caller, declaration())).rejects.toMatchObject({ code: "conflict" });
   const selected = await selectAgentProvider(f.ports, f.workspaceId);
   expect(selected.moduleId).toBe(first.module.id);
@@ -96,6 +96,11 @@ test("routes health and opted-in calls to the bound provider in a shared module"
       inspections: [{ query: "models", scope: "provider", version: 1 }],
     });
   }
+  // [KERNEL-029] File browsing negotiates capabilities without polling the node.
+  const before = f.requests.length;
+  const declarations = await listAgentProviders(f.ports, f.workspaceId, { declarationsOnly: true });
+  expect(declarations.items.map(item => item.available)).toEqual([false, false]);
+  expect(f.requests.length).toBe(before);
   const { items } = await listAgentProviders(f.ports, f.workspaceId, {});
   expect(items.map(({ id, available }) => ({ id, available }))).toEqual([
     { id: "remote-offline", available: false }, { id: "remote-online", available: true },
@@ -116,11 +121,16 @@ test("only approved active own kernel endpoints can register; pinned contracts c
   await f.db.module.update({ where: { id: backend.module.id }, data: { status: "active" } });
   await registerAgentProvider(f.ports, f.workspaceId, backend.caller, declaration());
   const binding = await selectAgentProvider(f.ports, f.workspaceId);
+  const before = f.requests.length;
+  const snapshot = providerSnapshot(binding.declaration);
+  snapshot.contracts.health = "0".repeat(64);
+  const stale = { ...binding, declaration: snapshot, revision: providerDigest([binding.moduleId, binding.hash, snapshot]) };
+  await expect(assertProviderBinding(f.ports.db, f.workspaceId, stale)).rejects.toMatchObject({ code: "conflict" });
+  await expect(callProviderEndpoint(f.ports, f.workspaceId, stale, "health", {})).rejects.toMatchObject({ code: "conflict" });
   const changed = { ...backend.manifest, tools: backend.manifest.tools.map(tool => tool.name === "health" ? { ...tool, output: { type: "string" } } : tool) };
   await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: backend.module.id, hash: backend.module.activeHash! } }, data: { manifest: changed } });
-  const before = f.requests.length;
-  await expect(assertProviderBinding(f.db, f.workspaceId, binding)).rejects.toMatchObject({ code: "conflict" });
-  await expect(callProviderEndpoint(f.ports, f.workspaceId, binding, "health", {})).rejects.toMatchObject({ code: "conflict" });
+  await expect(assertProviderBinding(f.ports.db, f.workspaceId, binding)).rejects.toMatchObject({ code: "forbidden" });
+  await expect(callProviderEndpoint(f.ports, f.workspaceId, binding, "health", {})).rejects.toMatchObject({ code: "forbidden" });
   expect(f.requests).toHaveLength(before);
 });
 

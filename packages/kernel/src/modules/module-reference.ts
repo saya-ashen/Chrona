@@ -1,5 +1,5 @@
 import { moduleToolContract } from "./module-tool-contract";
-import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { runtimeMembers, runtimeMember } from "./generation-runtime";
 import type { StewardPorts } from "../ports";
 import { listSystemModules, type Caller, type SystemTool, type Tool } from "./module-calls";
 import { discoveryAdmission } from "./module-call-admission";
@@ -8,21 +8,9 @@ import { StewardError } from "../errors";
 type Reference = { target: string; moduleId?: string; provides?: Record<string, string>; source: { kind: "system" | "module"; hash: string | null }; tool: SystemTool | Tool };
 /** Batch only current approved versions, without loading historical manifests or runtime evidence. */
 export async function activeModuleReferences(ports: StewardPorts, workspaceId: string) {
-  const modules = (await ports.db.module.findMany({ where: { workspaceId, status: "active", activeHash: { not: null } }, orderBy: {
-    name: "asc" }, select: { id: true, name: true, activeHash: true } }));
-  if (!modules.length) return [];
-  const versions = [];
-  for (let offset = 0; offset < modules.length; offset += 200) {
-    versions.push(...await ports.db.moduleVersion.findMany({ where: { status: "approved", OR: modules.slice(offset,
-      offset + 200).map(module => ({ moduleId: module.id, hash: module.activeHash! })) }, select: { moduleId: true, hash: true, manifest: true } }));
-  }
-  const byModule = new Map(versions.map(version => [version.moduleId, version]));
-  return modules.flatMap(module => {
-    const version = byModule.get(module.id), manifest = moduleManifestSchema.safeParse(version?.manifest).data;
-    if (!manifest || version?.hash !== module.activeHash) return [];
-    return manifest.tools.map(tool => ({ provides: manifest.provides, target: `${module.name}.${tool.name}`, source: { kind: "module" as const,
-      hash: module.activeHash! }, moduleId: module.id, tool }));
-  });
+  const members = await runtimeMembers(ports.db, { workspaceId });
+  return members.flatMap(({ id, name, hash, manifest }) => manifest.tools.map(tool => ({ provides: manifest.provides,
+    target: name + "." + tool.name, source: { kind: "module" as const, hash }, moduleId: id, tool })));
 }
 export async function references(ports: StewardPorts, workspaceId: string): Promise<Reference[]> {
   return [...listSystemModules().flatMap(module => module.tools.map(tool => ({ target: `${module.name}.${tool.name}`, source: {
@@ -41,10 +29,7 @@ async function exactReference(ports: StewardPorts, workspaceId: string, target: 
   const module = await ports.db.module.findFirst({ where: { workspaceId, name, status: "active", activeHash: { not: null } }, select: {
     id: true, activeHash: true } });
   if (!module?.activeHash) return;
-  const version = await ports.db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: module.activeHash } },
-    select: { status: true, manifest: true } });
-  if (version?.status !== "approved") return;
-  const manifest = moduleManifestSchema.safeParse(version.manifest).data;
+  const manifest = (await runtimeMember(ports.db, module.id, module.activeHash))?.manifest;
   const tool = manifest?.tools.find(tool => tool.name === toolName);
   return tool ? { target, provides: manifest?.provides, source: { kind: "module", hash: module.activeHash }, moduleId: module.id, tool } : undefined;
 }

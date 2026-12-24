@@ -12,7 +12,7 @@ const digest = async (path: string) => new Bun.CryptoHasher("sha256").update(awa
 if (await digest(archive) !== releases["linux-x64"]?.sha256) throw new Error("Portable Git archive SHA-256 mismatch");
 await rm(lite, { recursive: true, force: true });
 await cp(full, lite, { recursive: true, verbatimSymlinks: true,
-  filter: path => path !== archive && path !== join(setup, "cache") && path !== join(full, "release-identity.json") });
+  filter: path => path !== archive && path !== join(setup, "build-cache") && path !== join(full, "release-identity.json") });
 const git = join(lite, "resources/setup/git"), bin = join(git, "bin");
 await mkdir(git, { recursive: true });
 await $`tar --no-same-owner -xzf ${archive} -C ${git} ./bin/git ./libexec/git-core/git-remote-http`;

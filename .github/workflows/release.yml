@@ -196,7 +196,7 @@ jobs:
           CHRONA_UPDATE_SIGNING_KEY: ${{ secrets.CHRONA_UPDATE_SIGNING_KEY }}
         run: |
           for dir in .release-artifacts/chrona-{linux,darwin}-{arm64,x64} .release-artifacts/chrona-windows-x64; do
-            name=$(basename "$dir")
+            name=$(basename "$dir")-kernel
             tar -xzf "$dir/$name.tar.gz" -C "$dir" "$name/release-identity.json"
             CHRONA_UPDATE_NOTES="$(git log -1 --format=%s)" bun scripts/build/update-feed.ts "$dir" "$name"
             rm "$dir/$name/release-identity.json"

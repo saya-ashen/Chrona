@@ -4,6 +4,7 @@ import { bundleSetup } from "./bundle-setup";
 import { fullPins, setupPinsFromEnv } from "../../apps/cli/src/setup-pins";
 
 import { $ } from "bun";
+import { createHash } from "node:crypto";
 import { chmod, cp, mkdir, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
@@ -54,7 +55,7 @@ export async function createTarGz(sourceDir: string, outFile: string) {
   await $`tar -czf ${normalizedOut} -C ${parentDir} ${dirName}`.cwd(ROOT);
 }
 
-export function compileArgs(target: BuildTargetName, binaryPath: string) {
+export function compileArgs(target: BuildTargetName, binaryPath: string, digests?: Record<string, string>) {
   const manifestTarget = buildTargets[target];
   const pins = setupPinsFromEnv();
   const args = [
@@ -62,7 +63,8 @@ export function compileArgs(target: BuildTargetName, binaryPath: string) {
     resolve(ROOT, buildArtifacts.binaryEntry),
     "--compile",
     "--define=CHRONA_COMPILED=true",
-    "--define=CHRONA_RELEASE_PINS=" + JSON.stringify(pins && "chat" in pins ? pins : null),
+    "--define=CHRONA_RELEASE_PINS=" + JSON.stringify(pins ?? null),
+    "--define=CHRONA_RELEASE_DIGESTS=" + JSON.stringify(digests ?? null),
     "--define=CHRONA_OFFICIAL_UPDATE_KEY=" + JSON.stringify(process.env.CHRONA_OFFICIAL_UPDATE_KEY ?? ""),
     '--define=process.env.NODE_ENV="production"',
     '--define=process.env.BUN_ENV="production"',
@@ -100,12 +102,27 @@ export async function prepareReleaseResources(releaseDir: string) {
   await prepareReleaseProcessHelper(resourcesRoot);
   await writeFile(resolve(resourcesRoot, "kernel-contracts.json"), JSON.stringify({ manifestVersion: 1, provides: kernelContracts }));
   await rm(resolve(resourcesRoot, "setup"), { recursive: true, force: true });
-  await rm(resolve(resourcesRoot, "modules"), { recursive: true, force: true });
+  const modules = resolve(resourcesRoot, "modules");
+  await rm(modules, { recursive: true, force: true });
   const configured = setupPinsFromEnv();
-  if (configured && "chat" in configured) await bundleSetup(resolve(resourcesRoot, "setup"), fullPins.parse(configured));
+  const optional = process.env.CHRONA_BUNDLED_MODULE_RESOURCES;
+  if (configured && "chat" in configured && optional) await cp(optional, modules, { recursive: true, verbatimSymlinks: true });
+  const digests = configured && "chat" in configured ? await bundleSetup(resolve(resourcesRoot, "setup"), fullPins.parse(configured)) : undefined;
   const setupPinsPath = resolve(resourcesRoot, "setup-pins.json");
   if (configured) await writeFile(setupPinsPath, JSON.stringify(configured) + "\n");
   else await rm(setupPinsPath, { force: true });
+  return digests;
+}
+
+export async function buildManager(target: BuildTargetName, output: string, digest?: string) {
+  const platform = buildTargets[target];
+  const key = JSON.stringify(process.env.CHRONA_OFFICIAL_UPDATE_KEY ?? "");
+  const entry = resolve(ROOT, "apps/cli/src/manager-entry.ts");
+  const defines = ["--define=CHRONA_OFFICIAL_UPDATE_KEY=" + key, '--define=process.env.NODE_ENV="production"'];
+  if (digest) defines.push("--define=CHRONA_BUNDLED_KERNEL=" + JSON.stringify(digest));
+  await $`bun build ${entry} --compile --minify --target=${platform.bunTarget} ${defines} --outfile=${output}`.cwd(ROOT);
+  if ("linuxInterpreter" in platform) await normalizeElfInterpreterFile(output, platform.linuxInterpreter);
+  if (platform.executable) await chmod(output, 0o755);
 }
 
 export async function buildBinary(target: BuildTargetName) {
@@ -113,7 +130,10 @@ export async function buildBinary(target: BuildTargetName) {
   if (target !== nativeTarget) throw new Error(`Native process supervision requires building ${target} on its matching runner; current runner is ${nativeTarget}`);
   const manifestTarget = buildTargets[target];
   const releaseDir = resolve(ROOT, "dist", "releases", manifestTarget.releaseName);
-  const binaryPath = resolve(releaseDir, manifestTarget.binaryName);
+  const kernelDir = releaseDir + "-kernel";
+  const binaryPath = resolve(kernelDir, manifestTarget.binaryName);
+  const managerName = target === "windows-x64" ? "chrona.exe" : "chrona";
+  const managerDir = releaseDir + "-manager";
 
   console.log("");
   console.log(`Building Chrona binary for ${target} (${manifestTarget.bunTarget})`);
@@ -124,10 +144,19 @@ export async function buildBinary(target: BuildTargetName) {
   await $`bun run db:generate`.cwd(ROOT);
 
   await rm(releaseDir, { recursive: true, force: true });
+  await rm(kernelDir, { recursive: true, force: true });
+  await rm(managerDir, { recursive: true, force: true });
+  await mkdir(managerDir, { recursive: true });
+  await buildManager(target, resolve(managerDir, managerName));
+  await createTarGz(managerDir, managerDir + ".tar.gz");
   await mkdir(releaseDir, { recursive: true });
 
+  log("copy", "Preparing resources...");
+  const digests = await prepareReleaseResources(releaseDir);
+  await cp(resolve(releaseDir, "resources"), resolve(kernelDir, "resources"), { recursive: true,
+    filter: path => !["setup", "modules"].some(name => path === resolve(releaseDir, "resources", name)) });
   log("compile", "Compiling binary from TypeScript source...");
-  await $`bun ${compileArgs(target, binaryPath)}`.cwd(ROOT);
+  await $`bun ${compileArgs(target, binaryPath, digests)}`.cwd(ROOT);
 
   if ("linuxInterpreter" in manifestTarget) {
     const interpreter = await normalizeElfInterpreterFile(binaryPath, manifestTarget.linuxInterpreter);
@@ -143,14 +172,18 @@ export async function buildBinary(target: BuildTargetName) {
   }
   log("output", `Binary: ${binaryPath}`);
 
-  log("copy", "Copying resources...");
-  await prepareReleaseResources(releaseDir);
+  await writeReleaseIdentity(kernelDir, ROOT);
+  await createTarGz(kernelDir, kernelDir + ".tar.gz");
+  await writeUpdateFeed(dirname(kernelDir), manifestTarget.releaseName + "-kernel");
+  const identity = await Bun.file(resolve(kernelDir, "release-identity.json")).arrayBuffer();
+  await buildManager(target, resolve(releaseDir, managerName), createHash("sha256").update(Buffer.from(identity)).digest("hex"));
+  await cp(kernelDir, resolve(releaseDir, "kernel"), { recursive: true });
   await writeReleaseIdentity(releaseDir, ROOT);
 
   console.log("");
   const tarPath = resolve(ROOT, "dist", "releases", `${manifestTarget.releaseName}.tar.gz`);
   await createTarGz(releaseDir, tarPath);
-  await writeUpdateFeed(dirname(tarPath), manifestTarget.releaseName);
+
   log("archive", tarPath);
 
   console.log("");

@@ -10,23 +10,24 @@ import { moduleContext } from "./module-context";
 import { assertCandidateSetIn, findCandidateSet } from "./module-candidate-records";
 import { moduleMaterialDigest, snapshotModuleMaterial, storeVersionMaterial } from "./module-artifacts";
 import { ModuleDirectory, type ModuleFile } from "./module-files";
-import { seedTestModuleRelease } from "../__testing__/module-release-test-fixture";
+import { ensureVersionMaterial } from "./module-source";
+import { installTestModuleVersion, seedTestGeneration, seedTestModuleRelease, selectTestVersion } from "../__testing__/module-release-test-fixture";
 import { buildPending } from "./module-build";
 import { testModuleSandbox } from "../__testing__/module-test-process";
 import { testDb } from "../__testing__/test-db";
 
 const closes: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close(); });
-const owner: Caller = { kind: "owner", via: null }, hash = "a".repeat(64);
+const owner: Caller = { kind: "owner", via: null };
 const manifest = (name: string, admin = false) => moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], admin, uses: admin ? ["modules.*"] : [] });
 async function fixture() {
   const db = testDb(), dataDir = await mkdtemp(join(tmpdir(), "chrona-candidates-"));
   closes.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "candidate fixture" } });
-  const author = await db.module.create({ data: { workspaceId: workspace.id, name: "author", activeHash: hash } });
-  await db.moduleVersion.create({ data: { moduleId: author.id, hash, manifest: manifest("author", true), intent: {}, report: {}, source: "user", status: "approved" } });
-  const caller: Caller = { kind: "module", module: "author", moduleId: author.id, hash };
   const ports = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-08T12:00:00Z") };
+  const author = await db.module.create({ data: { workspaceId: workspace.id, name: "author" } });
+  const hash = await installTestModuleVersion(ports, author, manifest("author", true));
+  const caller: Caller = { kind: "module", module: "author", moduleId: author.id, hash };
   const context = moduleContext(ports, workspace.id), root = join(context.platform, "content", author.id);
   await mkdir(join(root, "alpha"), { recursive: true });
   await writeFile(join(root, "alpha/module.json"), JSON.stringify(manifest("alpha")));
@@ -67,18 +68,14 @@ test("admission and receipt access require current exact caller and owner identi
   await expect(admitCandidates(f.ports, f.workspace.id, owner, { ...f.input, requestKey: "agent", target: { ...f.input.target, name: "agent" } })).rejects.toMatchObject({ code: "forbidden" });
   for (const caller of [owner, { ...f.caller, module: "other" }, { ...f.caller, hash: "b".repeat(64) }]) await expect(submitCandidates(f.ports, f.workspace.id, caller as Caller, f.submission)).rejects.toMatchObject({ code: "forbidden" });
   const receipt = await submitCandidates(f.ports, f.workspace.id, f.caller, f.submission);
-  const reader = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "reader", activeHash: hash } });
-  await f.db.moduleVersion.create({ data: { moduleId: reader.id, hash, manifest: { ...manifest(reader.name), uses: ["modules.*"] },
-    source: "user", intent: {}, report: {}, status: "approved" } });
+  const reader = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "reader" } });
+  const hash = await installTestModuleVersion(f.ports, reader, { ...manifest(reader.name), uses: ["modules.*"] });
   const recipient: Caller = { kind: "module", module: reader.name, moduleId: reader.id, hash };
   expect(await checkCandidates(f.ports, f.workspace.id, recipient, { receiptId: receipt.receiptId })).toEqual(receipt);
   await expect(checkCandidates(f.ports, f.workspace.id, recipient, { requestKey: receipt.requestKey })).rejects.toMatchObject({ code: "not_found" });
   const other = await f.db.workspace.create({ data: { name: "other" } });
   await expect(checkCandidates(f.ports, other.id, owner, { receiptId: receipt.receiptId })).rejects.toMatchObject({ code: "not_found" });
-  const upgraded = { ...f.caller, hash: "b".repeat(64) };
-  await f.db.moduleVersion.create({ data: { moduleId: f.author.id, hash: upgraded.hash, manifest: manifest("author", true),
-    source: "user", intent: {}, report: {}, status: "approved" } });
-  await f.db.module.update({ where: { id: f.author.id }, data: { activeHash: upgraded.hash } });
+  const upgraded = { ...f.caller, hash: await installTestModuleVersion(f.ports, f.author, manifest("author", true), "upgrade") };
   expect(await checkCandidates(f.ports, f.workspace.id, upgraded, { receiptId: receipt.receiptId })).toEqual(receipt);
   expect(await checkCandidates(f.ports, f.workspace.id, upgraded, { requestKey: receipt.requestKey, admissionId: receipt.admissionId })).toEqual(receipt);
   await expect(submitCandidates(f.ports, f.workspace.id, upgraded, f.submission)).rejects.toMatchObject({ code: "forbidden" });
@@ -150,8 +147,9 @@ test("[KERNEL-107] source exports only the admitted baseline and preserves an oc
     { path: "index.ts", bytes: Buffer.from("export const existing = true;"), executable: true }];
   files.push({ path: "chrona-material.json", bytes: Buffer.from(JSON.stringify({ schema: 1, source: files.map(file => file.path), artifacts: [], build: { commands: [], toolchain: "interpreted fixture", target: "host" } })) });
   const hash = await storeVersionMaterial(f.context.platform, files);
-  await f.db.moduleVersion.create({ data: { moduleId: module.id, hash: hash, manifest: manifest("existing"), intent: {}, report: {}, source: "user", status: "approved" } });
-  await f.db.module.update({ where: { id: module.id }, data: { activeHash: hash } });
+  const version = await f.db.moduleVersion.create({ data: { moduleId: module.id, hash, manifest: manifest("existing"), intent: {}, report: {}, source: "user", status: "approved" } });
+  await ensureVersionMaterial(f.context, version);
+  await selectTestVersion(f.ports, module.id, hash);
   const admission = await admitCandidates(f.ports, f.workspace.id, owner, { ...f.input, requestKey: "baseline", target: { name: "existing", moduleId: module.id, expectedActiveHash: hash } });
   const request = { admissionId: admission.admissionId, moduleId: module.id, hash: hash, to: "baseline" };
   const checkout = () => candidateSource(f.ports, f.workspace.id, f.caller, request);
@@ -183,7 +181,7 @@ test("[KERNEL-107] source exports only the admitted baseline and preserves an oc
   await expect(candidateSource(f.ports, f.workspace.id, f.caller, request)).rejects.toMatchObject({ code: "conflict" });
   expect(await readFile(exported, "utf8")).toBe("author's local edit");
   await expect(candidateSource(f.ports, f.workspace.id, f.caller, { ...request, hash: "f".repeat(64), to: "other" })).rejects.toMatchObject({ code: "forbidden" });
-  await f.db.module.update({ where: { id: module.id }, data: { activeHash: null } });
+  await seedTestGeneration(f.ports, f.workspace.id, [f.author.name]);
   await expect(candidateSource(f.ports, f.workspace.id, f.caller, { ...request, to: "stale" })).rejects.toMatchObject({ code: "conflict" });
   await expect(stat(join(f.root, "stale"))).rejects.toMatchObject({ code: "ENOENT" });
 });

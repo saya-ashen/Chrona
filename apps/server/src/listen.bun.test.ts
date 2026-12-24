@@ -31,6 +31,31 @@ afterEach(async () => {
   resetEnvCacheForTests();
 });
 
+test("[HTTP-010] an unavailable entry serves only a generic maintenance document and known API errors", async () => {
+  const { workspaceId } = await seedWorkspace("Maintenance");
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "private-app", entry: "index.ts",
+    tests: ["test.ts"], effects: [], keepAlive: true, listen: ["/", "/api/example"] });
+  const module = await db.module.create({ data: { workspaceId, name: manifest.name, status: "paused", runtimeHold: "fault" } });
+  await installTestModuleVersion({ db, dataDir }, module, manifest, "paused", "throw new Error('must not start')");
+  const steward = createStewardRuntime(db, { dataDir });
+  stop = () => steward.stop();
+  const app = await createServerApp({ steward });
+  const headers = { accept: "text/html", "accept-language": "zh-CN" };
+  const response = await app.request("/", { headers });
+  expect(response.status).toBe(503);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  const html = await response.text();
+  expect(html).toContain("服务暂时不可用");
+  expect(html).not.toContain(manifest.name);
+  expect(html).not.toContain(module.id);
+  expect((await app.request("/", { method: "HEAD" })).status).toBe(503);
+  const api = await app.request("/api/example/query", { headers });
+  expect(api.status).toBe(503);
+  expect(await api.json()).toEqual({ code: "MODULE_UNAVAILABLE" });
+  for (const path of ["/unregistered", "/api/missing/query"]) expect((await app.request(path)).status).toBe(404);
+  expect((await db.module.findUniqueOrThrow({ where: { id: module.id } })).status).toBe("paused");
+});
+
 test("listen needs keepAlive and a path Chrona does not reserve", () => {
   const base = { manifestVersion: 1, version: "0.1.0", name: "web-x", entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true };
   expect(moduleManifestSchema.safeParse({ ...base, listen: "/api/echo" }).success).toBe(true);

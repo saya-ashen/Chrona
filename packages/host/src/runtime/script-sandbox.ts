@@ -1,5 +1,7 @@
+import { mounts } from "./build-process";
 import { randomBytes } from "node:crypto";
-import { accessSync, chmodSync, constants, cpSync, existsSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { accessSync, chmodSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, extname, join, parse, resolve } from "node:path";
 import { bunCommand, processCapability, requireSupervisedStop, spawnSupervised, type ProcessStopEvidence } from "@chrona/process";
 export { ProcessStopUnknownError } from "@chrona/process";
@@ -20,7 +22,7 @@ function confirmedExit(exit: Awaited<ReturnType<typeof spawnSupervised>["exited"
   return { code, signal };
 }
 type ModuleTransport = { ipcEndpoint: string; ipcToken: string };
-type ModuleDirs = { workspaceId?: string; identity?: import("@chrona/contracts/steward").ModuleIdentity; codeDir: string; dataDir: string; contentDir?: string; env?: Record<string, string> } & Partial<ModuleTransport>;
+type ModuleDirs = { trial?: boolean; stateless?: boolean; workspaceId?: string; identity?: import("@chrona/contracts/steward").ModuleIdentity; codeDir: string; dataDir: string; contentDir?: string; env?: Record<string, string> } & Partial<ModuleTransport>;
 function executable(path: string | null | undefined): string | null {
   try { if (!path) return null; accessSync(path, constants.X_OK); return resolve(path); } catch (error) {
     console.error(JSON.stringify({ component: "script-sandbox", event: "operation.failed", error: String(error) }));
@@ -51,11 +53,16 @@ function installLocalSdk(dataDir: string | undefined, moduleSdk: string) {
 function assertExecutionMode(mode: string) {
   if (mode !== "trusted-local") throw new Error("隔离执行模式已移除；请移除旧配置并明确选择 trusted-local（应用拥有运行账号的宿主权限）");
 }
-function runtimeInterpreter(declared: Runtime, code: string) {
-  const platform = process.platform === "win32";
+function preparedInterpreter(declared: Runtime, code: string, platform: boolean) {
   const venv = declared.venv && join(code, platform ? declared.venv.win32 ?? declared.venv.default : declared.venv.default);
+  const prepared = venv && existsSync(venv);
+  if (venv && !prepared && existsSync(join(code, "pyproject.toml"))) throw new Error("Python environment needs preparation");
+  return prepared ? venv : undefined;
+}
+function runtimeInterpreter(declared: Runtime, code: string) {
+  const platform = process.platform === "win32", venv = preparedInterpreter(declared, code, platform);
   const programs = platform ? declared.programs.win32 ?? declared.programs.default : declared.programs.default;
-  const interpreter = venv && existsSync(venv) ? { program: executable(venv) }
+  const interpreter = venv ? { program: executable(venv) }
     : programs.map(program => program === "bun" ? bunCommand() : { program: executable(Bun.which(program, { PATH: process.env.PATH })) })
       .find(candidate => candidate?.program);
   if (!interpreter?.program) throw new Error(`模块运行环境不可用：需要 ${programs.join(" / ")}`);
@@ -119,6 +126,43 @@ function spawnAccounted(program: string, argv: string[], options: NonNullable<Pa
     throw error;
   }
 }
+function needsIsolation(dirs: ModuleDirs) { return dirs.stateless || dirs.trial; }
+function isolatedTool(command: ReturnType<typeof moduleCommand>, code: string, sdk: string, env: Record<string, string>, trial?: boolean) {
+  const program = realpathSync(command.program), jail = Bun.which("bwrap");
+  const socket = /^unix:\/\/(\/tmp\/chrona-[a-f0-9]{32}\.sock)$/.exec(env.CHRONA_IPC_ENDPOINT!)?.[1];
+  if (!socket || !command.sdk || !jail || process.platform !== "linux") throw new Error("Stateless tools require Linux isolation and private IPC");
+  const args = ["--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--tmpfs", "/tmp", ...mounts([program]),
+    "--proc", "/proc", "--dev", "/dev", "--ro-bind", code, code, "--ro-bind", sdk, sdk, "--ro-bind", socket, socket,
+    "--dir", "/tmp/data", "--dir", "/tmp/content", "--dir", "/tmp/scratch", "--chdir", code, "--", program, ...command.argv];
+  const safe: Record<string, string> = { HOME: "/tmp", PATH: dirname(program), CHRONA_DATA: "/tmp/data" };
+  for (const key of ["CHRONA_MODULE", "CHRONA_MODULE_ID", "CHRONA_MODULE_NAME", "CHRONA_MODULE_HASH", "CHRONA_SDK", "CHRONA_SDK_LOADER",
+    "CHRONA_IPC_ENDPOINT", "CHRONA_IPC_TOKEN", "BUN_BE_BUN"]) if (env[key]) safe[key] = env[key];
+  if (trial) {
+    if (env.CHRONA_CONTENT) safe.CHRONA_CONTENT = "/tmp/content";
+    if (env.CHRONA_RESOURCES) safe.CHRONA_RESOURCES = env.CHRONA_RESOURCES;
+    safe.CHRONA_SCRATCH = "/tmp/scratch";
+    if (env.CHRONA_MODULE_BINDINGS) safe.CHRONA_MODULE_BINDINGS = env.CHRONA_MODULE_BINDINGS;
+  }
+  return { program: jail, argv: args, env: safe };
+}
+function withScratch(env: Record<string, string>, launch: () => ReturnType<typeof spawnSupervised>, isolated = false) {
+  if (isolated) return launch();
+  delete env.CHRONA_SCRATCH;
+  if (!env.CHRONA_RESOURCES) return launch();
+  const declared = JSON.parse(env.CHRONA_RESOURCES) as Record<string, { kind: string }>;
+  if (!Object.values(declared).some(resource => ["temporary", "cache"].includes(resource.kind))) return launch();
+  const root = mkdtempSync(join(tmpdir(), "chrona-scratch-"));
+  env.CHRONA_SCRATCH = root;
+  const release = () => rmSync(root, { recursive: true, force: true });
+  try {
+    const task = launch();
+    const exited = task.exited.then(result => {
+      if (result.stop.treeClean) release();
+      return result;
+    });
+    return { ...task, exited };
+  } catch (error) { release(); throw error; }
+}
 export function createScriptSandbox({ executionMode = "trusted-local", dataDir, timeoutMs = 60_000, maxOutputBytes = 64 * 1024,
   moduleSdk = fileURLToPath(new URL("../../../app-sdk", import.meta.url)), processHelper, resources }: {
   executionMode?: "trusted-local"; dataDir?: string; timeoutMs?: number; maxOutputBytes?: number;
@@ -141,18 +185,22 @@ export function createScriptSandbox({ executionMode = "trusted-local", dataDir, 
     const supervision = processCapability({ helperPath: processHelper });
     if (!supervision.available) throw new Error(supervision.reason ?? "Native process supervision unavailable");
     const stopReceipt = dirs.ipcEndpoint ? moduleHostReceipt(dataDir ?? dirname(data), env) : undefined;
-    return spawnAccounted(interpreter, command.argv, { cwd: code, env, helperPath: processHelper, stopReceipt }, dirs, resources);
+    const target = needsIsolation(dirs) ? isolatedTool(command, code, sdk, env, dirs.trial) : { program: interpreter, argv: command.argv, env };
+    return withScratch(target.env, () => spawnAccounted(target.program, target.argv,
+      { cwd: code, env: target.env, helperPath: processHelper, stopReceipt }, dirs, resources), dirs.trial);
   }
   const supervision = processCapability({ helperPath: processHelper });
   return {
     health: { available: supervision.available, isolated: false },
+    isolatedTrial: process.platform === "linux" && !!Bun.which("bwrap"),
     supervision,
-    startModule({ codeDir, dataDir: moduleData, contentDir, env, entry, ipcEndpoint, ipcToken, identity, workspaceId }: {
-      codeDir: string; dataDir: string; workspaceId?: string;
+    startModule({ trial, stateless, codeDir, dataDir: moduleData, contentDir, env, entry, ipcEndpoint, ipcToken, identity, workspaceId }: {
+      trial?: boolean; stateless?: boolean; codeDir: string; dataDir: string; workspaceId?: string;
       contentDir?: string; env?: Record<string, string>; entry: ModuleEntry; identity?: ModuleDirs["identity"]; network?: boolean } & ModuleTransport) {
       const endpoint = /^tcp:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(ipcEndpoint);
-      if (!endpoint || Number(endpoint[1]) > 65535 || !/^[0-9a-f]{64}$/.test(ipcToken)) throw new Error("Invalid module transport credentials");
-      const task = spawnModule({ codeDir, dataDir: moduleData, contentDir, ipcEndpoint, ipcToken, env, identity, workspaceId }, entry), child = task.process;
+      if ((!trial && !stateless && (!endpoint || Number(endpoint[1]) > 65535)) || !/^[0-9a-f]{64}$/.test(ipcToken)) throw new Error("Invalid module transport credentials");
+      const task = spawnModule({ trial, stateless, codeDir, dataDir: moduleData, contentDir, ipcEndpoint, ipcToken, env, identity, workspaceId }, entry);
+      const child = task.process;
       child.stdin!.end();
       child.stdout!.resume();
       let errors = Buffer.alloc(0), line = "", dropping = false;
@@ -182,13 +230,15 @@ export function createScriptSandbox({ executionMode = "trusted-local", dataDir, 
         stderr: () => errors.toString("utf8") + (dropping ? "[oversized stderr line omitted]" : line ? "[incomplete stderr line omitted]" : ""), kill: task.stop };
     },
     /** One-shot run with JSON on stdin for version tests and data migrations. */
-    async runModule({ codeDir, dataDir: moduleData, contentDir, entry, input, timeoutMs: runTimeout = timeoutMs,
+    async runModule({ codeDir, dataDir: moduleData, contentDir, resources, entry, input, timeoutMs: runTimeout = timeoutMs,
       maxOutputBytes: outputLimit = maxOutputBytes }: { codeDir: string; dataDir: string; contentDir?: string; entry: string;
+      resources?: import("@chrona/contracts/steward").ModuleManifest["storage"];
       input: unknown; network?: boolean; timeoutMs?: number; maxOutputBytes?: number }): Promise<ScriptSandboxResult> {
       limits(runTimeout, outputLimit);
       runtime(entry);
       let task: ReturnType<typeof spawnSupervised>;
-      try { task = spawnModule({ codeDir, dataDir: moduleData, contentDir }, entry); }
+      try { task = spawnModule({ codeDir, dataDir: moduleData, contentDir,
+        env: resources ? { CHRONA_RESOURCES: JSON.stringify(resources) } : {} }, entry); }
       catch (error) { return { status: "unavailable", output: "", error: error instanceof Error ? error.message : "模块运行环境不可用" }; }
       const child = task.process;
       return new Promise((resolve, reject) => {

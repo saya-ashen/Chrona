@@ -5,8 +5,8 @@ import { KERNEL_MODULE_NAMES, LOCAL_CAPABILITY_NAMES, moduleManifestSchema } fro
 import { storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
 import { testDb } from "../__testing__/test-db";
 import { moduleContext } from "./module-context";
-import { activateIn } from "./module-generation";
-import { rollback } from "./module-activation";
+import { activateGeneration, activateIn } from "./module-generation";
+import { buildManagedChange } from "./generation-store";
 import { buildPending } from "./module-build";
 import { requestStatus} from "./module-status";
 import { assertExternalModule, assertExternalName, assertModuleOperation, moduleCapabilities, moduleIdentity } from "./module-identity";
@@ -39,6 +39,7 @@ async function fixture() {
 test("an ordinary external entry accepts checked updates, rollback and deletion", async () => {
   const name = "ordinary-entry";
   const f = await fixture(), app = await f.app(name);
+  const prior = await f.db.$transaction(tx => buildManagedChange(f.context, tx, name, { hash: app.oldHash }));
   expect(moduleIdentity(app)).toMatchObject({ origin: "external", capabilities: { build: true, propose: true, activate: true, update: true, rollback: true, remove: true, install: false } });
   for (const operation of ["build", "propose", "activate", "update", "rollback"] as const) {
     expect(() => assertModuleOperation(app, operation)).not.toThrow();
@@ -47,7 +48,7 @@ test("an ordinary external entry accepts checked updates, rollback and deletion"
   for (const operation of ["remove", "install"] as const) expect(() => assertModuleOperation(app, operation)).not.toThrow();
   await f.db.$transaction(tx => activateIn(f.context, tx, { moduleId: app.id, hash: app.nextHash, reason: "activate" }));
   expect(await f.db.module.findUniqueOrThrow({ where: { id: app.id } })).toMatchObject({ activeHash: app.nextHash });
-  await rollback(f.context, app.id, app.oldHash);
+  await activateGeneration(f.context, prior.id);
   expect(await f.db.module.findUniqueOrThrow({ where: { id: app.id } })).toMatchObject({ activeHash: app.oldHash });
 });
 
@@ -115,6 +116,8 @@ test("ordinary application activation preserves pause and independent timer stat
   expect(moduleManifestSchema.safeParse({ ...app.manifest, triggers: [{ id: "daily", schedule: { kind: "daily", time: "09:00" } }] }).success).toBe(false);
   const dynamic = await f.db.timer.create({ data: { workspaceId: f.workspace.id, moduleId: app.id, rule: { kind: "at", at: "2026-12-01T12:00:00Z" }, payload: { task: "later" }, timerId: "later", nextAt: new Date("2026-12-01T12:00:00Z") } });
   const independentlyPaused = await f.db.timer.create({ data: { workspaceId: f.workspace.id, moduleId: app.id, rule: { kind: "at", at: "2026-12-01T12:00:00Z" }, payload: { task: "manual" }, timerId: "manual", status: "paused" } });
+  const prior = await f.db.$transaction(tx => buildManagedChange(f.context, tx, app.name, { hash: app.oldHash }));
+  await activateGeneration(f.context, prior.id);
   await requestStatus(f.context, app.id, "paused", "maintenance");
   await f.db.$transaction(tx => activateIn(f.context, tx, { moduleId: app.id, hash: app.nextHash, reason: "activate" }));
   expect((await f.db.module.findUniqueOrThrow({ where: { id: app.id } }))).toMatchObject({ activeHash: app.nextHash, status: "paused" });

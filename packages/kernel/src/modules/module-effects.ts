@@ -1,6 +1,5 @@
-import { rollbackFailedStart } from "./module-generation";
 import { callWithToolDelegations } from "./tool-delegation";
-import { currentCallerManifest } from "./module-owner";
+
 import { publicCallError, publicCallReason } from "./module-call-error";
 import type { Prisma } from "@chrona/db";
 import { type ModuleCall, type moduleCallReplySchema } from "@chrona/contracts/steward";
@@ -10,6 +9,7 @@ import { CallError, callStatus, callSync, drainCalls, enqueueCall, type CallOrig
 import { notifyLifecycle } from "../notify-user";
 import { moduleContext } from "./module-context";
 import { moduleIncidents } from "./module-diagnostics";
+import { recoverStable } from "./module-generation";
 import { pauseIn } from "./module-status";
 import { moduleFailurePolicy } from "./module-failure-policy";
 import { fenceAgentModuleIn, abortDrainedAgentRuns } from "../agent/module-drain";
@@ -54,14 +54,14 @@ async function routedCall(ports: StewardPorts, scope: CallScope, call: Extract<M
     if (!queued.duplicate) void drainCalls(ports, scope.workspaceId).catch(error => console.error(JSON.stringify({ component: "module-effects", event: "drain_calls.failed", workspaceId: scope.workspaceId, error: String(error).slice(0, 2000) })));
     return { id: call.id, result: queued };
   } catch (error) {
-    if (error instanceof CallError && error.code !== "unknown") await recordRejectedCall(ports, { moduleId: scope.moduleId, hash: scope.hash, moduleRunId: scope.moduleRunId, eventKey: scope.eventKey, method: "call", createdAt: ports.now(), key: JSON.stringify(target), status: "rejected", error: error.code });
+    if (key && error instanceof CallError && error.code !== "unknown") await recordRejectedCall(ports, { moduleId: scope.moduleId, hash: scope.hash, moduleRunId: scope.moduleRunId, eventKey: scope.eventKey, method: "call", createdAt: ports.now(), key: JSON.stringify(target), status: "rejected", error: error.code });
     return failed(call.id, error);
   }
 }
 
 /** The module channel carries only routed calls (v2-10). */
 export async function handleModuleCall(ports: StewardPorts, scope: CallScope, call: ModuleCall): Promise<Reply> {
-  if (!await currentCallerManifest(ports.db, scope.workspaceId, { kind: "module", module: scope.manifest.name, moduleId: scope.moduleId, hash: scope.hash })) return failed(call.id, new CallError("forbidden", "Application caller is no longer active and approved"));
+
   if (call.method === "call") return routedCall(ports, scope, call);
   try { return { id: call.id, result: await callStatus(ports, originOf(scope), call.params) as Extract<Reply, { result: unknown }>["result"] }; }
   catch (error) { return failed(call.id, error); }
@@ -80,14 +80,17 @@ export async function pauseFailedModule(ports: StewardPorts, execution: ModuleEx
   });
   if (!fenced) return;
   await abortDrainedAgentRuns(ports, workspaceId, fenced.runIds);
-  await ports.db.$transaction(async tx => {
+  const paused = await ports.db.$transaction(async tx => {
     await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${workspaceId}`;
     const module = await tx.module.findFirst({ where: { ...where, activationId: fenced.receiverActivationId } });
     if (!module || !(await moduleFailurePolicy(tx, execution))?.shouldPause) return;
     const incident = (await moduleIncidents(tx, workspaceId, moduleId)).find(item => item.activationId === activationId && item.evidence.runId === runId);
     await pauseIn(moduleContext(ports, workspaceId), tx, moduleId, { source: "automatic", reason: "连续三次失败", incidentId: incident?.id });
     await notifyLifecycle(tx, ports, workspaceId, `module:${moduleId}:paused:${execution.firedAt.toISOString()}`, { kind: "module-paused", app: module.name, module: moduleId });
+    return tx.workspace.findUniqueOrThrow({ where: { id: workspaceId }, select: { publicationId: true } });
   });
+  if (paused?.publicationId) await recoverStable(moduleContext(ports, workspaceId), { moduleId, hash, publicationId: paused.publicationId })
+    .catch(() => console.error(JSON.stringify({ component: "module-supervisor", event: "stable_recovery_blocked", moduleId })));
 }
 
-registerModuleEffects({ handleModuleCall, pauseFailedModule, rollbackFailedStart });
+registerModuleEffects({ handleModuleCall, pauseFailedModule });

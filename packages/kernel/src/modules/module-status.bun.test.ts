@@ -1,3 +1,5 @@
+import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { afterEach, expect, test } from "bun:test";
 import { testDb } from "../__testing__/test-db";
 import { notices } from "../__testing__/test-notices";
@@ -13,19 +15,23 @@ afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await 
 async function fixture() {
   const db = testDb(); cleanups.push(() => db.$disconnect());
   const workspace = await db.workspace.create({ data: { name: "pause" } });
-  const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", activeHash: "v1" } });
+  const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", dataSchema: 1 } });
   let now = new Date("2026-11-04T12:00:00Z");
-  const ports = { db, dataDir: "/not-used-for-pause", publicUrl: null, now: () => now };
+  const dataDir = await mkdtemp("/tmp/chrona-pause-");
+  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  await mkdir(dataDir + "/platform");
+  const ports = { db, dataDir, publicUrl: null, now: () => now };
   const context = moduleContext(ports, workspace.id);
-  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", manifest: moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "example", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] }), source: "user", status: "approved", intent: {}, report: {} } });
-  const { activationId } = await db.$transaction(tx => recordModuleActivation(context, tx, { moduleId: module.id, previousHash: null, hash: "v1" }));
+  const hash = await installTestModuleVersion(ports, module, moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "example", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] }));
+  const { activationId } = await db.$transaction(tx => recordModuleActivation(context, tx, { moduleId: module.id, previousHash: null, hash }));
   // Deliberately opaque rule: lifecycle governance must never interpret calendar schemas.
   const schedule = (status = "active") => db.timer.create({ data: {
     workspaceId: workspace.id, moduleId: module.id, timerId: crypto.randomUUID(), rule: {}, status,
     nextAt: status === "active" ? now : null,
   } });
   const status = (value: "active" | "paused", source = "owner", reason = source) => db.$transaction(tx => setStatusIn(context, tx, module.id, value, { source, reason }));
-  const failure = async (hash = "v1") => {
+  const activationHash = hash;
+  const failure = async (hash = activationHash) => {
     const run = await db.moduleRun.create({ data: { moduleId: module.id, hash, triggerId: "daily", firedAt: now, error: "disconnected", exitCode: -1 } });
     await db.$transaction(async tx => {
       await recordModuleFailure(tx, { workspaceId: workspace.id, moduleId: module.id, activationId, hash, now, retry: false, evidence: {
@@ -53,7 +59,9 @@ test("three failures pause the module, preserving timers and incident evidence",
     expect.objectContaining({ id: paused.id, status: "paused", nextAt: null }),
   ]));
   expect(await notices(f.db, { kind: "module-paused" })).toHaveLength(1);
+  expect(await f.db.publication.count()).toBe(1);
   await f.status("active");
+  expect(await f.db.publication.count()).toBe(1);
   expect(await f.db.timer.count({ where: { status: "active" } } )).toBe(1);
   expect((await f.audit("module_enabled")).details).toEqual({ source: "owner" });
 });

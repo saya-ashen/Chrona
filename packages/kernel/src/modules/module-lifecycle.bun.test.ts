@@ -8,7 +8,7 @@ import { moduleSupervisor } from "./module-supervisor";
 import { createModules } from "./modules";
 import { testModuleProcess } from "../__testing__/module-test-process";
 import { testDb } from "../__testing__/test-db";
-import { installTestModuleVersion, seedTestModuleRelease } from "../__testing__/module-release-test-fixture";
+import { installTestModuleVersion, seedTestModuleRelease, selectTestVersion } from "../__testing__/module-release-test-fixture";
 import { moduleContext } from "./module-context";
 import { propose } from "./module-proposal";
 import type { StewardPorts } from "../ports";
@@ -36,10 +36,11 @@ async function fixture() {
       const candidate = await propose(moduleContext(ports, workspace.id), { root: resources, dir: name, expectedHash: material.hash, intent: { changes: ["Offline release fixture"] } }, "user");
       const moduleId = candidate.moduleId!, activeHash = candidate.hash;
       await db.moduleVersion.update({ where: { moduleId_hash: { moduleId, hash: activeHash } }, data: { status: "approved" } });
-      module = await db.module.update({ where: { id: moduleId }, data: { activeHash } });
       await cp(code, join(dataDir, "platform/store", activeHash), { recursive: true });
+      await selectTestVersion(ports, moduleId, activeHash);
+      module = await db.module.findUniqueOrThrow({ where: { id: moduleId } });
     } else {
-      module = await db.module.create({ data: { workspaceId: workspace.id, name, activeHash: name } });
+      module = await db.module.create({ data: { workspaceId: workspace.id, name } });
       module.activeHash = await installTestModuleVersion(ports, module, manifest);
     }
     const caller: Caller = { kind: "module", module: name, moduleId: module.id, hash: module.activeHash! };
@@ -83,7 +84,7 @@ test("web removal approval backs up data, removes the app and schedules, and cle
   const f = await fixture(), data = join(f.dataDir, "platform", "data", f.target.id);
   await mkdir(data, { recursive: true }); await writeFile(join(data, "mail.json"), "[1]");
   const timer = await f.db.timer.create({ data: { workspaceId: f.workspace.id, moduleId: f.target.id, timerId: "retained mail timer", rule: { kind: "every", minutes: 60 }, status: "active", nextAt: f.ports.now() } });
-  const result = await f.call("modules.remove", { moduleId: f.target.id, reason: "用户在网页申请删除应用" }) as { status: string; approvalId: string };
+  const result = await f.call("modules.remove", { moduleId: f.target.id, deleteData: true, reason: "用户在网页申请删除应用" }) as { status: string; approvalId: string };
   expect(result.status).toBe("pending_approval");
   expect(await f.db.module.findUnique({ where: { id: f.target.id } })).not.toBeNull();
   expect(await f.db.timer.findUniqueOrThrow({ where: { id: timer.id } })).toMatchObject({ status: "active" });
@@ -98,7 +99,7 @@ test("web removal approval backs up data, removes the app and schedules, and cle
   const audit = await f.db.audit.findFirstOrThrow({ where: { kind: "module_removed", subjectId: f.target.id } });
   expect(await readFile(join((audit.details as { backup: string }).backup, "data", "mail.json"), "utf8")).toBe("[1]");
   const pi = await f.app("pi", [], true);
-  const removePi = await f.call("modules.remove", { moduleId: pi.id, reason: "remove ordinary Provider application" }) as { status: string; approvalId: string };
+  const removePi = await f.call("modules.remove", { moduleId: pi.id, deleteData: true, reason: "remove ordinary Provider application" }) as { status: string; approvalId: string };
   expect(removePi.status).toBe("pending_approval");
   expect(await f.db.module.findUniqueOrThrow({ where: { id: pi.id } })).toMatchObject({ activeHash: pi.activeHash });
   expect(await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: pi.id, hash: pi.activeHash! } } })).toMatchObject({ source: "user", status: "approved", report: { tests: [] } });
@@ -107,7 +108,7 @@ test("web removal approval backs up data, removes the app and schedules, and cle
   expect(await f.db.moduleVersion.count({ where: { moduleId: pi.id } })).toBe(0);
   expect(await f.db.audit.findFirstOrThrow({ where: { kind: "module_removed", subjectId: pi.id } })).toMatchObject({ details: { hash: pi.activeHash } });
   const owner: Caller = { kind: "owner", via: "test" };
-  const removeWeb = await f.call("modules.remove", { moduleId: f.entry.id, reason: "remove ordinary application" }, owner) as { status: string; approvalId: string };
+  const removeWeb = await f.call("modules.remove", { moduleId: f.entry.id, deleteData: true, reason: "remove ordinary application" }, owner) as { status: string; approvalId: string };
   expect(removeWeb.status).toBe("pending_approval");
   expect(await f.db.module.findUniqueOrThrow({ where: { id: f.entry.id } })).toMatchObject({ activeHash: f.entry.activeHash });
   await f.call("approvals.resolve", { approval: removeWeb.approvalId, decision: "approve" }, owner);

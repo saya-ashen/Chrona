@@ -25,6 +25,11 @@
 
 | ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `SDK-078` | Bun 模块启动时提供声明的重建函数 | `storage.prepareDerived` | 按来源顺序重建缺失或版本变化的派生目录；并发合并，重启复用，来源版本变化传递给下游 | 仅发布完整目录；失败可重试，不覆盖旧版，未准备不得读取；业务写入后增量更新由应用负责 | `Integration` [`[SDK-078]`](../../packages/host/src/runtime/script-sandbox.bun.test.ts) | `implemented` |
+| `SDK-076` | 声明临时、缓存或派生资源 | 访问具名目录 | 临时及缓存随实例结束释放，派生数据按声明版本隔离 | 缺少宿主临时根时拒绝，派生来源不得成环或使用易失资源 | `Integration` [`[SDK-076]`](../../packages/host/src/runtime/script-sandbox.bun.test.ts) | `implemented` |
+| `SDK-075` | 模块采用具名资源 | `storage.resource` | 宿主和 SDK 测试子进程按运行包传入资源声明，命名 KV、SQLite、Blob、文件树各自隔离，文件树须指定 data 或 content，只有前者可在私有数据迁移中使用 | 未声明、类型错配、越界或链接拒绝；trusted-local 仍有宿主权限 | `Integration` [`packages/app-sdk/storage.bun.test.ts`](../../packages/app-sdk/storage.bun.test.ts) `[SDK-075]` | `implemented` |
+| `SDK-074` | 模块打开既有库、处理附件或执行离线升级 | chrona/storage | 具名库支持只读、整数与完整性校验，附件支持分块读写 | 不支持的版本、路径越界或不完整数据失败 | `Integration` storage.bun.test.ts | `implemented` |
+| `SDK-073` | 应用有私有目录 | 通过 chrona/storage 读写 | SQLite、KV 和附件隔离并可重新打开 | 无目录或非法名称拒绝访问，查询缺失键不创建库 | `Unit` [存储测试](../../packages/app-sdk/storage.bun.test.ts) | `implemented` |
 | `SDK-001` | 分页读取接口存在 nextCursor | readItems | 持续取页至 null cursor | 游标不前进时报错 | `Unit` ([`packages/app-sdk/helpers.bun.test.ts`](../../packages/app-sdk/helpers.bun.test.ts)，`readItems follows pages until null cursor and rejects non-advancing cursors`) | `tested` |
 | `SDK-002` | 有空页与筛选条件 | readItems | 空页仍继续且保留筛选 | 长游标环报错 | `Unit` ([`packages/app-sdk/helpers.bun.test.ts`](../../packages/app-sdk/helpers.bun.test.ts)，`readItems preserves filters across empty pages and rejects a longer cursor cycle`) | `tested` |
 | `SDK-003` | 声明的符号依赖已有实际绑定 | applicationCall | 解析为应用目标并保留回执 key | 参数里错误的 command-key 别名拒绝 | `Unit` ([`packages/app-sdk/helpers.bun.test.ts`](../../packages/app-sdk/helpers.bun.test.ts)，`applicationCall resolves symbolic dependencies, preserves receipt query keys and rejects command-key aliases in args`) | `tested` |

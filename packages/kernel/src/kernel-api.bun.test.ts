@@ -16,6 +16,15 @@ import type { StewardPorts } from "./ports";
 
 const cleanup: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
+async function publishFixture(f: Awaited<ReturnType<typeof fixture>>, snapshot: { sources: Record<string, string>; managed?: Record<string, string> }) {
+  const { moduleContext } = await import("./modules/module-context");
+  const { buildGeneration } = await import("./modules/generation-store");
+  const { activateGeneration } = await import("./modules/module-generation");
+  const context = moduleContext(f.ports, f.workspace.id);
+  const rows = await f.db.module.findMany({ where: { workspaceId: f.workspace.id } });
+  const target = await buildGeneration(context, snapshot, Object.fromEntries(rows.map(row => [row.name, row.activeHash!])));
+  return activateGeneration(context, target.id);
+}
 async function fixture(handler?: Parameters<typeof testModuleProcess>[0]) {
   registerSystemModules();
   const db = testDb(), dataDir = await mkdtemp("/tmp/chrona-api-");
@@ -26,7 +35,7 @@ async function fixture(handler?: Parameters<typeof testModuleProcess>[0]) {
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(time), sandbox: { available: true, isolated: true, startModule: peer.startModule } };
   cleanup.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   async function app(name: string, admin = false, uses = ["*"]) {
-    const row = await db.module.create({ data: { workspaceId: workspace.id, name, activeHash: `${name}-v1` } });
+    const row = await db.module.create({ data: { workspaceId: workspace.id, name, dataSchema: 1, activeHash: `${name}-v1` } });
     const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, admin, uses, keepAlive: true, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "observe", description: "Observe", visibility: ["modules", "owner"], parameters: { type: "object", properties: {} }, output: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } }] });
     row.activeHash = await installTestModuleVersion(ports, row, manifest);
     const origin = { ...kernelOrigin(workspace.id), caller: { kind: "module" as const, module: name, moduleId: row.id, hash: row.activeHash! } };
@@ -35,14 +44,154 @@ async function fixture(handler?: Parameters<typeof testModuleProcess>[0]) {
   return { db, ports, workspace, app, received, advance: (ms: number) => { time += ms; }, owner: { ...kernelOrigin(workspace.id), caller: { kind: "owner" as const, via: null } } };
 }
 
-test("[KERNEL-001] [KERNEL-208] seven public namespaces expose exactly 51 tools; old names are rejected", async () => {
+test("[KERNEL-001] [KERNEL-208] seven public namespaces expose exactly 52 tools; old names are rejected", async () => {
   const f = await fixture();
   expect(listSystemModules().map(row => row.name).sort()).toEqual(["activity", "agent", "approvals", "modules", "secrets", "settings", "timers"]);
-  expect(listSystemModules().flatMap(row => row.tools)).toHaveLength(51);
-  expect(listSystemModules().find(row => row.name === "agent")?.tools.map(tool => tool.name).sort()).toEqual(["inspect", "native", "providers", "read", "recover", "register", "run", "stop", "write"]);
-  for (const target of ["modules.reference", "modules.diagnostics", "modules.admit-candidates", "modules.candidate-check"]) await expect(callSync(f.ports, f.owner, target, {})).rejects.toMatchObject({ code: "not_found" });
+  expect(listSystemModules().flatMap(row => row.tools)).toHaveLength(52);
+  expect(listSystemModules().find(row => row.name === "agent")?.tools.map(tool => tool.name).sort()).toEqual(["inspect", "native", "providers", "prune", "read", "recover", "register", "run", "stop", "write"]);
+  for (const target of ["modules.rollback", "modules.reference", "modules.diagnostics", "modules.admit-candidates", "modules.candidate-check"]) await expect(callSync(f.ports, f.owner, target, {})).rejects.toMatchObject({ code: "not_found" });
   const page = await callSync(f.ports, f.owner, "modules.list", { limit: 1 });
   expect(page.output).toMatchObject({ items: [], nextCursor: null });
+});
+
+test("[KERNEL-236] [KERNEL-228] managed changes use published source ownership and compare both revisions", async () => {
+  const f = await fixture(), web = await f.app("web", true);
+  const probe = await f.app("probe");
+  const source = { sources: { "chrona.config.ts": "export const systemConfig = {modules:{web:{}, ...managedModules()}};",
+    "probe.ts": "export const moduleConfig = {};" }, managed: { probe: "probe.ts" } };
+  const preview = async (generation: unknown) => {
+    const { output } = await callSync(f.ports, web.origin, "modules.compatibility", { generation });
+    return (output as { generation: { revision: string; planId: string; baseline: string } }).generation;
+  };
+  const first = await preview(source);
+  const { baseline } = await publishFixture(f, source);
+  const published = await f.db.publication.count();
+  const change = { name: "probe", replacement: "export const moduleConfig = {enabled: false};" };
+  const patch = { baseline, revision: first.revision, change };
+  expect(await preview(patch)).toMatchObject({ changes: [{ name: "probe", enabled: false }] });
+  expect(await preview({ ...patch, change: [change] })).toEqual(await preview(patch));
+  await expect(preview({ ...patch, change: [change, change] })).rejects.toThrow("distinct");
+  const rewritten = { baseline, sources: { "chrona.config.ts": "export const systemConfig = {modules:{web:{},probe:{}}};" } };
+  const fresh = await preview(rewritten);
+  await expect(callSync(f.ports, web.origin, "modules.switch", { generation: rewritten, planId: fresh.planId }, { key: "replace" }))
+    .rejects.toThrow("managed");
+  const managed = { ...patch, change: { ...change, replacement: "// retained\nexport const moduleConfig = {};" } };
+  const { storeTestModuleMaterial } = await import("./__testing__/module-release-test-fixture");
+  const manifest = { ...probe.manifest, version: "0.2.0" };
+  const newer = await storeTestModuleMaterial(f.ports.dataDir + "/platform", manifest, "newer");
+  await f.db.moduleVersion.create({ data: { moduleId: probe.row.id, hash: newer, manifest, source: "user", status: "approved", intent: {}, report: {} } });
+  const revised = await preview(managed);
+  expect(newer).not.toBe(probe.row.activeHash);
+  expect(revised).toMatchObject({ changes: [] });
+  expect(revised.revision).not.toBe(first.revision);
+  await expect(preview({ ...patch, change: { ...change, name: "web" } })).rejects.toThrow("explicitly managed");
+  expect(await preview({ baseline, revision: first.revision, kernel: { timezone: "UTC" } })).toMatchObject({ kernelChanges: ["timezone"] });
+  await expect(preview({ ...patch, baseline: first.baseline })).rejects.toThrow("generation changed");
+  await expect(preview({ ...patch, revision: "0".repeat(64) })).rejects.toThrow("revision changed");
+  expect(await f.db.publication.count()).toBe(published);
+  const reply = await callSync(f.ports, web.origin, "modules.switch", { generation: managed, planId: revised.planId }, { key: "managed" });
+  expect(reply.output).toMatchObject({ status: "configured" });
+  await expect(preview(patch)).rejects.toThrow("revision changed");
+});
+
+test("[KERNEL-239] stateless failure cannot replace one member of a generation", async () => {
+  const { moduleContext } = await import("./modules/module-context");
+  const { recordModuleActivation, updateModuleEvolution } = await import("./modules/module-evolution");
+  const { currentGeneration, previewSource, switchSource } = await import("./modules/generation-preview");
+  const f = await fixture(), context = moduleContext(f.ports, f.workspace.id);
+  async function prepare(name: string) {
+    const tool = await f.app(name), manifest = { ...tool.manifest, keepAlive: false, uses: [], stateless: true as const,
+      tools: tool.manifest.tools.map(item => ({ ...item, readOnly: true as const })) };
+    const old = await installTestModuleVersion(f.ports, tool.row, manifest, "old");
+    const hash = await installTestModuleVersion(f.ports, tool.row, { ...manifest, version: "0.2.0" }, "new");
+    const moduleId = tool.row.id, workspaceId = f.workspace.id;
+    await f.db.module.update({ where: { id: moduleId }, data: { activeHash: old, dataSchema: 1 } });
+    const { activationId } = await recordModuleActivation(context, f.db, { moduleId, hash: old, previousHash: null });
+    await updateModuleEvolution(f.db, { workspaceId, moduleId, hash: old, activationId, capability: "tool:observe", now: f.ports.now() });
+    return { moduleId, old, hash };
+  }
+  const left = await prepare("left"), right = await prepare("right");
+  const source = { sources: { "chrona.config.ts": "export const systemConfig = " + JSON.stringify({ modules: {
+    left: {}, right: {},
+  } }) } };
+  await publishFixture(f, source);
+  const { generation } = await previewSource(f.ports, f.workspace.id, source);
+  await switchSource(f.ports, f.workspace.id, source, generation.planId, "user");
+  f.ports.sandbox!.startModule = () => { throw new Error("fixture start failure"); };
+  const fail = (hash: string) => moduleSupervisor(f.ports).deliver(left.moduleId, hash, { trigger: {
+    kind: "tool", id: "observe", args: {}, caller: { kind: "owner", via: null }, firedAt: f.ports.now().toISOString(),
+  }, params: {}, now: f.ports.now().toISOString() });
+  await expect(fail(left.hash)).rejects.toThrow();
+  const active = async (id: string) => (await f.db.module.findUniqueOrThrow({ where: { id } })).activeHash;
+  expect(await active(left.moduleId)).toBe(left.hash);
+  expect(await active(right.moduleId)).toBe(right.hash);
+  expect(await currentGeneration(f.ports, f.workspace.id)).toMatchObject({ last: { status: "failed", current: true } });
+  expect(await f.db.audit.count({ where: { kind: "module_rollback" } })).toBe(0);
+});
+
+test("[KERNEL-232] [KERNEL-226] online switch binds the preview, refuses other admins and leaves stateful apps on their version", async () => {
+  const f = await fixture(), web = await f.app("web", true), other = await f.app("other", true), tool = await f.app("probe");
+  const stateless = { ...tool.manifest, keepAlive: false, uses: [], stateless: true as const,
+    tools: tool.manifest.tools.map(item => ({ ...item, readOnly: true as const })) };
+  const old = await installTestModuleVersion(f.ports, tool.row, stateless, "old");
+  const hash = await installTestModuleVersion(f.ports, tool.row, { ...stateless, version: "0.2.0" }, "new");
+  await f.db.module.update({ where: { id: tool.row.id }, data: { activeHash: old, dataSchema: 1 } });
+  const generation = { sources: { "chrona.config.ts": "export const systemConfig = " + JSON.stringify({ modules: { web: {}, other: {}, probe: {} } }) } };
+  await publishFixture(f, generation);
+  const published = await f.db.publication.count();
+  const preview = await callSync(f.ports, web.origin, "modules.compatibility", { generation });
+  const { planId } = (preview.output as { generation: { planId: string } }).generation;
+  const apply = (origin: typeof web.origin, key: string, plan = planId) =>
+    callSync(f.ports, origin, "modules.switch", { generation, planId: plan }, { key });
+  await expect(apply(other.origin, "other")).rejects.toMatchObject({ code: "forbidden" });
+  await expect(apply(web.origin, "wrong", "b".repeat(64))).rejects.toThrow();
+  expect((await apply(web.origin, "exact")).output).toMatchObject({ status: "awaiting-verification" });
+  expect((await f.db.module.findUniqueOrThrow({ where: { id: tool.row.id } })).activeHash).toBe(hash);
+  const latest = await callSync(f.ports, web.origin, "modules.compatibility", { currentGeneration: true });
+  expect(latest.output).toMatchObject({ generation: { last: { planId,
+    observations: [{ name: "probe", status: "awaiting-verification" }] } } });
+  expect(JSON.stringify(latest.output)).not.toContain("systemConfig");
+  await expect(apply(web.origin, "stale")).rejects.toThrow();
+  const stateful = { sources: { "chrona.config.ts": "export const systemConfig = " +
+    JSON.stringify({ modules: { web: {}, other: {}, probe: { hash: tool.row.activeHash } } }) } };
+  const again = await callSync(f.ports, web.origin, "modules.compatibility", { generation: stateful });
+  const reviewed = (again.output as { generation: { planId: string } }).generation;
+  await expect(callSync(f.ports, web.origin, "modules.switch", { generation: stateful, planId: reviewed.planId }, { key: "unsafe" }))
+    .rejects.toThrow("maintenance");
+  expect(await f.db.publication.count()).toBe(published + 1);
+  const selected = (latest.output as { generation: { history: { generationId: string }[]; baseline: string } }).generation;
+  const historical = { generationId: selected.history[1]!.generationId, baseline: selected.baseline };
+  expect(historical).toEqual({ generationId: expect.stringMatching(/^[a-f0-9]{64}$/), baseline: expect.stringMatching(/^[a-f0-9]{64}$/) });
+  const review = (await callSync(f.ports, web.origin, "modules.compatibility", { generation: historical })).output as {
+    generation: { planId: string; maintenance: boolean } };
+  expect(review.generation.maintenance).toBe(false);
+  const restore = (planId: string) => callSync(f.ports, web.origin, "modules.switch", { generation: historical, planId }, { key: crypto.randomUUID() });
+  await expect(restore(planId)).rejects.toThrow("fresh plan");
+  const count = await f.db.generation.count();
+  expect((await restore(review.generation.planId)).output).toMatchObject({ generationId: historical.generationId });
+  expect(await f.db.generation.count()).toBe(count);
+  expect((await f.db.module.findUniqueOrThrow({ where: { id: tool.row.id } })).activeHash).toBe(old);
+  await expect(restore(review.generation.planId)).rejects.toThrow("generation changed");
+});
+
+test("[KERNEL-225] online source preview uses the installed baseline without publishing or returning private source", async () => {
+  const f = await fixture(), viewer = await f.app("viewer", false, ["modules.compatibility"]), web = await f.app("web", true);
+  const sources = { "chrona.config.ts": "// private draft\nexport const systemConfig = {modules:{viewer:{enabled:false},web:{}}}" };
+  const preview = (origin: typeof viewer.origin, baseline?: string) =>
+    callSync(f.ports, origin, "modules.compatibility", { generation: { sources, baseline } });
+  await expect(preview(viewer.origin)).rejects.toMatchObject({ code: "forbidden" });
+  await expect(callSync(f.ports, viewer.origin, "modules.compatibility", { currentGeneration: true })).rejects.toMatchObject({ code: "forbidden" });
+  const config = { settingsModuleId: viewer.row.id };
+  await expect(callSync(f.ports, viewer.origin, "modules.compatibility", config)).rejects.toMatchObject({ code: "forbidden" });
+  const before = await callSync(f.ports, web.origin, "modules.compatibility", { currentGeneration: true });
+  const published = await f.db.publication.count();
+  expect(before.output).toMatchObject({ generation: { last: { current: true } } });
+  const result = await preview(web.origin);
+  expect(result.output).toMatchObject({ generation: { changes: [{ name: "viewer", enabled: false }], baseline: expect.any(String) } });
+  expect(JSON.stringify(result.output)).not.toContain("private draft");
+  await expect(preview(web.origin, "a".repeat(64))).rejects.toMatchObject({ code: "conflict" });
+  expect((await f.db.module.findUniqueOrThrow({ where: { id: viewer.row.id } })).status).toBe("active");
+  expect(await f.db.publication.count()).toBe(published);
 });
 
 test("[KERNEL-209] preflight reads actual contracts without submitting or changing versions", async () => {
@@ -126,11 +275,11 @@ test("[INV-003] [KERNEL-002] [KERNEL-187] governance requires both admin and mat
   const restricted = await f.app("restricted", true, ["settings.get"]);
   await expect(callSync(f.ports, restricted.origin, "settings.update", { timezone: "UTC" })).rejects.toMatchObject({ code: "forbidden" });
   await expect(callSync(f.ports, ordinary.origin, "settings.update", { timezone: "UTC" })).rejects.toMatchObject({ code: "forbidden" });
-  expect((await callSync(f.ports, entry.origin, "settings.update", { timezone: "UTC" })).output).toMatchObject({ timezone: "UTC" });
+  await expect(callSync(f.ports, entry.origin, "settings.update", { timezone: "UTC" })).rejects.toMatchObject({ code: "conflict" });
   await expect(callSync(f.ports, { ...entry.origin, beforeDelivery: async () => {
     await f.db.module.update({ where: { id: entry.row.id }, data: { status: "disabled" } });
   } }, "settings.update", { timezone: "Asia/Tokyo" })).rejects.toMatchObject({ code: "forbidden" });
-  expect((await callSync(f.ports, f.owner, "settings.get", {})).output).toMatchObject({ timezone: "UTC" });
+  expect((await callSync(f.ports, f.owner, "settings.get", {})).output).toMatchObject({ timezone: "Asia/Shanghai" });
 });
 
 test("[KERNEL-068] [KERNEL-189] resource queries paginate app metrics and require admin for service counters", async () => {
@@ -214,12 +363,12 @@ test("stored daily wake caps are ignored and the minimum interval remains config
   await f.db.workspace.update({ where: { id: f.workspace.id }, data: {
     settings: { wake: { minIntervalMs: 60_000, dailyLimit: 0, moduleDailyLimit: 0 } },
   } });
-  expect((await callSync(f.ports, f.owner, "settings.update", {})).output).toMatchObject({ wake: { minIntervalMs: 60_000 } });
+  expect((await callSync(f.ports, f.owner, "settings.get", {})).output).toMatchObject({ wake: { minIntervalMs: 60_000 } });
   await callSync(f.ports, app.origin, "timers.set", { id: "check", schedule: { kind: "every", milliseconds: 60_000 } });
   f.advance(60_000);
   await drainTimers(f.ports, f.workspace.id);
   expect(f.received).toHaveLength(1);
-  await callSync(f.ports, f.owner, "settings.update", { wake: { minIntervalMs: 120_000 } });
+  await publishFixture(f, { sources: { "chrona.config.ts": "export const systemConfig = {kernel:{wake:{minIntervalMs:120000}},modules:{clock:{}}};" } });
   f.advance(60_000);
   await drainTimers(f.ports, f.workspace.id);
   expect(f.received).toHaveLength(1);
@@ -251,7 +400,7 @@ test("lifecycle writes expose fixed operations and can be reconciled by the orig
 test("same-name reinstall cannot inherit the old target's call receipt", async () => {
   const f = await fixture(), app = await f.app("receiver");
   const original = await callSync(f.ports, f.owner, { moduleId: app.row.id, tool: "observe" }, {}, { key: "same-key" });
-  await f.db.module.update({ where: { id: app.row.id }, data: { name: "retired-receiver", status: "paused" } });
+  await f.db.module.update({ where: { id: app.row.id }, data: { name: "retired-receiver", status: "paused", activeHash: null } });
   const replacement = await f.app("receiver");
   const fresh = await callSync(f.ports, f.owner, { moduleId: replacement.row.id, tool: "observe" }, {}, { key: "same-key" });
   expect(fresh.callId).not.toBe(original.callId); expect(f.received).toHaveLength(2);
@@ -385,7 +534,7 @@ test("a timer can cancel itself while its handler is running; its late reply can
 
 test("a confirmed null result is replayable without executing the handler twice", async () => {
   const f = await fixture(async () => ({ result: null })), app = await f.app("null-receiver");
-  await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: app.row.id, hash: app.row.activeHash! } }, data: { manifest: { ...app.manifest, tools: [{ ...app.manifest.tools[0]!, output: { type: "null" } }] } } });
+  await installTestModuleVersion(f.ports, app.row, { ...app.manifest, tools: [{ ...app.manifest.tools[0]!, output: { type: "null" } }] });
   const target = { moduleId: app.row.id, tool: "observe" };
   const first = await callSync(f.ports, f.owner, target, {}, { key: "null-result" });
   expect(first.output).toBeNull(); expect(await callSync(f.ports, f.owner, target, {}, { key: "null-result" })).toEqual(first);
@@ -418,7 +567,7 @@ test("public errors retain a bounded recovery reason across keyed replay", async
 test("a paused caller cannot replay a previously successful keyed wire call", async () => {
   const f = await fixture(), app = await f.app("revoked-entry", true);
   const scope = { workspaceId: f.workspace.id, moduleId: app.row.id, hash: app.row.activeHash!, manifest: app.manifest };
-  const request = moduleCallSchema.parse({ id: "wire", method: "call", params: { target: "settings.update", args: { timezone: "UTC" }, key: "before-pause" } });
+  const request = moduleCallSchema.parse({ id: "wire", method: "call", params: { target: "timers.set", args: { id: "pause", schedule: { kind: "every", milliseconds: 120_000 } }, key: "before-pause" } });
   expect(await handleModuleCall(f.ports, scope, request)).toHaveProperty("result");
   await f.db.module.update({ where: { id: app.row.id }, data: { status: "paused" } });
   expect(await handleModuleCall(f.ports, scope, request)).toMatchObject({ error: { code: "forbidden" } });

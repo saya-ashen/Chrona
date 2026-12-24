@@ -11,7 +11,7 @@ import { approvedOperationOutput } from "./module-operation-result";
 type Context = Pick<Parameters<SystemModule["handle"]>[0], "ports" | "workspaceId" | "caller" | "call">;
 type Invocation = Prisma.ModuleInvocationGetPayload<object>;
 type Operation = ReturnType<typeof lifecycleOperationSchema.parse>;
-const actions = ["enable", "disable", "rollback", "remove"];
+const actions = ["enable", "disable", "remove"];
 
 /** The routed call's output is the immutable submission receipt; operation queries derive their own view. */
 export async function moduleOperation({ ports, workspaceId, caller, call }: Context, name: string, args: Record<string, unknown>) {

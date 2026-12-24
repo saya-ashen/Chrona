@@ -19,11 +19,12 @@ export async function checkBuildStartup(context: ModuleContext, staging: string,
   let channel: Awaited<ReturnType<typeof createModuleChannel>> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    channel = await createModuleChannel({ onCall: async call => ({ id: call.id, error: { code: "unavailable",
+    channel = await createModuleChannel({ unix: manifest.stateless, onCall: async call => ({ id: call.id, error: { code: "unavailable",
       message: "Calls unavailable during startup check" } }) });
     const contentDir = manifest.content ? join(data, ".build-content") : undefined;
     if (contentDir) await mkdir(contentDir, { recursive: true });
-    process = context.ports.sandbox.startModule({ codeDir: staging, dataDir: data, ...(contentDir ? { contentDir } : {}),
+    process = context.ports.sandbox.startModule({ stateless: manifest.stateless, codeDir: staging, dataDir: data, ...(contentDir ? { contentDir } : {}),
+      env: manifest.storage ? { CHRONA_RESOURCES: JSON.stringify(manifest.storage) } : {},
       identity: { ...identity, name: manifest.name }, entry: manifest.entry, ipcEndpoint: channel.endpoint, ipcToken: channel.token, network: false });
     const ready = Promise.all([channel.ping(), ...(manifest.listen ? [moduleHttpReady(channel)] : [])]);
     await Promise.race([ready, process.exited.then(() => { throw new Error("Module process exited"); }), new Promise<never>((_, reject) => {
