@@ -1,7 +1,7 @@
 import { providerInteractionSchema } from "@chrona/contracts/steward";
 import { providerRequestStatus, providerRunActive } from "@chrona/domain/steward/provider";
 import type { StewardPorts } from "../ports";
-import { hasLiveProviderInteraction } from "./provider-channel";
+import { liveProviderQuestion } from "./provider-channel";
 import { visibleRunInteractions } from "./provider-journal";
 import { liveRuns } from "../execution/runs";
 import { z } from "zod";
@@ -29,7 +29,7 @@ export async function contextInteractions(ports: StewardPorts, run: { id: string
   return requested.map(row => {
     const question = providerInteractionSchema.parse(row.request);
     return { ...question, status: providerRequestStatus(question,
-      row.status === "pending" ? undefined : row.status as typeof question.status, alive, hasLiveProviderInteraction(ports, workspaceId,
+      row.status === "pending" ? undefined : row.status as typeof question.status, alive, !!liveProviderQuestion(ports, workspaceId,
       run.id, question.id), ports.now()) };
   });
 }

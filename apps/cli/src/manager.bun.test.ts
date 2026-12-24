@@ -43,7 +43,9 @@ async function managerInstance() {
   const command = (...args: string[]) => spawnCli(root, env, "bun-entry.ts", ...args).result;
   async function run(...args: string[]) {
     const result = await command(...args);
-    expect(result.code, result.stderr + result.stdout).toBe(0);
+    const log = Bun.file(join(root, "data/kernel.log"));
+    const diagnostics = result.code && await log.exists() ? await log.text() : "";
+    expect(result.code, result.stderr + result.stdout + diagnostics).toBe(0);
     return result.stdout;
   }
   return { root, env, command, run };

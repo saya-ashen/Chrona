@@ -221,6 +221,10 @@ test("[CLI-044] [DB-051] transfers drafts, saved history, detached generation co
     db.run(`INSERT INTO ModuleVersion(id,moduleId,hash,manifest,intent,source,report,status)
       VALUES ('ver','app',?,'{}','{}','user','{}','approved')`, [artifact]);
     db.run("INSERT INTO Generation(id,workspaceId,revision,digest,manifest) VALUES (?,'ws','r',?,?)", [id, digest, JSON.stringify(manifest)]);
+    // A was collected before reactivating B. Its history must not prevent backing up B.
+    db.run("INSERT INTO Generation(id,workspaceId,revision,digest,manifest,createdAt) VALUES ('A','ws','a','a',?,0)",
+      [JSON.stringify({ selected: [{ name: "web", hash: "collected" }] })]);
+    db.run("INSERT INTO Publication(id,workspaceId,generationId,previousId,baseline,details,createdAt) VALUES ('first','ws',?,'A','base','{}',1)", [id]);
     db.run("INSERT INTO Publication(id,workspaceId,generationId,baseline,details) VALUES ('pub','ws',?,'base',?)", [id, JSON.stringify({ commit })]);
     db.close();
     const options = { preserveSecrets: true, manifest: true, configDir };

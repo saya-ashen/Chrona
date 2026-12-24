@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { ensureSqliteDatabase } from "./sqlite-migrations";
 
 const models = [
-  "Workspace", "Module", "ModuleVersion",
+  "Workspace", "Generation", "Publication", "Module", "ModuleVersion",
   "ModuleRun", "ModuleCall", "ModuleInvocation", "Timer", "Run",
   "Approval",
   "Audit", "StewardState", "AgentContext",
@@ -53,11 +53,15 @@ describe("clean steward SQLite baseline", () => {
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
       ).all().map((row) => row.name).sort();
       expect(names).toEqual([...models, "_chrona_migrations"].sort());
-      for (const model of ["AgentContext", "Module", "ModuleInvocation", "Timer", "Run", "Approval", "Audit", "StewardState"]) {
+      for (const model of ["Generation", "AgentContext", "Module", "ModuleInvocation", "Timer", "Run", "Approval", "Audit", "StewardState"]) {
         const keys = db.query<{ table: string; from: string; on_delete: string }, []>(
           `PRAGMA foreign_key_list("${model}")`,
         ).all();
         expect(keys.some((key) => key.table === "Workspace" && key.from === "workspaceId" && key.on_delete === "CASCADE")).toBe(true);
+      }
+      const publicationKeys = db.query('PRAGMA foreign_key_list("Publication")').all();
+      for (const from of ["workspaceId", "generationId"]) {
+        expect(publicationKeys).toContainEqual(expect.objectContaining({ table: "Generation", from, on_delete: "CASCADE" }));
       }
       const contextKeys = db.query<{ table: string; from: string; on_delete: string }, []>('PRAGMA foreign_key_list("AgentContext")').all();
       expect(contextKeys).toContainEqual(expect.objectContaining({ table: "Module", from: "moduleId", on_delete: "SET NULL" }));

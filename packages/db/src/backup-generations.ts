@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, readSync, renameSync, rmdirSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { backupGit } from "./backup-config";
+import { generationRoots } from "./generation-roots";
 
 export function fingerprint(path: string) {
   const info = lstatSync(path);
@@ -15,25 +16,10 @@ export function fingerprint(path: string) {
   return { size: info.size, sha256: hash.digest("hex") };
 }
 
-// Use the same generation roots as store-gc. Older publication rows can outlive their materials.
 function retained(db: Database) {
   if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='Generation'").get()) return [];
   return db.query<{ workspaceId: string; id: string; digest: string; manifest: string; commitId: string | null; applied: string | null }, []>(`
-    WITH recent AS (
-      SELECT workspaceId, generationId, row_number() OVER (PARTITION BY workspaceId ORDER BY MAX(createdAt) DESC, generationId) AS position
-      FROM Publication GROUP BY workspaceId, generationId
-    ), roots AS (
-      SELECT id AS workspaceId, stableGenerationId AS id FROM Workspace
-      UNION SELECT p.workspaceId, p.generationId FROM Publication p JOIN Workspace w ON w.publicationId=p.id
-      UNION SELECT p.workspaceId, p.previousId FROM Publication p JOIN Workspace w ON w.publicationId=p.id
-      UNION SELECT r.workspaceId, r.generationId FROM recent r JOIN Workspace w ON w.id=r.workspaceId
-        JOIN Publication p ON p.id=w.publicationId JOIN Generation g ON g.workspaceId=w.id AND g.id=p.generationId
-        WHERE r.position <= coalesce(p.details->>'$.applied.manifest.retainGenerations', g.manifest->>'$.retainGenerations')
-      UNION SELECT w.id, (SELECT g.id FROM Generation g WHERE g.workspaceId=w.id ORDER BY g.createdAt DESC, g.rowid DESC LIMIT 1) FROM Workspace w
-      UNION SELECT p.workspaceId, p.payload->>'$.restore.target.generationId' FROM Approval p
-        WHERE p.action='activate_module' AND (p.status='open' OR (p.status='approved' AND p.resolvedAt IS NOT NULL
-          AND NOT EXISTS (SELECT 1 FROM ModuleActivation a WHERE a.moduleId=p.moduleId AND a.createdAt > p.resolvedAt)))
-    )
+    WITH ${generationRoots}
     SELECT r.workspaceId, r.id, g.digest, CAST(g.manifest AS TEXT) AS manifest, p.details->>'$.commit' AS commitId,
       p.details->'$.applied' AS applied FROM roots r LEFT JOIN Generation g ON g.workspaceId=r.workspaceId AND g.id=r.id
       LEFT JOIN Publication p ON p.id=(SELECT id FROM Publication WHERE workspaceId=r.workspaceId AND generationId=r.id ORDER BY createdAt DESC LIMIT 1)

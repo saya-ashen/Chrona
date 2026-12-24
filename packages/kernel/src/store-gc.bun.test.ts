@@ -83,6 +83,24 @@ test("[KERNEL-217] unresolved calls retain both releases through restart until s
   expect(await f.db.moduleVersion.count()).toBe(0);
 });
 
+test("[KERNEL-217] after C → B rollback, GC still retains A for the next rollback", async () => {
+  const f = await fixture(), workspaceId = f.workspace.id;
+  for (const id of ["A", "B", "C"]) {
+    const { hash } = await f.version(id);
+    await f.db.generation.create({ data: { id, workspaceId, digest: id, revision: id,
+      manifest: { retainGenerations: 1, selected: [{ name: f.module.name, hash }] } } });
+  }
+  let previousId: string | null = null;
+  for (const [index, generationId] of ["A", "B", "C", "B"].entries()) {
+    await f.db.publication.create({ data: { id: String(index), workspaceId, generationId, previousId,
+      baseline: generationId, details: {}, createdAt: new Date(index + 1) } });
+    previousId = generationId;
+  }
+  await f.db.workspace.update({ where: { id: workspaceId }, data: { publicationId: "3" } });
+  await collectStore(f.ports, now);
+  expect(await f.db.moduleVersion.count()).toBe(3);
+});
+
 test("[KERNEL-217] retention counts distinct published generations rather than elapsed days", async () => {
   const f = await fixture(), workspaceId = f.workspace.id;
   const releases = await Promise.all(["expired", "third", "second", "current"].map(name => f.version(name)));

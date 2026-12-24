@@ -1,4 +1,4 @@
-import { Prisma } from "@chrona/db";
+import { generationRoots, Prisma } from "@chrona/db";
 import { join } from "node:path";
 import { collectMaterialObjects, withMaterialPublication } from "./modules/module-artifacts";
 import { sweepModuleDirectories } from "./modules/module-files";
@@ -44,26 +44,11 @@ export async function collectStore(ports: StewardPorts, now: Date) {
     const live = moduleSupervisor(ports).liveHashes();
     const cutoff = new Date(at - VERSION_RETENTION_MS);
     const pins = await ports.db.$queryRaw<{ hash: string }[]>`
-      WITH recent AS (
-        SELECT workspaceId, generationId, row_number() OVER (PARTITION BY workspaceId ORDER BY MAX(createdAt) DESC, generationId) AS position
-        FROM Publication GROUP BY workspaceId, generationId
-      ), pendingCalls AS (
+      WITH ${Prisma.raw(generationRoots)}, pendingCalls AS (
         SELECT callerHash, targetHash FROM ModuleInvocation
         WHERE status IN ('queued','running','waiting','unknown') OR (reply AND repliedAt IS NULL AND replyAttempts < 3)
       ), pendingRuns AS (
         SELECT id FROM Run WHERE status IN ('queued','running') OR stopStatus='unknown'
-      ), roots AS (
-        SELECT w.id AS workspaceId, w.stableGenerationId AS id FROM Workspace w
-        UNION SELECT p.workspaceId, p.payload->>'$.restore.target.generationId' FROM Approval p
-          WHERE p.action='activate_module' AND p.payload->>'$.restore.target.generationId' IS NOT NULL
-            AND (p.status='open' OR (p.status='approved' AND p.resolvedAt IS NOT NULL AND NOT EXISTS (
-              SELECT 1 FROM ModuleActivation a WHERE a.moduleId=p.moduleId AND a.createdAt > p.resolvedAt)))
-        UNION SELECT p.workspaceId, p.previousId FROM Publication p JOIN Workspace w ON w.publicationId=p.id
-        UNION SELECT p.workspaceId, p.generationId FROM Publication p JOIN Workspace w ON w.publicationId=p.id
-        UNION SELECT r.workspaceId, r.generationId FROM recent r JOIN Workspace w ON w.id=r.workspaceId
-          JOIN Publication p ON p.id=w.publicationId JOIN Generation g ON g.workspaceId=w.id AND g.id=p.generationId
-          WHERE r.position <= coalesce(p.details->>'$.applied.manifest.retainGenerations', g.manifest->>'$.retainGenerations')
-        UNION SELECT w.id, (SELECT g.id FROM Generation g WHERE g.workspaceId=w.id ORDER BY g.createdAt DESC, g.rowid DESC LIMIT 1) FROM Workspace w
       )
       SELECT hash FROM (SELECT json_extract(item.value, '$.hash') AS hash FROM roots r
         JOIN Generation g ON g.workspaceId=r.workspaceId AND g.id=r.id, json_each(g.manifest, '$.selected') item

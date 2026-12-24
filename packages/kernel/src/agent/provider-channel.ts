@@ -14,19 +14,21 @@ import { notifyUser, withdrawNotice } from "../notify-user";
 import { drainCalls } from "../modules/module-calls";
 import { providerJournal, providerReceipt, providerRuns } from "./provider-journal";
 
-type Pending = { runId: string; workspaceId: string; db: StewardPorts["db"]; request: ProviderInteraction; claimed: boolean;
-  closed: boolean; settle(value: ProviderAnswer, status: ProviderInteraction["status"]): Promise<void> };
+type Pending = {
+  runId: string; workspaceId: string; db: StewardPorts["db"]; request: ProviderInteraction;
+  claimed: boolean; closed: boolean;
+  settle(value: ProviderAnswer, status: ProviderInteraction["status"]): Promise<void>;
+};
 const pending = new Map<string, Pending>();
 function assertPending(entry: Pending | undefined, workspaceId: string, db: StewardPorts["db"], now: Date): asserts entry is Pending {
   if (!entry || entry.workspaceId !== workspaceId || entry.db !== db || entry.closed || entry.claimed ||
     Date.parse(entry.request.expiresAt) <= now.getTime()) throw new StewardError("conflict", "Provider interaction is no longer active");
 }
-export function hasLiveProviderInteraction(ports: StewardPorts, workspaceId: string, runId: string, requestId: string): boolean {
+export function liveProviderQuestion(ports: StewardPorts, workspaceId: string, runId: string, requestId: string) {
   const entry = pending.get(requestId);
-  return !!entry && entry.db === ports.db && entry.workspaceId === workspaceId && entry.runId === runId && !entry.closed &&
-    !entry.claimed && Date.parse(entry.request.expiresAt) > ports.now().getTime() && liveRuns.has(runId);
+  return entry && entry.db === ports.db && entry.workspaceId === workspaceId && entry.runId === runId && !entry.closed && !entry.claimed
+    ? entry.request.question : null;
 }
-const alreadyClosed = (entry: Pending) => entry.closed;
 type RunIdentity = { id: string; workspaceId: string; sessionId: string | null; deadlineAt: Date | null; token?: string };
 type ToolResult = { result: Json };
 type AskToolQuestion = (input: Parameters<ProviderEvents["question"]>[0], deadline: number) => Promise<ProviderAnswer>;
@@ -90,7 +92,7 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
       entry.closed = true; clearTimeout(timer); signal?.removeEventListener("abort", abort);
       try {
         await db.$transaction(async tx => {
-          await providerReceipt(tx, run.workspaceId, request.id, status, now());
+          await providerReceipt(tx, request.id, status, now());
           await withdrawNotice(tx, ports, run.workspaceId, noticeKey);
         });
         request.status = status;
@@ -194,10 +196,7 @@ export function createProviderControl(ports: StewardPorts, workspaceId: string) 
   const cancel = (id: string) => cancelProviderRun(ports, workspaceId, id);
   return {
     list: (sessionId?: string, ids?: string[]) => providerRuns({ db, workspaceId, now }, { sessionId, ids }, id => liveRuns.has(id),
-      id => pending.has(id), id => {
-      const entry = pending.get(id);
-      return entry && entry.db === db && entry.workspaceId === workspaceId ? entry.request.question : null;
-    }),
+      (runId, id) => liveProviderQuestion(ports, workspaceId, runId, id)),
     async answer(id: string, raw: unknown) {
       const row = await db.runInteraction.findFirst({ where: { id, run: { workspaceId } } });
       if (!row) throw new StewardError("not_found", "Provider interaction not found");
@@ -208,8 +207,7 @@ export function createProviderControl(ports: StewardPorts, workspaceId: string) 
       entry.claimed = true;
       try {
         const run = await activeRun(request.runId);
-        if (run.cancelRequestedAt || row.status !== "pending" || alreadyClosed(entry)) throw new StewardError("conflict",
-          "Provider interaction already resolved");
+        if (run.cancelRequestedAt || row.status !== "pending" || entry.closed) throw new StewardError("conflict", "Provider interaction already resolved");
         await entry.settle(answer, answer.decision === "cancel" ? "cancelled" : "answered");
         return { ok: true as const };
       } catch (error) { entry.claimed = false; throw error; }

@@ -15,7 +15,6 @@ import { fetchSetupRelease } from "./setup-git";
 
 type Runtime = Awaited<ReturnType<typeof prepareChronaRuntime>>;
 type Context = ReturnType<typeof moduleContext>;
-type Applications = ReturnType<typeof systemSelection.parse>["modules"];
 const workspaceId = "ws_default";
 
 
@@ -104,7 +103,7 @@ async function installReviewed(runtime: Runtime, config: Config, pending: Pendin
   }
 }
 type Config = ReturnType<typeof systemSelection.parse>;
-export function lockedSelection(config: Config, spec: Applications[string], previous?: ApplicationLock) {
+export function lockedSelection(config: Config, spec: Config["modules"][string], previous?: ApplicationLock) {
   if (!previous || !isDeepStrictEqual(previous.source, sourceIdentity(config, spec.source))) return;
   if (!spec.version || matchesContract(previous.version, spec.version)) return previous;
 }
@@ -127,9 +126,10 @@ async function resolveItem(input: { config: Config; root: string }, indexes: Ind
   return withEntry(repo, entry, directory => withModuleSource({ package: directory }, { ...options, version: entry.version }, use));
 }
 export async function prepareApplications(runtime: Runtime, input: {
-  config: Config; root: string; modules: Applications; lock?: SystemLock; refresh: Set<string>;
+  config: Config; root: string; lock?: SystemLock; refresh: Set<string>;
 }, yes: boolean) {
-  const { config, modules, lock, refresh } = input;
+  const { config, lock, refresh } = input;
+  const { modules } = config;
   const { ports } = runtime.steward;
   await moduleSupervisor(ports).stop();
   const hashes: Record<string, string> = {};

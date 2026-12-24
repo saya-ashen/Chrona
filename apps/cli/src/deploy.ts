@@ -35,7 +35,7 @@ async function target(options: Deployment) {
   const refresh = new Set(options.all ? Object.keys(modules) : options.update);
   for (const name of refresh) if (!Object.hasOwn(modules, name)) throw new Error(`Unknown update target: ${name}`);
   const lock = await readLock(root);
-  return { root, config, modules, refresh, kernel, lock, revision: evaluation.revision };
+  return { root, config, refresh, kernel, lock, revision: evaluation.revision };
 }
 async function prepare(input: Awaited<ReturnType<typeof target>>, kernel: Kernel, yes: boolean) {
   const databaseUrl = chronaDatabaseUrl();
@@ -79,7 +79,7 @@ async function selectKernel(input: Target, options: Deployment) {
   // A cached candidate can already select its resources during verification.
   const { CHRONA_RESOURCE_DIR, CHRONA_MIGRATIONS_DIR } = process.env;
   const kernel = await deploymentKernel(input, options);
-  console.log(`Kernel ${kernel.version} ${kernel.artifact}\nConfiguration: ${root}\nApplications: ${Object.keys(input.modules).join(", ") || "none"}`);
+  console.log(`Kernel ${kernel.version} ${kernel.artifact}\nConfiguration: ${root}\nApplications: ${Object.keys(input.config.modules).join(", ") || "none"}`);
   const change = !!active && (active.kernel?.artifact !== kernel.artifact || !isDeepStrictEqual(active.kernel.source, kernel.source));
   if (change) await confirmAction(`Switch to kernel ${kernel.version} ${kernel.artifact} during maintenance?`, options.yes);
   return { kernel, change, active, resources: { CHRONA_RESOURCE_DIR, CHRONA_MIGRATIONS_DIR } };
@@ -130,7 +130,7 @@ export async function deploy(options: Deployment) {
   const selection = await selectKernel(input, options);
   const updating = input.refresh.size || options.kernelUpdate || options.kernelInstall;
   if (selection.active && !selection.change && !options.install && !updating &&
-    Object.entries(input.modules).every(([name, spec]) => lockedSelection(input.config, spec, selection.active!.modules[name]))) {
+    Object.entries(input.config.modules).every(([name, spec]) => lockedSelection(input.config, spec, selection.active!.modules[name]))) {
     if (await (await import("./config")).applySettingsOnly(input.root)) return showManagedWeb(await reportRunningKernel());
   }
   const web = await switchOffline(input, selection, !!options.yes);

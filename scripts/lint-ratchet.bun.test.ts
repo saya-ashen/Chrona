@@ -19,7 +19,8 @@ test("renamed and split files share the original lint budget, then use their own
   });
   try {
     await mkdir(join(fixture, "scripts"));
-    await symlink(join(root, "node_modules"), join(fixture, "node_modules"), "dir");
+    await mkdir(join(fixture, "node_modules"));
+    await symlink(resolve(require.resolve("eslint/package.json"), ".."), join(fixture, "node_modules/eslint"), "dir");
     await writeFile(join(fixture, "package.json"), '{"type":"module"}');
     await writeFile(join(fixture, "eslint.config.mjs"),
       'export default [{ files: ["*.js"], rules: { "max-len": ["warn", 20] } }];');

@@ -1,6 +1,6 @@
 import { createModuleRuntimePorts } from "@chrona/host";
 import type { PrismaClient } from "@chrona/db";
-import { registeredProviderHealth, stopAgentRuns, moduleSupervisor, createStewardService, createExternalModuleInstaller, type StewardPorts } from "@chrona/kernel";
+import { registeredProviderHealth, stopAgentRuns, moduleSupervisor, createStewardService, type StewardPorts } from "@chrona/kernel";
 import { redactSensitiveValue } from "@chrona/logging/redaction";
 
 let gitAvailable: Promise<boolean> | undefined;
@@ -25,17 +25,14 @@ type RuntimeOptions = {
 };
 export function createStewardRuntime(db: PrismaClient, options: RuntimeOptions = {}) {
   let stopping = false, pending = false;
-  const { maintainResources, ...hostPorts } = createModuleRuntimePorts(db, { ...options, accountResources: true });
-  const ports: StewardPorts = {
-    ...hostPorts,
-    kernelUrl: options.port ? `http://127.0.0.1:${options.port}` : undefined,
-    onQueued: () => tickOnce(), onRunFinished: async () => { wake(); },
-  };
+  const ports = createModuleRuntimePorts(db, { ...options, accountResources: true });
+  if (options.port) ports.kernelUrl = `http://127.0.0.1:${options.port}`;
+  ports.onQueued = tickOnce;
+  ports.onRunFinished = async () => { wake(); };
   function reportError(error: unknown, event = "tick_failed") {
     console.error(JSON.stringify({ component: "runtime", event, error: redactSensitiveValue(error) }));
     options.onError?.(error);
   }
-  ports.moduleExternalInstaller = createExternalModuleInstaller(ports);
   const service = createStewardService(ports), timers = options.timers ?? globalThis;
   let timer: ReturnType<typeof setInterval> | undefined, running: Promise<void> | undefined;
   let starting: Promise<void> | undefined;
@@ -47,7 +44,7 @@ export function createStewardRuntime(db: PrismaClient, options: RuntimeOptions =
     running = (async () => {
       while (canTick()) {
         pending = false;
-        maintainResources?.();
+        ports.maintainResources?.();
         try { for (const failure of (await service.tick()).failures) reportError(failure.error); }
         catch (error) { reportError(error); }
       }

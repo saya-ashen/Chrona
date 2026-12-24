@@ -20,16 +20,26 @@ const page = (reply: Reply) => {
   assert.ok(Array.isArray(value.items));
   return { ...value, nextCursor: value.nextCursor, items: value.items.map(record) };
 };
+type Call = (caller: "owner" | "ordinary", target: unknown, args?: object, options?: object) => Promise<Reply>;
+async function verifyManagedSettings(call: Call) {
+  assert.equal((await call("ordinary", "settings.update", { timezone: "UTC" })).error?.code, "forbidden");
+  assert.equal((await call("owner", "settings.update", { timezone: "UTC" })).error?.code, "conflict");
+  const current = record(object(await call("owner", "modules.compatibility", { currentGeneration: true })).generation);
+  const generation = { baseline: current.baseline, revision: record(current.last).revision, kernel: { timezone: "UTC" } };
+  const plan = record(object(await call("owner", "modules.compatibility", { generation })).generation);
+  ok(await call("owner", "modules.switch", { generation, planId: plan.planId }, { key: "timezone" }));
+  assert.equal(object(await call("owner", "settings.get")).timezone, "UTC");
+  assert.equal((await call("owner", "settings.update", { settings: "{}" })).error?.code, "invalid");
+}
+
 export async function verifyKernelConsumer(harness: ConsumerHarness) {
-  const call = async (caller: "owner" | "ordinary", target: unknown, args = {}, options = {}) => harness.request(caller, { target, args, options });
+  const call: Call = (caller, target, args = {}, options = {}) => harness.request(caller, { target, args, options });
   const list = page(await call("owner", "modules.list", { limit: 1 }));
   assert.equal(list.items.length, 1); assert.equal(typeof list.nextCursor, "string");
   const next = page(await call("owner", "modules.list", { limit: 1, cursor: list.nextCursor }));
   assert.notEqual(next.items[0]!.id, list.items[0]!.id);
   assert.equal((await call("owner", "approvals.list", { cursor: list.nextCursor })).error?.code, "invalid");
-  assert.equal((await call("ordinary", "settings.update", { timezone: "UTC" })).error?.code, "forbidden");
-  assert.equal(object(await call("owner", "settings.update", { timezone: "UTC" })).timezone, "UTC");
-  assert.equal((await call("owner", "settings.update", { settings: "{}" })).error?.code, "invalid");
+  await verifyManagedSettings(call);
   assert.ok(Array.isArray(object(await call("owner", "modules.tools")).items));
   const secret = { name: "consumer_fixture", value: { token: "synthetic-consumer-value" } };
   assert.equal((await call("ordinary", "secrets.set", secret)).error?.code, "forbidden");

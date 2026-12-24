@@ -1,3 +1,4 @@
+import { installTestModuleVersion, seedTestGeneration } from "../__testing__/module-release-test-fixture";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,9 +14,9 @@ beforeEach(async () => {
   db = testDb(); time = new Date("2026-10-15T04:00:00Z");
   workspaceId = (await db.workspace.create({ data: { name: "recovery" } })).id;
   ports = { db, dataDir: await mkdtemp(join(tmpdir(), "chrona-recovery-")), now: () => time, publicUrl: null };
-  const module = await db.module.create({ data: { workspaceId, name: "recovery-app", activeHash: "hash", status: "active" } });
-  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "hash", manifest: { manifestVersion: 1, version: "0.1.0", name: "recovery-app", entry: "index.ts", keepAlive: true, effects: [], uses: [], tests: ["test.ts"] }, status: "approved", source: "user", intent: {}, report: {} } });
-  principal = { workspaceId, ownerId: "owner", caller: { kind: "module", moduleId: module.id, hash: "hash" } };
+  const module = await db.module.create({ data: { workspaceId, name: "recovery-app" } });
+  const hash = await installTestModuleVersion(ports, module, { manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", keepAlive: true, effects: [], uses: ["agent.run", "agent.stop"], tests: ["test.ts"] });
+  principal = { workspaceId, ownerId: "owner", caller: { kind: "module", moduleId: module.id, hash } };
   sessionId = (await admitContextPrimitive(ports, principal, "context", { requestKey: "context" }) as { contextId: string }).contextId;
 });
 afterEach(async () => {
@@ -73,7 +74,7 @@ test("unknown Agent stop holds the context until actual Provider exit, without a
   expect(await runs.claimNext("foreground")).not.toBeNull();
 });
 test.each(["acknowledged", "failed"] as const)("expired Agent lease retains unknown stop after an %s abort until Provider exit", async abortResult => {
-  await db.workspace.update({ where: { id: workspaceId }, data: { settings: { runTimeoutMinutes: 1 } } });
+  await seedTestGeneration(ports, workspaceId, ["recovery-app"], [], { runTimeoutMinutes: 1 });
   const runs = createRuns(ports, workspaceId);
   await queueContext();
   const run = (await runs.claimNext("foreground"))!;

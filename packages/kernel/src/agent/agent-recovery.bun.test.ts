@@ -21,9 +21,6 @@ test.each(["unknown", "confirmed", "rotation"] as const)("restart reconciles per
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp("/tmp/chrona-stop-recovery-");
   cleanups.push(() => rm(dataDir, { recursive: true, force: true }), () => db.$disconnect());
   const workspace = await db.workspace.create({ data: { name: "recovery" } });
-  const application = await db.module.create({ data: { workspaceId: workspace.id, name: "entry", activeHash: "version" } });
-  await db.moduleVersion.create({ data: { moduleId: application.id, hash: "version", status: "approved", source: "user", manifest: { manifestVersion: 1, version: "0.1.0", name: "entry", entry: "index.ts", effects: [], tools: [], tests: ["test.ts"] }, intent: {}, report: {} } });
-  const principal = { workspaceId: workspace.id, ownerId: "owner", caller: { kind: "module" as const, moduleId: application.id, hash: "version" } };
   const calls: string[] = [];
   const peer = testModuleProcess(async event => {
     if (event.trigger.kind !== "tool") return {};
@@ -32,7 +29,10 @@ test.each(["unknown", "confirmed", "rotation"] as const)("restart reconciles per
   });
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, isolated: false, startModule: peer.startModule } };
   cleanups.push(() => moduleSupervisor(ports).stop());
-  const backend = await db.module.create({ data: { workspaceId: workspace.id, name: "test-provider", activeHash: "backend-version", status: "active" } });
+  const application = await db.module.create({ data: { workspaceId: workspace.id, name: "entry" } });
+  const hash = await installTestModuleVersion(ports, application, { manifestVersion: 1, version: "0.1.0", name: application.name, entry: "index.ts", keepAlive: true, effects: [], uses: ["agent.run"], tests: ["test.ts"] });
+  const principal = { workspaceId: workspace.id, ownerId: "owner", caller: { kind: "module" as const, moduleId: application.id, hash } };
+  const backend = await db.module.create({ data: { workspaceId: workspace.id, name: "test-provider" } });
   backend.activeHash = await installTestModuleVersion(ports, backend, moduleManifestSchema.parse(testProviderManifest));
   const binding = await registerAgentProvider(ports, workspace.id, { kind: "module", module: backend.name, moduleId: backend.id, hash: backend.activeHash! }, {
     id: "receipt-provider", name: "Receipt Provider", protocolVersion: 1,

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { evaluateDeclarations } from "@chrona/runtime-config/declarations";
 import { planConfiguration } from "@chrona/runtime-config/plan";
 import { migrateModule, proposeConfiguration } from "./config-candidate";
-import { buildModule, inspectConfig } from "./config";
+import { buildModule, inspectConfig, resolvePlan } from "./config";
 
 const web = { name: "web", hash: "a".repeat(64), version: "1.0.0", provides: { pages: "1.1.0" }, exports: ["PageShell"] };
 const upgrade = { ...web, hash: "b".repeat(64), version: "1.1.0", exports: ["PageShell", "FileTypeIcon"] };
@@ -19,6 +19,7 @@ test("[CLI-035] local locks are independent of active selections", async () => {
   try {
     await writeFile(join(root, "chrona.config.ts"), "export const systemConfig = { modules: { web: {} } };");
     const inventory = { ...catalog, lock: {} };
+    await expect(resolvePlan(root, { hashes: { chat: chat.hash } }, inventory)).rejects.toThrow("Application selection changed");
     const plan = () => inspectConfig("plan", root, {}, inventory);
     expect(await plan()).toMatchObject({ lock: { web: upgrade.hash } });
     await writeFile(join(root, "chrona.lock"), JSON.stringify({ modules: { web: { ...web, source: "official", platform: "linux-x64", artifact: web.hash } } }));

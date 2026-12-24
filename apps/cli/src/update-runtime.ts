@@ -155,14 +155,13 @@ async function applyLocalConfiguration(runtime: Runtime, input: { expected?: str
     return Response.json(result);
   }
   const root = ports.configDir!;
-  const { inspectConfig, prepareSwitch } = await import("./config");
-  const catalog = await generationPreview(ports, workspaceId, "catalog");
-  const preview = await inspectConfig("plan", root, {}, catalog);
-  if (!("planId" in preview) || preview.changes.some(item => item.before !== item.after)) {
+  const { resolvePlan, reviewSwitch } = await import("./config");
+  const record = await resolvePlan(root, {}, await generationPreview(ports, workspaceId, "catalog"));
+  const { plan } = record;
+  if (plan.changes.some(item => item.before !== item.after)) {
     return new Response("Software changes require chrona apply", { status: 409 });
   }
-  const { record, baseline } = await prepareSwitch(root, {}, catalog, input.expected ?? preview.planId);
-  const { plan } = record;
+  const { baseline } = reviewSwitch(record, input.expected ?? plan.planId);
   const result = await applySettings(context, record.snapshot, plan.lock!, baseline, { planId: plan.planId, draft: record.draft,
     restart: plan.impacts.filter(item => item.apply === "restart").map(item => item.module) });
   return Response.json(result);
