@@ -5,38 +5,46 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { admitContextPrimitive, ownedRun, view, type ModulePrincipal } from "../agent/agent-context";
 import { createRuns, liveRuns } from "./runs";
+import { admissionProvider, testProviderPorts } from "../__testing__/test-provider";
+import { moduleSupervisor } from "../modules/module-supervisor";
 import { testDb } from "../__testing__/test-db";
 import type { StewardPorts } from "../ports";
 import { notices } from "../__testing__/test-notices";
 import { assertTerminalRecordsReleaseQuota, assertExplicitRetryIssuesFreshAttempt, assertInterleavedSettlementConverges } from "../__testing__/state-machine-invariants";
-let db: ReturnType<typeof testDb>, ports: StewardPorts, workspaceId: string, sessionId: string, time: Date, principal: ModulePrincipal;
+let db: ReturnType<typeof testDb>, ports: StewardPorts, workspaceId: string, time: Date, principal: ModulePrincipal;
+let sessionId: string | undefined;
 beforeEach(async () => {
+  sessionId = undefined;
   db = testDb(); time = new Date("2026-10-15T04:00:00Z");
   workspaceId = (await db.workspace.create({ data: { name: "recovery" } })).id;
-  ports = { db, dataDir: await mkdtemp(join(tmpdir(), "chrona-recovery-")), now: () => time, publicUrl: null };
+  ports = await testProviderPorts({ db, dataDir: await mkdtemp(join(tmpdir(), "chrona-recovery-")), now: () => time, publicUrl: null, provider: admissionProvider });
   const module = await db.module.create({ data: { workspaceId, name: "recovery-app" } });
   const hash = await installTestModuleVersion(ports, module, { manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", keepAlive: true, effects: [], uses: ["agent.run", "agent.stop"], tests: ["test.ts"] });
   principal = { workspaceId, ownerId: "owner", caller: { kind: "module", moduleId: module.id, hash } };
-  sessionId = (await admitContextPrimitive(ports, principal, "context", { requestKey: "context" }) as { contextId: string }).contextId;
 });
 afterEach(async () => {
   liveRuns.clear();
+  await moduleSupervisor(ports).stop();
   const databases = await db.$queryRawUnsafe<{ name: string; file: string }[]>("PRAGMA database_list");
   await db.$disconnect();
   await rm(dirname(databases.find(row => row.name === "main")!.file), { recursive: true, force: true });
   await rm(ports.dataDir, { recursive: true, force: true });
 });
 async function queueContext(requestKey = "run") {
-  return await admitContextPrimitive(ports, principal, "run", { contextId: sessionId, requestKey, lane: "foreground", prompt: "Keep this", tools: [], attachments: [] }) as { runId: string };
+  const admitted = await admitContextPrimitive(ports, principal, "run", { contextId: sessionId, requestKey, lane: "foreground",
+    prompt: "Keep this", tools: [], attachments: [] }) as { runId: string; contextId: string };
+  sessionId ??= admitted.contextId;
+  return admitted;
 }
 test("a context retains one execution identity and rejects another owner or detached module", async () => {
-  const queued = await queueContext();
-  expect(await db.agentContext.findUniqueOrThrow({ where: { id: sessionId } })).toMatchObject({ workspaceId, ownerId: principal.ownerId, moduleId: principal.caller.moduleId, hash: principal.caller.hash, status: "active", cwd: join(ports.dataDir, "sessions", sessionId) });
-  await expect(ownedRun(db, { ...principal, ownerId: "another-owner" }, queued.runId)).rejects.toMatchObject({ code: "not_found" });
+  const { runId, contextId } = await queueContext();
+  expect(await db.agentContext.findUniqueOrThrow({ where: { id: contextId } })).toMatchObject({ workspaceId, ownerId: principal.ownerId,
+    moduleId: principal.caller.moduleId, hash: principal.caller.hash, status: "active", cwd: join(ports.dataDir, "sessions", contextId) });
+  await expect(ownedRun(db, { ...principal, ownerId: "another-owner" }, runId)).rejects.toMatchObject({ code: "not_found" });
   expect(await db.agentContext.count({ where: { workspaceId } })).toBe(1);
-  await db.agentContext.update({ where: { id: sessionId }, data: { moduleId: null } });
-  await expect(ownedRun(db, principal, queued.runId)).rejects.toMatchObject({ code: "not_found" });
-  await expect(createRuns(ports, workspaceId).enqueue({ sessionId, lane: "foreground", trigger: "source", prompt: "Detached module" })).rejects.toMatchObject({ code: "forbidden" });
+  await db.agentContext.update({ where: { id: contextId }, data: { moduleId: null } });
+  await expect(ownedRun(db, principal, runId)).rejects.toMatchObject({ code: "not_found" });
+  await expect(createRuns(ports, workspaceId).enqueue({ sessionId: contextId, lane: "foreground", trigger: "source", prompt: "Detached module" })).rejects.toMatchObject({ code: "forbidden" });
 });
 
 test.each(["failed", "unavailable"] as const)("Agent context %s preserves continuation but only its application can request another attempt", async outcome => {
@@ -74,7 +82,7 @@ test("unknown Agent stop holds the context until actual Provider exit, without a
   expect(await runs.claimNext("foreground")).not.toBeNull();
 });
 test.each(["acknowledged", "failed"] as const)("expired Agent lease retains unknown stop after an %s abort until Provider exit", async abortResult => {
-  await seedTestGeneration(ports, workspaceId, ["recovery-app"], [], { runTimeoutMinutes: 1 });
+  await seedTestGeneration(ports, workspaceId, ["recovery-app", "test-provider"], [], { runTimeoutMinutes: 1 });
   const runs = createRuns(ports, workspaceId);
   await queueContext();
   const run = (await runs.claimNext("foreground"))!;

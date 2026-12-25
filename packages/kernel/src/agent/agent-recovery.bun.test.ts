@@ -24,7 +24,9 @@ test.each(["unknown", "confirmed", "rotation"] as const)("restart reconciles per
   const calls: string[] = [];
   const peer = testModuleProcess(async event => {
     if (event.trigger.kind !== "tool") return {};
-    const { id, args } = event.trigger; calls.push(id);
+    const { id, args } = event.trigger;
+    if (id === "health") return { result: { name: "receipt-provider", supportsRunModel: true, complete: false, available: true, sandboxed: false, error: null } };
+    calls.push(id);
     return { result: { operationId: String(args.operationId), outcome: confirmed ? { outcome: "finished", sessionId: "continued", error: null } : null, failure: !confirmed } };
   });
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, isolated: false, startModule: peer.startModule } };
@@ -39,8 +41,7 @@ test.each(["unknown", "confirmed", "rotation"] as const)("restart reconciles per
     capabilities: { conversation: true, completion: false, native: false, images: false, interactions: false, resume: true },
     endpoints: { health: "health", start: "start", status: "status", inject: "inject", abort: "abort", release: "release" },
   });
-  const context = await admitContextPrimitive(ports, principal, "context", { requestKey: "context" }) as { contextId: string };
-  await admitContextPrimitive(ports, principal, "run", { contextId: context.contextId, requestKey: "run", prompt: "offline", lane: "foreground", tools: [], attachments: [] });
+  await admitContextPrimitive(ports, principal, "run", { requestKey: "run", prompt: "offline", lane: "foreground", tools: [], attachments: [] });
   const runs = createRuns(ports, workspace.id), run = (await runs.claimNext("foreground"))!;
   // Admission already froze the selected Provider before this host died.
   expect(await db.agentRunProvider.findUniqueOrThrow({ where: { runId: run.id } })).toMatchObject({ providerId: binding.id, moduleId: backend.id, hash: backend.activeHash });
@@ -60,5 +61,5 @@ test.each(["unknown", "confirmed", "rotation"] as const)("restart reconciles per
   expect(calls).toEqual(["status"]);
   expect(await db.run.count()).toBe(mode === "rotation" ? 11 : 1);
   expect(await db.run.findUniqueOrThrow({ where: { id: run.id } })).toMatchObject({ stopStatus: confirmed ? "confirmed" : "unknown", status: confirmed ? "finished" : "failed" });
-  if (confirmed) expect(await db.agentContext.findUniqueOrThrow({ where: { id: context.contextId } })).toMatchObject({ providerSessionId: "continued" });
+  if (confirmed) expect(await db.agentContext.findUniqueOrThrow({ where: { id: run.sessionId! } })).toMatchObject({ providerSessionId: "continued" });
 });

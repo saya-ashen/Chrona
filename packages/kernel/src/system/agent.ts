@@ -207,7 +207,7 @@ export const agent: SystemModule = {
     if (!call?.key) throw new CallError("invalid", "Agent commands require a call key");
     if (name === "run") {
       const args = kernelAgentInputs.run.parse(raw);
-      return json(await admitContextPrimitive(ports, principal, "run", { ...args, requestKey: call.key, providerRegistration: true, ...(scope ? { callScope: { moduleRunId: scope.moduleRunId, eventKey: scope.eventKey } } : {}) }));
+      return json(await admitContextPrimitive(ports, principal, "run", { ...args, requestKey: call.key, ...(scope ? { callScope: { moduleRunId: scope.moduleRunId, eventKey: scope.eventKey } } : {}) }));
     }
     if (name === "write") {
       const args = kernelAgentInputs.write.parse(raw);
