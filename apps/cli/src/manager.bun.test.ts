@@ -186,6 +186,10 @@ test.skipIf(process.platform === "win32")("[CLI-068] [REL-018] recover from a fa
     await run("stop");
     const manager = (...args: string[]) => spawnCli(root, env, "manager-entry.ts", ...args).result;
     const [restored, candidate] = JSON.parse(await run("generation", "list"));
+    const detailed = await manager("generation", "list");
+    expect(JSON.parse(detailed.stdout)[0]).toMatchObject({ generationId: restored.generationId, status: restored.status, observations: restored.observations });
+    const stale = await spawnCli(root, { ...env, CHRONA_ROLLBACK_PUBLICATION: candidate.id }, "bun-entry.ts", "rollback", candidate.generationId).result;
+    expect(stale.stderr).toContain("Installed generation changed");
     expect((await manager("rollback")).stderr).toContain("No matching previous generation");
     await run("generation", "activate", candidate.generationId);
     const damaged = JSON.parse(await readFile(join(config, "chrona.lock"), "utf8")).kernel;
@@ -195,6 +199,7 @@ test.skipIf(process.platform === "win32")("[CLI-068] [REL-018] recover from a fa
     expect(diagnosis.stderr).toContain("chrona generation list");
     const list = await manager("generation", "list");
     expect(list.code, list.stderr).toBe(0);
+    expect(list.stderr).toContain("basic publication history");
     expect(JSON.parse(list.stdout)[0]).toMatchObject({ generationId: candidate.generationId, active: 1, previousId: restored.generationId });
     const rollback = await manager("rollback");
     expect(rollback.code, rollback.stderr).toBe(0);

@@ -46,17 +46,35 @@ function commandRoot(args: string[]) {
   return args[0] === "apply" && options.args[1] && !options.args[1].startsWith("-") ? resolve(options.args[1]) : configRoot();
 }
 
+async function listGenerations(rows: Publication[], current: Publication | undefined, args: string[]) {
+  if (!current) return console.log(JSON.stringify(rows));
+  try {
+    const kernel = await publishedKernel(current);
+    if (!kernel) throw new Error("Missing kernel");
+    await verifyKernel(kernel);
+    return execute(kernel, args, false);
+  } catch (error) {
+    console.error("Showing basic publication history only:", String(error));
+    return console.log(JSON.stringify(rows, null, 2));
+  }
+}
+
+async function rollback(rows: Publication[], current: Publication | undefined, args: string[]) {
+  if (!current) throw new Error("No matching previous generation");
+  const target = rollbackTarget(rows, args[1]);
+  const kernel = await publishedKernel(target);
+  if (!kernel) throw new Error("No kernel in the selected generation");
+  await verifyKernel(kernel);
+  process.env.CHRONA_ROLLBACK_PUBLICATION = current.id;
+  return execute(kernel, ["rollback", target.generationId, ...args.slice(2)], false);
+}
+
 async function run(args: string[]) {
   const root = commandRoot(args);
   const rows = publications();
-  if (args[0] === "rollback") {
-    const target = rollbackTarget(rows, args[1]);
-    const kernel = await publishedKernel(target);
-    if (!kernel) throw new Error("No kernel in the selected generation");
-    await verifyKernel(kernel);
-    return execute(kernel, ["rollback", target.generationId, ...args.slice(2)], false);
-  }
   const current = rows.find(item => item.active);
+  if (args[0] === "rollback") return rollback(rows, current, args);
+  if (args[0] === "generation" && args[1] === "list") return listGenerations(rows, current, args);
   let kernel = current && await publishedKernel(current);
   const prepared = !kernel;
   if (!kernel && args[0] === "inspect" && typeof CHRONA_BUNDLED_KERNEL === "string") {
@@ -92,13 +110,6 @@ async function execute(kernel: Kernel, args: string[], prepared: boolean) {
 
 async function main(args: string[]) {
   const op = args[1];
-  if (args[0] === "generation" && op === "list") {
-    new Command("chrona generation list").action(() => {
-      applyChronaRuntimeConfigToEnv();
-      console.log(JSON.stringify(publications(), null, 2));
-    }).parse(args.slice(2), { from: "user" });
-    return;
-  }
   if (args[0] === "inspect") {
     const program = new Command("chrona");
     registerInspect(program, () => run(args));

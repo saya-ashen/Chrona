@@ -168,13 +168,6 @@ async function issueLoginLink(directory: string, target: URL, reissue: boolean) 
   return target.href;
 }
 
-async function confirmInstallation(options: SetupOptions, confirm?: () => Promise<boolean>) {
-  if (options.yes) return true;
-  if (confirm) return confirm();
-  if (options.setup) throw new Error("非交互初始化请使用 chrona setup --yes。");
-  return false;
-}
-
 function hasLocalBase(local: string | null | undefined, missing: readonly string[]) {
   return !!local && missing.some(name => existsSync(join(local, name)));
 }
@@ -206,11 +199,12 @@ async function bootstrapBase(runtime: SetupRuntime, target: URL, options: SetupO
   const full = pins && "chat" in pins;
   const missing = await missingBase(runtime, full ? bundledNames : setupNames);
   if (!missing.length) return true;
+  if (options.setup && !options.yes && !confirm) throw new Error("非交互初始化请使用 chrona setup --yes。");
   const local = runtime.steward.ports.moduleExternalResources;
   if (!pins && !options.setup && !hasLocalBase(local, missing)) return;
   assertLinkOrigin(target);
   async function begin() {
-    if (!await confirmInstallation(options, confirm)) return false;
+    if (!options.yes && !await confirm?.()) return false;
     await selectInitialKernel(runtime);
     if (full) await prepareCache(runtime, options.setupRoot);
     return true;

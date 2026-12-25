@@ -21,8 +21,12 @@ async function restore(commit: string, { yes }: { yes?: boolean }) {
 }
 async function rollback(id?: string) {
   const { runAdmin } = await import("./admin");
-  const target = id ?? rollbackTarget(publications()).generationId;
-  const { kernel, baseline } = await runAdmin("rollback-target", [target], { quiet: true }) as { kernel?: unknown; baseline: string };
+  const rows = id ? [] : publications();
+  const target = id ?? rollbackTarget(rows).generationId;
+  const expected = process.env.CHRONA_ROLLBACK_PUBLICATION ?? rows.find(row => row.active)?.id;
+  delete process.env.CHRONA_ROLLBACK_PUBLICATION;
+  const { kernel, baseline } = await runAdmin("rollback-target", expected ? [target, expected] : [target],
+    { quiet: true }) as { kernel?: unknown; baseline: string };
   if (kernel) await (await import("./manager-kernel")).verifyKernel(kernel);
   const { startKernel, stopKernel } = await import("./manager-process");
   const running = await stopKernel(true);

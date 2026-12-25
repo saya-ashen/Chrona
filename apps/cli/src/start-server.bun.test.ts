@@ -62,6 +62,9 @@ it.skipIf(process.platform === "win32")("[CLI-009] show each bundled application
       await Bun.$`git -C ${repo} bundle create ${join(setup, name + ".bundle")} refs/heads/setup`;
     }
     writeFileSync(join(resources, "setup-pins.json"), JSON.stringify(pins));
+    const unattended = await spawnCli(root, { ...cliTestEnv(root), CHRONA_RESOURCE_DIR: resources }, "bun-entry.ts", "setup").result;
+    expect(unattended.stderr).toContain("chrona setup --yes");
+    expect(unattended.stdout).not.toContain("读取随包");
     const preview = await declineSetup(root, resources, "将从发行包安装 Web、应用商店、Chat 和 Direct [Y/n]");
     for (const name of bundledNames) {
       expect(preview).toContain(`${name} 1.0.0`);
@@ -70,6 +73,18 @@ it.skipIf(process.platform === "win32")("[CLI-009] show each bundled application
     }
     expect(preview).toContain("调用 notify.send");
     expect(preview).toContain("构建 bun 1.4.5");
+    const { PrismaClient } = await import("@chrona/db/generated/prisma/client");
+    const { PrismaBunSqlite } = await import("prisma-adapter-bun-sqlite");
+    const { moduleContext, proposeInitialGit } = await import("@chrona/kernel");
+    const dataDir = join(root, "data"), url = "file:" + join(dataDir, "chrona.db");
+    const db = new PrismaClient({ adapter: new PrismaBunSqlite({ url }) });
+    try {
+      const context = moduleContext({ db, dataDir, now: () => new Date(), publicUrl: null }, "ws_default");
+      await proposeInitialGit(context, { name: "web", commit: pins.web!, root, dir: "fixture", retry: false });
+    } finally { await db.$disconnect(); }
+    const resumed = await declineSetup(root, resources, "将从发行包安装 Web、应用商店、Chat 和 Direct [Y/n]");
+    expect(resumed.split("[web] 继续已有安装记录。")[0]).toContain("构建 bun 1.4.5");
+    expect(resumed).toContain("[web] 继续已有安装记录。");
     expect(existsSync(join(root, "config/chrona.lock"))).toBe(false);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

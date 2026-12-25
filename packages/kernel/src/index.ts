@@ -26,7 +26,7 @@ export { buildPending } from "./modules/module-build";
 export { proposeInitialGit } from "./modules/module-proposal";
 export { moduleContext } from "./modules/module-context";
 export { moduleGit, moduleGitHash } from "./modules/module-git";
-export { readGitMaterial } from "./modules/module-git-material";
+export { readGitMaterial, readPinnedGitMaterial } from "./modules/module-git-material";
 export { moduleMaterialDigest, moduleMaterialRecord, snapshotModuleMaterial } from "./modules/module-artifacts";
 export { checkoutModule } from "./modules/module-files";
 export { currentRelease } from "./modules/generation-runtime";

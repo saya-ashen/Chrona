@@ -1,7 +1,6 @@
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { moduleManifestSchema } from "@chrona/contracts/steward";
-import { readGitMaterial, moduleVersionGit, activateInitialGit, approveInitialGit, buildPending, moduleContext, moduleGit, moduleGitHash, proposeInitialGit, rejectionSummary } from "@chrona/kernel";
+import { readGitMaterial, readPinnedGitMaterial, moduleVersionGit, activateInitialGit, approveInitialGit, buildPending, moduleContext, moduleGit, moduleGitHash, proposeInitialGit, rejectionSummary } from "@chrona/kernel";
 import { applicationSummary } from "./application-summary";
 import { getChronaDataDir } from "./start-server";
 import type { SetupName, SetupOptions } from "./setup-pins";
@@ -61,6 +60,16 @@ export async function withSetupRepository<T>(name: string, commit: string, root:
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
 
+async function reviewPinned(context: Context, name: SetupName, commit: string, previous: SetupVersion) {
+  const git = moduleVersionGit(previous);
+  if (!git?.initialMaterialDigest) throw new Error(`[${name}] 缺少已固定的安装材料。`);
+  const { declaration, digest } = await readPinnedGitMaterial(context, previous.moduleId, commit);
+  if (digest !== git.initialMaterialDigest) throw new Error(`[${name}] 安装材料与原记录不符。`);
+  console.log(applicationSummary(declaration, officialUrl(name), digest, commit));
+  if (git.runtimeDigest) console.log(`  已有制品 ${git.runtimeDigest}`);
+  console.log(`[${name}] 继续已有安装记录。`);
+}
+
 async function reviewRelease(context: Context, name: SetupName, options: SetupOptions, use: (propose: Proposal) => Promise<boolean>) {
   const commit = (options.setupPins as Partial<Record<SetupName, string>>)[name];
   if (!commit) throw new Error("缺少发行提交 " + name);
@@ -71,11 +80,7 @@ async function reviewRelease(context: Context, name: SetupName, options: SetupOp
   } } });
   if (module && (module.activeHash || module.dataSchema !== null)) throw new Error(`[${name}] 已有安装记录，请先核对应用状态。`);
   if (previous && (previous.status !== "rejected" || !retry)) {
-    const git = moduleVersionGit(previous);
-    if (!git?.initialMaterialDigest) throw new Error(`[${name}] 缺少已固定的安装材料。`);
-    console.log(applicationSummary({ manifest: moduleManifestSchema.parse(previous.manifest), build: [] },
-      officialUrl(name), git.initialMaterialDigest, commit));
-    console.log(`[${name}] 继续已有安装记录。`);
+    await reviewPinned(context, name, commit, previous);
     return use(async () => previous);
   }
   return withSetupRepository(name, commit, root, async directory => {

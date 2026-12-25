@@ -224,11 +224,13 @@ export async function runAdmin(command: AdminCommand, args: string[] = [],
       "kernel-lock": async () => (await activeConfiguration(context))?.kernelLock,
       "rollback-target": () => db.$transaction(async tx => {
         const generationId = args[0]!;
+        const state = await installedGeneration(tx, workspaceId);
+        if (args[1] && state.publicationId !== args[1]) throw new Error("Installed generation changed");
         const published = await tx.publication.findFirst({ where: { workspaceId, generationId }, select: { id: true } });
         if (!published) throw new Error("No matching previous generation");
         const target = await recoveryTarget(tx, workspaceId, generationId);
         const { kernelLock } = await storedConfiguration(context, target.digest);
-        return { kernel: kernelLock, baseline: (await installedGeneration(tx, workspaceId)).baseline };
+        return { kernel: kernelLock, baseline: state.baseline };
       }),
       propose: async () => {
         const proposal = options.proposal;
