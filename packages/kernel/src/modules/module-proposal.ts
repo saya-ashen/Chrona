@@ -191,7 +191,7 @@ export async function proposeInitialGit(context: ModuleContext, input: {
   if (bootstrap) await assertInitialInstallRetry(db, bootstrap);
   return withMaterialPublication(context.platform, () => withGitChanges(async changes => {
     const { manifest, digest } = await retainGitSource(context, { moduleId: id, name, commit, from: { root, dir }, upstream }, changes,
-      repo => readGitMaterial(repo, commit, name));
+      repo => readGitMaterial(repo, commit, name, input.runtime && { name, ...input.runtime }));
     const runtimeDigest = input.runtime && await storeSetupRuntime(context, name, input.runtime);
     if (!existing) await db.module.create({ data: { id, workspaceId, name } });
     return queueVersion(context, { moduleId: id, hash, versionId: randomUUID(), manifest, source: "git",

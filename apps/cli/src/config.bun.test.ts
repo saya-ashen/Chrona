@@ -118,17 +118,25 @@ test("[CLI-034] local overrides can read nested dictionary fields without changi
   } });
 });
 
-test("[CLI-034] system fragments reject conditions and repeated applications through imports and managed spreads", () => {
+test("[CLI-034] system fragments run TypeScript but reject repeated applications", () => {
   const sources = { "chrona.config.ts": `import { choices } from './shared.ts'; export const systemConfig = { modules: { ...choices } };` };
-  for (const value of ["{ web: true ? {} : {} }", "{ ...{ web: {} }, web: {} }"]) {
-    expect(() => evaluateDeclarations({ sources: { ...sources, "shared.ts": `export const choices = ${value};` } })).toThrow(/shared.ts:1:\d+/);
+  const fragment = `function apps(names: string[]) {
+    const result: Record<string, object> = {};
+    for (const name of names) result[name] = { enabled: name === 'web' ? true : false };
+    return result;
   }
+  export const choices = apps(['web', 'chat']);`;
+  expect(evaluateDeclarations({ sources: { ...sources, "shared.ts": fragment } }).result.systemConfig)
+    .toEqual({ modules: { web: { enabled: true }, chat: { enabled: false } } });
+  expect(() => evaluateDeclarations({ sources: { ...sources, "shared.ts": "export const choices = { ...{ web: {} }, web: {} };" } }))
+    .toThrow(/shared.ts:1:\d+/);
   const managed = { web: "modules/web.ts" };
   const entry = "export const systemConfig = { modules: { ...managedModules(), web: {} } };";
   expect(() => evaluateDeclarations({ managed, sources: { "chrona.config.ts": entry, "modules/web.ts": "export const moduleConfig = {};" } }))
     .toThrow(/chrona.config.ts:1:\d+.*web/);
-  expect(() => evaluateDeclarations({ managed, sources: { "chrona.config.ts": "export const systemConfig = { modules: managedModules() };",
-    "modules/web.ts": "export const moduleConfig = { enabled: true ? true : false };" } })).toThrow(/modules\/web.ts:1:\d+/);
+  expect(evaluateDeclarations({ managed, sources: { "chrona.config.ts": "export const systemConfig = { modules: managedModules() };",
+    "modules/web.ts": "export const moduleConfig = { enabled: true ? true : false };" } }).result.systemConfig)
+    .toEqual({ modules: { web: { enabled: true } } });
 });
 
 test("[CLI-034] module material retains conditionals and rejects overrides and dictionary access", () => {
@@ -138,12 +146,11 @@ test("[CLI-034] module material retains conditionals and rejects overrides and d
   expect(() => material("{ x: { x: 1 }['x'] }")).toThrow(/module.config.ts:1:\d+/);
 });
 
-test.each(["{x: process.env.HOME}", "{x: Bun.file('input')}", "{x: import('fs')}", "{x: true ? 1 : 2}",
+test.each(["{x: process.env.HOME}", "{x: Bun.file('input')}", "{x: import('fs')}", "{x: Date.now()}", "{x: Math.random()}",
   "{x:1, 'x':2}", "{...{x:1}, x:2, x:3}", "{...{x:1}, ...{x:2}}", "{modules:{...{web:{}}, web:{}}}",
-  "{x: {}['missing']}", "{x: {}['constructor']}", "{x: secret('key')['toString']}", "{x: [1]['0']}",
-  "{x: {key:1}?.['key']}", "{x: {key:1}[`key`]}", "{x: {key:1}[secret('key')['name']]}",
-  "{ get x() { return 1 } }", "{['key']: true}", "{ __proto__: {} }", "{x:1, ...{x:2}}", "{x: text('../private')}",
-  "{x: () => 1}", "{x: 1e999}", "{x: [1,,2]}", "{x: (globalThis.changed = true)}", "{x: undefined}", "{x:"])(
+  "{x: {}['missing']}", "{x: {}['constructor']}", "{x: secret('key')['toString']}",
+  "{ __proto__: {} }", "{x:1, ...{x:2}}", "{x: text('../private')}",
+  "{x: () => 1}", "{x: 1e999}", "{x: [1,,2]}", "{x: undefined}", "{x:"])(
   "[CLI-034] rejects %s with a source position", value => expect(() => system(value)).toThrow(/chrona.config.ts:1:\d+/));
 
 test("[CLI-056] [CLI-062] convert a legacy manifest without loading code or keeping competing sources", async () => {

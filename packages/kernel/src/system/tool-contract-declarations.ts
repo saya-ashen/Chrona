@@ -18,6 +18,9 @@ const managedEdit = z.union([
   z.strictObject({ name: z.string().min(1), settings: z.record(z.string(), settingValue) }),
 ]);
 const baseline = z.string().regex(/^[a-f0-9]{64}$/);
+const configPatch = z.strictObject({ revision: baseline, baseline, edits: z.array(z.strictObject({
+  file: z.string().min(1), oldText: z.string(), newText: z.string(),
+})).min(1).max(128) });
 const generationInput = z.union([
   z.strictObject({ generationId: baseline, baseline }),
   z.strictObject({ kernel: updateSettingsSchema, revision: baseline, baseline }),
@@ -91,14 +94,14 @@ export const publicSystemTools = {
         z.strictObject({ git: gitPreviewSchema }),
         z.strictObject({ candidates: z.array(contractAppSchema).min(1).max(128) }),
         z.strictObject({ generation: generationInput }), z.strictObject({ currentGeneration: z.literal(true) }),
-        z.strictObject({ settingsModuleId: z.string().min(1) }),
+        z.strictObject({ settingsModuleId: z.string().min(1) }), z.strictObject({ webSdk: moduleVersionHashSchema }),
         z.strictObject({ repository: z.literal(true) }),
         z.strictObject({ configHistory: z.literal(true), commit: z.string().optional() })]),
       output: z.object({ blockers: z.array(z.string()), warnings: z.array(z.string()), dependencyConflict: z.boolean().optional(),
-        candidate: contractAppSchema.extend({ description: z.string().optional() }).optional(),
+        candidate: contractAppSchema.extend({ description: z.string().optional() }).optional(), requiresBuild: z.boolean().optional(),
         repository: z.array(z.object({ name: z.string(), version: z.string(), source: z.string(), sha256: z.string(),
           manifest: z.record(z.string(), z.json()), installedVersion: z.string().optional() })).optional(),
-        config: z.json().optional(), generation: z.json().optional(),
+        config: z.json().optional(), generation: z.json().optional(), webSdk: z.string().optional(),
         plan: z.object({ order: z.array(z.string()), prerequisites: z.record(z.string(), z.array(z.string())),
         blocked: z.array(z.object({ name: z.string(), reasons: z.array(z.string()) })) }).optional() }).strict() }),
     tool("list", "List installed application identities and active hashes. Filter by exact name. Set detail for health and recent history.", {}, [], { idempotent: true, visibility: [...readers], input: pageInput.extend({ name: z.string().min(1).max(100).optional(), detail: z.boolean().optional() }), output: pageOutput(z.union([outputs.modulesListOutput.element, outputs.modulesListOutput.element.pick({ id: true, name: true, status: true, activeHash: true })])) }),
@@ -138,6 +141,16 @@ export const publicSystemTools = {
       { name: text(), provider: text("google | microsoft"), scopes: { type: "array", items: { type: "string" } }, account: text("Optional account key") }, ["name", "provider", "scopes"], { agentCallable: false, visibility: [...readers], output: z.lazy(() => outputs.secretAuthorizeOutput) }),
     tool("token", "A short-lived OAuth access token for a credential this module declares, refreshed by the kernel; error reauthorize when the user must authorize again. Never log, store or return it.",
       { name: text(), provider: text("google | microsoft"), account: text("Optional account key") }, ["name", "provider"], { agentCallable: false, idempotent: true, output: z.lazy(() => outputs.secretTokenOutput) }),
+  ]),
+  config: declaredSystemTools("config", [
+    tool("read", "Read Chrona TypeScript configuration, effective settings and editing guidance. Use these tools instead of editing host files.", {}, [],
+      { visibility: [...readers], readOnly: true, input: z.strictObject({ file: z.string().optional(), module: z.string().optional() }), output: z.json() }),
+    tool("edit", "Prepare exact, unique source replacements without writing. Returns the source diff and preview. Use empty oldText for a new file.", {}, [],
+      { visibility: [...readers], readOnly: true, input: configPatch, output: z.json() }),
+    tool("preview", "Check a source patch or the current working copy against the installed generation without applying it.", {}, [],
+      { visibility: [...readers], readOnly: true, input: configPatch.partial({ edits: true }), output: z.json() }),
+    tool("apply", "Apply the exact edits and planId from the reviewed preview. Preserve existing approval and maintenance requirements.", {}, [],
+      { visibility: [...readers], input: configPatch.partial({ edits: true }).extend({ planId: baseline }), output: z.json() }),
   ]),
   settings: declaredSystemTools("settings", [
     tool("kernel-update", "Inspect or confirm a kernel release by content digest.", {}, [], {

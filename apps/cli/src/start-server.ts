@@ -190,7 +190,7 @@ async function confirmSetup(full = false) {
   const terminal = createInterface({ input: process.stdin, output: process.stdout });
   try {
     console.log("应用会以当前系统用户的权限运行本地代码。应用审批不提供系统级沙箱隔离。请只安装来源可信的应用。确认后逐项检查并批准本次材料，检查通过后启用。");
-    const answer = (await terminal.question(full ? "将从发行包安装 Web、应用商店、Chat 和 Direct [Y/n] " : "将安装 Web 与应用商店以启动浏览器向导 [Y/n] ")).trim().toLowerCase();
+    const answer = (await terminal.question(full ? "将从发行包安装 Web、应用商店、Chat、Direct 和 Author（含应用构建和提交权限） [Y/n] " : "将安装 Web 与应用商店以启动浏览器向导 [Y/n] ")).trim().toLowerCase();
     return answer === "" || answer === "y" || answer === "yes";
   } finally { terminal.close(); }
 }

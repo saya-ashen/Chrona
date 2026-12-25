@@ -20,7 +20,7 @@ import { openModuleDirectory, publishModuleCheckout } from "./module-files";
 import { moduleGitHash,
   existingRepository, moduleRepository, recordedUpstream, releaseUpstream, retainGitSource, withGitChanges, type GitChanges } from "./module-git";
 import { repositoryFiles } from "./module-repository";
-import { materialManifest, readGitMaterial, readPinnedGitMaterial } from "./module-git-material";
+import { materialManifest, previewGitMaterial, readGitMaterial, readPinnedGitMaterial } from "./module-git-material";
 import { readVersionMaterial } from "./module-source";
 import { moduleMaterialDigest, snapshotModuleMaterial } from "./module-artifacts";
 import { storeVersionMaterial, withMaterialPublication } from "./module-artifacts";
@@ -131,9 +131,14 @@ async function freezeItem(context: ModuleContext, admission: CandidateAdmissionR
   if ("commit" in item) {
     const sourceCommit = item.commit;
     return retainGitSource(context, { moduleId, name: item.name, commit: sourceCommit, from: { root, dir: item.dir } }, changes, async repo => {
-      const { files, digest, manifest } = await readGitMaterial(repo, sourceCommit, item.name);
+      if (!item.runtime) throw new StewardError("invalid", "Git submission requires a package built by Author");
+      const runtime = await snapshotModuleMaterial(root, item.runtime.dir, { verifyTree: true });
+      if (moduleMaterialDigest(runtime) !== item.runtime.digest) throw new StewardError("conflict", "Git runtime changed before submission");
+      const runtimeDigest = await storeVersionMaterial(context.platform, runtime);
+      const { files, digest, manifest } = await readGitMaterial(repo, sourceCommit, item.name,
+        { name: item.name, platform: context.platform, digest: runtimeDigest });
       return { item, target, moduleId, versionId, sourceCommit, hash: moduleGitHash(item.name, sourceCommit),
-        materialDigest: digest, manifest, files };
+        materialDigest: digest, manifest, files, runtimeDigest };
     });
   }
   const files = item.repository ? await repositoryFiles(context, item.name, item.repository) : await snapshotModuleMaterial(root, item.dir);
@@ -219,7 +224,7 @@ async function queueCandidate(db: CandidateDb, workspaceId: string, item: Frozen
   if (retry) {
     const version = await rejectedGitCandidate(db, item, retry);
     const runtimeDigest = moduleVersionGit(version)?.runtimeDigest;
-    if (runtimeDigest && report.git) report.git.runtimeDigest = runtimeDigest;
+    if (runtimeDigest && runtimeDigest !== report.git?.runtimeDigest) throw new StewardError("conflict", "Retry changed the fixed runtime");
     await audit(db, { workspaceId, actor: "chrona", kind: item.target.expectedActiveHash === null ? "module_install_retried" : "module_update_retried", subjectId: moduleId,
       details: { receiptId: retry, versionId: version.id, nextVersionId: item.versionId, hash,
         errors: (version.report as BuildReport).errors ?? [] } });
@@ -272,7 +277,7 @@ async function publishCandidate(context: ModuleContext, caller: Caller, input: C
   const commit = frozen.sourceCommit;
   const upstream = commit ? await releaseUpstream(context, frozen.item.name, commit) ??
     (frozen.target.moduleId ? await recordedUpstream(context, frozen.target.moduleId) : undefined) : undefined;
-  const git = commit ? { commit, ...(upstream ? { upstream } : {}) } : undefined;
+  const git = commit ? { commit, runtimeDigest: frozen.runtimeDigest, ...(upstream ? { upstream } : {}) } : undefined;
   const report: BuildReport = { tests: [], ...(git ? { git } : {}) };
   const sourceMetadata = git ? { sourceCommit: git.commit } : {};
   return ports.db.$transaction(async tx => {
@@ -341,7 +346,7 @@ export async function previewGit(context: ModuleContext, caller: Caller, input: 
     if (!repo) throw new StewardError("not_found", "Application Git repository is missing");
     repository = repo;
   }
-  return confinedMaterial(() => readGitMaterial(repository, input.commit));
+  return confinedMaterial(() => previewGitMaterial(repository, input.commit));
 }
 
 async function openGitSource(context: ModuleContext, caller: Caller, input: Extract<CandidateSourceInput, { format: "git" }>) {
@@ -363,7 +368,7 @@ async function openGitSource(context: ModuleContext, caller: Caller, input: Extr
   const git = moduleVersionGit(await db.$transaction(authorize));
   if (!git) throw new StewardError("not_found", "This installed package has no Git source");
   const repository = moduleRepository(platform, moduleId);
-  const { digest: materialDigest } = await readPinnedGitMaterial(context, moduleId, git.commit);
+  const { digest: materialDigest } = await readPinnedGitMaterial(context, moduleId, git.commit, git.runtimeDigest);
   const upstream = git.upstream ?? await recordedUpstream(context, moduleId);
   return { moduleId, hash, repository, sourceCommit: git.commit, materialDigest, ...(upstream ? { upstream } : {}) };
 }

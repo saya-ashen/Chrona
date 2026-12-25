@@ -22,9 +22,9 @@ test("[CLI-071] Manager init records four enabled managed applications inheritin
   const result = await init();
   expect(result.exitCode, result.stderr.toString()).toBe(0);
   const snapshot = await capture(config, {});
-  expect(snapshot.managed).toEqual({ web: "modules/web.ts", store: "modules/store.ts", chat: "modules/chat.ts", direct: "modules/direct.ts" });
+  expect(snapshot.managed).toEqual({ web: "modules/web.ts", store: "modules/store.ts", chat: "modules/chat.ts", direct: "modules/direct.ts", author: "modules/author.ts" });
   const source = evaluateDeclarations(snapshot).result.systemConfig;
-  expect(source).toEqual({ kernel: {}, modules: { web: {}, store: {}, chat: {}, direct: {} } });
+  expect(source).toEqual({ kernel: {}, modules: { web: {}, store: {}, chat: {}, direct: {}, author: {} } });
   const { modules } = systemSelection.parse(source);
   for (const app of Object.values(modules)) expect(app.enabled).toBe(true);
   const lock = await readLock(config);

@@ -120,7 +120,7 @@ export async function buildManager(target: BuildTargetName, output: string, dige
   const entry = resolve(ROOT, "apps/cli/src/manager-entry.ts");
   const defines = ["--define=CHRONA_OFFICIAL_UPDATE_KEY=" + key, '--define=process.env.NODE_ENV="production"'];
   if (digest) defines.push("--define=CHRONA_BUNDLED_KERNEL=" + JSON.stringify(digest));
-  await $`bun build ${entry} --compile --minify --target=${platform.bunTarget} ${defines} --outfile=${output}`.cwd(ROOT);
+  await $`${process.execPath} compile --trim ${entry} --minify --target=${platform.bunTarget} ${defines} --outfile=${output}`.cwd(ROOT);
   if ("linuxInterpreter" in platform) await normalizeElfInterpreterFile(output, platform.linuxInterpreter);
   if (platform.executable) await chmod(output, 0o755);
 }

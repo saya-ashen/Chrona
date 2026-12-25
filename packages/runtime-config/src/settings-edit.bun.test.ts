@@ -125,6 +125,14 @@ export const systemConfig = { ...config, modules: {} /* intact */ };` };
   expect(sources[entry]).toContain("/* intact */");
 });
 
+test("[KERNEL-250] computed values stay read-only beside editable literals", () => {
+  const current = { sources: { [entry]: `function zone(flag: boolean) { return flag ? 'UTC' : 'Asia/Tokyo'; }
+export default { kernel: { timezone: zone(true), runTimeoutMinutes: 10 }, modules: {} };` } };
+  expect(() => managedKernelReplacement(current, { timezone: "Asia/Tokyo" })).toThrow(/read-only/);
+  const next = managedKernelReplacement(current, { runTimeoutMinutes: 20 });
+  expect(next.sources[entry]).toContain("timezone: zone(true), runTimeoutMinutes: 20");
+});
+
 test("[KERNEL-246] an older revision cannot overwrite even a comment-only edit", () => {
   const text = "export const systemConfig = { modules: { pi: {} } };";
   const { revision } = evaluateDeclarations({ sources: { [entry]: text } });

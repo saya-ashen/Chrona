@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import ts from "typescript";
 import type { SettingValue } from "@chrona/contracts/steward";
 import type { core } from "zod";
+import { evaluateUserConfig } from "./evaluate-user-config";
 import { editSettings, inspectSettings } from "./settings-edit";
 
 const entries = {
@@ -49,28 +50,17 @@ function arrayValue(node: ts.ArrayLiteralExpression, next: Next) {
   }
   return result;
 }
-type Overrides = { duplicates: WeakMap<Fields, { field: ts.Node; key: string }>; bases: WeakMap<Fields, Fields>; managed: Record<string, string> };
-function extendsApplication(info: Overrides, key: string, prior: Value, value: Value) {
-  return !Object.hasOwn(info.managed, key) && object(prior) && object(value) && info.bases.get(value) === prior;
-}
-function objectValue(node: ts.ObjectLiteralExpression, next: Next, overrides?: Overrides) {
+function objectValue(node: ts.ObjectLiteralExpression, next: Next) {
   const result: Fields = Object.create(null);
-  const explicit = new Set<string>();
   for (const field of node.properties) {
     const spread = ts.isSpreadAssignment(field);
     const put = (key: string, value: Value) => {
-      if (forbidden.has(key) || explicit.has(key)) fail(field, `Duplicate or reserved field ${key}`);
-      if (Object.hasOwn(result, key)) {
-        if (!overrides || spread) fail(field, `Duplicate field ${key}`);
-        if (!extendsApplication(overrides, key, result[key]!, value)) overrides.duplicates.set(result, { field, key });
-      }
-      if (!spread) explicit.add(key);
+      if (forbidden.has(key) || Object.hasOwn(result, key)) fail(field, `Duplicate or reserved field ${key}`);
       result[key] = value;
     };
     if (spread) {
       const fields = next(field.expression);
       if (!object(fields)) fail(field, "Expected an object spread");
-      if (overrides) recordSpread(node, result, fields, overrides);
       for (const [key, value] of Object.entries(fields)) put(key, value);
     } else if (ts.isShorthandPropertyAssignment(field) && !field.objectAssignmentInitializer) put(field.name.text, next(field.name));
     else if (ts.isPropertyAssignment(field) && (ts.isIdentifier(field.name) || ts.isStringLiteral(field.name)))
@@ -79,20 +69,7 @@ function objectValue(node: ts.ObjectLiteralExpression, next: Next, overrides?: O
   }
   return result;
 }
-function recordSpread(node: ts.ObjectLiteralExpression, result: Fields, fields: Fields, info: Overrides) {
-  const inherited = info.duplicates.get(fields);
-  if (inherited) info.duplicates.set(result, inherited);
-  const [first, ...rest] = node.properties;
-  if (ts.isSpreadAssignment(first!) && rest.every(p => p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) &&
-    ["settings", "enabled"].includes(p.name.text))) info.bases.set(result, fields);
-}
-function dictionaryValue(node: ts.ElementAccessExpression, next: Next) {
-  const key = node.argumentExpression;
-  if (node.questionDotToken || !ts.isStringLiteral(key) || forbidden.has(key.text)) fail(node, "Use a literal, non-reserved string key");
-  const dictionary = next(node.expression);
-  if (!object(dictionary) || !Object.hasOwn(dictionary, key.text)) fail(node, `Expected an own dictionary field ${key.text}`);
-  return dictionary[key.text]!;
-}
+
 function template(node: ts.TemplateExpression, next: Next, charge: Charge) {
   let result = node.head.text;
   for (const span of node.templateSpans) {
@@ -117,14 +94,10 @@ function parse(path: string, source: string) {
   }
   return file;
 }
-function checkEntry(path: string, file: ts.SourceFile, exported: Fields, managedPaths: Set<string>, overrides: Overrides) {
-  const required = managedPaths.has(path) ? "moduleConfig" : Object.hasOwn(entries, path) ? entries[path as keyof typeof entries] : undefined;
-  if (!required) return;
-  const entry = exported[required]!;
-  if (Object.keys(exported).length !== 1 || !object(entry)) fail(file, `Expected only export const ${required} = { ... }`);
-  if (required === "systemConfig" && object(entry.modules!)) {
-    const duplicate = overrides.duplicates.get(entry.modules);
-    if (duplicate) fail(duplicate.field, `Duplicate module ${duplicate.key}`);
+function checkEntry(path: string, file: ts.SourceFile, exported: Fields) {
+  const required = Object.hasOwn(entries, path) ? entries[path as keyof typeof entries] : undefined;
+  if (required && (Object.keys(exported).length !== 1 || !object(exported[required]!))) {
+    fail(file, `Expected only export const ${required} = { ... }`);
   }
 }
 function collect({ sources, inputs = {}, managed = {} }: Snapshot) {
@@ -205,14 +178,11 @@ function sourceFields(change: object, values: Fields, keys: ItemKeys) {
 function patchSettings(snapshot: Snapshot, change: object, name?: string, enabled = false, itemKeys: ItemKeys = {}) {
   const managed = name && snapshot.managed?.[name];
   const path = managed || "chrona.config.ts";
-  const spreads = new Map<number, Fields>();
-  const { result } = evaluateDeclarations(snapshot, (node, value) => {
-    if (node.getSourceFile().fileName === path) spreads.set(node.getStart(), value);
-  });
+  const { result } = evaluateDeclarations(snapshot);
   const system = fields(result.systemConfig);
   const { file, local, root, route, values } = settingSite(snapshot, system, name, enabled);
   if (name && !enabled && route.length === 2) change = sourceFields(change, values, itemKeys);
-  const source = editSettings(file, root, local, change, spreads);
+  const source = editSettings(file, root, local, change);
   if (source === file.text) return;
   const candidate = { ...snapshot, sources: { ...snapshot.sources, [path]: source } };
   validatePatch(system, route, change, candidate);
@@ -295,19 +265,36 @@ function rejectExecutableSource(source = "") {
     throw new Error("This source requires an authorized build before its module declaration can be inspected. Run package prepare, then inspect <directory> --build --cache <cache>, or inspect a built package.");
   }
 }
+/** A preview may identify a literal name without importing or evaluating the module. */
+export function authoredName(source: string) {
+  const file = ts.createSourceFile("module.config.ts", source, ts.ScriptTarget.Latest);
+  const entry = file.statements.find(ts.isExportAssignment)?.expression;
+  const object = entry && ts.isCallExpression(entry) ? entry.arguments[0] : undefined;
+  if (object && ts.isObjectLiteralExpression(object)) for (const field of object.properties) {
+    if (ts.isPropertyAssignment(field) && (ts.isIdentifier(field.name) || ts.isStringLiteral(field.name)) &&
+        field.name.text === "name" && ts.isStringLiteralLike(field.initializer)) return field.initializer.text;
+  }
+}
 export function authoredModule(source: string) {
   return ts.preProcessFile(source, true, true).importedFiles.some(file => file.fileName === "chrona" || file.fileName === "zod");
 }
-export function evaluateDeclarations(snapshot: Snapshot, spread?: (node: ts.SpreadAssignment, value: Fields) => void) {
+export function evaluateDeclarations(snapshot: Snapshot) {
   const { files, texts, fingerprints, managed, budget: remaining } = collect(snapshot);
   let budget = remaining, steps = 50_000;
   const system = files.has("chrona.config.ts");
   if (system === files.has("module.config.ts")) throw new Error("Select exactly one of chrona.config.ts or module.config.ts");
-  // A dictionary may become systemConfig.modules through a constant, import or spread.
-  const overrides: Overrides = { duplicates: new WeakMap(), bases: new WeakMap(), managed };
-  const cache = new Map<string, Fields>(), visiting = new Set<string>();
+  const syntax = 1;
+  const revision = digest(JSON.stringify([syntax, ts.version, fingerprints]));
+  const metadata = { syntax, parser: ts.version, revision, fingerprints };
   const managedPaths = new Set(Object.values(managed));
-  if (managedPaths.size !== Object.keys(managed).length || (!system && managedPaths.size)) throw new Error("Ambiguous managed sources");
+  if (managedPaths.size !== (system ? Object.keys(managed).length : 0)) throw new Error("Ambiguous managed sources");
+  if (system) {
+    for (const path of Object.keys(entries)) if (path !== "chrona.config.ts" && files.has(path)) throw new Error(`Conflicting entry: ${path}`);
+    const result: Fields = { systemConfig: evaluateUserConfig(files, texts, managed) };
+    return { ...metadata, result };
+  }
+  // Third-party package inspection must never execute the author's TypeScript.
+  const cache = new Map<string, Fields>(), visiting = new Set<string>();
   function load(path: string, from?: ts.Node): Fields {
     const cached = cache.get(path);
     if (cached) return cached;
@@ -330,10 +317,7 @@ export function evaluateDeclarations(snapshot: Snapshot, spread?: (node: ts.Spre
     function helper(node: ts.CallExpression, next: Next, charge: Charge): Value {
       if (!ts.isIdentifier(node.expression) || node.questionDotToken || node.typeArguments) fail(node, "Use a named helper");
       const name = node.expression.text;
-      if (name === "managedModules") {
-        if (path !== "chrona.config.ts" || node.arguments.length) fail(node, "Use managedModules() in the system entry");
-        return charge(Object.fromEntries(Object.keys(managed).sort().map(key => [key, load(managed[key]!, node).moduleConfig!])));
-      }
+
       if (node.arguments.length !== 1 || !helpers.has(name)) fail(node, "Only declaration helpers are supported");
       const arg = next(node.arguments[0]!);
       return declaration(node, name, arg, charge);
@@ -348,11 +332,7 @@ export function evaluateDeclarations(snapshot: Snapshot, spread?: (node: ts.Spre
     }
     function evaluate(node: ts.Expression, depth = 0): Value {
       if (--steps < 0 || depth > 64) fail(node, "Expression limit exceeded");
-      const next = (child: ts.Expression) => {
-        const value = evaluate(child, depth + 1);
-        if (spread && ts.isSpreadAssignment(child.parent) && object(value)) spread(child.parent, value);
-        return value;
-      };
+      const next = (child: ts.Expression) => evaluate(child, depth + 1);
       const charge = (value: Value) => {
         if ((budget -= Buffer.byteLength(JSON.stringify(value))) < 0) fail(node, "Expansion limit exceeded");
         return value;
@@ -369,14 +349,10 @@ export function evaluateDeclarations(snapshot: Snapshot, spread?: (node: ts.Spre
       return expression(node, next, charge);
     }
     function expression(node: ts.Expression, next: Next, charge: Charge) {
-      if (ts.isConditionalExpression(node)) {
-        if (system) fail(node, "Use a static value instead of a conditional expression in system configuration");
-        return conditionValue(node, next);
-      }
-      if (system && ts.isElementAccessExpression(node)) return dictionaryValue(node, next);
+      if (ts.isConditionalExpression(node)) return conditionValue(node, next);
       if (ts.isTemplateExpression(node)) return template(node, next, charge);
       if (ts.isArrayLiteralExpression(node)) return arrayValue(node, next);
-      if (ts.isObjectLiteralExpression(node)) return objectValue(node, next, system ? overrides : undefined);
+      if (ts.isObjectLiteralExpression(node)) return objectValue(node, next);
       if (ts.isCallExpression(node)) return helper(node, next, charge);
       return scalar(node, next);
     }
@@ -404,8 +380,8 @@ export function evaluateDeclarations(snapshot: Snapshot, spread?: (node: ts.Spre
     function readStatement(statement: ts.Statement) {
       if (ts.isImportDeclaration(statement)) return importNames(statement);
       if (!ts.isExportAssignment(statement) || statement.isExportEquals) return declare(statement);
-      if (!managedPaths.has(path) && path !== "module.config.ts" && path !== "chrona.config.ts") fail(statement, "Expected a named export");
-      publish(path === "chrona.config.ts" ? "systemConfig" : "moduleConfig", evaluate(statement.expression), statement);
+      if (path !== "module.config.ts") fail(statement, "Expected a named export");
+      publish("moduleConfig", evaluate(statement.expression), statement);
     }
     function declare(statement: ts.Statement) {
       if (!ts.isVariableStatement(statement) || statement.modifiers?.some(m => m.kind !== ts.SyntaxKind.ExportKeyword) ||
@@ -419,17 +395,14 @@ export function evaluateDeclarations(snapshot: Snapshot, spread?: (node: ts.Spre
     }
     for (const statement of file.statements) readStatement(statement);
     visiting.delete(path);
-    checkEntry(path, file, exported, managedPaths, overrides);
+    checkEntry(path, file, exported);
     cache.set(path, exported);
     return exported;
   }
   const result: Fields = Object.create(null);
   for (const path of Object.keys(entries)) if (files.has(path)) {
-    if (system && path !== "chrona.config.ts" || managedPaths.has(path)) throw new Error(`Conflicting entry: ${path}`);
     Object.assign(result, load(path));
   }
   for (const path of files.keys()) if (!cache.has(path)) throw new Error(`Unreferenced source: ${path}`);
-  const syntax = 1;
-  const revision = digest(JSON.stringify([syntax, ts.version, fingerprints]));
-  return { syntax, parser: ts.version, revision, fingerprints, result };
+  return { ...metadata, result };
 }

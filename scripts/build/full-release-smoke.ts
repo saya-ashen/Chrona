@@ -122,7 +122,7 @@ async function waitForChatPage(call: ReturnType<typeof api>) {
 
 async function chat(call: ReturnType<typeof api>, baseUrl: string) {
   const modules = await (await call("modules")).json() as { id: string; name: string; status: string }[];
-  for (const name of ["web", "direct", "chat", "store"]) {
+  for (const name of ["web", "direct", "chat", "store", "author"]) {
     assert(modules.some(module => module.name === name && module.status === "active"), `${name} is not active`);
   }
   const direct = modules.find(module => module.name === "direct")!;

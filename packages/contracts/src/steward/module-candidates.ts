@@ -24,7 +24,8 @@ export const gitPreviewSchema = z.union([z.strictObject({ dir: relativeDir, comm
 const candidateItem = z.object({ name, dir: relativeDir, intent: candidateIntentSchema }).strict();
 const materialItem = candidateItem.extend({ materialDigest: materialDigest.optional(),
   repository: z.strictObject({ source: z.string().min(1), sha256: materialDigest }).optional() });
-const gitItem = candidateItem.extend({ commit: moduleSourceCommitSchema, retryReceiptId: id.optional() });
+const gitItem = candidateItem.extend({ commit: moduleSourceCommitSchema, retryReceiptId: id.optional(),
+  runtime: z.strictObject({ dir: relativeDir, digest: materialDigest }).optional() });
 export const candidateSubmitInputSchema = z.object({ admissionId: id, requestKey,
   item: z.union([materialItem, gitItem]) }).strict();
 export const fixedCandidateSubmitInputSchema = z.object({ requestKey, target: candidateTargetSchema,

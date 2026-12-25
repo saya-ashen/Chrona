@@ -5,7 +5,7 @@ type Dictionary = Record<string, unknown>;
 const keyText = (key: string) => /^[a-zA-Z_$][\w$]*$/.test(key) ? key : JSON.stringify(key);
 function unwrap(node: ts.Expression): ts.Expression {
   if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) return unwrap(node.expression);
-  if (ts.isCallExpression(node) && node.expression.getText().startsWith("define")) return unwrap(node.arguments[0]!);
+  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && ["defineConfig", "defineModule"].includes(node.expression.text) && node.arguments.length === 1) return unwrap(node.arguments[0]!);
   return node;
 }
 function propertyName(node: ts.ObjectLiteralElementLike) {
@@ -13,7 +13,11 @@ function propertyName(node: ts.ObjectLiteralElementLike) {
   return name && (ts.isIdentifier(name) || ts.isStringLiteral(name)) ? name.text : undefined;
 }
 function property(node: ts.ObjectLiteralExpression, key: string) {
-  return node.properties.find(p => propertyName(p) === key);
+  for (let i = node.properties.length - 1; i >= 0; i--) {
+    const field = node.properties[i]!;
+    if (propertyName(field) === key) return field;
+    if (field.name && ts.isComputedPropertyName(field.name)) return;
+  }
 }
 function insertion(node: ts.ObjectLiteralExpression, additions: string[]) {
   const text = node.getText(), last = node.properties.at(-1);
@@ -25,7 +29,8 @@ function insertion(node: ts.ObjectLiteralExpression, additions: string[]) {
 function literal(node: ts.Expression): boolean {
   const value = unwrap(node);
   if (ts.isArrayLiteralExpression(value)) return value.elements.every(literal);
-  if (ts.isObjectLiteralExpression(value)) return value.properties.every(p => ts.isPropertyAssignment(p) && literal(p.initializer));
+  if (ts.isObjectLiteralExpression(value)) return value.properties.every(p =>
+    ts.isPropertyAssignment(p) && propertyName(p) !== undefined && literal(p.initializer));
   return ts.isStringLiteralLike(value) || ts.isNumericLiteral(value) || value.kind === ts.SyntaxKind.TrueKeyword ||
     value.kind === ts.SyntaxKind.FalseKeyword || value.kind === ts.SyntaxKind.NullKeyword ||
     (ts.isPrefixUnaryExpression(value) && ts.isNumericLiteral(value.operand));
@@ -76,8 +81,7 @@ export function inspectSettings(file: ts.SourceFile, route: string[], values: Di
 }
 
 // Follow the declaration at its use site. Never edit the binding behind an identifier.
-export function editSettings(file: ts.SourceFile, root: Dictionary, route: string[], changes: object,
-  spreads: Map<number, Dictionary>) {
+export function editSettings(file: ts.SourceFile, root: Dictionary, route: string[], changes: object) {
   function render(next: unknown): string {
     if (next && typeof next === "object" && !Array.isArray(next)) {
       return "{ " + Object.entries(next).map(([key, child]) => keyText(key) + ": " + render(child)).join(", ") + " }";
@@ -105,12 +109,8 @@ export function editSettings(file: ts.SourceFile, root: Dictionary, route: strin
     const field = property(node, key);
     const child = (value[key] ?? {}) as Dictionary;
     if (field && ts.isPropertyAssignment(field)) return visit(field.initializer, child, tail);
-    const spread = node.properties.filter(ts.isSpreadAssignment).find(p => Object.hasOwn(spreads.get(p.getStart()) ?? {}, key));
-    if (!field && spread && ts.isObjectLiteralExpression(unwrap(spread.expression))) {
-      return visit(spread.expression, spreads.get(spread.getStart())!, path);
-    }
-    const inherited = spread ? "(" + spread.expression.getText() + ")[" + JSON.stringify(key) + "]" : undefined;
-    const addition = keyText(key) + ": " + overlay(field ? field.getText() : inherited, child, tail);
+    if (!field && Object.hasOwn(value, key)) throw new Error("Derived setting is read-only");
+    const addition = keyText(key) + ": " + overlay(field?.getText(), child, tail);
     if (field) replace(field, addition);
     else edits.push(insertion(node, [addition]));
   }

@@ -10,7 +10,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { notifyLifecycle } from "../notify-user";
-import { intentSchema, json, moduleVersionGit, requireModule, type ModuleContext, type ModuleVersion, type BuildReport, type Proposal } from "./module-context";
+import { json, moduleVersionGit, requireModule, type ModuleContext, type ModuleVersion, type BuildReport, type Proposal } from "./module-context";
 import { checkContinuity } from "./checks/module-continuity";
 import { CandidateIdentityError, assertCandidateVersionIn, refreshCandidateReceipt, type CandidateSet } from "./module-candidate-records";
 import { audit } from "../audit";
@@ -88,7 +88,7 @@ async function checkBuildCandidate({ context, module, version, manifest, staging
   if ("declaration" in source) {
     progress("artifacts");
     try {
-      runtimeHash = await prepareGitRuntime(context, staging, source, source.runtimeDigest);
+      runtimeHash = await prepareGitRuntime(context, staging, source.runtimeDigest);
     } catch (error) {
       if (!(error instanceof StewardError)) throw error;
       console.error(JSON.stringify({ component: "module-build", event: "git_runtime.failed", versionId: version.id, error: error.message }));
@@ -149,14 +149,12 @@ async function buildVersion(context: ModuleContext, version: ModuleVersion, prog
     await assertExactReleaseUpdateIn(context, db, module.id, report, module);
     const receipt = await assertCandidateVersionIn(context, db, version);
     const manifest = moduleManifestSchema.parse(version.manifest);
-    const { prepare } = intentSchema.parse(version.intent);
     const source = await stagingFiles(context, version, report, receipt);
     if (!source) return { moduleId: module.id, hash, status: "rejected", report };
     // Manifest capabilities are checked before dependencies or code can run.
     const invalidManifest = await validateBuildManifest(context, version, manifest, report);
     if (invalidManifest) return invalidManifest;
-    const target = prepare ? { ...context, buildTarget: new Map(Object.entries(prepare)) } : context;
-    const checks = await checkBuildCandidate({ context: target, module, version, manifest, staging, report, source, progress });
+    const checks = await checkBuildCandidate({ context, module, version, manifest, staging, report, source, progress });
     if (checks.passed) progress("review");
     return await finishBuild({ context, module, version, manifest, report, checks, files: source.sourceFiles });
   } finally { if (!buildOwnershipError(context, staging)) await rm(staging, { recursive: true, force: true }); }

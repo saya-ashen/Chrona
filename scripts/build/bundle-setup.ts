@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { $ } from "bun";
 import { bundledNames, type SetupName } from "../../apps/cli/src/setup-pins";
 import { releases } from "../../apps/cli/src/portable-git";
-import { preparePackage, buildPackage } from "@chrona/host";
+import { preparePackage, buildPackage, prepareBunInputs, buildDeclaration } from "@chrona/host";
 import { checkoutModule } from "../../packages/kernel/src/modules/module-files";
 import { moduleMaterialDigest, snapshotModuleMaterial } from "../../packages/kernel/src/modules/module-artifacts";
 import { readGitMaterial } from "../../packages/kernel/src/modules/module-git-material";
@@ -23,10 +23,15 @@ export async function bundleSetup(root: string, pins: Record<SetupName, string>)
       const url = `https://github.com/chrona-core/chrona-module-${name}.git`;
       await $`git init --bare --template= ${repo}`.quiet();
       await $`git -C ${repo} fetch --no-tags --no-recurse-submodules ${url} ${commit}:refs/heads/setup`;
-      const { files, declaration, manifest } = await readGitMaterial(repo, commit, name);
+      const source = join(repo, "inputs");
+      const { files, declaration, manifest } = await readGitMaterial(repo, commit, name, async inputs => {
+        await checkoutModule(repo, "declaration", inputs);
+        const root = join(repo, "declaration");
+        await prepareBunInputs(root, cache, inputs.map(file => file.path), Bun.version);
+        return (await buildDeclaration(root, cache)).declaration;
+      });
       manifests.push(manifest);
       await $`git -C ${repo} bundle create ${join(root, `${name}.bundle`)} refs/heads/setup`;
-      const source = join(repo, "inputs");
       await checkoutModule(repo, "inputs", files);
       await preparePackage(source, cache, declaration.build);
       await buildPackage(source, join(root, name), declaration, { cache, webSdk: join(root, "web/sdk/build-page.js") });

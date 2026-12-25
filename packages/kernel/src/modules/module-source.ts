@@ -3,8 +3,8 @@ import { lstatSync, renameSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { StewardError } from "../errors";
-import { moduleVersionGit, type BuildReport, type ModuleContext, type ModuleVersion } from "./module-context";
-import { readStoredVersionMaterial, moduleMaterialDigest, moduleSourceFiles, snapshotModuleMaterial, storeVersionMaterial, withMaterialPublication } from "./module-artifacts";
+import { moduleVersionGit, type ModuleContext, type ModuleVersion } from "./module-context";
+import { readStoredVersionMaterial, moduleMaterialDigest, moduleSourceFiles, snapshotModuleMaterial } from "./module-artifacts";
 import { checkoutModule, moduleRelativePath, openModuleDirectory, type ModuleFile } from "./module-files";
 import { installDependencies } from "./checks/module-dependencies";
 import { readPinnedGitMaterial } from "./module-git-material";
@@ -26,7 +26,7 @@ export async function readVersionSource(context: ModuleContext, moduleId: string
 /** Source and build inputs are independent of installed runtime material. */
 export async function versionMaterial(context: ModuleContext, version: ModuleVersion) {
   const git = moduleVersionGit(version);
-  if (git) return { ...await readPinnedGitMaterial(context, version.moduleId, git.commit), runtimeDigest: git.runtimeDigest };
+  if (git) return { ...await readPinnedGitMaterial(context, version.moduleId, git.commit, git.runtimeDigest), runtimeDigest: git.runtimeDigest };
   const files = await readStoredVersionMaterial(context.platform, version.hash);
   return { sourceFiles: moduleSourceFiles(files), files: files.map(file => ({ ...file, bytes: Buffer.from(file.bytes) })) };
 }
@@ -134,21 +134,9 @@ async function verifiedGitRuntime(context: ModuleContext, version: ModuleVersion
 }
 
 export async function publishGitRuntime(context: ModuleContext, version: ModuleVersion, staging: string, files: ModuleFile[]) {
-  const digest = moduleMaterialDigest(files);
-  const previous = moduleVersionGit(version)?.runtimeDigest;
-  if (previous && digest !== previous) throw new StewardError("conflict", "Rebuilt Git runtime differs from its verified material");
-  const destination = join(context.store, version.hash);
-  if (!lstatSync(destination, { throwIfNoEntry: false })) {
-    await lockModuleFiles(staging, files);
-    const git = moduleVersionGit(version)!;
-    if (!previous) await withMaterialPublication(context.platform, async () => {
-      await storeVersionMaterial(context.platform, files);
-      const updated = await context.db.$executeRaw`UPDATE "ModuleVersion" SET "report" = json_set("report", '$.git.runtimeDigest', ${digest})
-        WHERE "id" = ${version.id} AND "source" = 'git' AND json_extract("report", '$.git.commit') = ${git.commit}`;
-      if (!updated) throw new StewardError("conflict", "Git version changed before runtime publication");
-    });
+  if (moduleMaterialDigest(files) !== moduleVersionGit(version)?.runtimeDigest) throw new StewardError("conflict", "Git runtime differs from its fixed material");
+  if (!lstatSync(join(context.store, version.hash), { throwIfNoEntry: false })) {
     await publishRestoredMaterial(context.store, staging, version.hash);
-    version.report = { ...version.report as BuildReport, git: { ...git, runtimeDigest: digest } };
   }
   await verifiedGitRuntime(context, version);
 }

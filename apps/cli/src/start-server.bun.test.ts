@@ -65,7 +65,7 @@ it.skipIf(process.platform === "win32")("[CLI-009] show each bundled application
     const unattended = await spawnCli(root, { ...cliTestEnv(root), CHRONA_RESOURCE_DIR: resources }, "bun-entry.ts", "setup").result;
     expect(unattended.stderr).toContain("chrona setup --yes");
     expect(unattended.stdout).not.toContain("读取随包");
-    const preview = await declineSetup(root, resources, "将从发行包安装 Web、应用商店、Chat 和 Direct [Y/n]");
+    const preview = await declineSetup(root, resources, "将从发行包安装 Web、应用商店、Chat、Direct 和 Author（含应用构建和提交权限） [Y/n]");
     for (const name of bundledNames) {
       expect(preview).toContain(`${name} 1.0.0`);
       expect(preview).toContain(pins[name]!);
@@ -82,7 +82,7 @@ it.skipIf(process.platform === "win32")("[CLI-009] show each bundled application
       const context = moduleContext({ db, dataDir, now: () => new Date(), publicUrl: null }, "ws_default");
       await proposeInitialGit(context, { name: "web", commit: pins.web!, root, dir: "fixture", retry: false });
     } finally { await db.$disconnect(); }
-    const resumed = await declineSetup(root, resources, "将从发行包安装 Web、应用商店、Chat 和 Direct [Y/n]");
+    const resumed = await declineSetup(root, resources, "将从发行包安装 Web、应用商店、Chat、Direct 和 Author（含应用构建和提交权限） [Y/n]");
     expect(resumed.split("[web] 继续已有安装记录。")[0]).toContain("构建 bun 1.4.5");
     expect(resumed).toContain("[web] 继续已有安装记录。");
     expect(existsSync(join(root, "config/chrona.lock"))).toBe(false);
@@ -114,7 +114,7 @@ async function declineSetup(root: string, resources: string, prompt: string) {
 
 it("[CLI-009] a full release rejects substituted or missing setup pins", () => {
   const dir = mkdtempSync(join(tmpdir(), "chrona-release-pins-"));
-  const expected = { web: "1".repeat(40), store: "2".repeat(40), chat: "3".repeat(40), direct: "4".repeat(40) };
+  const expected = { web: "1".repeat(40), store: "2".repeat(40), chat: "3".repeat(40), direct: "4".repeat(40), author: "5".repeat(40) };
   try {
     expect(() => loadSetupPins(dir, expected)).toThrow("提交与当前发行包不符");
     const path = join(dir, "setup-pins.json");

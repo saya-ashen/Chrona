@@ -21,7 +21,7 @@ export async function rememberConfig(root: string) {
 }
 export function registerInit(program: Command) {
   program.command("init [directory]")
-    .description("Create configuration and local Git history with Web, Store, Chat and Direct enabled")
+    .description("Create configuration and local Git history with Web, Store, Chat, Direct and Author enabled")
     .option("--minimal", "Configure only the kernel, with no applications")
     .action((root, options) => initConfig(root ?? configRoot(), options.minimal));
 }

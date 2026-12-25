@@ -44,14 +44,44 @@ async function fixture(handler?: Parameters<typeof testModuleProcess>[0]) {
   return { db, ports, workspace, app, received, advance: (ms: number) => { time += ms; }, owner: { ...kernelOrigin(workspace.id), caller: { kind: "owner" as const, via: null } } };
 }
 
-test("[KERNEL-001] [KERNEL-208] seven public namespaces expose exactly 52 tools; old names are rejected", async () => {
+test("[KERNEL-001] [KERNEL-208] eight public namespaces expose exactly 56 tools; old names are rejected", async () => {
   const f = await fixture();
-  expect(listSystemModules().map(row => row.name).sort()).toEqual(["activity", "agent", "approvals", "modules", "secrets", "settings", "timers"]);
-  expect(listSystemModules().flatMap(row => row.tools)).toHaveLength(52);
+  expect(listSystemModules().map(row => row.name).sort()).toEqual(["activity", "agent", "approvals", "config", "modules", "secrets", "settings", "timers"]);
+  expect(listSystemModules().flatMap(row => row.tools)).toHaveLength(56);
   expect(listSystemModules().find(row => row.name === "agent")?.tools.map(tool => tool.name).sort()).toEqual(["inspect", "native", "providers", "prune", "read", "recover", "register", "run", "stop", "write"]);
   for (const target of ["modules.rollback", "modules.reference", "modules.diagnostics", "modules.admit-candidates", "modules.candidate-check"]) await expect(callSync(f.ports, f.owner, target, {})).rejects.toMatchObject({ code: "not_found" });
   const page = await callSync(f.ports, f.owner, "modules.list", { limit: 1 });
   expect(page.output).toMatchObject({ items: [], nextCursor: null });
+});
+
+test("[CONFIG-003] Chat Agent previews an exact TypeScript edit, preserves the draft and applies once", async () => {
+  const { withAgentContextEntry } = await import("./agent/agent-context-entry");
+  const { readFile, mkdir } = await import("node:fs/promises");
+  const f = await fixture(), chat = await f.app("chat");
+  const dir = f.ports.configDir = f.ports.dataDir + "/configuration";
+  await mkdir(dir);
+  const source = '// keep\nconst zone = "UTC";\nexport default {kernel:{timezone:zone},modules:{chat:{}}};';
+  await publishFixture(f, { sources: { "chrona.config.ts": source } });
+  const run = await f.db.run.create({ data: { workspaceId: f.workspace.id, lane: "background", trigger: "message",
+    status: "running", provider: "offline", tokenHash: "config-test", cwd: f.ports.dataDir, prompt: "" } });
+  const origin = { ...chat.origin, run: { executionRunId: run.id } };
+  await expect(callSync(f.ports, origin, "config.read", {})).rejects.toMatchObject({ code: "forbidden" });
+  const agentCall = (tool: string, args: Record<string, unknown>) =>
+    withAgentContextEntry(f.ports, origin, () => callSync(f.ports, origin, tool, args));
+  const read = await agentCall("config.read", {});
+  const { revision, baseline } = read.output as Record<string, string>;
+  const patch = { revision, baseline, edits: [{ file: "chrona.config.ts", oldText: '"UTC"', newText: '"Asia/Tokyo"' }] };
+  const result = await agentCall("config.edit", patch);
+  expect((await agentCall("config.preview", patch)).output).toEqual(result.output);
+  const { generation } = result.output as { generation: { planId: string } };
+  expect(generation).toMatchObject({ kernelChanges: ["timezone"] });
+  const disk = () => readFile(dir + "/chrona.config.ts", "utf8");
+  expect(await disk()).toBe(source);
+  const apply = { ...patch, planId: generation.planId };
+  await expect(callSync(f.ports, f.owner, "config.apply", { ...apply, planId: "0".repeat(64) })).rejects.toThrow();
+  await agentCall("config.apply", apply);
+  expect(await disk()).toBe(source.replace("UTC", "Asia/Tokyo"));
+  await expect(callSync(f.ports, f.owner, "config.apply", apply)).rejects.toThrow("Configuration changed");
 });
 
 test("[KERNEL-236] [KERNEL-228] managed changes use published source ownership and compare both revisions", async () => {

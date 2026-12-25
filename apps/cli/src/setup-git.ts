@@ -63,7 +63,7 @@ export async function withSetupRepository<T>(name: string, commit: string, root:
 async function reviewPinned(context: Context, name: SetupName, commit: string, previous: SetupVersion) {
   const git = moduleVersionGit(previous);
   if (!git?.initialMaterialDigest) throw new Error(`[${name}] 缺少已固定的安装材料。`);
-  const { declaration, digest } = await readPinnedGitMaterial(context, previous.moduleId, commit);
+  const { declaration, digest } = await readPinnedGitMaterial(context, previous.moduleId, commit, git.runtimeDigest);
   if (digest !== git.initialMaterialDigest) throw new Error(`[${name}] 安装材料与原记录不符。`);
   console.log(applicationSummary(declaration, officialUrl(name), digest, commit));
   if (git.runtimeDigest) console.log(`  已有制品 ${git.runtimeDigest}`);
@@ -84,11 +84,13 @@ async function reviewRelease(context: Context, name: SetupName, options: SetupOp
     return use(async () => previous);
   }
   return withSetupRepository(name, commit, root, async directory => {
-    const { declaration, digest } = await readGitMaterial(directory, commit, name);
+    const runtime = root && typeof CHRONA_RELEASE_DIGESTS !== "undefined" && CHRONA_RELEASE_DIGESTS
+      ? { root, name, digest: CHRONA_RELEASE_DIGESTS[name] } : undefined;
+    const { declaration, digest } = await readGitMaterial(directory, commit, name, runtime);
     console.log(applicationSummary(declaration, officialUrl(name), digest, commit));
-    if (root && typeof CHRONA_RELEASE_DIGESTS !== "undefined" && CHRONA_RELEASE_DIGESTS) console.log(`  发行包制品 ${CHRONA_RELEASE_DIGESTS[name]}`);
+    if (runtime) console.log(`  发行包制品 ${runtime.digest}`);
     return use(() => setupProgress(`[${name}] 校验 Git 提交和应用材料`, () => proposeInitialGit(context, {
-      runtime: root ? { root, digest: CHRONA_RELEASE_DIGESTS![name] } : undefined,
+      runtime,
       name, commit, upstream: { url: officialUrl(name), branch: "main" }, root: dirname(directory), dir: basename(directory), retry,
     })));
   });
@@ -96,8 +98,7 @@ async function reviewRelease(context: Context, name: SetupName, options: SetupOp
 
 export async function installGitBase(runtime: SetupRuntime, missing: SetupName[], options: SetupOptions,
   confirm: () => Promise<boolean>, configure: (id: string) => Promise<void>) {
-  const web = new Map<string, string>();
-  const context = { ...moduleContext(runtime.steward.ports, "ws_default"), buildTarget: missing.includes("web") ? web : undefined };
+  const context = moduleContext(runtime.steward.ports, "ws_default");
   const pending: { name: SetupName; propose: Proposal }[] = [];
   // Keep each exact checkout alive until the user has seen the complete group.
   async function review(): Promise<boolean> {
@@ -112,10 +113,7 @@ export async function installGitBase(runtime: SetupRuntime, missing: SetupName[]
     const versions: SetupVersion[] = [];
     for (const { name, propose } of pending) {
       const version = await propose();
-      if (name === "web") {
-        await configure(version.moduleId);
-        web.set(name, version.hash);
-      }
+      if (name === "web") await configure(version.moduleId);
       if (version.status !== "approved") await checkRelease(context, name, version);
       versions.push(version);
     }

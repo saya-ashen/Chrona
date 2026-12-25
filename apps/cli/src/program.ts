@@ -28,12 +28,12 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
   registerInspect(program, async (input, options) => (await import("./inspect-source")).inspectMaterial(input, options));
   registerSources(program);
   registerManager(program);
-  program.command("setup").description("Install Web and App Store and start browser onboarding")
+  program.command("setup").description("Install the bundled applications and start browser onboarding")
     .option("--host <host>", "Host to bind")
     .option("--port <port>", "Port to bind")
     .option("--data-dir <path>", "Data directory")
     .option("--public-url <origin>", "Public HTTP or HTTPS origin")
-    .option("--yes", "Confirm installation of Web and App Store")
+    .option("--yes", "Confirm installation of the bundled applications")
     .option("--no-open", "Do not open Chrona in the default browser")
     .option("--service", "Install and start the user service")
     .option("--retry", "Retry a failed Setup installation after fixing its cause")

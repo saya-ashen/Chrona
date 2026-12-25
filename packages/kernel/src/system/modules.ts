@@ -24,7 +24,7 @@ import { admitCandidates, candidateSource, previewGit, submitCandidates, checkCa
 import { activeModuleReferences, interfaceReference } from "../modules/module-reference";
 import type { StewardPorts } from "../ports";
 import { moduleContext } from "../modules/module-context";
-import { readVersionMaterial } from "../modules/module-source";
+import { approvedRuntimeFiles, readVersionMaterial } from "../modules/module-source";
 import { json, requireAdmin } from "./shared";
 import { currentGeneration, generationSettings, previewSource, switchSource } from "../modules/generation-preview";
 
@@ -141,7 +141,10 @@ async function gitCompatibility(context: Parameters<SystemModule["handle"]>[0], 
   const { ports, workspaceId, caller } = context;
   await requireAdmin(ports.db, workspaceId, caller);
   const app = moduleContext(ports, workspaceId);
-  const { manifest, declaration, files } = await previewGit(app, caller, args.git as Parameters<typeof previewGit>[2]);
+  const preview = await previewGit(app, caller, args.git as Parameters<typeof previewGit>[2]);
+  if ("requiresBuild" in preview) return json({ candidate: { name: preview.name }, requiresBuild: true,
+    blockers: [], warnings: ["Compatibility will be checked after Author builds the selected commit."] });
+  const { manifest, declaration, files } = preview;
   const { name, description, provides, requires, optional } = manifest;
   const result = await checkManifest(ports.db, workspaceId, { manifest });
   const inputs = declaration.build.find(step => step.type === "page")?.inputs;
@@ -149,14 +152,24 @@ async function gitCompatibility(context: Parameters<SystemModule["handle"]>[0], 
   return json({ ...result, candidate: { name, description, provides, requires, optional },
     blockers: [...result.blockers, ...page.blockers ?? []], warnings: [...result.warnings, ...page.warnings ?? []] });
 }
+async function targetWebSdk({ ports, workspaceId, caller }: Parameters<SystemModule["handle"]>[0], hash: string) {
+  await requireAdmin(ports.db, workspaceId, caller);
+  const version = await ports.db.moduleVersion.findFirst({ where: { module: { workspaceId, name: "web" }, hash, status: "approved" } });
+  if (!version) throw new CallError("conflict", "Target Web SDK is not approved");
+  const files = await approvedRuntimeFiles(moduleContext(ports, workspaceId), version);
+  const sdk = files.find(file => file.path === "sdk/build-page.js");
+  if (!sdk) throw new CallError("not_found", "Target Web SDK is missing");
+  return json({ blockers: [], warnings: [], webSdk: new TextDecoder().decode(sdk.bytes) });
+}
 async function compatibility(context: Parameters<SystemModule["handle"]>[0], args: Record<string, unknown>) {
   const { ports, workspaceId, caller } = context;
-  if (args.configHistory || args.repository) {
+  if ([args.configHistory, args.repository].some(Boolean)) {
     await requireAdmin(context.ports.db, context.workspaceId, context.caller);
     if (args.repository) return json({ blockers: [], warnings: [], repository: await repositoryOffers(moduleContext(ports, workspaceId)) });
     const config = await configView(moduleContext(context.ports, context.workspaceId), args.commit as string | undefined);
     return json({ blockers: [], warnings: [], config });
   }
+  if (typeof args.webSdk === "string") return targetWebSdk(context, args.webSdk);
   if (args.git) return gitCompatibility(context, args);
   if (![args.generation, args.currentGeneration, args.settingsModuleId].some(Boolean)) {
     const result = await checkManifest(ports.db, workspaceId, args);

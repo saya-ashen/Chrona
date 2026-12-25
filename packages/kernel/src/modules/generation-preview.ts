@@ -153,23 +153,26 @@ async function sourcePlan(ports: StewardPorts, workspaceId: string, input: Sourc
     plan.impacts.some(item => !["immediate", "next-task", "reload", "restart"].includes(item.apply));
   return { snapshot: { sources, managed, inputs }, evaluation, plan, maintenance };
 }
-export async function switchSource(ports: StewardPorts, workspaceId: string, input: SourceInput, expected: string, actor: string) {
+export async function switchSource(ports: StewardPorts, workspaceId: string, input: SourceInput, expected: string,
+  by: string | { actor: string; draft: string }) {
+  const { actor, draft } = typeof by === "string" ? { actor: by, draft: undefined } : by;
   const { reviewedBaseline } = await import("@chrona/runtime-config/plan");
   const record = await sourcePlan(ports, workspaceId, input);
   const { plan, evaluation } = record;
   const baseline = reviewedBaseline(plan, expected);
   if (record.maintenance) throw new ActivationConflict("Use a maintenance switch for this plan");
   const context = moduleContext(ports, workspaceId);
+  const sourceGuard = draft ? { draft } : { managedBase: "sources" in input ? evaluation.revision : undefined };
   if (!("generationId" in input) && plan.changes.every(item => item.before === item.after)) {
     return applySettings(context, record.snapshot, plan.lock!, baseline, { onlineActor: actor, planId: expected,
       restart: plan.impacts.filter(item => item.apply === "restart").map(item => item.module),
-      managedBase: "sources" in input ? evaluation.revision : undefined });
+      ...sourceGuard });
   }
   const current = await currentRelease(ports.db, workspaceId);
   const kernel = current ? (await storedConfiguration(context, current.digest)).kernelLock : undefined;
   const id = "generationId" in input ? input.generationId : (await buildGeneration(context, record.snapshot, plan.lock!, ports.db, { kernelLock: kernel })).id;
   return activateGeneration(context, id, baseline, { onlineActor: actor, planId: expected,
-    managedBase: "sources" in input ? evaluation.revision : undefined, configured: Object.keys(plan.writes) });
+    ...sourceGuard, configured: Object.keys(plan.writes) });
 }
 export async function previewSource(ports: StewardPorts, workspaceId: string, input: SourceInput) {
   const { plan, maintenance } = await sourcePlan(ports, workspaceId, input);

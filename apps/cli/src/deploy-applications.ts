@@ -2,7 +2,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { matchesContract, moduleManifestSchema } from "@chrona/contracts/steward";
-import { buildPending, moduleContext, moduleGitHash, moduleSupervisor, moduleVersionGit, proposeInitialGit, rejectionSummary } from "@chrona/kernel";
+import { buildPending, moduleContext, moduleGitHash, moduleSupervisor, moduleVersionGit, proposeInitialGit, rejectionSummary,
+  moduleMaterialDigest, snapshotModuleMaterial } from "@chrona/kernel";
 import { evaluateDeclarations } from "@chrona/runtime-config/declarations";
 import { readRepository, repositoryAt, selectEntry, sourceIdentity, withEntry } from "@chrona/runtime-config/repository";
 import type { systemSelection } from "@chrona/runtime-config/plan";
@@ -21,10 +22,19 @@ async function submitGit(context: Context, { item, checkout }: Pending, web?: st
   const { source, commit, repository, root, digest } = item;
   const { name } = item.declaration.manifest;
   const dir = checkout ?? dirname(root);
-  const runtime = checkout ? { root: dirname(root), digest } : undefined;
+  const temporary = checkout ? undefined : await mkdtemp(join(context.ports.dataDir, ".build-"));
   const branch = source === "official" ? "main" : "git" in source ? source.branch : undefined;
   const upstream = branch && repository?.startsWith("https:") ? { url: repository.replace(/\.git$/, ""), branch } : undefined;
-  return proposeInitialGit(context, { name, commit: commit!, upstream, runtime, root: dirname(dir), dir: basename(dir), retry: true, prepare: { web } });
+  try {
+    let runtime = { root: dirname(root), digest };
+    if (temporary) {
+      const sdk = web && join(context.store, web, "sdk/build-page.js");
+      await context.ports.packages!.build!(root, join(temporary, name), item.declaration, sdk);
+      runtime = { root: temporary, digest: moduleMaterialDigest(await snapshotModuleMaterial(temporary, name, { verifyTree: true })) };
+    }
+    return await proposeInitialGit(context, { name, commit: commit!, upstream, runtime,
+      root: dirname(dir), dir: basename(dir), retry: true, prepare: { web } });
+  } finally { if (temporary) await rm(temporary, { recursive: true, force: true }); }
 }
 async function submitPackage(runtime: Runtime, item: ModuleSourceItem, web?: string) {
   const { ports, service } = runtime.steward;

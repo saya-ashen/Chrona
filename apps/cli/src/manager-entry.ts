@@ -133,7 +133,7 @@ async function main(args: string[]) {
   }
   if (args[0] === "--version" || args[0] === "-V") return console.log(version);
   if (args[0] === "--help" || args[0] === "-h") {
-    console.log("Chrona Manager\nUsage: chrona <command> [options]\n  init [directory] [--minimal]  Configure Web, Store, Chat and Direct or only the kernel\n  apply [directory]             Deploy the selected kernel and applications\n  source  inspect  config  install  update  remove  enable  disable  generation  rollback\n  setup  start  stop  restart  status  logs  kernel  doctor  backup  restore  service  package  admin");
+    console.log("Chrona Manager\nUsage: chrona <command> [options]\n  init [directory] [--minimal]  Configure Web, Store, Chat, Direct and Author or only the kernel\n  apply [directory]             Deploy the selected kernel and applications\n  source  inspect  config  install  update  remove  enable  disable  generation  rollback\n  setup  start  stop  restart  status  logs  kernel  doctor  backup  restore  service  package  admin");
     return;
   }
   await run(args);

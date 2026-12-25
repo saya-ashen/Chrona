@@ -991,7 +991,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "pattern": "^(?:modules|approvals|settings|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
+                "pattern": "^(?:modules|approvals|settings|config|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
                 "description": "Kernel or local capability target. For an application use {moduleId, tool}."
               },
               {
@@ -6966,6 +6966,19 @@
         {
           "type": "object",
           "properties": {
+            "webSdk": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            }
+          },
+          "required": [
+            "webSdk"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
             "repository": {
               "type": "boolean",
               "const": true
@@ -7112,6 +7125,9 @@
           ],
           "additionalProperties": false
         },
+        "requiresBuild": {
+          "type": "boolean"
+        },
         "repository": {
           "type": "array",
           "items": {
@@ -7157,6 +7173,9 @@
         },
         "generation": {
           "$ref": "#/$defs/__schema2"
+        },
+        "webSdk": {
+          "type": "string"
         },
         "plan": {
           "type": "object",
@@ -8130,7 +8149,7 @@
           "anyOf": [
             {
               "type": "string",
-              "pattern": "^(?:modules|approvals|settings|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
+              "pattern": "^(?:modules|approvals|settings|config|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
               "description": "Kernel or local capability target. For an application use {moduleId, tool}."
             },
             {
@@ -8193,7 +8212,7 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "pattern": "^(?:modules|approvals|settings|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
+                        "pattern": "^(?:modules|approvals|settings|config|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
                         "description": "Kernel or local capability target. For an application use {moduleId, tool}."
                       },
                       {
@@ -8398,7 +8417,7 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "pattern": "^(?:modules|approvals|settings|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
+                        "pattern": "^(?:modules|approvals|settings|config|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
                         "description": "Kernel or local capability target. For an application use {moduleId, tool}."
                       },
                       {
@@ -8464,7 +8483,7 @@
               "anyOf": [
                 {
                   "type": "string",
-                  "pattern": "^(?:modules|approvals|settings|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
+                  "pattern": "^(?:modules|approvals|settings|config|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
                   "description": "Kernel or local capability target. For an application use {moduleId, tool}."
                 },
                 {
@@ -10583,6 +10602,25 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 128
+                    },
+                    "runtime": {
+                      "type": "object",
+                      "properties": {
+                        "dir": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 500
+                        },
+                        "digest": {
+                          "type": "string",
+                          "pattern": "^[a-f0-9]{64}$"
+                        }
+                      },
+                      "required": [
+                        "dir",
+                        "digest"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "required": [
@@ -10794,6 +10832,25 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 128
+                    },
+                    "runtime": {
+                      "type": "object",
+                      "properties": {
+                        "dir": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 500
+                        },
+                        "digest": {
+                          "type": "string",
+                          "pattern": "^[a-f0-9]{64}$"
+                        }
+                      },
+                      "required": [
+                        "dir",
+                        "digest"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "required": [
@@ -12959,6 +13016,328 @@
     "idempotent": true,
     "adminOnly": false,
     "agentCallable": false
+  },
+  "config.read": {
+    "input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "module": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "output": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#"
+          }
+        },
+        {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "$ref": "#"
+          }
+        }
+      ]
+    },
+    "visibility": [
+      "modules",
+      "owner"
+    ],
+    "policy": "allow",
+    "idempotent": false,
+    "adminOnly": false,
+    "agentCallable": true
+  },
+  "config.edit": {
+    "input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "baseline": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "edits": {
+          "minItems": 1,
+          "maxItems": 128,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "file": {
+                "type": "string",
+                "minLength": 1
+              },
+              "oldText": {
+                "type": "string"
+              },
+              "newText": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "file",
+              "oldText",
+              "newText"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "revision",
+        "baseline",
+        "edits"
+      ],
+      "additionalProperties": false
+    },
+    "output": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#"
+          }
+        },
+        {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "$ref": "#"
+          }
+        }
+      ]
+    },
+    "visibility": [
+      "modules",
+      "owner"
+    ],
+    "policy": "allow",
+    "idempotent": false,
+    "adminOnly": false,
+    "agentCallable": true
+  },
+  "config.preview": {
+    "input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "baseline": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "edits": {
+          "minItems": 1,
+          "maxItems": 128,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "file": {
+                "type": "string",
+                "minLength": 1
+              },
+              "oldText": {
+                "type": "string"
+              },
+              "newText": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "file",
+              "oldText",
+              "newText"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "revision",
+        "baseline"
+      ],
+      "additionalProperties": false
+    },
+    "output": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#"
+          }
+        },
+        {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "$ref": "#"
+          }
+        }
+      ]
+    },
+    "visibility": [
+      "modules",
+      "owner"
+    ],
+    "policy": "allow",
+    "idempotent": false,
+    "adminOnly": false,
+    "agentCallable": true
+  },
+  "config.apply": {
+    "input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "baseline": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "edits": {
+          "minItems": 1,
+          "maxItems": 128,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "file": {
+                "type": "string",
+                "minLength": 1
+              },
+              "oldText": {
+                "type": "string"
+              },
+              "newText": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "file",
+              "oldText",
+              "newText"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "planId": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "revision",
+        "baseline",
+        "planId"
+      ],
+      "additionalProperties": false
+    },
+    "output": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#"
+          }
+        },
+        {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "$ref": "#"
+          }
+        }
+      ]
+    },
+    "visibility": [
+      "modules",
+      "owner"
+    ],
+    "policy": "allow",
+    "idempotent": false,
+    "adminOnly": false,
+    "agentCallable": true
   },
   "settings.kernel-update": {
     "input": {

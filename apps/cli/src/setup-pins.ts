@@ -3,11 +3,11 @@ import { join } from "node:path";
 import { z } from "zod";
 
 export const setupNames = ["web", "store"] as const;
-export const bundledNames = [...setupNames, "chat", "direct"] as const;
+export const bundledNames = [...setupNames, "chat", "direct", "author"] as const;
 export type SetupName = typeof bundledNames[number];
 const commit = z.string().regex(/^[0-9a-f]{40}$/);
 const online = z.object({ web: commit, store: commit }).strict();
-export const fullPins = online.extend({ chat: commit, direct: commit });
+export const fullPins = online.extend({ chat: commit, direct: commit, author: commit });
 const pins = z.union([online, fullPins]);
 
 export type SetupOptions = { setup?: boolean; retry?: boolean; loginLink?: boolean; yes?: boolean;
@@ -15,9 +15,9 @@ export type SetupOptions = { setup?: boolean; retry?: boolean; loginLink?: boole
 
 export function setupPinsFromEnv() {
   const { CHRONA_SETUP_WEB_COMMIT: web, CHRONA_SETUP_STORE_COMMIT: store } = process.env;
-  const { CHRONA_SETUP_CHAT_COMMIT: chat, CHRONA_SETUP_DIRECT_COMMIT: direct } = process.env;
-  if ([web, store, chat, direct].every(value => value === undefined)) return;
-  return pins.parse(chat === undefined && direct === undefined ? { web, store } : { web, store, chat, direct });
+  const { CHRONA_SETUP_CHAT_COMMIT: chat, CHRONA_SETUP_DIRECT_COMMIT: direct, CHRONA_SETUP_AUTHOR_COMMIT: author } = process.env;
+  if ([web, store, chat, direct, author].every(value => value === undefined)) return;
+  return pins.parse(chat === undefined && direct === undefined && author === undefined ? { web, store } : { web, store, chat, direct, author });
 }
 
 declare const CHRONA_RELEASE_PINS: unknown;

@@ -4,7 +4,9 @@ import { installTestModuleVersion } from "../__testing__/module-release-test-fix
 import { prepareExactReleaseUpdate, readExactReleaseBaselineIn } from "./module-exact-release";
 import { moduleContext, moduleVersionGit } from "./module-context";
 import { checkoutModule } from "./module-files";
-import { moduleMaterialDigest } from "./module-artifacts";
+import { moduleRepository } from "./module-git";
+import { readGitMaterial } from "./module-git-material";
+import { moduleMaterialDigest, snapshotModuleMaterial } from "./module-artifacts";
 import { releaseMaterialStatus } from "./module-release-trust";
 import { proposeInitialGit } from "./module-proposal";
 import { buildPending } from "./module-build";
@@ -116,7 +118,35 @@ async function fixture() {
   const ownerOrigin = { workspaceId: workspace.id, caller: owner, chain: [], path: [] };
   const authorOrigin = { ...ownerOrigin, caller };
   const ownerCall = (tool: string, args: unknown, key?: string) => callSync(ports, ownerOrigin, tool, args, { key });
-  const authorCall = (tool: string, args: unknown, key?: string) => callSync(ports, authorOrigin, tool, args, { key });
+  // Stand in for Author: the kernel receives the pinned repository and the already built package.
+  async function prebuild(repo: string, commit: string, web?: string) {
+    const root = join(content, "runtime-" + commit);
+    const { files, declaration } = await readGitMaterial(repo, commit);
+    if (!await Bun.file(join(root, name, "module.json")).exists()) {
+      let sdk: string | undefined;
+      if (web) {
+        const { output } = await callSync(ports, authorOrigin, "modules.compatibility", { webSdk: web });
+        sdk = join(content, web + ".js");
+        await writeFile(sdk, (output as { webSdk: string }).webSdk);
+      }
+      await mkdir(root, { recursive: true });
+      await checkoutModule(root, "inputs", files);
+      await ports.packages!.build!(join(root, "inputs"), join(root, name), declaration, sdk);
+    }
+    return { root, digest: moduleMaterialDigest(await snapshotModuleMaterial(root, name)) };
+  }
+  async function authorCall(tool: string, args: unknown, key?: string) {
+    const request = args as { item?: { commit?: string; dir: string; intent: { prepare?: { web?: string } } }; target?: Target };
+    const item = request.item;
+    if (tool === "modules.submit" && item?.commit) {
+      const imported = join(content, item.dir);
+      const repo = request.target?.moduleId && !await stat(imported).catch(() => false)
+        ? moduleRepository(context.platform, request.target.moduleId) : imported;
+      const { digest } = await prebuild(repo, item.commit, item.intent.prepare?.web);
+      args = { ...request, item: { ...item, runtime: { dir: "runtime-" + item.commit + "/" + name, digest } } };
+    }
+    return callSync(ports, authorOrigin, tool, args, { key });
+  }
   const admit = async (target: Target, key: string) => (await ownerCall("modules.admit", {
     target, submitter: { moduleId: author.id, hash },
   }, key)).output as unknown as CandidateAdmissionOutput;
@@ -163,14 +193,13 @@ async function fixture() {
     const source = join(content, "inputs");
     await writeApp(source, "initial bytes");
     initRepo(source);
-    const { readGitMaterial } = await import("./module-git-material");
     const { declaration } = await readGitMaterial(source, commitAll(source, "Build standalone package"));
     await ports.packages!.build!(source, join(content, "package"), declaration);
     const { admissionId } = await admit(fresh, "admit-initial");
     await submit({ admissionId }, "package", "initial");
     return install("initial");
   }
-  return { author, manifest, content, dataDir, resources, workspace, ports, modules, admit, ownerCall, authorCall, submit, receipt, describe, history, repository, state, resolve, install, initialPackage };
+  return { author, manifest, content, dataDir, resources, workspace, ports, modules, admit, ownerCall, authorCall, submit, receipt, describe, history, repository, state, resolve, install, initialPackage, prebuild };
 }
 
 test("[CLI-068] Manager prepares a Git update without selecting it or assuming an upstream branch", async () => {
@@ -182,7 +211,7 @@ test("[CLI-068] Manager prepares a Git update without selecting it or assuming a
   const context = moduleContext(f.ports, f.workspace.id);
   const input = { name, commit, root: f.content, dir: "source", retry: false };
   await expect(proposeInitialGit(context, input)).rejects.toThrow("never been activated");
-  const candidate = await proposeInitialGit(context, { ...input, prepare: {} });
+  const candidate = await proposeInitialGit(context, { ...input, prepare: {}, runtime: await f.prebuild(directory, commit) });
   await buildPending(context, undefined, undefined, candidate.id);
   const approval = await context.db.approval.findFirstOrThrow({ where: { moduleId: candidate.moduleId, status: "open" } });
   expect(await f.resolve(approval.id, "approve")).toMatchObject({ status: "approved" });
@@ -201,7 +230,7 @@ test("[KERNEL-212] [KERNEL-204] [CLI-009] Git bootstrap keeps its official updat
   const first = await proposeInitialGit(context, input);
   await buildPending({ ...context, ports: { ...f.ports, packages: undefined } }, undefined, undefined, first.id);
   expect(await proposeInitialGit(context, input)).toMatchObject({ id: first.id, status: "rejected" });
-  const version = await proposeInitialGit(context, { ...input, retry: true });
+  const version = await proposeInitialGit(context, { ...input, retry: true, runtime: await f.prebuild(directory, commit) });
   expect(version.id).not.toBe(first.id);
   expect(version.moduleId).toBe(first.moduleId);
   const interrupted = join(context.platform, "staging", version.id + "-source");
@@ -510,9 +539,8 @@ test("[KERNEL-215] staged Git pages use the approved target Web SDK before one c
   initRepo(dir);
   const submit = (key: string) => f.authorCall("modules.submit", { target: update(active.member), item: { name, dir: "page",
     commit: commitAll(dir, key), intent: { ...intent, prepare: { web: next.member.hash } } } }, key);
-  await submit("too-early");
-  await f.modules.buildPending();
-  expect(await f.receipt("too-early")).toMatchObject({ state: "rejected", member: { selected: false } });
+  await expect(submit("too-early")).rejects.toThrow("Target Web SDK is not approved");
+  await expect(f.receipt("too-early")).rejects.toMatchObject({ code: "not_found" });
   await f.resolve(next.approvalId!, "approve");
   await writeFile(join(dir, "marker.txt"), "approved page");
   await submit("page");
@@ -541,9 +569,8 @@ test("[KERNEL-195] only declared inputs are built and a failed build preserves t
   const broken = commitAll(dir, "Missing input");
   const selected = await f.install("fixed-attachment");
   expect(await f.state(selected.member, "keep me")).toEqual({ marker: "pinned", saved: "keep me" });
-  await f.submit({ target: update(selected.member) }, "attachment", "missing-attachment", broken);
-  await f.modules.buildPending();
-  expect(await f.receipt("missing-attachment")).toMatchObject({ state: "rejected", approvalId: null, member: { selected: false } });
+  await expect(f.submit({ target: update(selected.member) }, "attachment", "missing-attachment", broken)).rejects.toThrow();
+  await expect(f.receipt("missing-attachment")).rejects.toMatchObject({ code: "not_found" });
   expect(await f.state(selected.member)).toEqual({ marker: "pinned", saved: "keep me" });
   await writeFile(join(dir, "module.json"), "{}");
   await expect(f.submit({ target: update(selected.member) }, "attachment", "mixed", commitAll(dir, "Generated manifest")))

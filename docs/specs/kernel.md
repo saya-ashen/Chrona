@@ -37,7 +37,7 @@
 
 | ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `KERNEL-001` | 内核启动 | 工具发现 | 七个命名空间 agent、activity、approvals、modules、timers、secrets、settings，共 52 工具 | 旧工具 not_found；空模块目录无下一页 | `Integration` ([`packages/kernel/src/kernel-api.bun.test.ts`](../../packages/kernel/src/kernel-api.bun.test.ts)，`seven public namespaces expose exactly 52 tools; old names are rejected`)；`Integration` ([`packages/kernel/src/kernel-minimization-boundaries.bun.test.ts`](../../packages/kernel/src/kernel-minimization-boundaries.bun.test.ts)，私有事件宿主及已退役声明边界) | `tested` |
+| `KERNEL-001` | 内核启动 | 工具发现 | 八个命名空间 agent、activity、approvals、config、modules、timers、secrets、settings，共 56 工具 | 旧工具 not_found；空模块目录无下一页 | `Integration` ([`packages/kernel/src/kernel-api.bun.test.ts`](../../packages/kernel/src/kernel-api.bun.test.ts)，`seven public namespaces expose exactly 52 tools; old names are rejected`)；`Integration` ([`packages/kernel/src/kernel-minimization-boundaries.bun.test.ts`](../../packages/kernel/src/kernel-minimization-boundaries.bun.test.ts)，私有事件宿主及已退役声明边界) | `tested` |
 | `KERNEL-210` | 前台会话 | Provider 接收系统指令 | 仅 Chrona 管理的应用安装、升级、回滚需走 Chrona 生命周期工具并按回执报告激活结果 | 外部软件、命令行工具和项目依赖沿用各自流程。检查可能导致当前实例停机或重启的脚本，升级请求不授予停机权限 | `Integration` [`packages/kernel/src/runtime/tick-context.bun.test.ts`](../../packages/kernel/src/runtime/tick-context.bun.test.ts)（`[KERNEL-210]`） | `tested` |
 | `KERNEL-209` | [Manifest 1](../../../chrona-design/architecture.md#模块-manifest-与契约兼容性) | `modules.compatibility`、提交和版本切换 | 离线校验结构与语义；在线检查实际环境及反向依赖，返回阻塞和降级 | 不兼容不切换，预检不得创建候选 | `Unit` `packages/contracts/src/steward/module-compatibility.bun.test.ts`、`Integration` `packages/kernel/src/kernel-api.bun.test.ts`、`packages/kernel/src/modules/module-git-install.bun.test.ts`（`[KERNEL-209]`） | `tested` |
 | `KERNEL-003` | 公共路由调用 | 解析参数 | 应用目标使用 moduleId 和 tool，接受原生 JSON 设置 | 旧字符串应用目标和 JSON 文本设置拒绝 | `Integration` ([`packages/kernel/src/kernel-api.bun.test.ts`](../../packages/kernel/src/kernel-api.bun.test.ts)，`public wire requires application IDs and rejects JSON-text settings`) | `tested` |
@@ -197,7 +197,7 @@
 | `KERNEL-228` | 托管模块候选 | 按已发布修订和基线替换托管源码或合并指定设置字段，保留同一模块其余选项和锁 | 管理入口可按应用 ID 读取该成员的静态设置声明、有效值、基线和修订。按已发布快照识别源码归属，保留其余源码并重新预览核验 | 拒绝整份替换非托管项、旧修订、共享字段变化及损坏快照 | `Integration` [`[KERNEL-228]`](../../packages/kernel/src/kernel-api.bun.test.ts) | `implemented` |
 | `KERNEL-227` | 已发布配置再次编辑 | 只改源码或恢复相同设置 | 保存新修订并更新并发基线，未改变选择时不重新激活 | 重复发布原修订或覆盖过期基线拒绝 | `Integration` [`[KERNEL-227]`](../../apps/cli/src/admin.bun.test.ts) | `implemented` |
 | `KERNEL-226` | 持有人确认精确计划 | `modules.switch` | 复核并事务切换已批准无状态工具或设置，重载经原实例重新登记，历史切换直接选择已发布 ID，审计绑定调用者 | 过期计划、非 Web 应用、迁移或需要维护的组合拒绝 | `Integration` [`[KERNEL-226]`](../../packages/kernel/src/kernel-api.bun.test.ts) | `implemented` |
-| `KERNEL-225` | 持有人或获授权管理员提交配置源码 | `modules.compatibility` 预览代际 | 与 CLI 共用已批准材料和静态求值，返回版本、权限、设置影响和基线 | 不返回源码或设置值，不写入、不授予权限，旧基线拒绝 | `Integration` [`[KERNEL-225]`](../../packages/kernel/src/kernel-api.bun.test.ts) | `implemented` |
+| `KERNEL-225` | 持有人或获授权管理员提交配置源码 | `modules.compatibility` 预览代际 | 与 CLI 共用已批准材料和用户配置运行时求值，返回版本、权限、设置影响和基线 | 不返回源码或设置值，不写入、不授予权限，旧基线拒绝 | `Integration` [`[KERNEL-225]`](../../packages/kernel/src/kernel-api.bun.test.ts) | `implemented` |
 | `KERNEL-222` | 实际 Web 导出与页面导入不兼容 | 激活、启用或回退 | 按最终选择检查已核验运行材料并指出缺少的导出 | 出错保留原选择，成组切换只看最终组合 | `Integration` [`[KERNEL-222]`](../../apps/cli/src/admin.bun.test.ts) | `implemented` |
 | `KERNEL-221` | 新旧版本均声明无状态只读工具 | 旧调用未结束时投递新版本 | 新旧进程分别响应各自调用，排空前保留旧材料 | 有写入、依赖或独占能力时拒绝无状态声明，普通模块仍串行交接 | `Integration` [`[KERNEL-221]`](../../packages/kernel/src/modules/module-supervisor.bun.test.ts) | `implemented` |
 | `KERNEL-220` | 模块携带静态设置规范 | 接收事件 | 按当前配置投影与默认值提供参数，已发出的事件保持原值 | 无声明时保持原有参数，不能以旧值覆盖不兼容的目标规范 | `Integration` [`[KERNEL-220]`](../../apps/cli/src/admin.bun.test.ts) | `implemented` |
@@ -256,6 +256,8 @@
 
 ### 2.4c 应用 Git 工作区与按提交安装
 
+**CONFIG-003** 所有者或经授权的 Chat Agent 用 `config.read` 读取源码、修订、基线和按需指引；`config.edit` 与 `config.preview` 在快照上检查编辑，`config.apply` 复核原修订、基线和计划后应用，不替代软件审批。见 [kernel-api.bun.test.ts](../../packages/kernel/src/kernel-api.bun.test.ts)。
+
 Git 提交与 §2.4a–2.4b 的材料提交共用准入、回执、审批、激活与数据迁移规则。Git 版本使用独立的应用版本标识 `hash`；实际源码提交通过 `sourceCommit` 查看。既有材料版本保留原标识。[应用 SDK 构建合同](../../packages/app-sdk/build-contract.md)记录工作区、可信上游、构建和回滚的调用方式。
 
 | ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
@@ -264,7 +266,7 @@ Git 提交与 §2.4a–2.4b 的材料提交共用准入、回执、审批、激�
 | `KERNEL-213` | 停服管理恢复已批准组合 | 校验当前选择和目标 | 同一事务切换完整已批准代际，调用按所选版本的 `uses` 准入，保持业务数据和当前凭据不变 | 最终依赖或监听冲突、材料缺失、数据格式不符或活跃执行阻止切换 | `Integration` [`[KERNEL-213]`](../../apps/cli/src/admin.bun.test.ts) | `implemented` |
 | `KERNEL-212` | 版本回退或改用 Git 后存在旧安装记录 | 提交精确发行更新 | 用当前已批准版本与实际材料匹配历史安装基线，保持激活身份复核 | 无匹配历史且有冲突、Git 工作区有修改时保留原版本 | `Integration` [`[KERNEL-212]`](../../packages/kernel/src/modules/module-install.bun.test.ts) | `implemented` |
 | `KERNEL-204` | 首次 Git 安装被拒且无活动版本，或 Git 更新审批通过后激活失败 | 重新准入并要求审批同一提交 | [生成独立尝试，保留原固定回执](../../../chrona-design/architecture.md) | 官方提交者和管理入口必须匹配内核编译时固定提交、实际运行材料和未修改工作区；来源或入口隔离未核实不得免审。已固定且要求审批的 Git 更新按[提交方换版规则](../../../chrona-design/architecture.md)复核权限。已有待批或已生效版本不能重提，旧审批不可用 | `Integration` `module-git-install.bun.test.ts` | `implemented` |
-| `KERNEL-195` | 调用方获准安装或更新，应用仓库中有目标提交 | 提交应用身份与完整 Git commit hash | 源码身份仅由应用名和完整提交确定，实例身份和产物摘要单独核验。从指定提交提取干净源码和构建输入，准备当前环境所需的运行文件，执行检查和所需审批后激活。提交者可通过 `intent.requireApproval: true` 要求持有人审批，即使权限和数据格式未变。运行目录使用该次安装的文件，可包括解释型入口、bundle 和二进制。只按该提交的声明和锁运行标准构建，忽略未声明脚本，保存运行包摘要 | 缺少 `module.config.ts` 时提示选择含声明的提交，两种入口并存时报告冲突。缺失提交、构建或检查失败、审批未通过时不切换活动版本。分支移动及未提交改动不改变候选。丢回复用原请求键查询原回执 | `Integration` `module-git-install.bun.test.ts` 验证工作树变更、固定候选、审批及回执恢复 | `implemented` |
+| `KERNEL-195` | 调用方获准安装或更新，应用仓库中有目标提交 | 提交应用身份与完整 Git commit hash | 源码身份仅由应用名和完整提交确定，实例身份和产物摘要单独核验。Author 从精确提交构建，内核核对 Git 来源和已构建运行包摘要，执行检查和所需审批后激活。提交者可通过 `intent.requireApproval: true` 要求持有人审批，即使权限和数据格式未变。运行目录使用该次安装的文件，可包括解释型入口、bundle 和二进制。只按该提交的声明和锁运行标准构建，忽略未声明脚本，保存运行包摘要 | 缺少 `module.config.ts` 时提示选择含声明的提交，两种入口并存时报告冲突。缺失提交、构建或检查失败、审批未通过时不切换活动版本。分支移动及未提交改动不改变候选。丢回复用原请求键查询原回执 | `Integration` `module-git-install.bun.test.ts` 验证工作树变更、固定候选、审批及回执恢复 | `implemented` |
 | `KERNEL-196` | 应用提交成功激活 | 查看安装历史或取回旧版源码 | 安装历史记录实际激活的 Git commit，源码和构建输入通过应用 Git 仓库取回。安装历史中仍可选的提交在切分支及 Git 清理后仍可取得。Git 接替独立的源码快照存档 | 提交确实不可取时明确报告缺失，保留当前运行版本 | `Integration` `module-git-install.bun.test.ts` 验证切分支和 Git 清理后的历史读取 | `implemented` |
 | `KERNEL-197` | 已批准的 Git 版本属于保留代际 | 准备或选择已有代际 | 用运行摘要读取已保存的独立包，恢复缺失的运行目录，无需仓库、编译器或网络 | 缺少运行包或摘要不符时拒绝切换，保留当前版本和数据 | `Integration` `module-git-install.bun.test.ts` | `implemented` |
 | `KERNEL-198` | 仅安装了独立运行包 | 打开 Git 源码工作区 | 明确报告该版本没有 Git 来源，仍可导出运行包 | 不根据安装文件伪造提交或猜测上游 | `Integration` `module-git-install.bun.test.ts` | `implemented` |

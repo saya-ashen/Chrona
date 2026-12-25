@@ -2,7 +2,7 @@ import { z } from "zod";
 import { slug } from "./module-tool";
 
 /** Public kernel namespaces, reserved independently of database initialization. */
-export const KERNEL_MODULE_NAMES = ["modules", "approvals", "settings", "secrets", "activity", "timers", "agent"] as const;
+export const KERNEL_MODULE_NAMES = ["modules", "approvals", "settings", "config", "secrets", "activity", "timers", "agent"] as const;
 /** Private kernel host identities routed internally; never installable applications. */
 export const LOCAL_CAPABILITY_NAMES = ["runtime-callback", "tool-delegation", "workspace-local", "module-callback"] as const;
 const releaseNameSchema = slug;

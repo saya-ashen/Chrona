@@ -89,7 +89,8 @@ function moduleEnvironment(dirs: ModuleDirs, sdkEnabled: boolean, interpreter: s
     ...(dirs.identity ? { CHRONA_MODULE_ID: dirs.identity.moduleId, CHRONA_MODULE_NAME: dirs.identity.name, CHRONA_MODULE_HASH: dirs.identity.hash } : {}),
     ...(dirs.contentDir ? { CHRONA_CONTENT: dirs.contentDir } : {}),
     ...(dirs.ipcEndpoint ? { CHRONA_IPC_ENDPOINT: dirs.ipcEndpoint, CHRONA_IPC_TOKEN: dirs.ipcToken! } : {}),
-    ...(sdkEnabled ? { CHRONA_SDK: sdk } : {}) };
+    ...(sdkEnabled ? { CHRONA_SDK: sdk, CHRONA_PACKAGE_CLI: "isStandaloneExecutable" in Bun && Bun.isStandaloneExecutable ? process.execPath
+      : resolve(import.meta.dir, "../../../../apps/cli/src/bun-entry.ts") } : {}) };
 }
 /** The guardian records descendant stop evidence for each application generation. */
 function moduleHostReceipt(hostData: string, env: Record<string, string>) {
