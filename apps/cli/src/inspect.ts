@@ -97,11 +97,10 @@ function settingDetails(spec: Settings[string]) {
   return `${spec.description} (${details.join(", ")})`;
 }
 
-export async function configTypes(root: string) {
+export async function configTypes(root: string, loadCatalog: () => Promise<unknown>) {
   const lock = await readLock(root);
   if (!lock) throw new Error("No chrona.lock. Apply the configuration first.");
-  const { runAdmin } = await import("./admin");
-  const catalog = await runAdmin("generation", ["catalog"], { quiet: true }) as {
+  const catalog = await loadCatalog() as {
     releases: { name: string; hash: string; settings?: Settings }[];
   };
   const modules = Object.entries(lock.modules).map(([name, pin]) => {
@@ -191,6 +190,10 @@ function describe(item: ModuleSourceItem, origin: object, platform: string | nul
   return lines.filter(Boolean).join("\n");
 }
 
+function checkInspectOptions(source: ModuleSource, options: InspectOptions) {
+  if (options.build && (source === "official" || !("path" in source || "git" in source))) throw new Error("Use --build with a local source directory or Git URL");
+  if (options.installed && source !== "official") throw new Error("Use --installed with an application name");
+}
 async function inspectRepository(name: string, options: InspectOptions) {
   const root = configRoot();
   if (!existsSync(join(root, "chrona.config.ts"))) return false;
@@ -208,6 +211,16 @@ async function inspectRepository(name: string, options: InspectOptions) {
     platform: entry.platform, declaration: { manifest, metadata: undefined, settings: manifest.settingsSchema ?? {}, build: [], assets: [] } }, options));
   return true;
 }
+async function inspectDirectory(source: { path: string }, options: InspectOptions) {
+  const { inspectConfig } = await import("./config-inspect");
+  const item = await inspectConfig("eval", source.path, { module: true, build: options.build, cache: options.cache });
+  if ("message" in item && item.status === "build-required") {
+    if (options.template || options.settings) throw new Error(item.message);
+    return console.log(options.json ? JSON.stringify(item, null, 2) : item.message);
+  }
+  if (!("declaration" in item) || !item.declaration) throw new Error("Missing application declaration");
+  return console.log(render({ root: source.path, source, kind: "source", declaration: item.declaration, digest: item.revision }, options));
+}
 export function registerInspect(program: Command, otherwise: (input: string, options: InspectOptions) => Promise<void>) {
   program.command("inspect <source>").description("Inspect an application without installing it")
     .option("--build", "Authorize isolated compilation of a local or Git module declaration")
@@ -219,18 +232,8 @@ export function registerInspect(program: Command, otherwise: (input: string, opt
     .action(async (input: string, options: InspectOptions) => {
       if (options.template && (options.json || options.settings)) throw new Error("Use --template separately from --json and --settings");
       const source = sourceFor(input);
-      if (options.build && (source === "official" || !("path" in source || "git" in source))) throw new Error("Use --build with a local source directory or Git URL");
-      if (options.installed && source !== "official") throw new Error("Use --installed with an application name");
-      if (source !== "official" && "path" in source) {
-        const { inspectConfig } = await import("./config-inspect");
-        const item = await inspectConfig("eval", source.path, { module: true, build: options.build, cache: options.cache });
-        if ("message" in item && item.status === "build-required") {
-          if (options.template || options.settings) throw new Error(item.message);
-          return console.log(options.json ? JSON.stringify(item, null, 2) : item.message);
-        }
-        if (!("declaration" in item) || !item.declaration) throw new Error("Missing application declaration");
-        return console.log(render({ root: source.path, source, kind: "source", declaration: item.declaration, digest: item.revision }, options));
-      }
+      checkInspectOptions(source, options);
+      if (source !== "official" && "path" in source) return inspectDirectory(source, options);
       if (!options.installed && source === "official" && await inspectRepository(input, options)) return;
       await otherwise(input, options);
     });

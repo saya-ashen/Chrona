@@ -60,7 +60,8 @@ function localFiles(root: string, prefix = ""): string[] {
   });
 }
 const recipeSchema = z.strictObject({
-  page: z.union([path, z.strictObject({ entry: path, styles: z.array(path).default([]), output: path.optional(), ...registration.partial().shape })]).optional(),
+  page: z.union([path, z.strictObject({
+    entry: path, styles: z.array(path).default([]), output: path.optional(), ...registration.partial().shape })]).optional(),
   scripts: z.record(path, path).default({}),
   assets: z.array(z.union([z.string().refine(isModuleMaterialPath),
     moduleArtifactSchema.extend({ npm: z.string().refine(isModuleMaterialPath).optional() })])).max(1000).default([]),

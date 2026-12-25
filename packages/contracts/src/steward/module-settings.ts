@@ -70,6 +70,27 @@ function validateValue(path: string, spec: Exclude<Settings[string], z.output<ty
     seen.add(id);
   }
 }
+function checkLegacySpec(path: string, spec: Exclude<Settings[string], z.output<typeof schemaSetting>>) {
+  if (spec.type === "collection") {
+    const id = spec.fields[spec.itemKey];
+    if (!Object.hasOwn(spec.fields, spec.itemKey) || id.type !== "string" || id.optional) throw new Error(`Invalid ${path}: expected required string itemKey`);
+    for (const [field, rule] of Object.entries(spec.fields)) checkSpec(`${path}.${field}`, rule);
+  } else checkSpec(path, spec);
+}
+function parseSetting(path: string, spec: z.output<typeof schemaSetting>, value: unknown) {
+  const parsed = z.fromJSONSchema(spec.schema).safeParse(value);
+  if (!parsed.success) throw new Error(`Invalid ${path}: ${parsed.error.issues[0]?.message}`);
+  const result = settingValue.parse(parsed.data);
+  if (spec.itemKey) {
+    const ids = new Set<string>();
+    for (const row of rows.parse(result)) {
+      const id = row[spec.itemKey];
+      if (typeof id !== "string" || !id.trim() || ids.has(id)) throw new Error(`Invalid or duplicate ${path}.${spec.itemKey}`);
+      ids.add(id);
+    }
+  }
+  return result;
+}
 export function resolveSettings(settings: Settings, values: Record<string, unknown>) {
   const result: Record<string, SettingValue> = {};
   for (const name of Object.keys(values)) if (!Object.hasOwn(settings, name)) throw new Error(`Unknown settings.${name}`);
@@ -77,24 +98,10 @@ export function resolveSettings(settings: Settings, values: Record<string, unkno
     const path = `settings.${name}`;
     const value = Object.hasOwn(values, name) ? values[name] : undefined;
     if ("schema" in spec) {
-      const parsed = z.fromJSONSchema(spec.schema).safeParse(value);
-      if (!parsed.success) throw new Error(`Invalid ${path}: ${parsed.error.issues[0]?.message}`);
-      result[name] = settingValue.parse(parsed.data);
-      if (spec.itemKey) {
-        const ids = new Set<string>();
-        for (const row of rows.parse(result[name])) {
-          const id = row[spec.itemKey];
-          if (typeof id !== "string" || !id.trim() || ids.has(id)) throw new Error(`Invalid or duplicate ${path}.${spec.itemKey}`);
-          ids.add(id);
-        }
-      }
+      result[name] = parseSetting(path, spec, value);
       continue;
     }
-    if (spec.type === "collection") {
-      const id = spec.fields[spec.itemKey];
-      if (!Object.hasOwn(spec.fields, spec.itemKey) || id.type !== "string" || id.optional) throw new Error(`Invalid ${path}: expected required string itemKey`);
-      for (const [field, rule] of Object.entries(spec.fields)) checkSpec(`${path}.${field}`, rule);
-    } else checkSpec(path, spec);
+    checkLegacySpec(path, spec);
     validateValue(path, spec, spec.default);
     if (spec.example !== undefined) validateValue(path, spec, spec.example);
     if (Object.hasOwn(values, name)) validateValue(path, spec, value);

@@ -128,6 +128,7 @@ function checkEntry(path: string, file: ts.SourceFile, exported: Fields, managed
   }
 }
 function collect({ sources, inputs = {}, managed = {} }: Snapshot) {
+  rejectExecutableSource(sources["module.config.ts"]);
   let budget = 4_000_000;
   const files = new Map<string, string>(), texts = new Map<string, string>();
   const fingerprints: string[][] = [];
@@ -289,13 +290,15 @@ export function declarationInputs(path: string, source: string) {
 }
 
 /** Parse a closed snapshot. No loader, module resolution, runtime globals or host reads. */
+function rejectExecutableSource(source = "") {
+  if (authoredModule(source)) {
+    throw new Error("This source requires an authorized build before its module declaration can be inspected. Run package prepare, then inspect <directory> --build --cache <cache>, or inspect a built package.");
+  }
+}
 export function authoredModule(source: string) {
   return ts.preProcessFile(source, true, true).importedFiles.some(file => file.fileName === "chrona" || file.fileName === "zod");
 }
 export function evaluateDeclarations(snapshot: Snapshot, spread?: (node: ts.SpreadAssignment, value: Fields) => void) {
-  if (authoredModule(snapshot.sources["module.config.ts"] ?? "")) {
-    throw new Error("This source requires an authorized build before its module declaration can be inspected. Run package prepare, then inspect <directory> --build --cache <cache>, or inspect a built package.");
-  }
   const { files, texts, fingerprints, managed, budget: remaining } = collect(snapshot);
   let budget = remaining, steps = 50_000;
   const system = files.has("chrona.config.ts");

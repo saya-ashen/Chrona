@@ -7,7 +7,8 @@ import type { ModuleManifest } from "@chrona/contracts/steward";
 import { preparedBunInputs } from "./bun-dependencies";
 import { buildProcess, copyInputs } from "./build-process";
 
-type Step = { registration?: unknown; sha256?: string; styles?: string[]; type: string; inputs: string[]; outputs: string[]; target: string; toolchain: string; entry?: string };
+type Step = { registration?: unknown; sha256?: string; styles?: string[]; type: string;
+  inputs: string[]; outputs: string[]; target: string; toolchain: string; entry?: string };
 const sha = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 const pythonBundle = `import pathlib, sys, zipfile, py_compile
 root = pathlib.Path.cwd()
@@ -53,16 +54,19 @@ export async function cached(cache: string | undefined, key: string) {
   if (sha(bytes) !== (await regularFile(join(path, "sha256"))).toString()) throw new Error("Cached output digest mismatch");
   return bytes;
 }
+function addVendorFiles(files: Map<string, string>, main: string, vendorJavascript: unknown) {
+  for (const [name, text] of Object.entries(vendorJavascript ?? {})) {
+    if (!/^vendor-[0-9]+\.js$/.test(name) || typeof text !== "string") throw new Error("Invalid vendor JavaScript");
+    files.set(main.slice(0, main.lastIndexOf("/") + 1) + name, text);
+  }
+}
 function pageAssets(bytes: Buffer, step: Step) {
   const { javascript, css, vendorCss, vendorJavascript, registration, ...unknown } = JSON.parse(bytes.toString());
   const main = step.outputs[0]!, base = main.slice(0, -3);
   const files = new Map<string, string>([[main, javascript]]);
   if (css !== undefined) files.set(base + ".css", css);
   if (vendorCss !== undefined) files.set(base + ".vendor.css", vendorCss);
-  for (const [name, text] of Object.entries(vendorJavascript ?? {})) {
-    if (!/^vendor-[0-9]+\.js$/.test(name) || typeof text !== "string") throw new Error("Invalid vendor JavaScript");
-    files.set(main.slice(0, main.lastIndexOf("/") + 1) + name, text);
-  }
+  addVendorFiles(files, main, vendorJavascript);
   const outputs = step.sha256 ? step.outputs : [...files.keys()];
   if (!main.endsWith(".js") || Object.keys(unknown).length || files.size !== outputs.length || outputs.some(path => typeof files.get(path) !== "string")) {
     throw new Error("Declare the exact page outputs from the selected Web SDK");
@@ -126,7 +130,7 @@ function cachePath(cache: string, key: string) {
   return resolve(cache, "v2", key);
 }
 type Asset = { path: string; bytes: Buffer; executable?: boolean };
-async function pinnedAssets(source: string, assets: NonNullable<BuildOptions["assets"]>, dependencies?: string) {
+async function pinnedAssets(source: string, assets: BuildOptions["assets"] = [], dependencies?: string) {
   const root = await realpath(source), result = [];
   let total = 0;
   for (const asset of assets) {
@@ -193,7 +197,7 @@ export async function publishBuild(source: string, output: string, manifest: Mod
   const { derivation, page, hit } = result;
   const browser = page ? await buildPageAssets(source, manifest, page, result) : undefined;
   const scripts = await runtimeScripts(source, manifest, result);
-  const assets = await pinnedAssets(source, result.assets ?? [], result.dependencies);
+  const assets = await pinnedAssets(source, result.assets, result.dependencies);
   const bytes = browser?.registration ? Buffer.concat([result.bytes, Buffer.from("\n" + browser.registration)]) : result.bytes;
   const artifact = await publish(output, manifest, step, [...scripts, ...browser?.assets ?? [], ...assets], { ...result, bytes });
   const keys = [derivation, ...scripts.map(item => item.derivation)];

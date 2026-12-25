@@ -11,7 +11,8 @@ export type ModuleToolParameter =
 
 export const stringConstraints = {
   minLength: z.int().nonnegative().optional(), maxLength: z.int().nonnegative().optional(),
-  pattern: z.string().refine(value => { try { new RegExp(value); return true; } catch { return false; } }).optional(),
+  pattern: z.string().refine(value => {
+    try { new RegExp(value); return true; } catch (error) { if (error instanceof SyntaxError) return false; throw error; } }).optional(),
 };
 const description = z.string().max(300).optional();
 const parameter: z.ZodType<ModuleToolParameter> = z.lazy(() => z.union([
