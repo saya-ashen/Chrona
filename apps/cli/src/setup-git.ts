@@ -1,6 +1,9 @@
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { basename, join } from "node:path";
-import { activateInitialGit, approveInitialGit, buildPending, moduleContext, moduleGit, moduleGitHash, proposeInitialGit, rejectionSummary } from "@chrona/kernel";
+import { basename, dirname, join } from "node:path";
+import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { readGitMaterial, moduleVersionGit, activateInitialGit, approveInitialGit, buildPending, moduleContext, moduleGit, moduleGitHash, proposeInitialGit, rejectionSummary } from "@chrona/kernel";
+import { applicationSummary } from "./application-summary";
+import { getChronaDataDir } from "./start-server";
 import type { SetupName, SetupOptions } from "./setup-pins";
 import type { prepareChronaRuntime } from "./runtime";
 
@@ -35,65 +38,89 @@ async function renderProgress<T>(message: string, operation: (update: (detail: s
   }
 }
 
-export async function fetchSetupRelease(context: ReturnType<typeof moduleContext>, name: string, commit: string,
-  { retry, root, prepared }: { retry: boolean; root?: string; prepared?: { url: string; digest: string; web?: string } }) {
-  const url = prepared?.url ?? `https://github.com/chrona-core/chrona-module-${name}.git`;
-  await mkdir(context.platform, { recursive: true });
-  const directory = await mkdtemp(join(context.platform, ".setup-git-"));
+type Context = ReturnType<typeof moduleContext>;
+type SetupVersion = Awaited<ReturnType<typeof proposeInitialGit>>;
+type Proposal = () => Promise<SetupVersion>;
+const officialUrl = (name: string) => `https://github.com/chrona-core/chrona-module-${name}`;
+
+export async function withSetupRepository<T>(name: string, commit: string, root: string | undefined, use: (directory: string) => Promise<T>) {
+  const platform = join(getChronaDataDir(), "platform");
+  await mkdir(platform, { recursive: true });
+  const directory = await mkdtemp(join(platform, ".setup-git-"));
   try {
     await moduleGit(directory, ["init", "--bare", "--template="]);
-    const source = root ? join(root, `${name}.bundle`) : url;
+    const source = root ? join(root, `${name}.bundle`) : officialUrl(name) + ".git";
     await setupProgress(`[${name}] ${root ? "读取随包" : "从官方仓库下载"}提交 ${commit.slice(0, 12)}`, update =>
       moduleGit(directory, ["fetch", ...(update ? ["--progress"] : []), "--no-tags", "--no-recurse-submodules", source, root ? "refs/heads/setup" : commit], {
         fetchHttps: !root,
         onProgress: update && ((phase, percent) => update(`${phase === "receive" ? "接收对象" : "解析差异"} ${percent}%`)),
       }));
-    return await setupProgress(`[${name}] 校验 Git 提交和应用材料`, async () => {
-      const received = await moduleGit(directory, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"]);
-      if (received.toString().trim() !== commit) throw new Error(`[${name}] 官方仓库返回的提交与发行版本不符。`);
-      return proposeInitialGit(context, {
-        runtime: root ? { root, digest: prepared?.digest ?? CHRONA_RELEASE_DIGESTS![name as SetupName] } : undefined,
-        prepare: prepared && { web: prepared.web },
-        name, commit, upstream: { url: url.replace(/\.git$/, ""), branch: "main" }, root: context.platform, dir: basename(directory), retry,
-      });
-    });
+    const received = await moduleGit(directory, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"]);
+    if (received.toString().trim() !== commit) throw new Error(`[${name}] 官方仓库返回的提交与发行版本不符。`);
+    return await use(directory);
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
 
-async function prepareRelease(runtime: SetupRuntime, name: SetupName, commit: string, retry: boolean, root?: string) {
-  const context = moduleContext(runtime.steward.ports, "ws_default");
+async function reviewRelease(context: Context, name: SetupName, options: SetupOptions, use: (propose: Proposal) => Promise<boolean>) {
+  const commit = (options.setupPins as Partial<Record<SetupName, string>>)[name];
+  if (!commit) throw new Error("缺少发行提交 " + name);
+  const retry = options.retry === true, root = options.setupRoot;
   const module = await context.db.module.findUnique({ where: { workspaceId_name: { workspaceId: context.workspaceId, name } } });
   const previous = module && await context.db.moduleVersion.findUnique({ where: { moduleId_hash: {
     moduleId: module.id, hash: moduleGitHash(module.name, commit),
   } } });
   if (module && (module.activeHash || module.dataSchema !== null)) throw new Error(`[${name}] 已有安装记录，请先核对应用状态。`);
   if (previous && (previous.status !== "rejected" || !retry)) {
-    console.log(`[${name}] 恢复已有安装记录 ${commit.slice(0, 12)}。`);
-    return previous;
+    const git = moduleVersionGit(previous);
+    if (!git?.initialMaterialDigest) throw new Error(`[${name}] 缺少已固定的安装材料。`);
+    console.log(applicationSummary({ manifest: moduleManifestSchema.parse(previous.manifest), build: [] },
+      officialUrl(name), git.initialMaterialDigest, commit));
+    console.log(`[${name}] 继续已有安装记录。`);
+    return use(async () => previous);
   }
-  return fetchSetupRelease(context, name, commit, { retry, root });
+  return withSetupRepository(name, commit, root, async directory => {
+    const { declaration, digest } = await readGitMaterial(directory, commit, name);
+    console.log(applicationSummary(declaration, officialUrl(name), digest, commit));
+    if (root && typeof CHRONA_RELEASE_DIGESTS !== "undefined" && CHRONA_RELEASE_DIGESTS) console.log(`  发行包制品 ${CHRONA_RELEASE_DIGESTS[name]}`);
+    return use(() => setupProgress(`[${name}] 校验 Git 提交和应用材料`, () => proposeInitialGit(context, {
+      runtime: root ? { root, digest: CHRONA_RELEASE_DIGESTS![name] } : undefined,
+      name, commit, upstream: { url: officialUrl(name), branch: "main" }, root: dirname(directory), dir: basename(directory), retry,
+    })));
+  });
 }
 
-export async function installGitBase(runtime: SetupRuntime, missing: SetupName[], options: SetupOptions, configure: (id: string) => Promise<void>) {
+export async function installGitBase(runtime: SetupRuntime, missing: SetupName[], options: SetupOptions,
+  confirm: () => Promise<boolean>, configure: (id: string) => Promise<void>) {
   const web = new Map<string, string>();
   const context = { ...moduleContext(runtime.steward.ports, "ws_default"), buildTarget: missing.includes("web") ? web : undefined };
-  const versions: Awaited<ReturnType<typeof prepareRelease>>[] = [];
-  for (const name of missing) {
-    const commit = (options.setupPins as Partial<Record<SetupName, string>>)[name];
-    if (!commit) throw new Error("缺少发行提交 " + name);
-    const version = await prepareRelease(runtime, name, commit, options.retry === true, options.setupRoot);
-    if (name === "web") {
-      await configure(version.moduleId);
-      web.set(name, version.hash);
-    }
-    if (version.status !== "approved") await checkRelease(context, name, version);
-    versions.push(version);
+  const pending: { name: SetupName; propose: Proposal }[] = [];
+  // Keep each exact checkout alive until the user has seen the complete group.
+  async function review(): Promise<boolean> {
+    const name = missing.at(pending.length);
+    if (!name) return await confirm() && install();
+    return reviewRelease(context, name, options, async propose => {
+      pending.push({ name, propose });
+      return review();
+    });
   }
-  await setupProgress("启用已确认的完整代际", () => activateInitialGit(context, versions));
-  return true;
+  async function install() {
+    const versions: SetupVersion[] = [];
+    for (const { name, propose } of pending) {
+      const version = await propose();
+      if (name === "web") {
+        await configure(version.moduleId);
+        web.set(name, version.hash);
+      }
+      if (version.status !== "approved") await checkRelease(context, name, version);
+      versions.push(version);
+    }
+    await setupProgress("启用已确认的完整代际", () => activateInitialGit(context, versions));
+    return true;
+  }
+  return review();
 }
 
-async function checkRelease(context: Parameters<typeof buildPending>[0], name: string, version: Awaited<ReturnType<typeof prepareRelease>>) {
+async function checkRelease(context: Parameters<typeof buildPending>[0], name: string, version: SetupVersion) {
   const built = await setupProgress(`[${name}] 准备并检查应用`, async update => {
     const stages = {
       dependencies: [0, "安装依赖"], artifacts: [1, "生成制品"], checks: [2, "运行检查"],

@@ -33,7 +33,7 @@ const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest(
 const platform = process.platform + "-" + process.arch;
 const decode = new TextDecoder("utf-8", { fatal: true });
 
-async function readPackage(root: string, source: ModuleSource): Promise<ModuleSourceItem> {
+export async function readPackage(root: string, source: ModuleSource): Promise<ModuleSourceItem> {
   const files = await snapshotModuleMaterial(root, "", { verifyTree: true });
   const material = moduleMaterialRecord(files)!;
   const file = (path: string) => files.find(item => item.path === path)?.bytes;
@@ -53,7 +53,7 @@ async function installedOrigin(directory: string, digest: string, name: string) 
   const repo = typeof selected === "object" ? undefined : binding(config, selected);
   return { sourceName: repo?.repository, origin: repo?.origin };
 }
-async function installed(name: string, dataDir?: string) {
+export async function withInstalledDatabase<T>(use: (db: PrismaClient) => Promise<T>, dataDir?: string) {
   const directory = dataDir ?? getChronaDataDir();
   const path = sqlitePathFromFileUrl((!dataDir && process.env.DATABASE_URL) || `file:${join(directory, "chrona.db")}`);
   if (!path || !existsSync(path)) return;
@@ -61,7 +61,12 @@ async function installed(name: string, dataDir?: string) {
     provider: "sqlite", adapterName: "prisma-adapter-bun-sqlite",
     connect: async () => createBunSqliteAdapter(new Database(path, { readonly: true, safeIntegers: true })),
   } });
-  try {
+  try { return await use(db); }
+  finally { await db.$disconnect(); }
+}
+async function installed(name: string, dataDir?: string) {
+  return withInstalledDatabase(async db => {
+    const directory = dataDir ?? getChronaDataDir();
     const workspaceId = "ws_default", release = await currentRelease(db, workspaceId);
     const member = release?.manifest.selected.find(item => item.name === name);
     if (!member) return;
@@ -70,7 +75,7 @@ async function installed(name: string, dataDir?: string) {
     const origin = await installedOrigin(directory, release!.digest, name);
     return { root: join(directory, "platform/store", member.hash), hash: member.hash, digest: member.artifact,
       ...origin, commit: git?.commit, repository: git?.upstream?.url };
-  } finally { await db.$disconnect(); }
+  }, dataDir);
 }
 
 export async function installedSource(name: string, dataDir?: string): Promise<ModuleSourceItem> {

@@ -17,6 +17,12 @@ export async function buildIdentity(dir: string) {
   if (build.platform !== process.platform || build.arch !== process.arch) throw new Error("Wrong release platform");
   return { digest: sha(bytes), commit: host.commit as string | null, modified: host.workingTree !== "clean", version };
 }
+export async function checkRelease(dir: string, expected: string | undefined) {
+  const info = await buildIdentity(dir);
+  if (expected !== undefined && info.digest !== expected) throw new Error("Kernel identity differs from the selected release");
+  await verifyReleaseIdentity(dir);
+  return info;
+}
 export function sourceUrl(source: string) {
   if (source === "official") return new URL(official);
   const url = new URL(source);
@@ -105,9 +111,8 @@ export async function fetchRelease(dir: string, source: string, item: UpdateCand
     if (received !== item.size || hash.digest("hex") !== item.archive) throw new Error("Kernel archive changed. Check again.");
     await extractKernel(archive, stage);
     await rm(archive);
-    await verifyReleaseIdentity(release);
-    const actual = await buildIdentity(release);
-    if (actual.digest !== item.digest || actual.commit !== item.commit || actual.modified !== item.modified) throw new Error("Release identity changed");
+    const actual = await checkRelease(release, item.digest);
+    if (actual.commit !== item.commit || actual.modified !== item.modified) throw new Error("Release identity changed");
     const binary = join(release, buildTargets[target].binaryName);
     if (!(await stat(binary)).isFile()) throw new Error("Missing kernel executable");
     probeKernel(binary, item.version);

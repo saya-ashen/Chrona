@@ -71,7 +71,15 @@ test("[CLI-068] apply starts a separate kernel with only the configured package,
     await run("apply");
     expect(await readFile(join(config, "chrona.lock"), "utf8")).toBe(lock);
     expect(JSON.parse(await run("generation", "list"))).toHaveLength(1);
+    const running = JSON.parse(await run("status"));
+    expect((await command("update", "sample", "--yes")).code).toBe(1);
+    expect(JSON.parse(await run("status")).pid).toBe(running.pid);
     await runtimePackage(dir, "1.1.0");
+    const unconfirmed = await command("update", "sample");
+    expect(unconfirmed.code).toBe(1);
+    expect(unconfirmed.stderr).toContain("--yes");
+    expect(unconfirmed.stdout).toContain("sample_key");
+    expect(JSON.parse(await run("status")).pid).toBe(running.pid);
     await run("update", "sample", "--yes");
     expect(JSON.parse(await run("kernel", "status"))).toMatchObject({ status: "running", modules: [{ version: "1.1.0" }] });
     expect(await readFile(join(config, "chrona.config.ts"), "utf8")).toBe(source);
@@ -143,8 +151,8 @@ esac
   await writeReleaseIdentity(dir, resolve("."));
 }
 
-test.skipIf(process.platform === "win32")("[CLI-068] a failed kernel start restores the running generation, configuration and lock", async () => {
-  const { root, command, run } = await managerInstance();
+test.skipIf(process.platform === "win32")("[CLI-068] [REL-018] recover from a failed start and roll back with a damaged current kernel", async () => {
+  const { root, env, command, run } = await managerInstance();
   const config = join(root, "config"), entry = join(config, "chrona.config.ts");
   const source = "export const systemConfig = { modules: {} };\n";
   try {
@@ -174,6 +182,24 @@ test.skipIf(process.platform === "win32")("[CLI-068] a failed kernel start resto
     expect(await readFile(join(config, "chrona.lock"), "utf8")).toBe(lock);
     expect(JSON.parse(await run("status"))).toMatchObject(previous);
     expect(await Bun.file(join(root, "data/platform/node_modules/chrona/sdk.ts")).exists()).toBe(true);
+
+    await run("stop");
+    const manager = (...args: string[]) => spawnCli(root, env, "manager-entry.ts", ...args).result;
+    const [restored, candidate] = JSON.parse(await run("generation", "list"));
+    expect((await manager("rollback")).stderr).toContain("No matching previous generation");
+    await run("generation", "activate", candidate.generationId);
+    const damaged = JSON.parse(await readFile(join(config, "chrona.lock"), "utf8")).kernel;
+    await writeFile(join(root, "data/kernels", damaged.artifact, "chrona-kernel"), "damaged");
+    const diagnosis = await manager("doctor");
+    expect(diagnosis.code).toBe(1);
+    expect(diagnosis.stderr).toContain("chrona generation list");
+    const list = await manager("generation", "list");
+    expect(list.code, list.stderr).toBe(0);
+    expect(JSON.parse(list.stdout)[0]).toMatchObject({ generationId: candidate.generationId, active: 1, previousId: restored.generationId });
+    const rollback = await manager("rollback");
+    expect(rollback.code, rollback.stderr).toBe(0);
+    expect(await readFile(join(config, "chrona.lock"), "utf8")).toBe(lock);
+    expect(JSON.parse(await run("status"))).toMatchObject({ status: "stopped", kernel: previous.kernel });
   } finally {
     await command("stop");
     await rm(root, { recursive: true, force: true });

@@ -4,6 +4,8 @@ import { cp, link, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { moduleInstallRequestSchema, type ModuleInstallResult } from "@chrona/contracts/steward";
 import { ensurePrivateDirectory, secureGeneratedPrivateFile } from "@chrona/db/sqlite-url";
+import { applicationSummary } from "./application-summary";
+import { readPackage } from "./inspect-source";
 import { installGitBase, setupProgress } from "./setup-git";
 import { bundledNames, setupNames, type SetupOptions } from "./setup-pins";
 import type { prepareChronaRuntime } from "./runtime";
@@ -86,6 +88,7 @@ async function installBase(runtime: SetupRuntime, name: typeof bundledNames[numb
     : { requestKey: `${prefix}${releaseHash}`, releaseHash };
   const { request, receipt } = await requestSetupInstall(api, name, selection, retry);
   if (receipt.status !== "pending_approval") return requireInstalled(receipt);
+  if (receipt.hash !== releaseHash) throw new Error(`${name} 的待批版本与已确认的材料不符，请核对原安装回执。`);
   if (name === "web" && receipt.moduleId) {
     await setSetupOrigin(join(ports.dataDir, "platform", "data", receipt.moduleId), new URL(webConfig.publicUrl));
   }
@@ -206,28 +209,34 @@ async function bootstrapBase(runtime: SetupRuntime, target: URL, options: SetupO
   const local = runtime.steward.ports.moduleExternalResources;
   if (!pins && !options.setup && !hasLocalBase(local, missing)) return;
   assertLinkOrigin(target);
-  if (!await confirmInstallation(options, confirm)) return false;
-  const root = full ? options.setupRoot : undefined;
-  await selectInitialKernel(runtime);
-  await prepareCache(runtime, root);
-  if (!pins) return bootstrapLocal(runtime, target, missing, options.retry === true);
-  return installGitBase(runtime, missing, options, async id => {
+  async function begin() {
+    if (!await confirmInstallation(options, confirm)) return false;
+    await selectInitialKernel(runtime);
+    if (full) await prepareCache(runtime, options.setupRoot);
+    return true;
+  }
+  if (!pins) return bootstrapLocal(runtime, target, missing, options.retry === true, begin);
+  return installGitBase(runtime, missing, options, begin, async id => {
     await setSetupOrigin(join(runtime.steward.ports.dataDir, "platform", "data", id), target);
   });
 }
 
-async function bootstrapLocal(runtime: SetupRuntime, target: URL, missing: Awaited<ReturnType<typeof missingBase>>, retry: boolean) {
+async function bootstrapLocal(runtime: SetupRuntime, target: URL, missing: Awaited<ReturnType<typeof missingBase>>,
+  retry: boolean, begin: () => Promise<boolean>) {
   const local = runtime.steward.ports.moduleExternalResources;
   if (!local || !missing.some(name => existsSync(join(local, name)))) {
     throw new Error("此包缺少 setup-pins.json，不能用于首次安装。请下载完整用户包，内核更新包仅适用于已有实例。");
   }
-  const { service } = runtime.steward;
-  const catalog = await service.forWorkspace("ws_default").modules.catalog();
-  const selected = missing.map(name => {
-    const candidate = catalog.find(entry => entry.name === name);
-    if (!candidate?.releaseHash) throw new Error(`找不到 ${name} 的有效模块材料。${candidate?.error ?? ""}`);
-    return { name, releaseHash: candidate.releaseHash };
-  });
+  const selected = [];
+  for (const name of missing) {
+    const bundled = runtime.steward.ports.moduleBundledResources;
+    const path = join(bundled && !existsSync(join(local, name)) ? bundled : local, name);
+    const item = await readPackage(path, { package: path });
+    if (item.declaration.manifest.name !== name) throw new Error(`Expected ${name}, received ${item.declaration.manifest.name}`);
+    console.log(applicationSummary(item.declaration, item.source, item.digest));
+    selected.push({ name, releaseHash: item.digest });
+  }
+  if (!await begin()) return false;
   for (const { name, releaseHash } of selected) {
     await setupProgress(`[${name}] 正在校验和安装显式指定的本地材料…`, () =>
       installBase(runtime, name, releaseHash, setupHostConfig(target.origin), retry));

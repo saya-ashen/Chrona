@@ -11,7 +11,8 @@ import { createSqliteAdapter } from "@chrona/db";
 import type { SystemLock } from "@chrona/runtime-config/workspace";
 import { configRoot, rememberConfig, resolvePlan } from "./config";
 import { isDeepStrictEqual } from "node:util";
-import { applySettings, configFor, configView, restoreVersion, saveVersion, selectedConfig, recoveryTarget,
+import { applySettings, configFor, configView, restoreVersion, saveVersion, recoveryTarget,
+  currentRelease, storedConfiguration, installedGeneration,
   generationProgress, trackGeneration, trialPages, generationHistory, generationPreview, moduleContext,
   activateGeneration, buildGeneration, migrateApprovedData, buildPending, createSecrets, createStewardService, rejectionSummary,
   moduleSupervisor, refreshInstallationReceipts, type StewardPorts } from "@chrona/kernel";
@@ -21,7 +22,7 @@ import { createModuleRuntimePorts } from "@chrona/host";
 import { moduleInstallRequestSchema, moduleVersionHashSchema, type ModuleInstallRequest, type ModuleInstallResult } from "@chrona/contracts/steward";
 
 
-export type AdminCommand = "config-view" | "config-save" | "config-restore" | "active-lock" | "target-lock" | "submit" | "activate-generation" | "build" | "propose" | "history" | "trial" | "prepare-plan" | "switch" | "generation" | "prepare" | "diagnostics" | "modules" | "catalog" | "install" | "disable" | "enable" |
+export type AdminCommand = "config-view" | "config-save" | "config-restore" | "active-lock" | "kernel-lock" | "rollback-target" | "submit" | "activate-generation" | "build" | "propose" | "history" | "trial" | "prepare-plan" | "switch" | "generation" | "prepare" | "diagnostics" | "modules" | "catalog" | "install" | "disable" | "enable" |
   "remove" | "approvals" | "approve" | "reject";
 type AdminApi = ReturnType<ReturnType<typeof createStewardService>["forWorkspace"]>;
 export async function changeModule(db: PrismaClient, api: AdminApi, command: AdminCommand, args: string[]) {
@@ -103,7 +104,7 @@ function adminLocation(options: { dataDir?: string; databaseUrl?: string }) {
   const databaseUrl = options.databaseUrl ?? process.env.DATABASE_URL ?? `file:${join(dataDir, "chrona.db")}`;
   return { dataDir, databaseUrl };
 }
-const readOnlyAdmin = (command: AdminCommand) => ["config-view", "config-save", "active-lock", "target-lock", "modules", "approvals", "diagnostics", "catalog", "generation", "history", "propose"].includes(command);
+const readOnlyAdmin = (command: AdminCommand) => ["config-view", "config-save", "active-lock", "kernel-lock", "rollback-target", "modules", "approvals", "diagnostics", "catalog", "generation", "history", "propose"].includes(command);
 async function adminPorts(db: PrismaClient, dataDir: string, command: AdminCommand): Promise<StewardPorts> {
   if (["config-view", "config-save", "config-restore", "activate-generation", "switch", "remove"].includes(command)) await ensurePortableGit(dataDir);
   if (["activate-generation", "build", "switch", "enable", "trial", "submit"].includes(command)) return createModuleRuntimePorts(db, { dataDir });
@@ -111,12 +112,13 @@ async function adminPorts(db: PrismaClient, dataDir: string, command: AdminComma
   await ensurePortableGit(dataDir);
   return createModuleRuntimePorts(db, { dataDir });
 }
-export async function activeLock(): Promise<SystemLock | null> {
-  return await runAdmin("active-lock", [], { quiet: true }) as SystemLock | null;
+export async function activeLock() {
+  return await runAdmin("active-lock", [], { quiet: true }) as { lock: SystemLock; baseline: string } | null;
 }
-export async function applyManaged(root: string, hashes: Record<string, string>, kernel?: Record<string, unknown>) {
+export async function applyManaged(root: string, hashes: Record<string, string>, kernel: Record<string, unknown>, baseline?: string) {
   const catalog = await runAdmin("generation", ["catalog"], { quiet: true });
   const { plan } = await resolvePlan(root, { hashes, kernel }, catalog);
+  if (baseline && plan.baseline !== baseline) throw new Error("Installed generation changed during review");
   if (plan.blockers.length) throw new Error(plan.blockers.join("\n"));
   const result = await runAdmin("switch", [], { quiet: true, config: { root, hashes, kernel, plan: plan.planId } });
   await rememberConfig(root);
@@ -126,6 +128,10 @@ function adminConfig(options: { config?: SwitchOptions; configDir?: string; data
   return options.config?.root ?? (options.dataDir ? options.configDir : configRoot());
 }
 type SwitchOptions = Parameters<typeof import("./config").prepareSwitch>[1] & { root: string; plan: string };
+async function activeConfiguration(context: ReturnType<typeof moduleContext>) {
+  const current = await currentRelease(context.db, context.workspaceId);
+  return current && storedConfiguration(context, current.digest);
+}
 export async function applyConfiguration(ports: StewardPorts, workspaceId: string, operation: "build" | "prepare" | "switch" | "trial", options?: SwitchOptions) {
   if (!options) throw new Error("Missing configuration selection");
   const { prepareSwitch } = await import("./config");
@@ -134,8 +140,8 @@ export async function applyConfiguration(ports: StewardPorts, workspaceId: strin
   const { baseline, record } = prepared;
   if (operation === "switch" && record.plan.changes.every(item => item.before === item.after)) {
     const context = moduleContext(ports, workspaceId);
-    const active = await selectedConfig(context);
-    if (active && (!options.kernel || isDeepStrictEqual(active.lock.kernel, options.kernel))) {
+    const active = await activeConfiguration(context);
+    if (active && (!options.kernel || isDeepStrictEqual(active.kernelLock, options.kernel))) {
       return applySettings(context, record.snapshot, record.plan.lock!, baseline, { draft: record.draft, planId: options.plan,
         restart: record.plan.impacts.filter(item => item.apply === "restart").map(item => item.module) });
     }
@@ -164,7 +170,7 @@ async function executePlan(ports: StewardPorts, workspaceId: string, operation: 
   await prepareSwitch(options.root, options, await generationPreview(ports, workspaceId, "catalog"), options.plan);
   const context = moduleContext(ports, workspaceId);
   if (operation === "build" && trial) await trialPages(context, trial.enabled, trial.settings);
-  const kernel = options.kernel ?? (await selectedConfig(context))?.lock.kernel;
+  const kernel = options.kernel ?? (await activeConfiguration(context))?.kernelLock;
   const target = await buildGeneration(context, record.snapshot, record.plan.lock!, ports.db, { trial: !!trial, kernelLock: kernel });
   if (operation === "build") {
     await writeLock(options.root, (await configFor(context, ports.db, target)).lock);
@@ -209,8 +215,21 @@ export async function runAdmin(command: AdminCommand, args: string[] = [],
       "config-view": () => configView(context, args[0]),
       "config-save": () => saveVersion(context, args[0] ?? ""),
       "config-restore": () => restoreVersion(context, args[0]!, args[1]!),
-      "active-lock": async () => (await selectedConfig(context))?.lock ?? null,
-      "target-lock": async () => (await configFor(context, db, await recoveryTarget(db, workspaceId, args[0]!))).lock,
+      "active-lock": () => db.$transaction(async tx => {
+        const current = await currentRelease(tx, workspaceId);
+        if (!current) return null;
+        const { lock } = await configFor(context, tx, current);
+        return { lock, baseline: (await installedGeneration(tx, workspaceId)).baseline };
+      }),
+      "kernel-lock": async () => (await activeConfiguration(context))?.kernelLock,
+      "rollback-target": () => db.$transaction(async tx => {
+        const generationId = args[0]!;
+        const published = await tx.publication.findFirst({ where: { workspaceId, generationId }, select: { id: true } });
+        if (!published) throw new Error("No matching previous generation");
+        const target = await recoveryTarget(tx, workspaceId, generationId);
+        const { kernelLock } = await storedConfiguration(context, target.digest);
+        return { kernel: kernelLock, baseline: (await installedGeneration(tx, workspaceId)).baseline };
+      }),
       propose: async () => {
         const proposal = options.proposal;
         if (!proposal) throw new Error("Missing proposal");
