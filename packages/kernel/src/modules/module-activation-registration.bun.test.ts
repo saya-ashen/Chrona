@@ -54,6 +54,15 @@ test("[KERNEL-243] [KERNEL-248] [KERNEL-219] [KERNEL-208] registration retries s
   await installTestModuleVersion(ports, registry, initial, "r1");
   await refresh();
   expect(calls).toBe(3);
+  const { generationHistory } = await import("./generation-preview");
+  const current = await db.publication.findFirstOrThrow({ where: { workspaceId: workspace.id }, orderBy: { createdAt: "desc" } });
+  const { planId, ...prior } = current.details as Record<string, string>;
+  await db.publication.update({ where: { id: current.id }, data: { details: {
+    ...prior, configuration: { planId }, activations: {},
+  }, observed: { [app.name]: hash } } });
+  const previous = async () => (await generationHistory(db, workspace.id)).find(row => row.id === current.id)!;
+  expect((await previous()).details.configuration.planId).toBe(planId);
+  expect((await previous()).observations).toContainEqual(expect.objectContaining({ name: app.name, status: "verified" }));
   await installTestModuleVersion(ports, registry, initial, "r2");
   failing = true;
   await refresh();
@@ -61,6 +70,7 @@ test("[KERNEL-243] [KERNEL-248] [KERNEL-219] [KERNEL-208] registration retries s
   expect(supervisor.registration(app.id, hash)).toMatchObject({ state: "failed", attempts: 4 });
   const { currentGeneration } = await import("./generation-preview");
   expect(await currentGeneration(ports, workspace.id)).toMatchObject({ last: { status: "registration-failed" } });
+  expect((await previous()).observations).toContainEqual(expect.objectContaining({ name: app.name, status: "verified" }));
   expect(await outcome()).toMatchObject({ checks: { registration: { state: "failed", attempts: 4, reason: "not_dispatched" } } });
   failing = false;
   expect(await supervisor.requestRegistration(app.id, "stale")).toBe(false);

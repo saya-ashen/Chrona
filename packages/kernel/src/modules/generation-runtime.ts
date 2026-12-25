@@ -58,27 +58,48 @@ function groupStatus(rows: { status: string }[]) {
   return states.size === 1 && states.has("verified") ? "observed" : "awaiting-verification";
 }
 type Publication = Prisma.PublicationGetPayload<{ include: { generation: true } }>;
-type PublicationDetails = Prisma.JsonObject & { activations: Record<string, string>; planId: string; source: string; configured: string[] };
+type PublicationDetails = Prisma.JsonObject & { activations?: Record<string, string>; planId?: string; configuration?: { planId: string };
+  final?: Record<string, string>; source: string; configured: string[] };
+
+// Capture only the per-member conclusion before reused activations can report on the next publication.
+export async function closePublication(db: Prisma.TransactionClient, workspaceId: string, id: string) {
+  const previous = await db.publication.findUniqueOrThrow({ where: { id, workspaceId }, include: { generation: true } });
+  const [review] = await publicationVerification(db, workspaceId, [previous]);
+  const final = Object.fromEntries(review.observations.map(item => [item.name, item.status]));
+  await db.publication.update({ where: { id }, data: { details: { ...review.details, final } } });
+}
+
 export async function publicationVerification(db: Prisma.TransactionClient, workspaceId: string, records: Publication[]) {
-  const ids = new Set(records.flatMap(row => Object.values((row.details as PublicationDetails).activations)));
+  if (!records.length) return [];
+  const bindings = await db.$queryRaw<{ publicationId: string; name: string; activationId: string }[]>`
+    SELECT w.publicationId, m.name, a.activationId FROM Workspace w JOIN Module m ON m.workspaceId=w.id
+    JOIN ModuleActivation a ON a.activationId=(SELECT activationId FROM ModuleActivation WHERE moduleId=m.id AND candidateHash=m.activeHash
+      ORDER BY createdAt DESC, activationId DESC LIMIT 1) WHERE w.id=${workspaceId}`;
+  const active = Object.fromEntries(bindings.map(item => [item.name, item.activationId]));
+  const entries = records.map(row => {
+    const details = row.details as PublicationDetails;
+    const activations = row.id === bindings[0]?.publicationId ? active : details.activations ?? {};
+    return { row, details, activations };
+  });
+  const ids = new Set(entries.flatMap(item => Object.values(item.activations)));
   const outcomes = await db.moduleActivation.findMany({ where: { activationId: { in: [...ids] }, module: { workspaceId } }, select: {
     activationId: true, candidateHash: true, status: true, observedCapabilities: true, checks: true, nextAction: true, updatedAt: true,
     module: { select: { name: true } },
   } });
   const byId = new Map(outcomes.map(row => [row.activationId, row]));
-  return records.map(row => {
+  return entries.map(({ row, details, activations }) => {
     const { manifest: { selected }, digest, revision } = withConfiguration(row.generation, row.details);
-    const details = row.details as PublicationDetails;
     const observations = selected.filter(item => item.enabled).map(({ name, hash, registration: required }) => {
       const observed = (row.observed as Record<string, string>)[name] === hash;
-      const id = details.activations[name];
+      if (details.final) return { name, status: details.final[name] ?? "unknown" };
+      const id = activations[name];
       if (!id) return { name, status: observedStatus(observed, required) };
       const result = byId.get(id);
       if (result?.module.name !== name || result.candidateHash !== hash) return { name, status: "unknown" };
       const registration = (result.checks as { registration?: { state: string } }).registration;
       return { name, ...result, registration, status: observedStatus(observed, required, result.status, registration?.state) };
     });
-    return { row, details, selected, digest, revision, observations, status: groupStatus(observations) };
+    return { row, details, activations, selected, digest, revision, observations, status: groupStatus(observations) };
   });
 }
 

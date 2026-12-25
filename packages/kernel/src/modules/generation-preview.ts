@@ -61,12 +61,13 @@ export async function generationHistory(db: Prisma.TransactionClient, workspaceI
   const records = await db.publication.findMany({ where: { workspaceId }, orderBy: { createdAt: "desc" },
     take, distinct: take ? ["generationId"] : undefined, include: { generation: true } });
   const verification = await publicationVerification(db, workspaceId, records);
-  return verification.map(({ row, details: { planId, ...details }, selected, revision, digest, observations, status }) => {
+  return verification.map(({ row, details: { planId, configuration, final: _final, ...details },
+    activations: bindings, selected, revision, digest, observations, status }) => {
     const { id, createdAt, generationId, previousId, baseline } = row;
-    const activations = Object.fromEntries(Object.entries(details.activations).filter(([name]) => observations.some(item => item.name === name)));
+    const activations = Object.fromEntries(Object.entries(bindings).filter(([name]) => observations.some(item => item.name === name)));
     const registrations = selected.filter(item => item.enabled && item.registration).map(item => item.name);
     return { id, createdAt, generationId, previousId, baseline, observations, status,
-      details: { ...details, activations, registrations, configuration: { digest, revision, planId, operationId: id } },
+      details: { ...details, activations, registrations, configuration: { digest, revision, planId: planId ?? configuration?.planId, operationId: id } },
       members: selected.map(({ name, hash, enabled }) => ({ name, hash, enabled })) };
   });
 }

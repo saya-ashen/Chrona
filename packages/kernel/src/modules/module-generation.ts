@@ -10,7 +10,7 @@ import { moduleVersionGit } from "./module-context";
 import type { ModuleContext } from "./module-context";
 import { assertExternalModule, assertModuleOperation } from "./module-identity";
 import { publishFiles } from "./config-workspace";
-import { currentRelease, recoveryTarget, withConfiguration } from "./generation-runtime";
+import { currentRelease, recoveryTarget, withConfiguration, closePublication } from "./generation-runtime";
 import { installedGeneration, evaluateTarget, storedConfiguration, commitGeneration, projectTargetSettings, buildManagedChange,
   readConfiguration, contractDigest, runtimeProjection,
   type GenerationManifest } from "./generation-store";
@@ -140,6 +140,7 @@ export async function activateGenerationIn(context: ModuleContext, tx: Prisma.Tr
   const selections = historicalSelections(state.modules, manifest, options);
   if (manifest.trial && !options.trial) throw new ActivationConflict("Missing isolated trial");
   const meta = publicationMetadata(id, manifest, options);
+  if (state.publicationId) await closePublication(tx, workspaceId, state.publicationId);
   const projection = await projectMembers(context, tx, selections, options, { manifest, revision: row.revision });
   await checkActivation(tx, context, state, options, id);
   const files = await publishFiles(context, tx, row, { historical: !options.managed && !options.admission && !options.planId, draft: options.draft });
@@ -225,14 +226,7 @@ async function finishActivation(context: ModuleContext, tx: Prisma.TransactionCl
   }
   const changes = [...disabled, ...members.map(({ current, hash }) => ({ name: current.name, previousHash: current.activeHash,
     previousStatus: current.status, hash }))];
-  // A retained instance keeps its activation, but business observations start afresh on every publication.
-  const bindings = await tx.$queryRaw<{ name: string; activationId: string }[]>`
-    SELECT m.name, a.activationId FROM Module m JOIN ModuleActivation a ON a.activationId=(
-      SELECT activationId FROM ModuleActivation WHERE moduleId=m.id AND candidateHash=m.activeHash
-      ORDER BY createdAt DESC, activationId DESC LIMIT 1)
-    WHERE m.workspaceId=${context.workspaceId} AND m.activeHash IS NOT NULL`;
-  const activations = Object.fromEntries(bindings.map(row => [row.name, row.activationId]));
-  const details = { source, ...history, baseline: state.baseline, changes, planId, activations, configured, ...(trial ? { trial } : {}) };
+  const details = { source, ...history, baseline: state.baseline, changes, planId, configured, ...(trial ? { trial } : {}) };
   const result = await commitGeneration(tx, context, state, { operationId, actorKey: onlineActor ?? "user", details, generationId: id });
   return { ...result, outcomes, changes, status: selectionStatus(members.filter(item => item.enabled).length + configured.length, disabled.length) };
 }
