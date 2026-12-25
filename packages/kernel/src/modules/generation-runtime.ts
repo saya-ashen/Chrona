@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { StewardError } from "../errors";
 import { Prisma } from "@chrona/db";
-import { moduleManifestSchema, type resolveKernelSettings } from "@chrona/contracts/steward";
+import { type SettingValue, moduleManifestSchema, type resolveKernelSettings } from "@chrona/contracts/steward";
 
 export type GenerationManifest = {
   selected: { name: string; hash: string; enabled: boolean; registration: boolean; schema: number | null; artifact: string; contract: string }[];
-  kernel: ReturnType<typeof resolveKernelSettings>; settings: Record<string, Record<string, string | number | boolean>>;
+  kernel: ReturnType<typeof resolveKernelSettings>; settings: Record<string, Record<string, SettingValue>>;
   platform: string; retainGenerations: number; trial?: boolean;
 };
 export function generationKey(digest: string, manifest: GenerationManifest) {

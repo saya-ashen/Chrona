@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { moduleManifestSchema, moduleRuntimeParams, type ModuleCall, type ModuleManifest } from "@chrona/contracts/steward";
+import { type SettingValue, moduleManifestSchema, moduleRuntimeParams, type ModuleCall, type ModuleManifest } from "@chrona/contracts/steward";
 import { createModuleChannel } from "./module-channel";
 import type { ModuleContext } from "./module-context";
 import { approvedRuntimeFiles, ensureVersionMaterial } from "./module-source";
@@ -7,7 +7,7 @@ import { moduleHttpReady } from "./module-http-ready";
 import { normalizedToolInputSchema } from "./module-tool-input";
 import { validateToolArgs } from "./module-tool-contract";
 
-type App = { id: string; hash: string; manifest: ModuleManifest; params: Record<string, string | boolean | number> };
+type App = { id: string; hash: string; manifest: ModuleManifest; params: Record<string, SettingValue> };
 type Channel = Awaited<ReturnType<typeof createModuleChannel>>;
 type Handler = Parameters<typeof createModuleChannel>[0]["onCall"];
 const denied = (id: string) => ({ id, error: { code: "forbidden" as const, message: "Operation unavailable in isolated page trial" } });
@@ -37,7 +37,7 @@ async function isolated<T>(context: ModuleContext, app: App, bindings: Record<st
   try {
     const child = sandbox.startModule({ trial: true, network: false, codeDir: join(context.store, hash), dataDir: context.store,
       contentDir: manifest.content ? context.store : undefined, identity: { moduleId: id, name: manifest.name, hash }, entry: manifest.entry,
-      env: { CHRONA_MODULE_BINDINGS: JSON.stringify(bindings), CHRONA_RESOURCES: JSON.stringify(manifest.storage ?? {}) },
+      env: { CHRONA_PAGE_TRIAL: "1", CHRONA_MODULE_BINDINGS: JSON.stringify(bindings), CHRONA_RESOURCES: JSON.stringify(manifest.storage ?? {}) },
       ipcEndpoint: channel.endpoint, ipcToken: channel.token });
     try {
       await Promise.race([channel.ping(), child.exited.then(() => { throw new Error(manifest.name + ": isolated startup failed"); })]);

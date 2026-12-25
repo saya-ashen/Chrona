@@ -40,8 +40,9 @@ function exactSource({ source, sourceName, commit, sha256 }: ModuleSourceItem) {
 
 function settingDetails(spec: Settings[string]) {
   const details: string[] = [spec.type, spec.scope, spec.apply];
-  if (spec.choices) details.push(`choices: ${spec.choices.map(value => JSON.stringify(value)).join(", ")}`);
-  if (spec.min !== undefined) details.push(`min: ${spec.min}`);
+  if (spec.type === "collection") details.push(`key: ${spec.itemKey}`, `fields: ${JSON.stringify(spec.fields)}`);
+  else if (spec.choices) details.push(`choices: ${spec.choices.map(value => JSON.stringify(value)).join(", ")}`);
+  if (spec.type !== "collection" && spec.min !== undefined) details.push(`min: ${spec.min}`);
   if (spec.max !== undefined) details.push(`max: ${spec.max}`);
   if (spec.example !== undefined) details.push(`example: ${JSON.stringify(spec.example)}`);
   return `${spec.description} (${details.join(", ")})`;
@@ -60,7 +61,9 @@ export function moduleTemplate(item: ModuleSourceItem) {
   for (const [key, spec] of Object.entries(settings)) {
     const field = JSON.stringify(key);
     lines.push(`    // ${settingDetails(spec).replace(/[\r\n\u2028\u2029]+/g, " ")}`, `    ${field}: ${JSON.stringify(spec.default)},`);
-    const type = spec.choices?.map(choice => JSON.stringify(choice)).join(" | ") ?? spec.type;
+    const scalar = (field: { type: string; choices?: string[] }) => field.choices?.map(choice => JSON.stringify(choice)).join(" | ") ?? field.type;
+    const type = spec.type === "collection" ? "Array<{ " + Object.entries(spec.fields).map(([name, rule]) =>
+      JSON.stringify(name) + (rule.optional ? "?" : "") + ": " + scalar(rule)).join("; ") + " }>" : scalar(spec);
     types.push(`    ${field}?: ${type};`);
   }
   lines.push("  } satisfies {", ...types, "  },", "};");

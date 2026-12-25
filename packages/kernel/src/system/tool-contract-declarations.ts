@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { contractAppSchema, moduleVersionHashSchema, gitPreviewSchema, kernelUpdateInput, kernelUpdateOutput, updatePreferences } from "@chrona/contracts/steward";
+import { settingValue, contractAppSchema, moduleVersionHashSchema, gitPreviewSchema, kernelUpdateInput, kernelUpdateOutput, updatePreferences } from "@chrona/contracts/steward";
 import { resourceOutput, resourceState } from "./resource-contract";
 import { kernelAgentInputs, kernelAgentOutputs, APPROVAL_STATUSES, settingsSchema as kernelSettingsSchema, candidateAdmissionInputSchema, candidateAdmissionOutputSchema, candidateSourceInputSchema, candidateSourceOutputSchema, candidateSubmitInputSchema, fixedCandidateSubmitInputSchema, candidateSubmitOutputSchema, candidateCheckOutputSchema, modulesToolInputSchemas, pageInput, pageOutput, timerSetInput, timerViewSchema, lifecycleOperationSchema, updateSettingsSchema } from "@chrona/contracts/steward";
 import * as outputs from "./system-outputs";
@@ -15,7 +15,7 @@ const consumerOutput = z.object({ moduleId: z.string().nullable(), revision: z.s
 
 const managedEdit = z.union([
   z.strictObject({ name: z.string().min(1), replacement: z.string().max(256000) }),
-  z.strictObject({ name: z.string().min(1), settings: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])) }),
+  z.strictObject({ name: z.string().min(1), settings: z.record(z.string(), settingValue) }),
 ]);
 const baseline = z.string().regex(/^[a-f0-9]{64}$/);
 const generationInput = z.union([

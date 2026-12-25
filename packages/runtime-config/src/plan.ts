@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { resolveKernelSettings, updateSettingsSchema, moduleSettingsSchema as settingsSchema, resolveSettings } from "@chrona/contracts/steward";
+import { type SettingValue, resolveKernelSettings, updateSettingsSchema, moduleSettingsSchema as settingsSchema, resolveSettings } from "@chrona/contracts/steward";
 export { pageContract } from "./page-contract";
 export { moduleDeclaration } from "./package-declaration";
 import { createHash } from "node:crypto";
@@ -76,7 +76,7 @@ function buildOrder(target: Target, blockers: string[]) {
   return order;
 }
 function checkSettings(previous: Target, target: Target, modules: Record<string, Selection>, pending: string[], catalog: Catalog) {
-  const settings: Record<string, Record<string, string | number | boolean>> = Object.create(null);
+  const settings: Record<string, Record<string, SettingValue>> = Object.create(null);
   const writes: typeof settings = Object.create(null);
   const active = new Map(Object.entries(catalog.active));
   const impacts: { module: string; field: string; apply: string }[] = [];
@@ -88,7 +88,8 @@ function checkSettings(previous: Target, target: Target, modules: Record<string,
       if (Object.keys(prior).length) throw new Error(`${key}: target lacks settings schema`);
       continue;
     }
-    const desired = values ?? {};
+    // Static object literals have a null prototype, including nested collection rows.
+    const desired = structuredClone(values ?? {});
     const old = previous.get(key)?.settings;
     const current = resolveSettings(old ?? item.settings, old ? prior : {});
     const next = resolveSettings(item.settings, desired);
@@ -101,7 +102,7 @@ function checkSettings(previous: Target, target: Target, modules: Record<string,
   return { settings, impacts, writes };
   function recordImpacts(key: string, schema: NonNullable<Release["settings"]>, current: typeof settings[string], next: typeof settings[string]) {
     for (const [field, spec] of Object.entries(schema)) {
-      if (current[field] === next[field]) continue;
+      if (isDeepStrictEqual(current[field], next[field])) continue;
       impacts.push({ module: key, field, apply: spec.apply });
       if (["rebuild", "migrate"].includes(spec.apply)) pending.push(`${key}.${field}: requires ${spec.apply}`);
     }

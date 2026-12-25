@@ -8,7 +8,7 @@ import { join } from "node:path";
 import type { Trigger, CallOptions, CallState } from "./sdk";
 
 type Call = { id: string; method: string; params: Record<string, unknown> };
-type Event = { trigger: Trigger; now: string; params: Record<string, string | number | boolean> };
+type Event = { trigger: Trigger; now: string; params: import("./sdk").ModuleParams };
 type Reply = { id: string; result?: { result?: unknown }; error?: string };
 /** The directories the module under test sees (same variables as `chrona.paths`). */
 export const paths = { module: process.env.CHRONA_MODULE ?? process.cwd(), data: process.env.CHRONA_DATA ?? "/data", content: process.env.CHRONA_CONTENT ?? "/content" };

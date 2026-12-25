@@ -206,6 +206,7 @@
 | `KERNEL-216` | 版本声明具名资源 | 候选试启动、迁移、激活和回退 | 试启动使用临时根，迁移只绑定副本，活动版本按声明访问 | 同数据版本的资源换型、丢失或恢复时资源漂移均阻止切换 | `Integration` [`[KERNEL-216]`](../../packages/kernel/src/modules/checks/module-build-sdk.bun.test.ts) [`[KERNEL-216]`](../../apps/cli/src/admin.bun.test.ts) | `implemented` |
 | `KERNEL-215` | 为完整代际准备候选 | `modules.submit` 带 `item.intent.prepare` | 逐项检查及审批，批准后回执为 `approved`，切换前 `selected` 为假。Git 页面用 `prepare.web` 指定目标批准版本并核对 SDK 摘要，依赖在完整目标复核 | 目标未批准或缺失时失败，不回落到活动 SDK | `Integration` [`packages/kernel/src/modules/module-git-install.bun.test.ts`](../../packages/kernel/src/modules/module-git-install.bun.test.ts) `[KERNEL-215]` | `implemented` |
 | `KERNEL-218` | 已批准 Python 版本缺少虚拟环境 | 启动或显式准备 | 启动只报缺失，显式准备从锁文件在副本恢复并发布 `.venv` | 禁止回落至全局解释器，不改写源码或占用中的环境 | `Integration` [`[KERNEL-218]`](../../packages/kernel/src/modules/module-source-recovery.bun.test.ts) | `implemented` |
+| `KERNEL-249` | 模块声明集合设置 | 配置文件、托管写回与事件参数 | 以唯一稳定键校验对象数组，CLI 模板输出行类型，相同值不触发重载 | 拒绝重复键、未知字段、类型或取值不符，不写入运行字段 | `Unit` [`packages/runtime-config/src/collection.bun.test.ts`](../../packages/runtime-config/src/collection.bun.test.ts) `[KERNEL-249]` | `tested` |
 | `KERNEL-214` | 启动已批准应用 | 读取运行材料 | 启动和历史代际激活仅核验现有运行材料 | 缺失或损坏进入显式准备流程，不隐式安装依赖或构建 | `Integration` [`packages/kernel/src/modules/module-source-recovery.bun.test.ts`](../../packages/kernel/src/modules/module-source-recovery.bun.test.ts) `[KERNEL-214]` | `implemented` |
 
 #### 运行材料恢复与监督

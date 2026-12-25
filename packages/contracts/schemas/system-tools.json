@@ -6052,10 +6052,31 @@
                                     "type": "string"
                                   },
                                   "additionalProperties": {
-                                    "type": [
-                                      "string",
-                                      "number",
-                                      "boolean"
+                                    "anyOf": [
+                                      {
+                                        "type": [
+                                          "boolean",
+                                          "string",
+                                          "number"
+                                        ]
+                                      },
+                                      {
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "propertyNames": {
+                                            "type": "string",
+                                            "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+                                          },
+                                          "additionalProperties": {
+                                            "type": [
+                                              "boolean",
+                                              "string",
+                                              "number"
+                                            ]
+                                          }
+                                        }
+                                      }
                                     ]
                                   }
                                 }
@@ -6105,10 +6126,31 @@
                                       "type": "string"
                                     },
                                     "additionalProperties": {
-                                      "type": [
-                                        "string",
-                                        "number",
-                                        "boolean"
+                                      "anyOf": [
+                                        {
+                                          "type": [
+                                            "boolean",
+                                            "string",
+                                            "number"
+                                          ]
+                                        },
+                                        {
+                                          "type": "array",
+                                          "items": {
+                                            "type": "object",
+                                            "propertyNames": {
+                                              "type": "string",
+                                              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+                                            },
+                                            "additionalProperties": {
+                                              "type": [
+                                                "boolean",
+                                                "string",
+                                                "number"
+                                              ]
+                                            }
+                                          }
+                                        }
                                       ]
                                     }
                                   }
@@ -6650,10 +6692,31 @@
                                     "type": "string"
                                   },
                                   "additionalProperties": {
-                                    "type": [
-                                      "string",
-                                      "number",
-                                      "boolean"
+                                    "anyOf": [
+                                      {
+                                        "type": [
+                                          "boolean",
+                                          "string",
+                                          "number"
+                                        ]
+                                      },
+                                      {
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "propertyNames": {
+                                            "type": "string",
+                                            "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+                                          },
+                                          "additionalProperties": {
+                                            "type": [
+                                              "boolean",
+                                              "string",
+                                              "number"
+                                            ]
+                                          }
+                                        }
+                                      }
                                     ]
                                   }
                                 }
@@ -6703,10 +6766,31 @@
                                       "type": "string"
                                     },
                                     "additionalProperties": {
-                                      "type": [
-                                        "string",
-                                        "number",
-                                        "boolean"
+                                      "anyOf": [
+                                        {
+                                          "type": [
+                                            "boolean",
+                                            "string",
+                                            "number"
+                                          ]
+                                        },
+                                        {
+                                          "type": "array",
+                                          "items": {
+                                            "type": "object",
+                                            "propertyNames": {
+                                              "type": "string",
+                                              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+                                            },
+                                            "additionalProperties": {
+                                              "type": [
+                                                "boolean",
+                                                "string",
+                                                "number"
+                                              ]
+                                            }
+                                          }
+                                        }
                                       ]
                                     }
                                   }

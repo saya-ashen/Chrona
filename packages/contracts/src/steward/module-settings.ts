@@ -1,34 +1,87 @@
 import { z } from "zod";
 
-const settingValue = z.union([z.boolean(), z.string(), z.number()]);
-const setting = z.strictObject({
-  type: z.enum(["boolean", "string", "number"]), description: z.string().min(1),
-  scope: z.enum(["module", "workspace", "device"]), default: settingValue, example: settingValue.optional(),
-  apply: z.enum(["immediate", "next-task", "reload", "restart", "rebuild", "migrate", "maintenance"]),
-  min: z.number().optional(), max: z.number().optional(), choices: z.array(z.string()).min(1).optional(),
+const key = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]*$/).refine(name => !["constructor", "prototype"].includes(name));
+const scalar = z.union([z.boolean(), z.string(), z.number()]);
+const rows = z.array(z.record(key, scalar));
+export const settingValue = z.union([scalar, rows]);
+export type SettingValue = z.infer<typeof settingValue>;
+const field = z.strictObject({
+  type: z.enum(["boolean", "string", "number"]), min: z.number().optional(), max: z.number().optional(),
+  choices: z.array(z.string()).min(1).optional(),
 });
-export const settingsSchema = z.record(z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]*$/).refine(name => !["constructor", "prototype"].includes(name)), setting);
+const common = {
+  description: z.string().min(1), scope: z.enum(["module", "workspace", "device"]),
+  apply: z.enum(["immediate", "next-task", "reload", "restart", "rebuild", "migrate", "maintenance"]),
+};
+const itemField = field.extend({ optional: z.boolean().optional(), format: z.enum(["slug", "http-url"]).optional() });
+const setting = z.union([
+  field.extend({ ...common, default: scalar, example: scalar.optional() }),
+  z.strictObject({ ...common, type: z.literal("collection"), itemKey: key, fields: z.record(key, itemField),
+    default: rows, example: rows.optional(), max: z.int().positive().optional() }),
+]);
+export const settingsSchema = z.record(key, setting);
 type Settings = z.output<typeof settingsSchema>;
-function validateValue(key: string, spec: Settings[string], value: unknown) {
-  if (typeof value !== spec.type) throw new Error(`Invalid settings.${key}: expected ${spec.type}`);
-  if (typeof value === "number" && (value < (spec.min ?? -Infinity) || value > (spec.max ?? Infinity))) {
-    throw new Error(`Invalid settings.${key}: outside declared bounds`);
+type Field = z.output<typeof itemField>;
+function checkSpec(path: string, spec: Field) {
+  if (spec.type !== "number" && (spec.min !== undefined || spec.max !== undefined)) throw new Error(`Invalid bounds for ${path}`);
+  if (spec.type !== "string" && spec.choices) throw new Error(`Invalid choices for ${path}`);
+  if (spec.type !== "string" && spec.format) throw new Error(`Invalid format for ${path}`);
+}
+function validEndpoint(value: string) {
+  const url = URL.parse(value);
+  return url && ["https:", "http:"].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash;
+}
+function validateField(path: string, spec: Field, value: unknown) {
+  if (typeof value !== spec.type) throw new Error(`Invalid ${path}: expected ${spec.type}`);
+  if (typeof value === "number" && (!Number.isFinite(value) || value < (spec.min ?? -Infinity) || value > (spec.max ?? Infinity))) {
+    throw new Error(`Invalid ${path}: outside declared bounds`);
   }
-  if (typeof value === "string" && spec.choices && !spec.choices.includes(value)) throw new Error(`Invalid settings.${key}: unsupported choice`);
+  if (typeof value === "string") validateString(path, spec, value);
+}
+function validateString(path: string, spec: Field, value: string) {
+  if (spec.choices && !spec.choices.includes(value)) throw new Error(`Invalid ${path}: unsupported choice`);
+  if (spec.format === "slug" && !/^[a-z][a-z0-9_]{0,39}$/.test(value)) throw new Error(`Invalid ${path}: expected slug`);
+  if (spec.format === "http-url" && !validEndpoint(value)) {
+    throw new Error(`Invalid ${path}: expected HTTP endpoint without credentials, query or fragment`);
+  }
+}
+function validateRow(at: string, fields: Record<string, Field>, row: unknown) {
+  if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error(`Invalid ${at}: expected object`);
+  for (const name of Object.keys(row)) if (!Object.hasOwn(fields, name)) throw new Error(`Unknown ${at}.${name}`);
+  for (const [name, rule] of Object.entries(fields)) {
+    if (!rule.optional || Object.hasOwn(row, name)) validateField(`${at}.${name}`, rule, (row as Record<string, unknown>)[name]);
+  }
+}
+function validateValue(path: string, spec: Settings[string], value: unknown) {
+  if (spec.type !== "collection") return validateField(path, spec, value);
+  if (!Array.isArray(value) || value.length > (spec.max ?? Infinity)) throw new Error(`Invalid ${path}: expected collection within bounds`);
+  const seen = new Set<string>();
+  for (const [index, row] of value.entries()) {
+    const at = `${path}[${index}]`;
+    validateRow(at, spec.fields, row);
+    const id = row[spec.itemKey];
+    if (!id.trim() || seen.has(id)) throw new Error(`Invalid ${at}.${spec.itemKey}: expected unique nonempty key`);
+    seen.add(id);
+  }
 }
 export function validateSettings(settings: Settings, values: Record<string, unknown>) {
-  for (const [key, spec] of Object.entries(settings)) {
-    if (spec.type !== "number" && (spec.min !== undefined || spec.max !== undefined)) throw new Error(`Invalid bounds for settings.${key}`);
-    if (spec.type !== "string" && spec.choices) throw new Error(`Invalid choices for settings.${key}`);
-    validateValue(key, spec, spec.default);
-    if (spec.example !== undefined) validateValue(key, spec, spec.example);
+  for (const [name, spec] of Object.entries(settings)) {
+    const path = `settings.${name}`;
+    if (spec.type === "collection") {
+      const id = spec.fields[spec.itemKey];
+      if (!Object.hasOwn(spec.fields, spec.itemKey) || id.type !== "string" || id.optional) throw new Error(`Invalid ${path}: expected required string itemKey`);
+      for (const [field, rule] of Object.entries(spec.fields)) checkSpec(`${path}.${field}`, rule);
+    } else checkSpec(path, spec);
+    validateValue(path, spec, spec.default);
+    if (spec.example !== undefined) validateValue(path, spec, spec.example);
   }
-  for (const [key, value] of Object.entries(values)) {
-    if (!Object.hasOwn(settings, key)) throw new Error(`Unknown settings.${key}`);
-    validateValue(key, settings[key]!, value);
+  for (const [name, value] of Object.entries(values)) {
+    if (!Object.hasOwn(settings, name)) throw new Error(`Unknown settings.${name}`);
+    validateValue(`settings.${name}`, settings[name]!, value);
   }
 }
 export function resolveSettings(settings: Settings, values: Record<string, unknown>) {
   validateSettings(settings, values);
-  return Object.fromEntries(Object.entries(settings).map(([key, spec]) => [key, (Object.hasOwn(values, key) ? values[key] : spec.default) as Settings[string]["default"]]));
+  return Object.fromEntries(Object.entries(settings).map(([name, spec]) =>
+    [name, (Object.hasOwn(values, name) ? values[name] : spec.default) as SettingValue]));
 }

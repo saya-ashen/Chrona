@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import ts from "typescript";
+import type { SettingValue } from "@chrona/contracts/steward";
 import { editSettings } from "./settings-edit";
 
 const entries = {
@@ -212,7 +213,7 @@ export function setModuleEnabled(snapshot: Snapshot, name: string, enabled: bool
   patchSettings(snapshot, { enabled }, name, true);
 }
 export type ManagedEdit = { name: string; replacement: string };
-export type ManagedChange = ManagedEdit | { name: string; settings: Record<string, string | number | boolean> };
+export type ManagedChange = ManagedEdit | { name: string; settings: Record<string, SettingValue> };
 export function managedReplacement(current: Snapshot, revision: string, change: ManagedChange | ManagedChange[]) {
   const before = evaluateDeclarations(current);
   if (before.revision !== revision) throw new Error("Source revision changed");

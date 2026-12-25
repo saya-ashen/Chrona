@@ -45,7 +45,9 @@ type Call = {
   /** Literal Agent targets require sync. Explicit result generics default S broadly; the runtime guard also covers that escape. */
   <T = unknown, S extends CallTarget = CallTarget>(target: S & (S extends Contract ? never : unknown), args?: Record<string, unknown>, options?: S extends SyncOnlyAgentTarget ? SyncOptions : CallOptions): Promise<T>;
 };
-type Handler = (event: WireTrigger & { now: string; params: Record<string, string | number | boolean> }) => EventResult | void | Promise<EventResult | void>;
+type Scalar = string | number | boolean;
+export type ModuleParams = Record<string, Scalar | Record<string, Scalar>[]>;
+type Handler = (event: WireTrigger & { now: string; params: ModuleParams }) => EventResult | void | Promise<EventResult | void>;
 const handlers = new Map<WireTrigger["kind"], Handler>();
 const pending = new Map<string, { resolve(result: unknown): void; reject(error: Error): void }>();
 let stopped = false;
@@ -72,7 +74,7 @@ function ensureChannel() {
   return channel;
 }
 function send(message: unknown) { ensureChannel().send(message); }
-async function event(message: { id: string; event: { trigger: WireTrigger; now: string; bindings?: Record<string, string>; params: Record<string, string | number | boolean> } }) {
+async function event(message: { id: string; event: { trigger: WireTrigger; now: string; bindings?: Record<string, string>; params: ModuleParams } }) {
   try {
     const bindings = dependencySnapshot(message.event.bindings ?? {});
     dependencies = bindings;
@@ -103,7 +105,7 @@ function receive(value: unknown) {
     else call.resolve(message.result);
   }
 }
-export function on<K extends Trigger["kind"]>(kind: K, handler: (event: Extract<Trigger, { kind: K }> & { now: string; params: Record<string, string | number | boolean> }) => EventResult | void | Promise<EventResult | void>) {
+export function on<K extends Trigger["kind"]>(kind: K, handler: (event: Extract<Trigger, { kind: K }> & { now: string; params: ModuleParams }) => EventResult | void | Promise<EventResult | void>) {
   ensureChannel();
   handlers.set(kind, handler as Handler);
 }

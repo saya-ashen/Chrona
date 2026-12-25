@@ -9,8 +9,8 @@ import { THINKING_LEVELS } from "./agent";
 import { manifestFields, registrationCompatible } from "./module-compatibility";
 export * from "./module-compatibility";
 import { slug, moduleToolSchema } from "./module-tool";
-import { settingsSchema as moduleSettingsSchema, validateSettings } from "./module-settings";
-export { settingsSchema as moduleSettingsSchema, validateSettings, resolveSettings } from "./module-settings";
+import { settingsSchema as moduleSettingsSchema, settingValue, validateSettings } from "./module-settings";
+export { settingsSchema as moduleSettingsSchema, settingValue, type SettingValue, validateSettings, resolveSettings } from "./module-settings";
 import { moduleEntrySchema } from "./module-entry";
 export { moduleEntrySchema, type ModuleEntry } from "./module-entry";
 export { slug, TOOL_VISIBILITY, type ModuleTool } from "./module-tool";
@@ -277,7 +277,7 @@ export const moduleEventSchema = z.object({
   ]),
   now: iso,
   bindings: z.record(z.string(), z.string()).optional(),
-  params: z.record(z.string(), z.union([z.number(), z.string(), z.boolean()])),
+  params: z.record(z.string(), settingValue),
 }).strict();
 export const moduleEventMessageSchema = z.object({ id: channelId, event: moduleEventSchema }).strict();
 export const MODULE_CALL_ERRORS = ["undeclared", "invalid", "internal",

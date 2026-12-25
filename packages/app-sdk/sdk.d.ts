@@ -98,13 +98,15 @@ type Call = {
     /** Literal Agent targets require sync. Explicit result generics default S broadly; the runtime guard also covers that escape. */
     <T = unknown, S extends CallTarget = CallTarget>(target: S & (S extends Contract ? never : unknown), args?: Record<string, unknown>, options?: S extends SyncOnlyAgentTarget ? SyncOptions : CallOptions): Promise<T>;
 };
+type Scalar = string | number | boolean;
+export type ModuleParams = Record<string, Scalar | Record<string, Scalar>[]>;
 /** Release module-owned resources when the kernel connection is lost; this does not prove cleanup to the kernel. */
 export declare function onDisconnect(handler: () => void): void;
 export declare function on<K extends Trigger["kind"]>(kind: K, handler: (event: Extract<Trigger, {
     kind: K;
 }> & {
     now: string;
-    params: Record<string, string | number | boolean>;
+    params: ModuleParams;
 }) => EventResult | void | Promise<EventResult | void>): void;
 /** Where this module's directories are; set by Chrona with or without a sandbox. */
 export declare const paths: {
