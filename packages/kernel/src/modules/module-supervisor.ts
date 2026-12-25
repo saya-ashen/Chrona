@@ -7,17 +7,17 @@ import { approvedModuleListener, moduleHttpReady } from "./module-http-ready";
 import { moduleManifestSchema, RUN_LIMITS, type ModuleEvent } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { createModuleChannel, ModuleEventTimeout } from "./module-channel";
-import { diagnosticText, recordModuleFailure, recordModuleRecovery, type ModuleFailureEvidence } from "./module-diagnostics";
+import { diagnosticText, recordModuleRecovery } from "./module-diagnostics";
 import { currentModuleEvolution } from "./module-evolution";
-import { moduleFailurePolicy } from "./module-failure-policy";
+import { ModuleFailures } from "./module-supervisor-failures";
 import { reconcileRuntime } from "./generation-store";
 import { previousChunks } from "./module-compatibility";
 import { moduleContext } from "./module-context";
 import { ensureVersionMaterial } from "./module-source";
 import { assertModuleOperation } from "./module-identity";
 import { recordEventResult, validateTrigger, trackDelivery, eventLimits, sendModuleEvent, activationChanged, availableInstance, evidence,
-  failureDetail, deliveryFailure, handlerFailureData, isClosing,
-  instanceStatus, isHandlerRejection, keyOf, linkRetirementWait, moduleEffects, restartDelay, staged, triggerKey, type CallScope, type Delivery, type WaitNode,
+  deliveryFailure, handlerFailureData, isClosing,
+  instanceStatus, isHandlerRejection, keyOf, linkRetirementWait, moduleEffects, staged, triggerKey, type CallScope, type Delivery, type WaitNode,
   moduleSupervisors, type DeliveryOptions, type DeliveryStage, type Instance, type Options, type Process, type Reply, type Timers } from "./module-supervisor-state";
 export { registerModuleEffects, type CallScope, type DeliveryStage } from "./module-supervisor-state";
 
@@ -39,7 +39,7 @@ class ModuleSupervisor {
   private readonly deliveryRuns = new Map<string, WaitNode>();
   private readonly instances = new Map<string, Instance>();
   private readonly current = new Map<string, string>();
-  private readonly backoffFailures = new Map<string, number>();
+  private readonly failures: ModuleFailures;
   private readonly recoveryFailures = new Map<string, Instance>();
   private readonly restarts = new Map<string, ReturnType<typeof setTimeout>>();
   private stopped = false;
@@ -47,6 +47,7 @@ class ModuleSupervisor {
   private poll?: ReturnType<typeof setTimeout>;
   private readonly announcements: ModuleActivationAnnouncements;
   constructor(private readonly ports: StewardPorts, private readonly timers: Timers, private readonly idleMs: number, private readonly backoffMs: number) {
+    this.failures = new ModuleFailures(ports, () => this.stopped);
     this.announcements = new ModuleActivationAnnouncements(ports, this.deliver.bind(this), () => this.stopped);
   }
   /** Code directories a running or retiring process still executes from. */
@@ -98,7 +99,7 @@ class ModuleSupervisor {
       .then(answered).finally(() => this.close(instance));
     void instance.retirement
       .then(() => this.ensureActive(instance.moduleId))
-      .catch(error => this.failure(instance, String(error)))
+      .catch(error => this.failures.record(instance, String(error)))
       .catch(error => console.error(JSON.stringify({ component: "module-supervisor", event: "operation.failed", error: String(error) })));
     return instance.retirement;
   }
@@ -135,77 +136,18 @@ class ModuleSupervisor {
       this.assertNoRecovery(moduleId);
     }
   }
-  private async currentFailure(instance: { moduleId: string; hash: string; activationId?: string | null; scope: Pick<CallScope, "workspaceId"> }) {
-    if (!instance.activationId) return true;
-    try { return (await currentModuleEvolution(this.ports.db, instance.scope.workspaceId, instance.moduleId,
-      instance.hash))?.activationId === instance.activationId; }
-    catch (error) {
-      console.error(JSON.stringify({ component: "module-supervisor", event: "stale_failure_check.persist_failed",
-        moduleId: instance.moduleId, hash: instance.hash, error: diagnosticText(String(error), 300) }));
-      return false;
-    }
-  }
-  private canRetry(instance: Instance, module: { status: string; activeHash: string | null } | null) {
-    return !instance.stopUnknown && !this.stopped && !instance.retiring && instance.manifest.keepAlive &&
-      module?.status === "active" && module.activeHash === instance.hash;
-  }
-  private async persistFailure(instance: Instance, input: { first: boolean; execution: { workspaceId: string; triggerId: string; firedAt: Date };
-    detail: ModuleFailureEvidence & { runId: string | null; delivery: DeliveryStage | null }; runId: string | undefined; now: Date }) {
-    const { execution, detail, runId, now } = input;
-    let failureRunId = runId ?? "";
-    try { await this.ports.db.$transaction(async tx => {
-      const data = { error: diagnosticText(detail.reason, 2000), exitCode: detail.exitCode ?? -1 };
-      if (runId) await tx.moduleRun.update({ where: { id: runId }, data });
-      else if (input.first) {
-        const run = await tx.moduleRun.create({ data: { id: instance.failureRunId, moduleId: instance.moduleId, hash: instance.hash,
-          triggerId: execution.triggerId, firedAt: execution.firedAt, ...data, createdAt: now } });
-        failureRunId = run.id;
-      }
-      const module = await tx.module.findUnique({ where: { id: instance.moduleId } });
-      await recordModuleFailure(tx, { failureRunId: instance.failureRunId, workspaceId: execution.workspaceId,
-        moduleId: instance.moduleId, hash: instance.hash, now,
-        retry: this.canRetry(instance, module), activationId: instance.activationId, evidence: { ...detail, runId: failureRunId || null } });
-    }); } catch (error) {
-      console.error(JSON.stringify({ component: "module-supervisor", event: "module.failure.persist_failed", moduleId: instance.moduleId,
-        hash: instance.hash, error: diagnosticText(String(error), 300) }));
-    }
-    return failureRunId;
-  }
-  private async failure(instance: Instance, error: string, runId?: string, event?: ModuleEvent, delivery?: DeliveryStage) {
-    const { ports } = this;
-    // The socket and process can report the same exit; a failed event may observe it too.
-    const first = !instance.failureRunId;
-    if (!first && !event) return;
-    instance.failureRunId ??= runId ?? randomUUID();
-    if (!await this.currentFailure(instance)) return;
-    if (first) this.incrementBackoff(instance);
-    const now = ports.now(), execution = { workspaceId: instance.scope.workspaceId, moduleId: instance.moduleId, hash: instance.hash,
-      activationId: instance.activationId, triggerId: event ? triggerKey(event) : "process", firedAt: event ? new Date(event.trigger.firedAt) : now };
-    const detail = failureDetail(instance, { error, runId, event, delivery, triggerId: execution.triggerId });
-    // Journal still has attributed evidence if SQLite itself cannot record the incident.
-    console.error(JSON.stringify({ component: "module-supervisor", event: "module.failure", moduleId: instance.moduleId,
-      module: instance.manifest.name, hash: instance.hash, ...detail }));
-    const failureRunId = await this.persistFailure(instance, { first, execution, detail, runId, now });
-    if (!first) return;
-    if (failureRunId) await moduleEffects().pauseFailedModule(ports, execution,
-      failureRunId).catch(pauseError => console.error(JSON.stringify({ component: "module-supervisor", event: "module.pause.persist_failed",
-      moduleId: instance.moduleId, hash: instance.hash, error: diagnosticText(String(pauseError), 300) })));
-  }
-  private incrementBackoff(instance: Instance) {
-    const key = keyOf(instance.moduleId, instance.hash, instance.activationId);
-    this.backoffFailures.set(key, (this.backoffFailures.get(key) ?? 0) + 1);
+  private canRestart(instance: Instance) {
+    return !instance.stopUnknown && !this.stopped && !instance.retiring && instance.manifest.keepAlive && !this.restarts.has(instance.moduleId);
   }
   private async restart(instance: Instance) {
-    if (instance.stopUnknown || this.stopped || instance.retiring || !instance.manifest.keepAlive || this.restarts.has(instance.moduleId)) return;
-    const policy = await moduleFailurePolicy(this.ports.db, { workspaceId: instance.scope.workspaceId, ...instance });
-    // Preserve the local restart execution limit even if evidence could not be persisted/attributed.
-    const localFailures = this.backoffFailures.get(keyOf(instance.moduleId, instance.hash, instance.activationId)) ?? 0;
-    if (policy?.shouldPause || localFailures >= 3) return;
+    if (!this.canRestart(instance)) return;
+    const delay = await this.failures.retryDelay(instance, this.backoffMs);
+    if (delay === undefined || !this.canRestart(instance)) return;
     const timer = this.timers.setTimeout(() => {
       this.restarts.delete(instance.moduleId);
       void this.ensureActive(instance.moduleId).catch(error => { console.error(JSON.stringify({ component: "module-supervisor",
         event: "operation.failed", error: String(error) }));  });
-    }, restartDelay(this.backoffMs, policy?.consecutiveFailures ?? 0, localFailures));
+    }, delay);
     this.restarts.set(instance.moduleId, timer);
   }
   private clearRecovery(instance: Instance) {
@@ -233,7 +175,7 @@ class ModuleSupervisor {
       const module = await this.ports.db.module.findUnique({ where: { id: instance.moduleId } });
       if (!module) { this.clearRecovery(instance); return; }
       if (await this.isReplacement(instance, module)) {
-        this.backoffFailures.delete(keyOf(instance.moduleId, instance.hash, instance.activationId));
+        this.failures.reset(instance);
         this.clearRecovery(instance);
         await this.ensureActive(instance.moduleId);
         return;
@@ -254,7 +196,7 @@ class ModuleSupervisor {
     try {
       await this.close(instance).catch(error => { console.error(JSON.stringify({ component: "module-supervisor", event: "operation.failed",
         error: String(error) }));  });
-      if (!stopped || instance.stopUnknown) await this.failure(instance, instance.stopUnknown ? String(instance.stopUnknown) : reason);
+      if (!stopped || instance.stopUnknown) await this.failures.record(instance, instance.stopUnknown ? String(instance.stopUnknown) : reason);
       if (!instance.stopUnknown) await this.restartCurrent(instance);
     } finally { instance.busy = false; }
   }
@@ -455,7 +397,7 @@ class ModuleSupervisor {
         this.clearRecovery(instance);
         return;
       }
-      await this.failure(instance, String(error).slice(0, 2000)); await this.restartCurrent(instance);
+      await this.failures.record(instance, String(error).slice(0, 2000)); await this.restartCurrent(instance);
     }
     finally { await this.finishBusy(instance); }
   }
@@ -522,7 +464,7 @@ class ModuleSupervisor {
     if (error instanceof Error) await this.collectExit(instance, error.message);
     await this.close(instance).catch(error => { console.error(JSON.stringify({ component: "module-supervisor", event: "operation.failed",
       error: String(error) }));  });
-    await this.failure(instance,
+    await this.failures.record(instance,
       instance.stopUnknown ? String(instance.stopUnknown) : error instanceof Error ? error.message : String(error), runId, event,
       (error as { stage?: DeliveryStage }).stage);
     if (instance.stopUnknown) throw staged(instance.stopUnknown, (error as { stage?: DeliveryStage }).stage ?? "unavailable");
@@ -535,7 +477,7 @@ class ModuleSupervisor {
       if (instance.idle) this.timers.clearTimeout(instance.idle);
       instance.idle = this.timers.setTimeout(() => {
         if (instance.deliveries.size || instance.activeEvents) return;
-        void this.close(instance).catch(error => this.failure(instance, String(error))).catch(error => {
+        void this.close(instance).catch(error => this.failures.record(instance, String(error))).catch(error => {
           console.error(JSON.stringify({ component: "module-supervisor", event: "idle_close_failed", error: String(error) }));
         });
       }, this.idleMs);
@@ -574,7 +516,7 @@ class ModuleSupervisor {
         { requested: timeoutMs, dispatch, scope, deadline, beforeDelivery });
       const succeeded = await recordEventResult(this.ports, { instance, event, workspaceId: module.workspaceId, runId: run.id, reply, validateResult,
         publicationId, private: privateTransport, retainHistory });
-      if (succeeded) this.backoffFailures.set(keyOf(instance.moduleId, instance.hash, instance.activationId), 0);
+      if (succeeded) this.failures.reset(instance);
       return reply;
     } catch (error) {
       await this.handleDeliveryFailure({ instance, event, runId: run.id, error, retainHistory, privateTransport });
@@ -632,7 +574,7 @@ class ModuleSupervisor {
       return { ...endpoint, publicAccess };
     } catch (error) {
       if (failedStart) {
-        await this.failure(failedStart, String(error)).catch(failureError => console.error(JSON.stringify({ component: "module-supervisor",
+        await this.failures.record(failedStart, String(error)).catch(failureError => console.error(JSON.stringify({ component: "module-supervisor",
           event: "listener.start_failure.failed", moduleId, error: String(failureError) })));
         await this.restartCurrent(failedStart).catch(restartError => this.deferRecovery(failedStart!, restartError));
       }

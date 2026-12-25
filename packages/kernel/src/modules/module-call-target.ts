@@ -1,8 +1,8 @@
 import type { Prisma } from "@chrona/db/generated/prisma/client";
 import { runtimeMember } from "./generation-runtime";
-import { expectedModuleTargetSchema, type ExpectedModuleTarget, type RoutedTarget } from "@chrona/contracts/steward";
+import { expectedModuleTargetSchema, type ExpectedModuleTarget, type ModuleEvent, type RoutedTarget } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
-import type { Caller, RoutedTool } from "./module-call-types";
+import type { Caller, RoutedTool, CallOrigin } from "./module-call-types";
 import type { SystemModule } from "./module-system-types";
 import { CallError } from "./module-call-error";
 import { admitsCallback } from "./module-callback-admission";
@@ -10,6 +10,14 @@ import { admitted } from "./module-call-admission";
 import { injectedModules, localModules, systemModules } from "./module-registry";
 
 type Db = StewardPorts["db"] | Prisma.TransactionClient;
+
+export function routeAdmission(db: Db, { caller, workspaceId }: Pick<CallOrigin, "caller" | "workspaceId">, target: Target, callbackId?: string | null) {
+  return callbackId ? admitsCallback(db, workspaceId, caller, callbackId, target) : admitted(db, caller, target.tool, workspaceId, target.module);
+}
+export function toolEvent(target: Target, args: Record<string, unknown>, now: Date, caller: Caller, call: { id: string; key: string | null;
+  attempt: number; chain: string[]; delegate?: Caller; executionRunId?: string }): ModuleEvent {
+  return { trigger: { id: target.tool.name, kind: "tool", firedAt: now.toISOString(), args, caller, call }, now: now.toISOString(), params: {} };
+}
 
 /** Target identity and delivery fences share one resolution policy. */
 export type Target = {
@@ -38,8 +46,7 @@ export function targetFence(ports: StewardPorts, resolved: Target, { workspaceId
     try {
       assertExpectedTarget(current, { moduleId: resolved.module.id, hash: resolved.module.activeHash });
       if (current instanceof CallError) throw current;
-      if (!(callbackId ? await admitsCallback(ports.db, workspaceId, caller, callbackId, current) :
-        await admitted(ports.db, caller, current.tool, workspaceId, current.module))) throw new CallError("forbidden", "Target no longer accepts this caller");
+      if (!await routeAdmission(ports.db, { workspaceId, caller }, current, callbackId)) throw new CallError("forbidden", "Target no longer accepts this caller");
       await beforeDelivery?.();
     } catch (error) { throw Object.assign(error instanceof Error ? error : new Error(String(error)), { stage: "unavailable" }); }
   };
