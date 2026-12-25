@@ -5,7 +5,7 @@ import { secretNames, type ModuleManifest } from "@chrona/contracts/steward";
 import { CallError, type SystemModule } from "../modules/module-calls";
 import { createSecrets } from "../secrets/secrets";
 import { authorizeOAuth, hiddenField, invalidatePendingOAuth, locked, oauthToken } from "../secrets/oauth";
-import { resolveOAuthDefinition } from "../secrets/oauth-definition";
+import { definitions, resolveOAuthDefinition } from "../secrets/oauth-definition";
 import { kernelField } from "../secrets/secret-fields";
 import { audit } from "../audit";
 import type { StewardPorts } from "../ports";
@@ -75,7 +75,12 @@ async function readSecret(ports: StewardPorts, store: ReturnType<typeof createSe
   });
   if (!value) throw new CallError("unavailable", "Secret not configured", "unconfigured");
   // Refresh tokens the kernel manages stay in the kernel (v2-30 §4); modules get access tokens from secrets.token.
-  return json({ value: Object.fromEntries(Object.entries(value).filter(([field]) => !hiddenField(field, value))) });
+  const linked = manifest.secrets.some(spec => typeof spec !== "string" && spec.name === secret && spec.accounts);
+  const binding = linked ? definitions(manifest).get(secret) : undefined;
+  const authorizedAccounts = binding?.definition.accounts && value.clientId ? Object.keys(value)
+    .filter(key => key.startsWith("oauthBinding_") && value[key] === binding.identity)
+    .map(key => key.slice("oauthBinding_".length)).filter(id => !!value["refreshToken_" + id]) : undefined;
+  return json({ value: Object.fromEntries(Object.entries(value).filter(([field]) => !hiddenField(field, value))), authorizedAccounts });
 }
 /** Field edits preserve omitted values, but changing a client invalidates its OAuth authorizations. */
 function mergeCredentialFields(current: Record<string, string> | null, value: Record<string, string>) {

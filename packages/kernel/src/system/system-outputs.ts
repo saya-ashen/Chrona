@@ -26,7 +26,7 @@ export const modulesToolsOutput = z.array(modulesToolIndex.extend({ readOnly: z.
   visibility: z.array(z.enum(["kernel", "owner", "modules"])).optional(), agentCallable: z.boolean().optional(),
   outputSchema: z.json().nullable(), examples: z.array(toolExampleOutput).nullable(), sideEffects: z.array(z.string()).nullable(),
   errors: z.array(toolErrorOutput).nullable(), retry: z.string(), idempotent: z.boolean() }));
-export const secretGetOutput = z.object({ value: z.record(z.string(), z.string()) });
+export const secretGetOutput = z.object({ value: z.record(z.string(), z.string()), authorizedAccounts: z.array(z.string()).optional() });
 export const secretSetOutput = z.object({ name: z.string(), configured: z.literal(true) });
 export const secretRemoveOutput = z.object({ name: z.string(), configured: z.boolean() });
 export const secretAuthorizeOutput = z.object({ url: z.string(), redirectUri: z.string(), expiresAt: z.string() });

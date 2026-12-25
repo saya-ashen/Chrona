@@ -7,7 +7,7 @@ import type { ModuleManifest } from "@chrona/contracts/steward";
 import { preparedBunInputs } from "./bun-dependencies";
 import { buildProcess, copyInputs } from "./build-process";
 
-type Step = { sha256?: string; styles?: string[]; type: string; inputs: string[]; outputs: string[]; target: string; toolchain: string; entry?: string };
+type Step = { registration?: unknown; sha256?: string; styles?: string[]; type: string; inputs: string[]; outputs: string[]; target: string; toolchain: string; entry?: string };
 const sha = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 const pythonBundle = `import pathlib, sys, zipfile, py_compile
 root = pathlib.Path.cwd()
@@ -54,7 +54,7 @@ export async function cached(cache: string | undefined, key: string) {
   return bytes;
 }
 function pageAssets(bytes: Buffer, step: Step) {
-  const { javascript, css, vendorCss, vendorJavascript, ...unknown } = JSON.parse(bytes.toString());
+  const { javascript, css, vendorCss, vendorJavascript, registration, ...unknown } = JSON.parse(bytes.toString());
   const main = step.outputs[0]!, base = main.slice(0, -3);
   const files = new Map<string, string>([[main, javascript]]);
   if (css !== undefined) files.set(base + ".css", css);
@@ -63,16 +63,18 @@ function pageAssets(bytes: Buffer, step: Step) {
     if (!/^vendor-[0-9]+\.js$/.test(name) || typeof text !== "string") throw new Error("Invalid vendor JavaScript");
     files.set(main.slice(0, main.lastIndexOf("/") + 1) + name, text);
   }
-  if (!main.endsWith(".js") || Object.keys(unknown).length || files.size !== step.outputs.length || step.outputs.some(path => typeof files.get(path) !== "string")) {
+  const outputs = step.sha256 ? step.outputs : [...files.keys()];
+  if (!main.endsWith(".js") || Object.keys(unknown).length || files.size !== outputs.length || outputs.some(path => typeof files.get(path) !== "string")) {
     throw new Error("Declare the exact page outputs from the selected Web SDK");
   }
-  return step.outputs.map(path => ({ path, bytes: Buffer.from(files.get(path)!) }));
+  if (step.registration ? typeof registration !== "string" : registration !== undefined) throw new Error("Expected a compatible page registration builder");
+  return { assets: outputs.map(path => ({ path, bytes: Buffer.from(files.get(path)!) })), registration };
 }
 async function pageSdk(step: Step, options: BuildOptions) {
-  if (!options.webSdk || !step.sha256) throw new Error("Supply the pinned target --web-sdk builder");
+  if (!options.webSdk) throw new Error("Supply the target --web-sdk builder");
   if (!step.entry || !step.inputs.includes(step.entry) || step.target !== "browser") throw new Error("Expected a browser page entry");
   const sdk = await regularFile(resolve(options.webSdk));
-  if (sha(sdk) !== step.sha256) throw new Error("Web SDK digest mismatch");
+  if (step.sha256 && sha(sdk) !== step.sha256) throw new Error("Web SDK digest mismatch");
   return sdk;
 }
 export async function buildPageAssets(source: string, manifest: ModuleManifest, step: Step, options: BuildOptions) {
@@ -84,23 +86,24 @@ export async function buildPageAssets(source: string, manifest: ModuleManifest, 
     if (await run("bun", ["--version"]) !== step.toolchain) throw new Error("Page toolchain mismatch");
     const tool = await run("bun", ["--revision"]);
     const prepared = preparedBunInputs(join(home, "project"), options.cache, tool);
-    const derivation = sha(JSON.stringify(["page-v3", manifest.name, step, input, identity, tool, prepared?.digest]));
+    const derivation = sha(JSON.stringify(["page-v5", manifest.name, sha(sdk), step, input, identity, tool, prepared?.digest]));
     const hit = await cached(options.cache, derivation);
     if (!hit) {
       await writeFile(join(home, "builder.js"), sdk, { flag: "wx" });
       await useDependencies(builder, prepared);
-      const args = JSON.stringify({ entry: "./" + step.entry, module: manifest.name });
+      const args = JSON.stringify({ entry: "./" + step.entry, module: manifest.name, registration: step.registration, output: step.outputs[0] });
       await run("bun", ["--no-install", "-e", `import { buildChronaPage } from "../builder.js";
-        const { chronaPageVendorJavascript, chronaPageVendorStyles } = await Bun.file("package.json").json();
+        const pkg = Bun.file("package.json");
+        const { chronaPageVendorJavascript, chronaPageVendorStyles } = await pkg.exists() ? await pkg.json() : {};
         const css = await Promise.all(${JSON.stringify(step.styles ?? [])}.map(path => Bun.file(path).text()));
         const page = await buildChronaPage({ ...${args}, css: css.join("\\n"), vendorStyles: chronaPageVendorStyles,
           vendorRoot: chronaPageVendorJavascript ? process.cwd() : undefined });
         await Bun.write("../bundle", JSON.stringify(page))`]);
     }
     const bytes = hit ?? await regularFile(join(home, "bundle"));
-    const assets = pageAssets(bytes, step);
+    const page = pageAssets(bytes, step);
     if (!hit && options.cache) await saveCache(options.cache, derivation, bytes);
-    return { derivation, reused: !!hit, assets };
+    return { derivation, reused: !!hit, ...page };
   } finally { await rm(home, { recursive: true, force: true }); }
 }
 export async function saveCache(cache: string, derivation: string, bytes: Buffer) {
@@ -131,7 +134,7 @@ async function pinnedAssets(source: string, assets: NonNullable<BuildOptions["as
     const path = asset.npm ? join(dependencies!, asset.npm) : join(root, asset.path);
     const bytes = await regularFile(path);
     if ((total += bytes.length) > MODULE_ARTIFACT_MAX_BYTES) throw new Error("Package assets exceed material limits");
-    if (sha(bytes) !== asset.sha256) throw new Error("Asset digest mismatch: " + asset.path);
+    if (asset.sha256 !== undefined && sha(bytes) !== asset.sha256) throw new Error("Asset digest mismatch: " + asset.path);
     if (!!((await lstat(path)).mode & 0o111) !== !!asset.executable) throw new Error("Asset mode mismatch: " + asset.path);
     result.push({ ...asset, bytes });
   }
@@ -166,7 +169,7 @@ function checkStep(expected: ModuleManifest["entry"], step: Step) {
   if (step.outputs.length !== 1 || step.outputs[0] !== expected) throw new Error("Expected one output matching the module entry");
   if (!(step.type === "python" ? /\.py$/ : /\.(?:[jt]s|mjs)$/).test(step.outputs[0])) throw new Error("Runtime extension mismatch");
 }
-export type BuildOptions = { metadata?: ModuleMetadata; assets?: (ModuleArtifact & { npm?: string })[];
+export type BuildOptions = { metadata?: ModuleMetadata; assets?: (Omit<ModuleArtifact, "sha256"> & { sha256?: string; npm?: string })[];
   trustedLocal?: boolean; cache?: string; webSdk?: string; page?: Step; scripts?: Step[] };
 async function runtimeScripts(source: string, manifest: ModuleManifest, options: BuildOptions) {
   const paths = new Set(manifest.tests), scripts = options.scripts ?? [];
@@ -191,10 +194,12 @@ export async function publishBuild(source: string, output: string, manifest: Mod
   const browser = page ? await buildPageAssets(source, manifest, page, result) : undefined;
   const scripts = await runtimeScripts(source, manifest, result);
   const assets = await pinnedAssets(source, result.assets ?? [], result.dependencies);
-  const artifact = await publish(output, manifest, step, [...scripts, ...browser?.assets ?? [], ...assets], result);
+  const bytes = browser?.registration ? Buffer.concat([result.bytes, Buffer.from("\n" + browser.registration)]) : result.bytes;
+  const artifact = await publish(output, manifest, step, [...scripts, ...browser?.assets ?? [], ...assets], { ...result, bytes });
   const keys = [derivation, ...scripts.map(item => item.derivation)];
   if (browser) keys.push(browser.derivation);
-  return { derivation: packageKey(keys, result), artifact,
+  const materials = assets.map(asset => ({ path: asset.path, sha256: sha(asset.bytes), executable: asset.executable }));
+  return { derivation: packageKey(keys, { ...result, assets: materials }), artifact,
     reused: !!hit && scripts.every(item => item.reused) && (!browser || browser.reused),
     ...(scripts.length ? { scripts: scripts.map(({ bytes, ...item }) => ({ ...item, sha256: sha(bytes) })) } : {}),
     ...(browser ? { page: { derivation: browser.derivation, reused: browser.reused, outputs: browser.assets.map(item => item.path) } } : {}) };

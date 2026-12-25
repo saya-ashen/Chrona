@@ -1,5 +1,5 @@
-import { declarationInputs, evaluateDeclarations } from "@chrona/runtime-config/declarations";
-import { moduleDeclaration } from "@chrona/runtime-config/plan";
+import { authoredModule, declarationInputs, evaluateDeclarations } from "@chrona/runtime-config/declarations";
+import { moduleDeclaration, standardInputs } from "@chrona/runtime-config/plan";
 import { moduleMaterialEntryPath, MODULE_MATERIAL_FILE, MODULE_SOURCE_MAX_BYTES,
   MODULE_ARTIFACT_MAX_BYTES, MODULE_ARTIFACT_MAX_FILE_BYTES, isModuleMaterialPath } from "../../../contracts/src/steward/module-material";
 import { manifestHeaderError, moduleManifestSchema } from "@chrona/contracts/steward";
@@ -71,7 +71,8 @@ export function materialManifest(files: ModuleFile[], name: string) {
   return manifest;
 }
 
-async function gitDeclaration(repo: string, tree: Map<string, Blob>) {
+type Compile = (files: ModuleFile[]) => Promise<ReturnType<typeof moduleDeclaration>>;
+async function gitDeclaration(repo: string, tree: Map<string, Blob>, compile?: Compile) {
   if (!tree.has("module.config.ts")) throw new StewardError("invalid", "Missing module.config.ts. Select a Git commit with an application declaration.");
   for (const file of ["module.json", "meta.json", MODULE_MATERIAL_FILE]) {
     if (tree.has(file)) throw new StewardError("invalid", "Conflicting " + file + " and module.config.ts sources");
@@ -86,6 +87,11 @@ async function gitDeclaration(repo: string, tree: Map<string, Blob>) {
       files.push(file);
       remaining -= file.bytes.byteLength;
       const source = sources[file.path] = decode.decode(file.bytes);
+      if (file.path === "module.config.ts" && authoredModule(source)) {
+        if (!compile) throw new StewardError("invalid", "This Git source requires an authorized build. Inspect with --build and a prepared --cache, or install a built package.");
+        const files = await readBlobs(repo, selectBlobs(tree, standardInputs(tree.keys())), MODULE_ARTIFACT_MAX_BYTES, MODULE_ARTIFACT_MAX_FILE_BYTES);
+        return { files, declaration: await compile(files) };
+      }
       const edges = declarationInputs(file.path, source);
       for (const path of edges.imports) paths.add(path);
       for (const path of edges.texts) texts.add(path);
@@ -95,13 +101,13 @@ async function gitDeclaration(repo: string, tree: Map<string, Blob>) {
     files.push(file);
     inputs[file.path] = decode.decode(file.bytes);
   }
-  const declaration = moduleDeclaration(evaluateDeclarations({ sources, inputs }).result);
+  const declaration = moduleDeclaration(evaluateDeclarations({ sources, inputs }).result, tree.keys());
   return { declaration, files };
 }
 
-export async function readGitMaterial(repo: string, commit: string, name?: string) {
+export async function readGitMaterial(repo: string, commit: string, name?: string, compile?: Compile) {
   const tree = await gitTree(repo, commit);
-  const { declaration, files } = await gitDeclaration(repo, tree);
+  const { declaration, files } = await gitDeclaration(repo, tree, compile);
   const { manifest, build, assets } = declaration;
   if (name && manifest.name !== name) throw new StewardError("invalid", "Candidate manifest name mismatch");
   if (!build.length) throw new StewardError("invalid", "Expected build.config.ts with a runtime step");

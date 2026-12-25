@@ -16,10 +16,11 @@ export const manifestFields = {
   version: exact.describe("Application release version (SemVer)."),
   provides: z.record(slug, exact).optional().describe("Local contract names and exact versions."),
   requires: contracts.optional().describe("Required qualified contracts and npm ranges."),
+  optionalFeatures: z.record(z.string(), z.string().min(1).max(120)).optional(),
   optional: contracts.optional().describe("Optional integrations disabled when incompatible."),
 };
 export const contractAppSchema = z.strictObject({ name: slug, provides: manifestFields.provides,
-  requires: manifestFields.requires, optional: manifestFields.optional });
+  requires: manifestFields.requires, optional: manifestFields.optional, optionalFeatures: manifestFields.optionalFeatures });
 export type ContractApp = z.infer<typeof contractAppSchema>;
 export type DependencyIssue = { consumer: string; contract: string; required: string; actual: string | null; optional: boolean };
 export function dependencyMessage(issue: DependencyIssue) {

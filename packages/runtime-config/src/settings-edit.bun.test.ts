@@ -1,7 +1,26 @@
 import { expect, test } from "bun:test";
-import { evaluateDeclarations, managedKernelReplacement, managedReplacement } from "./declarations";
+import { evaluateDeclarations, managedKernelReplacement, managedReplacement, settingSources } from "./declarations";
 
 const entry = "chrona.config.ts";
+
+test("[KERNEL-250] shared timezone, derived paths and host rows keep their source on ordinary writes", () => {
+  const sources = { [entry]: [
+    'const timezone = "UTC"; const bin = "/bin"; const host = "node";',
+    'const base = { budget: 3 };',
+    'export const systemConfig = { kernel: { timezone }, modules: { app: { settings: {',
+    '...base, timezone, command: `${bin}/pi`, hosts: [{ slug: host }], enabled: true } } } };',
+  ].join("\n") };
+  const current = { sources }, { revision } = evaluateDeclarations(current);
+  const fields = ["timezone", "command", "hosts", "enabled", "budget", "missing"];
+  const origins = settingSources(current, fields, "app");
+  expect(fields.map(key => origins[key]?.kind)).toEqual(["expression", "expression", "expression", "literal", "inherited", "default"]);
+  const changes: Record<string, string | number | never[]>[] = [{ hosts: [] }, { timezone: "Asia/Tokyo" }, { command: "pi" }, { budget: 4 }];
+  for (const settings of changes) {
+    expect(() => managedReplacement(current, revision, { name: "app", settings })).toThrow(/read-only/);
+  }
+  const next = managedReplacement(current, revision, { name: "app", settings: { enabled: false } });
+  expect(next.sources[entry]).toEqual(sources[entry].replace("enabled: true", "enabled: false"));
+});
 
 test("[KERNEL-246] kernel edits preserve the source add and source default declarations", () => {
   const selection = `  defaultSource: "local",
@@ -28,7 +47,8 @@ export const systemConfig = defineConfig({
   kernel: { version: '0.5.0', /* local */ settings: shared },
   modules: {},
 });` } };
-  const first = managedKernelReplacement(current, { timezone: "Asia/Tokyo" });
+  expect(() => managedKernelReplacement(current, { timezone: "Asia/Tokyo" })).toThrow(/read-only/);
+  const first = { sources: { [entry]: current.sources[entry].replace("settings: shared", 'settings: { ...shared, timezone: "Asia/Tokyo" }') } };
   expect(evaluateDeclarations(first).result.systemConfig).toMatchObject({ kernel: { settings: { timezone: "Asia/Tokyo" } } });
   const next = managedKernelReplacement(first, { timezone: "Asia/Shanghai" });
   const text = next.sources[entry]!;
@@ -42,22 +62,23 @@ export const systemConfig = defineConfig({
   });
 });
 
-test("[KERNEL-246] editing an inline shorthand changes only its use in the chosen application", () => {
+test("[KERNEL-246] editing an inline sibling keeps the shorthand reference", () => {
   const current = { sources: { [entry]: `const model = 'base';
 export const systemConfig = { modules: {
   pi: { settings: { model, /* keep */ thinking: 'high' } },
   direct: { settings: { model } },
 } };` } };
   const { revision } = evaluateDeclarations(current);
-  const next = managedReplacement(current, revision, { name: "pi", settings: { model: "custom" } });
+  expect(() => managedReplacement(current, revision, { name: "pi", settings: { model: "custom" } })).toThrow(/read-only/);
+  const next = managedReplacement(current, revision, { name: "pi", settings: { thinking: "low" } });
   expect(next.sources[entry]).toContain("const model = 'base';");
-  expect(next.sources[entry]).toContain("/* keep */ thinking: 'high'");
+  expect(next.sources[entry]).toContain('model, /* keep */ thinking: "low"');
   expect(evaluateDeclarations(next).result.systemConfig).toEqual({ modules: {
-    pi: { settings: { model: "custom", thinking: "high" } }, direct: { settings: { model: "base" } },
+    pi: { settings: { model: "base", thinking: "low" } }, direct: { settings: { model: "base" } },
   } });
 });
 
-test("[KERNEL-246] managed edits preserve imports and replace a scalar reference at its use", () => {
+test("[KERNEL-246] managed edits preserve imports and scalar references", () => {
   const path = "modules/pi.ts", shared = "modules/lib/shared.ts";
   const prefix = `import { base } from './lib/shared.ts';
 export const moduleConfig = { source: 'official', /* pinned */ version: '1.0.0',`;
@@ -67,12 +88,12 @@ export const moduleConfig = { source: 'official', /* pinned */ version: '1.0.0',
     [path]: `${prefix} settings: { model: base } };`,
   } };
   const { revision } = evaluateDeclarations(current);
-  const next = managedReplacement(current, revision, { name: "pi", settings: { model: "custom", thinking: "low" } });
+  const next = managedReplacement(current, revision, { name: "pi", settings: { thinking: "low" } });
   expect(next.sources[path]).toContain(prefix);
   expect(next.sources[shared]).toBe(current.sources[shared]);
   expect(next.sources[entry]).toBe(current.sources[entry]);
   expect(evaluateDeclarations(next).result.systemConfig).toEqual({ modules: {
-    pi: { source: "official", version: "1.0.0", settings: { model: "custom", thinking: "low" } },
+    pi: { source: "official", version: "1.0.0", settings: { model: "original", thinking: "low" } },
   } });
 });
 
@@ -85,7 +106,7 @@ export const systemConfig = { kernel: { source: 'official' }, modules: { pi } };
   const next = managedReplacement(draft, evaluateDeclarations(draft).revision, change);
   expect(next.sources[entry]).toContain(declaration);
   expect(evaluateDeclarations(next).result.systemConfig).toEqual({
-    kernel: { source: "official", settings: { timezone: "UTC" } }, modules: { pi: { enabled: false, settings: change.settings } },
+    kernel: { source: "official", timezone: "UTC" }, modules: { pi: { enabled: false, model: "custom" } },
   });
 });
 
@@ -93,19 +114,15 @@ test("[KERNEL-246] nested spreads retain sibling settings and applications from 
   const shared = "const apps = { pi: { settings: { model: 'local', thinking: 'low' } }, chat: {} };";
   const sources = { [entry]: shared + "\nexport const systemConfig = { modules: apps };" };
   const change = { name: "pi", settings: { thinking: "high" } };
-  const next = managedReplacement({ sources }, evaluateDeclarations({ sources }).revision, change);
-  expect(next.sources[entry]).toContain(shared);
-  expect(evaluateDeclarations(next).result.systemConfig).toEqual({ modules: {
-    pi: { settings: { thinking: "high", model: "local" } }, chat: {},
-  } });
+  expect(() => managedReplacement({ sources }, evaluateDeclarations({ sources }).revision, change)).toThrow(/read-only/);
+  expect(sources[entry]).toContain(shared);
 });
 
 test("[KERNEL-246] preserve inherited kernel settings and trailing comments when adding a local field", () => {
   const sources = { [entry]: `const config = { kernel: { settings: { timezone: 'UTC', runTimeoutMinutes: 10 } } };
 export const systemConfig = { ...config, modules: {} /* intact */ };` };
-  const next = managedKernelReplacement({ sources }, { timezone: "Asia/Tokyo" });
-  expect(next.sources[entry]).toContain("/* intact */");
-  expect(evaluateDeclarations(next).result.systemConfig).toMatchObject({ kernel: { settings: { timezone: "Asia/Tokyo", runTimeoutMinutes: 10 } } });
+  expect(() => managedKernelReplacement({ sources }, { timezone: "Asia/Tokyo" })).toThrow(/read-only/);
+  expect(sources[entry]).toContain("/* intact */");
 });
 
 test("[KERNEL-246] an older revision cannot overwrite even a comment-only edit", () => {

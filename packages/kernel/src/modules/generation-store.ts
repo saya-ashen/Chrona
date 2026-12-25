@@ -5,7 +5,7 @@ import type { Prisma } from "@chrona/db";
 import { currentKernelSettings } from "../settings";
 import { ActivationConflict, currentRelease } from "./generation-runtime";
 import { openModuleDirectory } from "./module-files";
-import { moduleManifestSchema, resolveKernelSettings, validateSettings } from "@chrona/contracts/steward";
+import { moduleManifestSchema, resolveKernelSettings, declaredSettings } from "@chrona/contracts/steward";
 import { moduleVersionGit, type ModuleContext } from "./module-context";
 import type { Snapshot } from "@chrona/runtime-config/declarations";
 
@@ -33,7 +33,7 @@ async function resolveMember(tx: Prisma.TransactionClient, workspaceId: string, 
   if (!version) throw new ActivationConflict("Module version is not approved: " + name);
   const spec = moduleManifestSchema.parse(version.manifest);
   if (spec.name !== name) throw new ActivationConflict("Application identity changed");
-  validateSettings(spec.settingsSchema ?? {}, choice.settings ?? {});
+  choice.settings = declaredSettings(spec.settingsSchema ?? {}, choice.settings ?? {});
   const artifact = version.source === "git" ? moduleVersionGit(version)?.runtimeDigest : hash;
   if (!artifact) throw new ActivationConflict("Missing verified runtime digest for " + name);
   return { name, hash, enabled: choice.enabled !== false, registration: !!spec.register,

@@ -23,11 +23,11 @@ import { render, sourceFor, type GitSource, type InspectOptions, type ModuleSour
 export async function inspectMaterial(input: string, options: InspectOptions) {
   if (options.installed) return console.log(render(await installedSource(input), options));
   const source = sourceFor(input), name = source === "official" ? input : undefined;
-  console.log(await withModuleSource(source, { name }, async item => render(item, options)));
+  console.log(await withModuleSource(source, { name, build: options.build, cache: options.cache }, async item => render(item, options)));
 }
 
 export type { ModuleSource, ModuleSourceItem } from "./inspect";
-type Options = { name?: string; version?: string; dataDir?: string; root?: string };
+type Options = { build?: boolean; cache?: string; name?: string; version?: string; dataDir?: string; root?: string };
 
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const platform = process.platform + "-" + process.arch;
@@ -128,7 +128,7 @@ function checkUrl(value: string, git: boolean) {
   throw new Error("Expected an HTTPS source URL");
 }
 
-async function readGit(directory: string, source: GitSource, name?: string): Promise<ModuleSourceItem> {
+async function readGit(directory: string, source: GitSource, name?: string, options?: Options): Promise<ModuleSourceItem> {
   checkUrl(source.git, true);
   if ([source.commit, source.branch, source.tag].filter(value => value !== undefined).length > 1) throw new Error("Choose a branch, tag or commit");
   const ref = source.commit !== undefined ? moduleSourceCommitSchema.parse(source.commit) : source.branch !== undefined ? `refs/heads/${source.branch}` :
@@ -138,7 +138,11 @@ async function readGit(directory: string, source: GitSource, name?: string): Pro
   await moduleGit(directory, ["fetch", "--no-tags", "--no-recurse-submodules", "--", source.git, ref], { fetchHttps: true });
   const commit = (await moduleGit(directory, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"])).toString().trim();
   if (source.commit && commit !== source.commit) throw new Error("Git commit mismatch");
-  const { declaration, digest, files } = await readGitMaterial(directory, commit, name);
+  const { declaration, digest, files } = await readGitMaterial(directory, commit, name, options?.build ? async inputs => {
+    await checkoutModule(directory, "source", inputs);
+    const { buildDeclaration } = await import("@chrona/host");
+    return (await buildDeclaration(join(directory, "source"), options.cache)).declaration;
+  } : undefined);
   await checkoutModule(directory, "inputs", files);
   return { root: join(directory, "inputs"), kind: "source", source, commit, repository: source.git, declaration, digest };
 }
@@ -168,7 +172,7 @@ async function fetchSource(directory: string, source: Exclude<ModuleSource, { pa
     if (digest && digest !== item.digest) throw new Error("Official application material mismatch");
     return { ...item, source, repository, commit };
   }
-  if ("git" in source) return readGit(directory, source, options.name);
+  if ("git" in source) return readGit(directory, source, options.name, options);
   return archive(directory, source, options.root ?? ".");
 }
 
@@ -184,7 +188,7 @@ export async function withModuleSource<T>(source: ModuleSource, options: Options
   if (source !== "official" && "path" in source) {
     const root = resolve(options.root ?? ".", source.path);
     const { revision, result } = evaluateDeclarations(await capture(root, { module: true }));
-    return consume({ root, source, kind: "source", declaration: moduleDeclaration(result), digest: revision });
+    return consume({ root, source, kind: "source", declaration: moduleDeclaration(result, root), digest: revision });
   }
   if (source !== "official" && "package" in source) {
     const root = resolve(options.root ?? ".", source.package);

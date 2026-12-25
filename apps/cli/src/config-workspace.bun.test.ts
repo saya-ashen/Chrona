@@ -38,6 +38,7 @@ test("[CLI-069] [KERNEL-246] live configuration, Git restore, frozen settings an
     await runtimePackage(dir, "1.0.0");
     await run("apply", config, "--yes");
     const first = await status(), lock = await readFile(lockPath, "utf8");
+    expect(await run("config", "types", config)).toContain('thinking?: "" | "low" | "high"');
     const original = JSON.parse(await run("config", "history"))[0].commit;
     await rename(dir, dir + ".offline");
     await writeFile(file, source("invalid"));

@@ -18,14 +18,17 @@ const microsoft: OAuthDefinition = { provider: "microsoft", authorizationUrl: "h
 const cleanups: (() => Promise<unknown>)[] = [], realFetch = globalThis.fetch;
 afterEach(async () => { globalThis.fetch = realFetch; resetOAuth(); for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-async function fixture(definition = google, publicUrl: string | null = "https://chrona.example", name = "mail_google") {
+async function fixture(definition = google, publicUrl: string | null = "https://chrona.example", name = "mail_google", linked = false) {
   registerSystemModule(secrets);
   const db = testDb({ injectedAgent: false });
   const dataDir = await mkdtemp("/tmp/chrona-oauth-");
   cleanups.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspaceId = (await db.workspace.create({ data: { name: "oauth" } })).id;
   const ports: StewardPorts = { db, dataDir, now: () => new Date(), publicUrl };
-  const manifest = (oauth: OAuthDefinition) => moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "mail", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: ["network"], uses: ["secrets.*"], secrets: [{ name, oauth }] });
+  const manifest = (oauth: OAuthDefinition) => moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "mail", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: ["network"], uses: ["secrets.*"],
+    secrets: [{ name, oauth, ...(linked && { accounts: "accounts" }) }],
+    ...(linked && { settingsSchema: { accounts: { title: "Accounts", description: "Accounts", scope: "module", apply: "reload", itemKey: "id",
+      schema: { type: "array", default: [], items: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } } } } }) });
   const initial = manifest(definition);
   const module = await db.module.create({ data: { workspaceId, name: "mail" } });
   const hash = await installTestModuleVersion(ports, module, initial);
@@ -115,7 +118,7 @@ test("identity canonicalizes parameter and scope order; changed definitions requ
 });
 
 test("PKCE/state, Google offline extras, bound callback, rotation and cache remain functional", async () => {
-  const f = await fixture(), { started, url, state } = await f.authorize("work");
+  const f = await fixture(google, "https://chrona.example", "mail_google", true), { started, url, state } = await f.authorize("work");
   expect(started.redirectUri).toBe("https://chrona.example/oauth/callback");
   expect(url.origin + url.pathname).toBe(google.authorizationUrl);
   expect(Object.fromEntries(url.searchParams)).toMatchObject({ client_id: "cid", access_type: "offline", prompt: "consent", response_type: "code", code_challenge_method: "S256" });
@@ -128,6 +131,7 @@ test("PKCE/state, Google offline extras, bound callback, rotation and cache rema
   expect(url.searchParams.get("code_challenge")).toBe(createHash("sha256").update(exchange.get("code_verifier")!).digest("base64url"));
   expect(await f.store.read("mail_google")).toMatchObject({ refreshToken_work: "r-1", oauthBinding_work: oauthDefinitionIdentity("mail_google", google), oauthManaged: "1" });
   const visible = await f.call("secrets.get", { name: "mail_google" });
+  expect(visible.authorizedAccounts).toEqual(["work"]);
   expect(visible.value).not.toHaveProperty("oauthBinding_work");
   expect(visible.value).not.toHaveProperty("refreshToken_work");
   expect(visible.value).not.toHaveProperty("clientSecret");

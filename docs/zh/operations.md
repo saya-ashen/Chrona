@@ -18,6 +18,25 @@ chrona apply ./my-chrona
 
 内核默认按锁从签名发行源获取。使用本地内核包时，将 `kernel.source` 设为 `{ package: "../chrona-linux-x64-kernel.tar.gz" }`，路径相对配置目录。离线应用可分别指定本地运行包。完整离线套件和轻量套件需保留解压目录结构。
 
+### 用户配置和编辑器提示
+
+可以直接新建 `chrona.config.ts`，不必先运行 init。以下示例需要软件源中有对应的发行包。
+
+```ts
+export default {
+  kernel: { timezone: "Asia/Shanghai", runTimeoutMinutes: 30 },
+  modules: {
+    web: {}, chat: { defaultProvider: "pi" }, pi: { thinking: "high" },
+    notify: {},
+    mail: { accounts: { personal: { provider: "gmail", user: "me@example.org" } } },
+  },
+};
+```
+
+空对象表示启用并使用默认设置；默认来源是 official。需要固定内核时，直接在 kernel 内加 version 或 source。邮箱等集合以对象键为身份，列表使用数组。凭据在应用设置中单独填写或授权；安装成功不代表已登录。缺少可选依赖只会禁用对应能力。
+
+应用后，在配置目录执行 `chrona config types . > chrona.types.d.ts`，根据锁定的模块契约生成编辑器提示。将主文件末尾的 `};` 换成 `} satisfies import("./chrona.types").Config;`。拆分时将模块对象原样提到 `modules/mail.ts`，以 `export default` 导出，可用 `satisfies import("../chrona.types").Modules["mail"]`；主文件的 modules 中用 `...managedModules()` 替换原来的 mail 项。更换版本后重新生成类型。声明文件不参与求值。
+
 ### 具名软件源
 
 在开发仓库中运行 `bun scripts/build/repository.ts ../repository dist/releases/chrona-linux-x64-kernel.tar.gz ../release`，把同平台内核和验证过的应用运行包目录发布到本地目录。保留已有版本，同版本同平台内容发生变化时需换版本或改用全新目录。将整个目录作为静态 HTTP(S) 站点即可提供网络源。

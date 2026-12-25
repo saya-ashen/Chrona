@@ -41,7 +41,7 @@ export async function initConfig(root: string, minimal = false) {
   const create = { flag: "wx", mode: 0o600 };
   await writeFile(join(root, "chrona.config.ts"), managedSystemSource(), create);
   for (const name of minimal ? [] : bundledNames) {
-    await writeFile(join(modules, `${name}.ts`), moduleSource({ enabled: true }), create);
+    await writeFile(join(modules, `${name}.ts`), moduleSource({}), create);
   }
   const lock = { modules: {} };
   await writeFile(join(root, "chrona.lock"), JSON.stringify(lock, null, 2) + "\n", create);

@@ -34,6 +34,7 @@ export const buildArtifacts = {
     { from: "packages/app-sdk/preview.d.ts", to: "resources/module-sdk/preview.d.ts", required: true },
     { from: "packages/app-sdk/build-contract.md", to: "resources/module-sdk/build-contract.md", required: true },
     { from: "packages/app-sdk/calls.d.ts", to: "resources/module-sdk/calls.d.ts", required: true },
+    { from: "packages/app-sdk/manifest.d.ts", to: "resources/module-sdk/manifest.d.ts", required: true },
     { from: "packages/host/src/runtimes.json", to: "resources/runtimes.json", required: true },
   ] satisfies ReleaseResource[],
 } as const;

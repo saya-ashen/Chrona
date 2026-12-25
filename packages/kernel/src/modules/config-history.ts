@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { evaluateDeclarations, type Snapshot } from "@chrona/runtime-config/declarations";
+import { evaluateDeclarations, isSetting, type Snapshot } from "@chrona/runtime-config/declarations";
 import { configHistory, configDiff, readConfigCommit, sourceDiff } from "@chrona/runtime-config/history";
 import { ActivationConflict } from "./generation-runtime";
 import type { ModuleContext } from "./module-context";
@@ -16,14 +16,19 @@ function restoreCandidate(current: Snapshot, historical: Snapshot) {
   const a = evaluate(current), b = evaluate(historical);
   const candidate = { ...current, sources: { ...current.sources } };
   const changes = configDiff(current, historical);
-  const supported = changes.every(item => /^(kernel\.settings|kernel\.(timezone|moduleModel|wake|runTimeoutMinutes)|modules\.[^.]+\.(settings|enabled))(\.|$)/.test(item.path));
+  function restorable(path: string) {
+    if (/^kernel\.(settings|timezone|moduleModel|wake|runTimeoutMinutes)(\.|$)/.test(path)) return true;
+    const [prefix, , field] = path.split(".");
+    return prefix === "modules" && !!field && (field === "enabled" || field === "settings" || isSetting(field));
+  }
+  const supported = changes.every(item => restorable(item.path));
   if (supported) return historical;
   for (const [name, choice] of Object.entries(a.modules)) {
     const old = b.modules[name];
     if (!Object.hasOwn(b.modules, name) || (old.enabled === choice.enabled && isDeepStrictEqual(old.settings, choice.settings))) continue;
     const path = current.managed?.[name];
     if (!path || !historical.managed?.[name]) throw new ActivationConflict("Cannot separate settings for " + name + "; use system rollback");
-    if (changes.some(item => item.path.startsWith("modules." + name + ".") && !/\.(settings|enabled)(\.|$)/.test(item.path))) {
+    if (changes.some(item => item.path.startsWith("modules." + name + ".") && !restorable(item.path))) {
       throw new ActivationConflict("Cannot separate changed source for " + name + "; use system rollback");
     }
     candidate.sources[path] = historical.sources[historical.managed[name]!]!;

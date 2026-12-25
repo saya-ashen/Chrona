@@ -21,7 +21,7 @@ import { showManagedWeb } from "./setup";
 import { idleDatabase } from "./update-runtime";
 
 export type Deployment = { root?: string; yes?: boolean; install?: string; update?: string[]; all?: boolean;
-  kernelUpdate?: boolean; kernelInstall?: string };
+  start?: boolean; kernelUpdate?: boolean; kernelInstall?: string };
 async function target(options: Deployment) {
   const root = resolve(options.root ?? configRoot());
   const evaluation = evaluateDeclarations(await capture(root, {}));
@@ -100,7 +100,7 @@ async function restoreKernel({ active, resources }: Selection, previous: string 
   if (active?.kernel) await verifyKernel(active.kernel);
   await runAdmin("activate-generation", [previous], { quiet: true });
 }
-async function switchOffline(input: Target, selection: Selection, install: InstallApplications) {
+async function switchOffline(input: Target, selection: Selection, install: InstallApplications, start = true) {
   const { kernel, change } = selection;
   await checkTarget(input);
   const running = await stopKernel(true);
@@ -118,7 +118,7 @@ async function switchOffline(input: Target, selection: Selection, install: Insta
       return false;
     }
     switched = true;
-    return await startKernel();
+    return start ? await startKernel() : false;
   } catch (error) {
     if (inspectSqliteRuntimeLock(chronaDatabaseUrl()).state !== "missing") throw error;
     await restoreKernel(selection, switched ? previous : null);
@@ -135,6 +135,6 @@ export async function deploy(options: Deployment) {
     if (await (await import("./config")).applySettingsOnly(input.root)) return showManagedWeb(await reportRunningKernel());
   }
   await ensurePortableGit(getChronaDataDir());
-  const web = await withReviewedApplications(input, !!options.yes, install => switchOffline(input, selection, install));
+  const web = await withReviewedApplications(input, !!options.yes, install => switchOffline(input, selection, install, options.start));
   if (web !== false && !updating) await showManagedWeb(web);
 }

@@ -12,6 +12,7 @@ import { PrismaClient } from "@chrona/db/generated/prisma/client";
 import { ensureSqliteDatabase } from "@chrona/db/sqlite-migrations";
 import { installTestModuleVersion } from "@chrona/kernel/test-support";
 import { evaluateDeclarations } from "@chrona/runtime-config/declarations";
+import { systemSelection } from "@chrona/runtime-config/plan";
 import { cliMigrationsDir } from "./cli-process.fixture";
 import { registerInspect } from "./inspect";
 import { withModuleSource } from "./inspect-source";
@@ -52,6 +53,14 @@ function selection(fragment: string) {
     managed: { sample: "modules/sample.ts" } }).result.systemConfig;
 }
 
+async function diagnostics(root: string, source: string) {
+  const file = join(root, "template.ts");
+  await writeFile(file, source);
+  const program = ts.createProgram([file], { strict: true, lib: ["lib.es5.d.ts"], types: [] });
+  const input = program.getSourceFile(file);
+  return [...program.getSyntacticDiagnostics(input), ...program.getSemanticDiagnostics(input)].map(error => error.code);
+}
+
 test("[CLI-066] source, single setting, editor hints and secret references share validated declarations without touching the lock", async () => {
   const root = await temporary();
   await sourceFiles(root);
@@ -62,15 +71,47 @@ test("[CLI-066] source, single setting, editor hints and secret references share
   expect(JSON.parse(await inspect(root, "--settings", "mode", "--json"))).toEqual(mode);
   await expect(inspect(root, "--settings", "missing")).rejects.toThrow("Unknown settings.missing");
   const template = await inspect(root, "--template");
-  expect(template).toContain('"mode"?: "off" | "on"');
+  expect(template).toContain("export default {");
+  expect(template).toContain('mode?: "off" | "on"');
   expect(template).toContain(mode.description);
-  expect(selection(template)).toMatchObject({ modules: { sample: { enabled: true, source: { path: root }, settings: { mode: "off" },
+  expect(await diagnostics(root, template)).toEqual([]);
+  expect(selection(template)).toEqual({ modules: { sample: { enabled: true, source: { path: root },
     secrets: [{ $ref: "secret", name: "sample_key" }] } } });
+  expect(selection(template.replace("// mode:", "mode:"))).toMatchObject({ modules: { sample: { mode: "off" } } });
   await writeFile(join(root, "fields.ts"), `export const mode = ${JSON.stringify({ ...mode, example: "unknown" })};`);
   await expect(inspect(root)).rejects.toThrow("unsupported choice");
   await writeFile(join(root, "fields.ts"), "export const mode = process.env;");
   await expect(inspect(root)).rejects.toThrow("fields.ts:");
   expect(await readFile(join(root, "chrona.lock"), "utf8")).toBe("unchanged");
+});
+
+test("[CLI-066] editable dictionaries omit the identity field and string lists accept only strings", async () => {
+  const root = await temporary();
+  const common = { scope: "module", apply: "reload", description: "Mail filters" };
+  const accounts = { ...common, type: "collection", itemKey: "id", fields: {
+    id: { type: "string" }, provider: { type: "string", choices: ["gmail", "imap"] }, "skip-labels": { type: "strings", optional: true },
+  }, default: [{ id: "work", provider: "gmail" }], example: [{ id: "my-mail", provider: "imap" }] };
+  const settings = { accounts, "mail-rules": { ...common, type: "strings", default: [] } };
+  await writeFile(join(root, "module.config.ts"), `export default ${JSON.stringify({ ...manifest, settings })};`);
+  await writeFile(join(root, "index.ts"), script);
+  const details = await inspect(root, "--settings", "accounts");
+  expect(details).toContain('accounts = { work: { provider: "gmail" } }');
+  expect(details).toContain('example: { "my-mail": { provider: "imap" } }');
+  expect(details).toContain('dictionary key: id, fields: Record<string, { provider: "gmail" | "imap"; "skip-labels"?: string[] }>');
+  expect(JSON.parse(await inspect(root, "--settings", "--json"))).toEqual(settings);
+  const template = await inspect(root, "--template");
+  expect(template).toContain('accounts?: Record<string, { provider: "gmail" | "imap"; "skip-labels"?: string[] }>');
+  expect(template).toContain('"mail-rules"?: string[]');
+  expect(systemSelection.parse(selection(template)).modules.sample.settings).toBeUndefined();
+  const edited = template.replace("export default {", `export default {
+    version: "1.0.0", features: ["mail"],
+    accounts: { home: { provider: "imap", "skip-labels": ["spam"] } }, "mail-rules": ["inbox"],`);
+  expect(systemSelection.parse(selection(edited)).modules.sample.settings).toEqual({
+    accounts: { home: { provider: "imap", "skip-labels": ["spam"] } }, "mail-rules": ["inbox"],
+  });
+  expect(await diagnostics(root, edited)).toEqual([]);
+  expect(await diagnostics(root, edited.replace("home: {", 'home: { id: "other",'))).toEqual([2353]);
+  expect(await diagnostics(root, edited.replace('["inbox"]', "[1]"))).toEqual([2322]);
 });
 
 test("[CLI-066] Git reads an exact commit, declared inputs and pinned tags without using the working tree", async () => {
@@ -142,15 +183,10 @@ test("[CLI-066] bundled Store pins resolve the official name and the generated s
   try {
     Object.assign(process.env, { CHRONA_CONFIG_DIR: root, CHRONA_RESOURCE_DIR: root, DATABASE_URL: "file:" + join(root, "uninstalled.db") });
     expect(JSON.parse(await inspect("web", "--json"))).toMatchObject({ source: "official", repository, commit, manifest: { name: "web" } });
-    const template = await inspect("web", "--template"), file = join(root, "web.ts");
+    const template = await inspect("web", "--template");
     expect(template).toContain('source: "official"');
-    const diagnostics = async (source: string) => {
-      await writeFile(file, source);
-      const program = ts.createProgram([file], { noLib: true, types: [] });
-      return program.getSemanticDiagnostics(program.getSourceFile(file)).map(error => error.code);
-    };
-    expect(await diagnostics(template)).toEqual([]);
-    expect(await diagnostics(template.replace('"mode": "off"', '"mode": "other"'))).toEqual([2322]);
+    expect(await diagnostics(root, template)).toEqual([]);
+    expect(await diagnostics(root, template.replace('// mode: "off"', 'mode: "other"'))).toEqual([2322]);
     expect(existsSync(join(root, "uninstalled.db"))).toBe(false);
   } finally {
     for (const [key, value] of Object.entries(previous)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
@@ -166,7 +202,8 @@ test("[CLI-066] installed selection is independent of the bundled Store catalog 
     const workspaceId = "ws_default";
     await db.workspace.create({ data: { id: workspaceId, name: "Test" } });
     const app = await db.module.create({ data: { name: manifest.name, workspaceId } });
-    const digest = await installTestModuleVersion({ db, dataDir: root }, app, { ...manifest, settingsSchema: { mode } });
+    const enabled = { type: "boolean", scope: "module", description: "Business switch", default: true, apply: "reload" };
+    const digest = await installTestModuleVersion({ db, dataDir: root }, app, { ...manifest, settingsSchema: { mode, enabled } });
     await db.module.update({ where: { id: app.id }, data: { activeHash: null } });
     Object.assign(process.env, { CHRONA_CONFIG_DIR: root, CHRONA_DATA_DIR: root, CHRONA_MODULE_RESOURCES: external, DATABASE_URL: databaseUrl });
     await mkdir(join(external, "store"), { recursive: true });
@@ -174,6 +211,12 @@ test("[CLI-066] installed selection is independent of the bundled Store catalog 
     await expect(inspect(manifest.name)).rejects.toThrow("No official catalog entry");
     expect(JSON.parse(await inspect(manifest.name, "--installed", "--json"))).toMatchObject({ manifest, digest, hash: digest });
     expect(JSON.parse(await inspect(manifest.name, "--installed", "--settings", "mode", "--json"))).toEqual(mode);
+    const template = await inspect(manifest.name, "--installed", "--template");
+    const edited = template.replace("// enabled: true", "enabled: false").replace("// mode:", "mode:");
+    expect(await diagnostics(root, edited)).toEqual([]);
+    expect(systemSelection.parse(selection(edited)).modules.sample).toMatchObject({
+      enabled: true, version: manifest.version, settings: { enabled: false, mode: "off" },
+    });
   } finally {
     for (const [key, value] of Object.entries(prior)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
     await db.$disconnect();

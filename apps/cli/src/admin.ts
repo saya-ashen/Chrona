@@ -120,6 +120,7 @@ export async function applyManaged(root: string, hashes: Record<string, string>,
   const { plan } = await resolvePlan(root, { hashes, kernel }, catalog);
   if (baseline && plan.baseline !== baseline) throw new Error("Installed generation changed during review");
   if (plan.blockers.length) throw new Error(plan.blockers.join("\n"));
+  for (const warning of plan.warnings) console.warn(warning);
   const result = await runAdmin("switch", [], { quiet: true, config: { root, hashes, kernel, plan: plan.planId } });
   await rememberConfig(root);
   return result;

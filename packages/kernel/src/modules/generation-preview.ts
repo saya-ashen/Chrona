@@ -47,10 +47,10 @@ export async function generationPreview(ports: StewardPorts, workspaceId: string
   for (const row of rows) {
     const { hash, manifest } = row;
     const parsed = moduleManifestSchema.parse(manifest);
-    const { name, version, provides, requires, optional, data, admin, effects, uses, publicListen, settingsSchema: settings } = parsed;
+    const { name, version, provides, requires, optional, optionalFeatures, data, admin, effects, uses, publicListen, settingsSchema: settings } = parsed;
     const permissions = [...(admin ? ["admin"] : []), ...effects, ...uses, ...(publicListen ?? []),
       ...secretNames(parsed).map(key => "secret:" + key)];
-    releases.push({ hash, name, version, provides, requires, optional, settings, stateless: parsed.stateless,
+    releases.push({ hash, name, version, provides, requires, optional, optionalFeatures, settings, stateless: parsed.stateless,
       listen: listenPaths(parsed), schema: data.schema, permissions,
       ...await pageEvidence(ports, workspaceId, row, parsed) });
   }
@@ -78,10 +78,15 @@ export async function generationSettings(ports: StewardPorts, workspaceId: strin
     const member = current?.manifest.selected.find(item => item.name === row?.name);
     if (!member || !current) return null;
     const version = await tx.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId, hash: member.hash } } });
-    const schema = moduleManifestSchema.parse(version.manifest).settingsSchema;
+    const { settingsSchema: schema, tools, secrets } = moduleManifestSchema.parse(version.manifest);
     if (!schema) return null;
     const { baseline } = await installedGeneration(tx, workspaceId);
-    return { schema, values: resolveSettings(schema, current.manifest.settings[member.name] ?? {}), hash: member.hash,
+    const { settingSources } = await import("@chrona/runtime-config/declarations");
+    const { snapshot } = await storedConfiguration(moduleContext(ports, workspaceId), current.digest);
+    const origins = settingSources(snapshot, Object.keys(schema), member.name);
+    const accounts = Object.fromEntries(secrets.flatMap(s => typeof s !== "string" && s.accounts ? [[s.name, s.accounts]] : []));
+    return { schema, origins, accounts, explicit: current.manifest.settings[member.name] ?? {}, settingsTool: tools.some(tool => tool.name === "settings"), hash: member.hash,
+      values: resolveSettings(schema, current.manifest.settings[member.name] ?? {}),
       managed: true, base: { baseline, revision: current.revision } };
   });
 }
@@ -103,7 +108,10 @@ export async function currentGeneration(ports: StewardPorts, workspaceId: string
     const row = modules.find(item => item.name === member.name);
     return { ...member, status: row?.status, hold: row?.runtimeHold };
   });
-  return { baseline, generationId, stableGenerationId, progress, members, history, last: { baseline: last.baseline,
+  const { settingSources } = await import("@chrona/runtime-config/declarations");
+  const { snapshot } = await storedConfiguration(moduleContext(ports, workspaceId), details.configuration.digest);
+  const origins = settingSources(snapshot, ["timezone", "runTimeoutMinutes", "wake", "moduleModel"]);
+  return { baseline, generationId, stableGenerationId, progress, members, history, origins, last: { baseline: last.baseline,
     current: publicationId === last.id && baseline === last.baseline, status: last.status,
     at: last.createdAt.toISOString(), revision: details.configuration.revision,
     planId: details.configuration.planId, configured: details.configured, observations } };
@@ -111,7 +119,7 @@ export async function currentGeneration(ports: StewardPorts, workspaceId: string
 type ManagedChange = { revision: string; baseline: string } & ({ change: Edit | Edit[] } | { kernel: object });
 type Historical = { generationId: string; baseline: string };
 type SourceInput = ManagedChange | Historical | (Snapshot & { baseline?: string; update?: string[] });
-async function publishedChange(ports: StewardPorts, workspaceId: string, input: ManagedChange | Historical) {
+async function publishedChange(ports: StewardPorts, workspaceId: string, input: ManagedChange | Historical, keys: Record<string, Record<string, string>>) {
   const historical = "generationId" in input;
   const target = historical ? await recoveryTarget(ports.db, workspaceId, input.generationId) : await currentRelease(ports.db, workspaceId);
   if (!target) throw new ActivationConflict("Published generation not found");
@@ -121,18 +129,21 @@ async function publishedChange(ports: StewardPorts, workspaceId: string, input: 
     evaluation: ReturnType<typeof import("@chrona/runtime-config/declarations").evaluateDeclarations> };
   if (historical) return { ...snapshot, lock, evaluation };
   const { managedReplacement, managedKernelReplacement } = await import("@chrona/runtime-config/declarations");
-  const next = "kernel" in input ? managedKernelReplacement(snapshot, input.kernel) : managedReplacement(snapshot, input.revision, input.change);
+  const next = "kernel" in input ? managedKernelReplacement(snapshot, input.kernel) : managedReplacement(snapshot, input.revision, input.change, keys);
   return { ...next, lock, evaluation: undefined };
 }
 async function sourcePlan(ports: StewardPorts, workspaceId: string, input: SourceInput) {
   const { evaluateDeclarations } = await import("@chrona/runtime-config/declarations");
   const { planConfiguration } = await import("@chrona/runtime-config/plan");
-  const candidate = "sources" in input ? input : await publishedChange(ports, workspaceId, input);
-  const { sources, managed, inputs } = candidate;
-  const evaluation = ("evaluation" in candidate ? candidate.evaluation : undefined) ?? evaluateDeclarations({ sources, managed, inputs });
   const catalog = await generationPreview(ports, workspaceId, "catalog");
   if (typeof catalog === "string" || !("active" in catalog)) throw new ActivationConflict("Missing catalog");
   if (input.baseline && input.baseline !== catalog.baseline) throw new ActivationConflict("Installed generation changed");
+  const active = new Map(Object.entries(catalog.active));
+  const keys = Object.fromEntries(catalog.releases.filter(item => active.get(item.name)?.hash === item.hash).map(item => [item.name,
+    Object.fromEntries(Object.entries(item.settings ?? {}).flatMap(([field, spec]) => "itemKey" in spec && spec.itemKey ? [[field, spec.itemKey]] : []))]));
+  const candidate = "sources" in input ? input : await publishedChange(ports, workspaceId, input, keys);
+  const { sources, managed, inputs } = candidate;
+  const evaluation = ("evaluation" in candidate ? candidate.evaluation : undefined) ?? evaluateDeclarations({ sources, managed, inputs });
   const plan = planConfiguration(evaluation.result.systemConfig, "lock" in candidate ? { ...catalog, lock: candidate.lock } : catalog,
     evaluation.revision, "update" in input ? input.update : undefined);
   if ("generationId" in input) plan.planId = contractDigest([input.generationId, plan.planId]);

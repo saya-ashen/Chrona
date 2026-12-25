@@ -108,7 +108,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .action(async (root, opts) => { console.log(JSON.stringify(await (await import("./config")).prepareModule(root, opts.cache))); });
   packages.command("build <root> <output>").description("Build a declared package into a new directory")
     .option("--cache <directory>", "Local script artifact cache")
-    .option("--web-sdk <file>", "Target Web sdk/build-page.js pinned by the page declaration")
+    .option("--web-sdk <file>", "Target Web sdk/build-page.js (default: .chrona/web-ui/build-page.js in the project)")
     .option("--trusted-local", "Allow build scripts to run with host account access")
     .action(async (root, output, opts) => { console.log(JSON.stringify(await (await import("./config")).buildModule(root, output, opts))); });
   for (const op of ["build", "prepare", "trial", "switch"] as const) config.command(op + " [root]")

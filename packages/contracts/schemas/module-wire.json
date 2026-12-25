@@ -556,10 +556,22 @@
               "additionalProperties": {
                 "anyOf": [
                   {
-                    "type": [
-                      "boolean",
-                      "string",
-                      "number"
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
                     ]
                   },
                   {
@@ -571,10 +583,22 @@
                         "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
                       },
                       "additionalProperties": {
-                        "type": [
-                          "boolean",
-                          "string",
-                          "number"
+                        "anyOf": [
+                          {
+                            "type": "boolean"
+                          },
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
                         ]
                       }
                     }

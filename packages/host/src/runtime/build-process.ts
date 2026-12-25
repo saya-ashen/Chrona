@@ -70,13 +70,13 @@ export async function buildProcess(home: string, tools: string[], trustedLocal =
     if (jail) prefix.push("--ro-bind", path, "/build/project/node_modules");
     else await cp(path, join(cwd, "node_modules"), { recursive: true, force: false, errorOnExist: true });
   }
-  async function run(name: string, args: string[]) {
+  async function run(name: string, args: string[], outputLimit = 4096) {
     const program = programs.get(name)!;
     const job = spawnSupervised(jail ?? program, jail ? [...prefix, "--", program, ...args] : args,
       { cwd, env, timeoutMs: 300_000, helperPath: processHelperPath() });
     job.process.stdin.end();
     let output = "", error = "";
-    job.process.stdout.on("data", (data: Buffer) => { output = (output + data.toString()).slice(-4096); });
+    job.process.stdout.on("data", (data: Buffer) => { output = (output + data.toString()).slice(-outputLimit); });
     job.process.stderr.on("data", (data: Buffer) => { error = (error + data.toString()).slice(-2048); });
     const exit = requireSupervisedStop(await job.exited);
     if (exit.signal || exit.stop.reason !== "exit" || exit.code !== 0) {

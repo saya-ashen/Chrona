@@ -21,7 +21,7 @@ export function oauthDefinitionIdentity(name: string, definition: OAuthDefinitio
     [...new Set(definition.scopes)].sort(), definition.accounts === true, Object.entries(definition.authorizationParams ?? {}).sort(([a],
       [b]) => a < b ? -1 : a > b ? 1 : 0)])).digest("hex");
 }
-function definitions(manifest: Pick<ModuleManifest, "secrets">) {
+export function definitions(manifest: Pick<ModuleManifest, "secrets">) {
   const result = new Map<string, OAuthBinding>();
   for (const secret of manifest.secrets) {
     if (typeof secret === "string" || !secret.oauth) continue;

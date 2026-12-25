@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
-import { type SettingValue, resolveKernelSettings, updateSettingsSchema, moduleSettingsSchema as settingsSchema, resolveSettings } from "@chrona/contracts/steward";
+import { declaredSettings, type SettingValue, resolveKernelSettings,
+  updateSettingsSchema, moduleSettingsSchema as settingsSchema, resolveSettings } from "@chrona/contracts/steward";
 export { pageContract } from "./page-contract";
-export { moduleDeclaration } from "./package-declaration";
+export { moduleDeclaration, standardInputs } from "./package-declaration";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { contractAppSchema, dependencyIssues, dependencyMessage, matchesContract, newestVersionFirst,
@@ -20,9 +21,18 @@ const source = z.union([sourceName, z.strictObject({ package: location }), z.str
   z.strictObject({ url: z.url(), sha256: hash }),
   z.strictObject({ git: location, branch: location.optional(), tag: location.optional(), commit: z.string().regex(/^[a-f0-9]{40}$/).optional() })
     .refine(value => [value.branch, value.tag, value.commit].filter(Boolean).length <= 1, "Choose one Git revision")]);
-const selection = z.strictObject({ source: source.optional(),
+const platformFields = z.strictObject({ source: source.optional(),
   secrets: z.array(z.strictObject({ $ref: z.literal("secret"), name: location })).optional(), enabled: z.boolean().default(true), version: z.preprocess(value => value === "latest" ? undefined : value, releaseRange.optional()), hash: hash.optional(),
   channel: z.string().min(1).default("stable"), features: z.array(z.string()).default([]), settings: z.record(z.string(), z.unknown()).optional() });
+function flatSettings(value: unknown, reserved: object) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const settings = Object.entries(value).filter(([key]) => !Object.hasOwn(reserved, key));
+  if (!settings.length || Object.hasOwn(value, "settings")) return value;
+  const result = { ...value, settings: Object.fromEntries(settings) };
+  for (const [key] of settings) Reflect.deleteProperty(result, key);
+  return result;
+}
+const selection = z.preprocess(value => flatSettings(value, platformFields.shape), platformFields);
 const reference = z.strictObject({ hash, enabled: z.boolean(), settings: z.record(z.string(), z.unknown()).optional() });
 const names = z.array(z.string().min(1)).max(4096);
 const release = contractAppSchema.extend({ name, hash, version: releaseVersion, channel: z.string().default("stable"),
@@ -89,13 +99,13 @@ function checkSettings(previous: Target, target: Target, modules: Record<string,
       continue;
     }
     // Static object literals have a null prototype, including nested collection rows.
-    const desired = structuredClone(values ?? {});
+    const desired = declaredSettings(item.settings, values ?? {});
     const old = previous.get(key)?.settings;
     const current = resolveSettings(old ?? item.settings, old ? prior : {});
     const next = resolveSettings(item.settings, desired);
     settings[key] = next;
     if (!isDeepStrictEqual({ ...desired }, { ...prior })) {
-      writes[key] = Object.fromEntries(Object.keys(desired).map(field => [field, next[field]!]));
+      writes[key] = desired;
     }
     recordImpacts(key, item.settings, current, next);
   }
@@ -229,16 +239,16 @@ export function reviewedBaseline(plan: ReturnType<typeof planConfiguration>, exp
 const kernelDeclaration = z.strictObject({ source: source.optional(), version: location.optional(), settings: kernelSchema.default({}) });
 export const systemSelection = z.strictObject({
   sources: z.record(sourceName, repository).optional(), defaultSource: sourceName.optional(),
-  kernel: z.union([kernelSchema, kernelDeclaration]).optional(), modules: z.record(name, selection),
+  kernel: z.preprocess(value => flatSettings(value, kernelDeclaration.shape), kernelDeclaration).optional(), modules: z.record(name, selection),
   retainGenerations: z.int().min(1).max(100).default(5),
   configHistory: z.strictObject({ enabled: z.boolean().optional(), intervalMinutes: z.int().positive().optional() }).optional()
 }).superRefine((system, ctx) => {
-    const refs = [system.defaultSource, system.kernel && "source" in system.kernel ? system.kernel.source : undefined,
+    const refs = [system.defaultSource, system.kernel?.source,
       ...Object.values(system.modules).map(item => item.source)];
     for (const key of refs) if (typeof key === "string" && key !== "official" && !Object.hasOwn(system.sources ?? {}, key)) {
       ctx.addIssue({ code: "custom", message: "Unknown source: " + key });
     }
-  }).transform(({ kernel, ...system }) => ({ ...system, kernel: kernel && "settings" in kernel ? kernel.settings : kernel }));
+  }).transform(({ kernel, ...system }) => ({ ...system, kernel: kernel?.settings }));
 export function planConfiguration(system: unknown, snapshot: unknown, revision: string, update: string[] = []) {
   const { modules, kernel: declared, retainGenerations } = systemSelection.parse(system);
   const catalog = catalogSchema.parse(snapshot), blockers: string[] = [], pending: string[] = [];
@@ -250,7 +260,12 @@ export function planConfiguration(system: unknown, snapshot: unknown, revision: 
   listeners(enabled, blockers);
   const issues = dependencyIssues(enabled);
   blockers.push(...issues.filter(issue => !issue.optional).map(dependencyMessage));
-  const warnings = issues.filter(issue => issue.optional).map(dependencyMessage);
+  const warnings = issues.filter(issue => issue.optional).map(issue => {
+    const feature = target.get(issue.consumer)?.optionalFeatures?.[issue.contract];
+    if (!feature) return dependencyMessage(issue);
+    const reason = issue.actual ? `版本 ${issue.actual} 不满足 ${issue.required}` : "未启用或未安装";
+    return `${issue.consumer}: ${issue.contract} ${reason}，${feature}不可用。`;
+  });
   for (const key of catalog.review) pending.push(`${key}: check current activation intent`);
   const { settings, impacts, writes } = checkSettings(current, target, modules, pending, catalog);
   const { pageTrials, incompatible } = checkSdk(enabled, blockers, pending);

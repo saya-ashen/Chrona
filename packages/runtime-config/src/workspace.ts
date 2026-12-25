@@ -1,7 +1,7 @@
 import { lstatSync, type Stats } from "node:fs";
 import { mkdir, open, realpath, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { declarationInputs, type Snapshot, validInputPath } from "./declarations";
+import { authoredModule, declarationInputs, type Snapshot, validInputPath } from "./declarations";
 type Options = { module?: boolean };
 export async function readInput(path: string, stat: Stats) {
   const file = await open(path, "r");
@@ -47,6 +47,7 @@ export async function capture(root: string, options: Options) {
   if (options.module) {
     await include("module.config.ts");
     rejectGeneratedManifests(directory);
+    if (authoredModule(sources["module.config.ts"]!)) return { sources, inputs, managed };
     for (const path of ["settings.config.ts", "storage.config.ts", "build.config.ts"]) await include(path, true);
   } else await include("chrona.config.ts");
   const queue = new Set(Object.keys(sources));

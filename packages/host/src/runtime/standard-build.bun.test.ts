@@ -2,11 +2,46 @@ import { expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildModule, prepareModule } from "../../../../apps/cli/src/config";
+import { buildModule, inspectConfig, prepareModule } from "../../../../apps/cli/src/config";
 import { buildProcess } from "./build-process";
 import { buildProcessHelper } from "../../../process/scripts/build-helper";
 
 const local = process.platform === "linux" && !!Bun.which("bwrap");
+
+test.skipIf(!local)("[KERNEL-251] [SDK-079] one declaration builds new imports, tests and local assets without a recipe", async () => {
+  const root = await mkdtemp(join(tmpdir(), "module-source-"));
+  try {
+    const put = (file: string, value: string) => writeFile(join(root, file), value);
+    await put("package.json", JSON.stringify({ name: "probe", dependencies: { zod: "4.6.7" } }));
+    await put("bun.lock", JSON.stringify({ lockfileVersion: 1, configVersion: 1,
+      workspaces: { "": { name: "probe", dependencies: { zod: "4.6.7" } } },
+      packages: { zod: ["zod@4.6.7", "", {}, "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg=="] } }));
+    await put("module.config.ts", `import { defineModule } from "chrona";
+      import { z } from "zod";
+      export default defineModule({name:"probe",runtime:{keepAlive:true},build:{tests:["test.ts"],assets:["notes.json"]},data:{storage:{notes:{kind:"kv"}}},
+        tools:{add:{description:"Add",input:z.strictObject({text:z.string(), tag:z.union([z.string(),z.number()]).optional()}),output:z.strictObject({id:z.string()})}}})`);
+    await put("notes.json", "{}");
+    await put("test.ts", "export const ok = true");
+    await put("index.ts", 'import { answer } from "./helper"; console.log(answer)');
+    await put("helper.ts", 'export const answer = "from-helper"');
+    const output = join(root, "dist");
+    expect(await inspectConfig("eval", root, { module: true })).toMatchObject({ status: "build-required" });
+    const cache = join(root, ".cache");
+    await prepareModule(root, cache);
+    const result = await buildModule(root, output, { cache });
+    const [tool] = (await Bun.file(join(output, "module.json")).json()).tools;
+    expect(tool.parameters).toEqual({ type: "object", required: ["text"], properties: {
+      text: { type: "string" }, tag: { type: ["string", "number"] },
+    } });
+    expect(tool.output).toEqual({ type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false });
+    expect(result.scripts?.[0]?.path).toBe("test.ts");
+    expect(await Bun.file(join(output, "index.ts")).text()).toContain("from-helper");
+    expect(await Bun.file(join(output, "notes.json")).text()).toBe("{}");
+    await put("storage.config.ts", "export const storageConfig = {}");
+    // Inline declarations and legacy storage cannot both own a resource.
+    await expect(buildModule(root, join(root, "bad"), { cache })).rejects.toThrow("Conflicting storage");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
 
 test.skipIf(!local)("[CLI-063] a frozen package cannot compile with missing, substituted or unpinned dependencies", async () => {
   const root = await mkdtemp(join(tmpdir(), "chrona-inputs-")), cache = join(root, "cache");

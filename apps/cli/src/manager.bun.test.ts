@@ -54,7 +54,7 @@ async function managerInstance() {
 test("[CLI-068] apply starts a separate kernel with only the configured package, reuses its lock offline and updates explicitly", async () => {
   const { root, env, command, run } = await managerInstance();
   const config = join(root, "custom"), dir = join(root, "sample");
-  const source = 'export const systemConfig = { modules: { sample: { source: { package: "../sample" } } } };\n';
+  const source = `export default { kernel: { version: "${version}", timezone: "UTC" }, modules: { sample: { source: { package: "../sample" } } } };\n`;
   try {
     await mkdir(config);
     await writeFile(join(config, "chrona.config.ts"), source);
@@ -80,7 +80,10 @@ test("[CLI-068] apply starts a separate kernel with only the configured package,
     expect(unconfirmed.stderr).toContain("--yes");
     expect(unconfirmed.stdout).toContain("sample_key");
     expect(JSON.parse(await run("status")).pid).toBe(running.pid);
-    await run("update", "sample", "--yes");
+    await run("stop");
+    await run("update", "sample", "--yes", "--no-start");
+    expect(JSON.parse(await run("status"))).toMatchObject({ status: "stopped" });
+    await run("apply");
     expect(JSON.parse(await run("kernel", "status"))).toMatchObject({ status: "running", modules: [{ version: "1.1.0" }] });
     expect(await readFile(join(config, "chrona.config.ts"), "utf8")).toBe(source);
     await run("stop");

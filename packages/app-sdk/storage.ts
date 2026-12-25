@@ -185,6 +185,9 @@ function resource(name: string, kind: "blob"): Access["blob"];
 function resource(name: string, kind: "sqlite"): (options?: DatabaseOptions) => Database;
 function resource(name: string, kind: "tree" | "derived" | "cache" | "temporary"): string;
 function resource(name: string, kind: string) {
+  return openResource(name, kind);
+}
+function openResource(name: string, kind: string) {
   const spec = resources?.[name];
   if (!spec || spec.kind !== kind || !validSegment(name)) throw new Error("Undeclared or mismatched resource");
   if (kind === "blob") return access(undefined, directory(content, name)).blob;
@@ -194,5 +197,11 @@ function resource(name: string, kind: string) {
   if (["cache", "temporary"].includes(kind)) return directory(process.env.CHRONA_SCRATCH, name);
   if (kind === "derived") return preparedDirectory(name);
   throw new Error("Unknown resource kind");
+}
+export type Resource<K> = K extends keyof Access ? Access[K] : K extends "sqlite" ? (options?: DatabaseOptions) => Database : string;
+export function declaredResource(name: string) {
+  const kind = resources?.[name]?.kind;
+  if (!kind) throw new Error("Undeclared resource: " + name);
+  return openResource(name, kind);
 }
 export const storage = { resource, prepareDerived };

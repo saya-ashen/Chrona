@@ -10,7 +10,7 @@ import { manifestFields, registrationCompatible } from "./module-compatibility";
 export * from "./module-compatibility";
 import { slug, moduleToolSchema } from "./module-tool";
 import { settingsSchema as moduleSettingsSchema, settingValue, validateSettings } from "./module-settings";
-export { settingsSchema as moduleSettingsSchema, settingValue, type SettingValue, validateSettings, resolveSettings } from "./module-settings";
+export { settingsSchema as moduleSettingsSchema, settingValue, type SettingValue, declaredSettings, validateSettings, resolveSettings } from "./module-settings";
 import { moduleEntrySchema } from "./module-entry";
 export { moduleEntrySchema, type ModuleEntry } from "./module-entry";
 export { slug, TOOL_VISIBILITY, type ModuleTool } from "./module-tool";
@@ -79,6 +79,7 @@ const oauthEndpoint = z.string().url().refine(value => {
 });
 /** v2-16 §2.1: what the page asks the user for. Field names are shown, values never. */
 export const secretSpecSchema = z.object({
+  accounts: z.string().min(1).optional(),
   name: SECRET_NAME_SCHEMA,
   label: secretLabel.optional(),
   description: z.string().max(500).optional(),
@@ -183,6 +184,11 @@ export const moduleManifestSchema = z.object({
     if (exclusive.some(Boolean) || typeof manifest.entry !== "string" || !/\.(ts|js)$/.test(manifest.entry)) {
       issue(["stateless"], "Stateless execution requires independent read-only Bun tools without durable resources");
     }
+  }
+  for (const secret of manifest.secrets) {
+    if (typeof secret === "string" || !secret.accounts) continue;
+    const spec = manifest.settingsSchema?.[secret.accounts];
+    if (!spec || !("itemKey" in spec) || !spec.itemKey) issue(["secrets"], "Unknown credential account collection");
   }
   if (manifest.settingsSchema) {
     try { validateSettings(manifest.settingsSchema, {}); }

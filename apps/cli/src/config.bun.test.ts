@@ -83,16 +83,17 @@ test("[CLI-034] snapshots resolve explicit imports, managed declarations and ref
     await writeFile(join(dir, "chrona.config.ts"), `import { stable } from './shared.ts';
       const enabled = false;
       export const systemConfig = defineConfig({ modules: { ...managedModules(), web: stable,
-        chat: { ...stable, enabled, features: [...['files'], 'ocr'] } },
-        prompt: text('prompt.txt'), key: secret('personal') } satisfies System);`);
+        chat: { ...stable, enabled, features: [...['files'], 'ocr'],
+          prompt: text('prompt.txt'), secrets: [secret('personal')] } } } satisfies System);`);
     await writeFile(join(dir, "shared.ts"), "const prefix = 'sta'; export const stable = { channel: `${prefix}ble`, enabled: true } as const;");
     await mkdir(join(dir, "modules"));
     await writeFile(join(dir, "modules/files.ts"), "export const moduleConfig = { enabled: false };");
     await writeFile(join(dir, "prompt.txt"), "fixture");
     const options = {};
     const first = await inspectConfig("eval", dir, options);
-    expect(first).toMatchObject({ result: { systemConfig: { prompt: "fixture", key: { $ref: "secret", name: "personal" },
-      modules: { web: { channel: "stable", enabled: true }, files: { enabled: false }, chat: { enabled: false, features: ["files", "ocr"] } } } } });
+    if (!first.revision) throw new Error("Expected a system configuration revision");
+    expect(first).toMatchObject({ result: { systemConfig: { modules: { web: { channel: "stable", enabled: true }, files: { enabled: false },
+      chat: { enabled: false, features: ["files", "ocr"], prompt: "fixture", secrets: [{ $ref: "secret", name: "personal" }] } } } } });
     expect(await inspectConfig("eval", dir, options)).toEqual(first);
     expect(await inspectConfig("check", dir, options)).toEqual({ revision: first.revision, syntax: 1, entries: ["systemConfig"] });
     await writeFile(join(dir, "prompt.txt"), "changed");
@@ -254,7 +255,8 @@ test("[CLI-045] [CLI-040] fixed module inputs generate a validated manifest, set
 test("[CLI-034] each module entry has exactly one fixed export", () => {
   const sources = Object.fromEntries(["module", "settings", "build", "storage"].map(name => [`${name}.config.ts`, `export const ${name}Config = {};`]));
   expect(Object.keys(evaluateDeclarations({ sources }).result)).toEqual(["moduleConfig", "buildConfig", "storageConfig", "settingsConfig"]);
-  for (const code of ["export default {};", "export const other = {};", "export let moduleConfig = {};", "export const moduleConfig = {}, other = {};", "export const moduleConfig = {}; while(true) {}"])
+  expect(evaluateDeclarations({ sources: { "module.config.ts": "export default defineModule({ name: 'probe' });" } }).result.moduleConfig).toEqual({ name: "probe" });
+  for (const code of ["export default {}; export const moduleConfig = {};", "export const other = {};", "export let moduleConfig = {};", "export const moduleConfig = {}, other = {};", "export const moduleConfig = {}; while(true) {}"])
     expect(() => evaluateDeclarations({ sources: { ...sources, "module.config.ts": code } })).toThrow(/module.config.ts:/);
 });
 

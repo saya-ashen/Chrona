@@ -48,8 +48,8 @@ function setDefault(system: ts.ObjectLiteralExpression, key: string) {
 function systemLiteral(text: string) {
   const file = ts.createSourceFile(entry, text, ts.ScriptTarget.Latest, true);
   const declaration = file.statements.filter(ts.isVariableStatement).flatMap(s => [...s.declarationList.declarations])
-    .find(d => ts.isIdentifier(d.name) && d.name.text === "systemConfig")!;
-  const system = unwrap(declaration.initializer!);
+    .find(d => ts.isIdentifier(d.name) && d.name.text === "systemConfig");
+  const system = unwrap(file.statements.find(ts.isExportAssignment)?.expression ?? declaration?.initializer ?? manual(file));
   return ts.isObjectLiteralExpression(system) ? system : manual(system);
 }
 function editEntry(text: string, edit: Edit) {

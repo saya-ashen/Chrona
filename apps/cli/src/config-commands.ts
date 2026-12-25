@@ -35,6 +35,11 @@ async function rollback(id?: string) {
 }
 export function registerConfiguration(program: Command, config: Command) {
   registerInit(program);
+  config.command("types [root]").description("Print TypeScript declarations for chrona.lock > chrona.types.d.ts")
+    .action(async root => {
+      const { configTypes } = await import("./inspect");
+      console.log(await configTypes(root ?? (await import("./config-root")).configRoot()));
+    });
   for (const op of ["remove", "enable", "disable"] as const) program.command(op + " <application>")
     .action(async name => {
       if (!await (await import("./config")).controlConfig({ op, name })) await (await import("./admin")).runAdmin(op, [name]);

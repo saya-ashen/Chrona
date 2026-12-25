@@ -25,6 +25,7 @@
 
 | ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `SDK-079` | 作者用 `defineModule` 声明工具 | `defineHandlers<typeof config>` | 由工具、设置与存储声明推断参数、返回值和资源名；`agent` 为 `default`、`explicit` 或 `never` | 拒绝类型不符、旧 Agent 布尔字段、未声明资源及未授权执行源码 | `Integration` [standard-build](../../packages/host/src/runtime/standard-build.bun.test.ts) `[SDK-079]` | `implemented` |
 | `SDK-078` | Bun 模块启动时提供声明的重建函数 | `storage.prepareDerived` | 按来源顺序重建缺失或版本变化的派生目录；并发合并，重启复用，来源版本变化传递给下游 | 仅发布完整目录；失败可重试，不覆盖旧版，未准备不得读取；业务写入后增量更新由应用负责 | `Integration` [`[SDK-078]`](../../packages/host/src/runtime/script-sandbox.bun.test.ts) | `implemented` |
 | `SDK-076` | 声明临时、缓存或派生资源 | 访问具名目录 | 临时及缓存随实例结束释放，派生数据按声明版本隔离 | 缺少宿主临时根时拒绝，派生来源不得成环或使用易失资源 | `Integration` [`[SDK-076]`](../../packages/host/src/runtime/script-sandbox.bun.test.ts) | `implemented` |
 | `SDK-075` | 模块采用具名资源 | `storage.resource` | 宿主和 SDK 测试子进程按运行包传入资源声明，命名 KV、SQLite、Blob、文件树各自隔离，文件树须指定 data 或 content，只有前者可在私有数据迁移中使用 | 未声明、类型错配、越界或链接拒绝；trusted-local 仍有宿主权限 | `Integration` [`packages/app-sdk/storage.bun.test.ts`](../../packages/app-sdk/storage.bun.test.ts) `[SDK-075]` | `implemented` |

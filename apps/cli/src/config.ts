@@ -1,11 +1,11 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { capture, lockedCatalog } from "@chrona/runtime-config/workspace";
 export { capture, lockedCatalog, readInput, writeLock } from "@chrona/runtime-config/workspace";
-import { preparePackage, buildPackage } from "@chrona/host";
+import { prepareBunInputs, buildDeclaration, preparePackage, buildPackage } from "@chrona/host";
 import { join, resolve } from "node:path";
 import { getChronaDataDir } from "./start-server";
-import { moduleDeclaration, planConfiguration, reviewedBaseline, systemSelection } from "@chrona/runtime-config/plan";
-import { evaluateDeclarations, moduleSource } from "@chrona/runtime-config/declarations";
+import { standardInputs, moduleDeclaration, planConfiguration, reviewedBaseline, systemSelection } from "@chrona/runtime-config/plan";
+import { authoredModule, evaluateDeclarations, moduleSource } from "@chrona/runtime-config/declarations";
 
 type Options = { catalog?: string; update?: string[]; module?: boolean; hashes?: Record<string, string>; kernel?: Record<string, unknown> };
 import { configRoot } from "./config-root";
@@ -35,7 +35,7 @@ export async function resolvePlan(root: string, options: Options, catalog: unkno
     for (const name of missing) {
       const path = "modules/" + name + ".ts";
       snapshot.managed[name] = path;
-      snapshot.sources[path] = moduleSource({ enabled: true });
+      snapshot.sources[path] = moduleSource({});
     }
     if (missing.length) {
       evaluation = evaluateDeclarations(snapshot);
@@ -48,13 +48,20 @@ export async function resolvePlan(root: string, options: Options, catalog: unkno
   return { snapshot, evaluation, plan, draft: draft.revision };
 }
 
+function authored(root: string) {
+  return authoredModule(readFileSync(join(root, "module.config.ts"), "utf8"));
+}
 export async function prepareModule(root: string, cache: string) {
-  const { build } = moduleDeclaration(evaluateDeclarations(await capture(root, { module: true })).result);
+  if (authored(root)) return prepareBunInputs(root, cache, standardInputs(root), Bun.version);
+  const { build } = moduleDeclaration(evaluateDeclarations(await capture(root, { module: true })).result, root);
   return preparePackage(root, cache, build);
 }
 export async function buildModule(root: string, output: string, options: Options & { trustedLocal?: boolean; cache?: string; webSdk?: string }) {
-  const evaluation = evaluateDeclarations(await capture(root, { module: true }));
-  return buildPackage(root, output, moduleDeclaration(evaluation.result), options);
+  const declaration = authored(root) ? (await buildDeclaration(root, options.cache)).declaration
+    : moduleDeclaration(evaluateDeclarations(await capture(root, { module: true })).result, root);
+  const sdk = join(root, ".chrona/web-ui/build-page.js");
+  const webSdk = options.webSdk ?? (existsSync(sdk) ? sdk : undefined);
+  return buildPackage(root, output, declaration, { ...options, webSdk });
 }
 
 

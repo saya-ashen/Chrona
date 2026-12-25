@@ -72,6 +72,7 @@ function verify(directory: string) {
 }
 
 export function preparedBunInputs(project: string, cache: string | undefined, tool: string) {
+  if (files.every(file => !existsSync(join(project, file)))) return null;
   const inputs = dependencies(project);
   if (!inputs) return inputs;
   const key = inputKey(project, inputs, tool);

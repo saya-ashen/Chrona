@@ -6054,10 +6054,22 @@
                                   "additionalProperties": {
                                     "anyOf": [
                                       {
-                                        "type": [
-                                          "boolean",
-                                          "string",
-                                          "number"
+                                        "anyOf": [
+                                          {
+                                            "type": "boolean"
+                                          },
+                                          {
+                                            "type": "string"
+                                          },
+                                          {
+                                            "type": "number"
+                                          },
+                                          {
+                                            "type": "array",
+                                            "items": {
+                                              "type": "string"
+                                            }
+                                          }
                                         ]
                                       },
                                       {
@@ -6069,10 +6081,22 @@
                                             "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
                                           },
                                           "additionalProperties": {
-                                            "type": [
-                                              "boolean",
-                                              "string",
-                                              "number"
+                                            "anyOf": [
+                                              {
+                                                "type": "boolean"
+                                              },
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "number"
+                                              },
+                                              {
+                                                "type": "array",
+                                                "items": {
+                                                  "type": "string"
+                                                }
+                                              }
                                             ]
                                           }
                                         }
@@ -6128,10 +6152,22 @@
                                     "additionalProperties": {
                                       "anyOf": [
                                         {
-                                          "type": [
-                                            "boolean",
-                                            "string",
-                                            "number"
+                                          "anyOf": [
+                                            {
+                                              "type": "boolean"
+                                            },
+                                            {
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "number"
+                                            },
+                                            {
+                                              "type": "array",
+                                              "items": {
+                                                "type": "string"
+                                              }
+                                            }
                                           ]
                                         },
                                         {
@@ -6143,10 +6179,22 @@
                                               "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
                                             },
                                             "additionalProperties": {
-                                              "type": [
-                                                "boolean",
-                                                "string",
-                                                "number"
+                                              "anyOf": [
+                                                {
+                                                  "type": "boolean"
+                                                },
+                                                {
+                                                  "type": "string"
+                                                },
+                                                {
+                                                  "type": "number"
+                                                },
+                                                {
+                                                  "type": "array",
+                                                  "items": {
+                                                    "type": "string"
+                                                  }
+                                                }
                                               ]
                                             }
                                           }
@@ -6465,6 +6513,17 @@
                       "minLength": 1,
                       "maxLength": 256
                     }
+                  },
+                  "optionalFeatures": {
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string"
+                    },
+                    "additionalProperties": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 120
+                    }
                   }
                 },
                 "required": [
@@ -6694,10 +6753,22 @@
                                   "additionalProperties": {
                                     "anyOf": [
                                       {
-                                        "type": [
-                                          "boolean",
-                                          "string",
-                                          "number"
+                                        "anyOf": [
+                                          {
+                                            "type": "boolean"
+                                          },
+                                          {
+                                            "type": "string"
+                                          },
+                                          {
+                                            "type": "number"
+                                          },
+                                          {
+                                            "type": "array",
+                                            "items": {
+                                              "type": "string"
+                                            }
+                                          }
                                         ]
                                       },
                                       {
@@ -6709,10 +6780,22 @@
                                             "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
                                           },
                                           "additionalProperties": {
-                                            "type": [
-                                              "boolean",
-                                              "string",
-                                              "number"
+                                            "anyOf": [
+                                              {
+                                                "type": "boolean"
+                                              },
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "number"
+                                              },
+                                              {
+                                                "type": "array",
+                                                "items": {
+                                                  "type": "string"
+                                                }
+                                              }
                                             ]
                                           }
                                         }
@@ -6768,10 +6851,22 @@
                                     "additionalProperties": {
                                       "anyOf": [
                                         {
-                                          "type": [
-                                            "boolean",
-                                            "string",
-                                            "number"
+                                          "anyOf": [
+                                            {
+                                              "type": "boolean"
+                                            },
+                                            {
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "number"
+                                            },
+                                            {
+                                              "type": "array",
+                                              "items": {
+                                                "type": "string"
+                                              }
+                                            }
                                           ]
                                         },
                                         {
@@ -6783,10 +6878,22 @@
                                               "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
                                             },
                                             "additionalProperties": {
-                                              "type": [
-                                                "boolean",
-                                                "string",
-                                                "number"
+                                              "anyOf": [
+                                                {
+                                                  "type": "boolean"
+                                                },
+                                                {
+                                                  "type": "string"
+                                                },
+                                                {
+                                                  "type": "number"
+                                                },
+                                                {
+                                                  "type": "array",
+                                                  "items": {
+                                                    "type": "string"
+                                                  }
+                                                }
                                               ]
                                             }
                                           }
@@ -6983,6 +7090,17 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 256
+              }
+            },
+            "optionalFeatures": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
               }
             },
             "description": {
@@ -12541,6 +12659,12 @@
             "type": "string"
           },
           "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "authorizedAccounts": {
+          "type": "array",
+          "items": {
             "type": "string"
           }
         }

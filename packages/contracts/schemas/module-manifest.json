@@ -44,6 +44,17 @@
         "maxLength": 256
       }
     },
+    "optionalFeatures": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 120
+      }
+    },
     "optional": {
       "description": "Optional integrations disabled when incompatible.",
       "type": "object",
@@ -407,12 +418,67 @@
           {
             "type": "object",
             "properties": {
+              "description": {
+                "type": "string",
+                "minLength": 1
+              },
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "module",
+                  "workspace",
+                  "device"
+                ]
+              },
+              "apply": {
+                "type": "string",
+                "enum": [
+                  "immediate",
+                  "next-task",
+                  "reload",
+                  "restart",
+                  "rebuild",
+                  "migrate",
+                  "maintenance"
+                ]
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1
+              },
+              "itemKey": {
+                "type": "string",
+                "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+              },
+              "schema": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/__schema3"
+                }
+              }
+            },
+            "required": [
+              "description",
+              "scope",
+              "apply",
+              "title",
+              "schema"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
               "type": {
                 "type": "string",
                 "enum": [
                   "boolean",
                   "string",
-                  "number"
+                  "number",
+                  "strings"
                 ]
               },
               "min": {
@@ -453,17 +519,41 @@
                 ]
               },
               "default": {
-                "type": [
-                  "boolean",
-                  "string",
-                  "number"
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
                 ]
               },
               "example": {
-                "type": [
-                  "boolean",
-                  "string",
-                  "number"
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
                 ]
               }
             },
@@ -525,7 +615,8 @@
                       "enum": [
                         "boolean",
                         "string",
-                        "number"
+                        "number",
+                        "strings"
                       ]
                     },
                     "min": {
@@ -567,10 +658,22 @@
                     "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
                   },
                   "additionalProperties": {
-                    "type": [
-                      "boolean",
-                      "string",
-                      "number"
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
                     ]
                   }
                 }
@@ -584,10 +687,22 @@
                     "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
                   },
                   "additionalProperties": {
-                    "type": [
-                      "boolean",
-                      "string",
-                      "number"
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
                     ]
                   }
                 }
@@ -707,6 +822,10 @@
           {
             "type": "object",
             "properties": {
+              "accounts": {
+                "type": "string",
+                "minLength": 1
+              },
               "name": {
                 "type": "string",
                 "pattern": "^[a-z][a-z0-9_]{1,40}$"
@@ -1041,6 +1160,37 @@
           },
           "additionalProperties": {
             "$ref": "#/$defs/__schema2"
+          }
+        }
+      ]
+    },
+    "__schema3": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/__schema3"
+          }
+        },
+        {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/__schema3"
           }
         }
       ]
