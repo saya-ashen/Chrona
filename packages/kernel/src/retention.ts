@@ -3,6 +3,7 @@ import type { StewardPorts } from "./ports";
 
 const HOUR_MS = 3600_000;
 const HISTORY_MS = 7 * 24 * HOUR_MS;
+const SUCCESS_RUN_MS = 24 * HOUR_MS;
 const RECEIPT_MS = 90 * 24 * HOUR_MS;
 const EXPIRED_RECEIPT = "Receipt expired after 90 days; this key remains consumed. Use a new key only for an explicitly authorized new action.";
 const DELETE_BATCH = 500;
@@ -80,6 +81,19 @@ async function expirePayloads(db: StewardPorts["db"], cutoff: Date) {
 }
 
 /** The row identity and ACK columns also answer replays and withdrawal lookups. */
+async function expireCompletionPayloads(db: StewardPorts["db"], cutoff: Date) {
+  let total = 0;
+  for (let batch = 0; batch < MAX_BATCHES; batch++) {
+    const changed = await db.$executeRaw(Prisma.sql`UPDATE "RunEvent" SET "payload" = '{}'
+      WHERE rowid IN (SELECT e.rowid FROM "RunEvent" e JOIN "Run" r ON r."id" = e."runId"
+        WHERE e."kind" = 'completion' AND e."createdAt" < ${cutoff} AND ${stoppedRun(cutoff)}
+        ORDER BY e."createdAt", e.rowid LIMIT ${DELETE_BATCH})`);
+    total += changed;
+    if (changed < DELETE_BATCH) break;
+  }
+  return total;
+}
+
 async function expireFactPayloads(db: StewardPorts["db"], cutoff: Date) {
   let total = 0;
   for (let batch = 0; batch < MAX_BATCHES; batch++) {
@@ -126,7 +140,8 @@ export async function pruneHistory(db: StewardPorts["db"], now: Date) {
     // -1 is used both before execution and for uncertain/failed delivery. There
     // is no finishedAt on ModuleRun, so it is never an age-only candidate.
     const runs = await deleteBatch(db, Prisma.sql`"ModuleRun"`, Prisma.sql`
-      "createdAt" < ${cutoff} AND "firedAt" < ${cutoff} AND "exitCode" >= 0
+      (("exitCode" = 0 AND "createdAt" < ${new Date(at - SUCCESS_RUN_MS)} AND "firedAt" < ${new Date(at - SUCCESS_RUN_MS)}) OR
+       ("exitCode" <> 0 AND "createdAt" < ${cutoff} AND "firedAt" < ${cutoff})) AND "exitCode" >= 0
       AND NOT EXISTS (SELECT 1 FROM "ModuleInvocation" i WHERE i."id" = "ModuleRun"."triggerId" AND
         (${unresolvedInvocation} OR (i."runId" IS NOT NULL AND NOT EXISTS
           (SELECT 1 FROM "Run" r WHERE r."id" = i."runId" AND ${stoppedRun(cutoff)}))))
@@ -145,9 +160,9 @@ export async function pruneHistory(db: StewardPorts["db"], now: Date) {
             OR (newer."createdAt" = old."createdAt" AND newer."activationId" > old."activationId"))))`);
     const events = await deleteBatch(db, Prisma.sql`"RunEvent"`, Prisma.sql`
       "createdAt" < ${cutoff} AND EXISTS (SELECT 1 FROM "Run" r WHERE r."id" = "RunEvent"."runId" AND ${stoppedRun(cutoff)})
-      AND NOT ("kind" = 'completion' AND EXISTS (SELECT 1 FROM "AgentRunProvider" p
-        WHERE p."runId" = "RunEvent"."runId" AND p."kind" = 'completion'))`);
+      AND "kind" <> 'completion'`);
     const facts = await expireFactPayloads(db, cutoff);
+    await expireCompletionPayloads(db, new Date(at - RECEIPT_MS));
     await expirePayloads(db, new Date(at - RECEIPT_MS));
     const audit = await deleteBatch(db, Prisma.sql`"Audit"`, Prisma.sql`"createdAt" < ${cutoff} AND "kind" IN (${Prisma.join(LOG_KINDS)})`);
     return { calls, invocations, runs, results, events, facts, audit };

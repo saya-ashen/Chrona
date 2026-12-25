@@ -81,14 +81,17 @@ test("seven-day boundary is strict for every expiring model; current failure-pol
     await f.result(name, "old", at);
   }
   await f.result("current-policy", "new");
-  expect(await pruneHistory(f.db, now)).toEqual({ calls: 1, invocations: 1, runs: 1, results: 1, events: 1, facts: 1, audit: 1 });
+  expect(await pruneHistory(f.db, now)).toEqual({ calls: 1, invocations: 1, runs: 2, results: 1, events: 1, facts: 1, audit: 1 });
   const retainedRows = await Promise.all([
     f.db.moduleInvocation.findMany({ select: { id: true }, orderBy: { id: "asc" } }),
     f.db.moduleCall.findMany({ select: { id: true }, orderBy: { id: "asc" } }),
     f.db.moduleRun.findMany({ select: { id: true }, orderBy: { id: "asc" } }),
     f.db.audit.findMany({ select: { id: true }, orderBy: { id: "asc" } }),
   ]);
-  for (const rows of retainedRows) expect(rows).toEqual([{ id: "boundary" }, { id: "new" }]);
+  expect(retainedRows[0]).toEqual([{ id: "boundary" }, { id: "new" }]);
+  expect(retainedRows[1]).toEqual([{ id: "boundary" }, { id: "new" }]);
+  expect(retainedRows[2]).toEqual([{ id: "new" }]);
+  expect(retainedRows[3]).toEqual([{ id: "boundary" }, { id: "new" }]);
   const facts = await f.db.kernelFact.findMany({ orderBy: { id: "asc" } });
   expect(facts).toHaveLength(3);
   expect(facts[0]?.payload).toMatchObject({ type: "lifecycle" });
@@ -152,6 +155,25 @@ test("ModuleRun -1 and delivery claims stay; model accounting/replay and unknown
   expect(await f.db.moduleRun.count()).toBe(4);
   expect(await f.db.moduleCall.findUnique({ where: { id: "model-executed" } })).not.toBeNull();
   expect(await f.db.moduleCall.findUnique({ where: { id: "model-failed" } })).not.toBeNull();
+});
+
+test("successful module runs expire after one day while recent and failed runs remain", async () => {
+  const f = await fixture(), expired = new Date(now.getTime() - 25 * 3600_000), recent = new Date(now.getTime() - 23 * 3600_000);
+  await f.moduleRun("expired-success", { createdAt: expired, firedAt: expired, exitCode: 0 });
+  await f.moduleRun("recent-success", { createdAt: recent, firedAt: recent, exitCode: 0 });
+  await f.moduleRun("old-failure", { createdAt: expired, firedAt: expired, exitCode: 1 });
+  expect(await pruneHistory(f.db, now)).toMatchObject({ runs: 1 });
+  expect(await f.db.moduleRun.findUnique({ where: { id: "expired-success" } })).toBeNull();
+  expect(await f.db.moduleRun.findUnique({ where: { id: "recent-success" } })).not.toBeNull();
+  expect(await f.db.moduleRun.findUnique({ where: { id: "old-failure" } })).not.toBeNull();
+});
+
+test("old completion events keep their identity but release the retained result", async () => {
+  const f = await fixture(), expired = new Date("2026-07-01T00:00:00Z");
+  await f.run("completion-run", { endedAt: expired, createdAt: expired });
+  await f.event("completion-run", 1, { kind: "completion", payload: { text: "large result" }, createdAt: expired });
+  await pruneHistory(f.db, now);
+  expect(await f.db.runEvent.findUnique({ where: { runId_sequence: { runId: "completion-run", sequence: 1 } } })).toMatchObject({ payload: {} });
 });
 
 test("failure-policy deduplication keeps every current/unmatched epoch receipt including same-hash resume", async () => {
