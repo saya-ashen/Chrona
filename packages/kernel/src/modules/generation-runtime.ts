@@ -44,6 +44,44 @@ export async function recoveryTarget(tx: Prisma.TransactionClient, workspaceId: 
   return withConfiguration(row, row.publications[0]?.details);
 }
 
+function observedStatus(observed: boolean, required: boolean, status?: string, registration?: string) {
+  if (status === "rolled-back") return status;
+  if (registration === "failed") return "registration-failed";
+  if (status === "failed") return status;
+  if ((required || registration) && registration !== "ready") return "awaiting-registration";
+  return observed ? "verified" : "awaiting-verification";
+}
+function groupStatus(rows: { status: string }[]) {
+  if (!rows.length) return "configured";
+  const states = new Set(rows.map(item => item.status));
+  for (const state of ["registration-failed", "failed", "rolled-back", "unknown", "awaiting-registration"]) if (states.has(state)) return state;
+  return states.size === 1 && states.has("verified") ? "observed" : "awaiting-verification";
+}
+type Publication = Prisma.PublicationGetPayload<{ include: { generation: true } }>;
+type PublicationDetails = Prisma.JsonObject & { activations: Record<string, string>; planId: string; source: string; configured: string[] };
+export async function publicationVerification(db: Prisma.TransactionClient, workspaceId: string, records: Publication[]) {
+  const ids = new Set(records.flatMap(row => Object.values((row.details as PublicationDetails).activations)));
+  const outcomes = await db.moduleActivation.findMany({ where: { activationId: { in: [...ids] }, module: { workspaceId } }, select: {
+    activationId: true, candidateHash: true, status: true, observedCapabilities: true, checks: true, nextAction: true, updatedAt: true,
+    module: { select: { name: true } },
+  } });
+  const byId = new Map(outcomes.map(row => [row.activationId, row]));
+  return records.map(row => {
+    const { manifest: { selected }, digest, revision } = withConfiguration(row.generation, row.details);
+    const details = row.details as PublicationDetails;
+    const observations = selected.filter(item => item.enabled).map(({ name, hash, registration: required }) => {
+      const observed = (row.observed as Record<string, string>)[name] === hash;
+      const id = details.activations[name];
+      if (!id) return { name, status: observedStatus(observed, required) };
+      const result = byId.get(id);
+      if (result?.module.name !== name || result.candidateHash !== hash) return { name, status: "unknown" };
+      const registration = (result.checks as { registration?: { state: string } }).registration;
+      return { name, ...result, registration, status: observedStatus(observed, required, result.status, registration?.state) };
+    });
+    return { row, details, selected, digest, revision, observations, status: groupStatus(observations) };
+  });
+}
+
 type Lookup = { moduleId: string; hash: string; allowFenced?: boolean } | { workspaceId: string };
 type Member = { id: string; workspaceId: string; name: string; hash: string; spec: string; enabled: number;
   generationId: string; digest: string; declaration: string; contract: string };

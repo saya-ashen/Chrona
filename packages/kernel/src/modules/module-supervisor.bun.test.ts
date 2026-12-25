@@ -538,6 +538,28 @@ test("[KERNEL-245] a projected active row cannot run outside the selected genera
   await expect(f.deliver()).rejects.toThrow("not active");
 });
 
+test("[KERNEL-243] [KERNEL-232] history and stability wait for unchanged members to serve the new publication", async () => {
+  const f = await fixture({ handler: async () => ({ result: "ok" }) });
+  const { currentGeneration } = await import("./generation-preview");
+  const { activateIn } = await import("./module-generation");
+  const { storeTestModuleMaterial } = await import("../__testing__/module-release-test-fixture");
+  const { workspaceId } = f.module, context = moduleContext(f.ports, workspaceId);
+  const current = () => currentGeneration(f.ports, workspaceId);
+  await f.deliver();
+  const previous = (await current()).stableGenerationId;
+  const other = await f.db.module.create({ data: { workspaceId, name: "other" } });
+  const manifest = { ...f.manifest, name: other.name }, hash = await storeTestModuleMaterial(context.platform, manifest);
+  await f.db.moduleVersion.create({ data: { moduleId: other.id, hash, manifest, status: "approved", source: "user", intent: {}, report: {} } });
+  await f.db.$transaction(tx => activateIn(context, tx, { moduleId: other.id, hash, reason: "activate" }));
+  await f.supervisor.deliver(other.id, hash, event);
+  const pending = await current();
+  expect(pending).toMatchObject({ stableGenerationId: previous, last: { status: "awaiting-verification", observations: [
+    { name: "example", status: "awaiting-verification" }, { name: "other", status: "verified" },
+  ] } });
+  await f.deliver();
+  expect(await current()).toMatchObject({ stableGenerationId: pending.generationId, last: { status: "observed" } });
+});
+
 test("[KERNEL-243] [KERNEL-241] only a successful business event sent with new settings verifies that revision", async () => {
   const { activateGeneration } = await import("./module-generation");
   const { buildGeneration } = await import("./generation-store");

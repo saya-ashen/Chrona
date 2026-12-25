@@ -1,6 +1,6 @@
 import { buildGeneration, currentRelease, readConfiguration, contractDigest, storedConfiguration } from "./generation-store";
 import { applySettings } from "./module-generation";
-import { recoveryTarget, withConfiguration } from "./generation-runtime";
+import { recoveryTarget, publicationVerification } from "./generation-runtime";
 import { generationProgress } from "./generation-progress";
 import { currentKernelSettings } from "../settings";
 import type { Prisma } from "@chrona/db";
@@ -57,49 +57,16 @@ export async function generationPreview(ports: StewardPorts, workspaceId: string
   return { platform: process.platform + "-" + process.arch, ...state, releases };
 }
 
-function observedStatus(status: string, registration: string | undefined, required: boolean) {
-  if (status === "rolled-back") return status;
-  if (registration === "failed") return "registration-failed";
-  if (status === "failed") return status;
-  if ((required || registration) && registration !== "ready") return "awaiting-registration";
-  return status;
-}
-function groupStatus(rows: { status: string }[]) {
-  if (!rows.length) return "configured";
-  const states = new Set(rows.map(item => item.status));
-  for (const state of ["registration-failed", "failed", "rolled-back", "unknown", "awaiting-registration"]) if (states.has(state)) return state;
-  if (states.size !== 1 || !states.has("verified")) return "awaiting-verification";
-  return "observed";
-}
 export async function generationHistory(db: Prisma.TransactionClient, workspaceId: string, take?: number) {
-  const records = await db.publication.findMany({ where: { generation: { workspaceId } }, orderBy: { createdAt: "desc" },
+  const records = await db.publication.findMany({ where: { workspaceId }, orderBy: { createdAt: "desc" },
     take, distinct: take ? ["generationId"] : undefined, include: { generation: true } });
-  const ids = records.flatMap(row => Object.values((row.details as { activations?: Record<string, string> }).activations ?? {}));
-  const outcomes = await db.moduleActivation.findMany({ where: { activationId: { in: ids }, module: { workspaceId } }, select: {
-    activationId: true, status: true, observedCapabilities: true, checks: true, nextAction: true, updatedAt: true, module: { select: { name: true } },
-  } });
-  const byId = new Map(outcomes.map(row => [row.activationId, row]));
-  return records.map(row => {
-    const details = row.details as { activations?: Record<string, string>; registrations?: string[]; configured?: string[] };
-    const observations = Object.entries(details.activations ?? {}).map(([name, id]) => {
-      const result = byId.get(id);
-      if (result?.module.name !== name) return { name, status: "unknown" };
-      const registration = (result.checks as { registration?: { state: string } }).registration;
-      const capabilities = result.observedCapabilities;
-      const verified = Array.isArray(capabilities) && capabilities.some(key => typeof key === "string" &&
-        key !== "activated" && key !== "register" && !(name === "web" && key === "tool:page-set"));
-      const status = result.status === "verified" && !verified ? "awaiting-verification" : result.status;
-      return { name, ...result, registration, status: observedStatus(status, registration?.state, !!details.registrations?.includes(name)) };
-    });
-    const { selected } = withConfiguration(row.generation, row.details).manifest;
-    for (const name of details.configured ?? []) {
-      if (observations.some(item => item.name === name)) continue;
-      const observed = (row.observed as Record<string, string>)[name];
-      const verified = observed && selected.some(item => item.name === name && item.hash === observed);
-      observations.push({ name, status: verified ? "verified" : "awaiting-verification" });
-    }
+  const verification = await publicationVerification(db, workspaceId, records);
+  return verification.map(({ row, details: { planId, ...details }, selected, revision, digest, observations, status }) => {
     const { id, createdAt, generationId, previousId, baseline } = row;
-    return { id, createdAt, generationId, previousId, baseline, details: row.details, observations, status: groupStatus(observations),
+    const activations = Object.fromEntries(Object.entries(details.activations).filter(([name]) => observations.some(item => item.name === name)));
+    const registrations = selected.filter(item => item.enabled && item.registration).map(item => item.name);
+    return { id, createdAt, generationId, previousId, baseline, observations, status,
+      details: { ...details, activations, registrations, configuration: { digest, revision, planId, operationId: id } },
       members: selected.map(({ name, hash, enabled }) => ({ name, hash, enabled })) };
   });
 }
@@ -123,22 +90,22 @@ export async function currentGeneration(ports: StewardPorts, workspaceId: string
   ] as const);
   const last = records.at(0), progress = await generationProgress(ports, workspaceId);
   if (!last) return { baseline, last: null, progress };
-  const details = last.details as { configuration?: { revision: string; planId: string }; configured?: string[] };
+  const { details } = last;
   const observations = last.observations.map(item => ({
     name: item.name, status: item.status, ...("updatedAt" in item ? {
       at: item.updatedAt.toISOString(), registration: item.registration?.state, capabilities: item.observedCapabilities,
     } : {}),
   }));
   const history = records.map(row => ({ generationId: row.generationId, at: row.createdAt.toISOString(),
-    status: row.status, source: (row.details as { source: string }).source }));
+    status: row.status, source: row.details.source }));
   const members = last.members.map(member => {
     const row = modules.find(item => item.name === member.name);
     return { ...member, status: row?.status, hold: row?.runtimeHold };
   });
   return { baseline, generationId, stableGenerationId, progress, members, history, last: { baseline: last.baseline,
     current: publicationId === last.id && baseline === last.baseline, status: last.status,
-    at: last.createdAt.toISOString(), revision: details.configuration?.revision,
-    planId: details.configuration?.planId, configured: details.configured, observations } };
+    at: last.createdAt.toISOString(), revision: details.configuration.revision,
+    planId: details.configuration.planId, configured: details.configured, observations } };
 }
 type ManagedChange = { revision: string; baseline: string } & ({ change: Edit | Edit[] } | { kernel: object });
 type Historical = { generationId: string; baseline: string };

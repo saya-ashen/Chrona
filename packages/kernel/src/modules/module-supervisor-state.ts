@@ -1,5 +1,6 @@
 import type { Prisma } from "@chrona/db";
 import { moduleRuntimeParams, resolveSettings, RUN_LIMITS } from "@chrona/contracts/steward";
+import { publicationVerification, runtimeMembers } from "./generation-runtime";
 import { moduleModelSettings } from "../settings";
 import { CallError } from "./module-call-error";
 import type { ModuleCall, moduleCallReplySchema, ModuleEvent, ModuleManifest, moduleEventReplySchema } from "@chrona/contracts/steward";
@@ -257,21 +258,17 @@ export async function validateTrigger(ports: StewardPorts, instance: Instance, e
 
 /** Only evidence belonging to the selected publication can promote it. */
 export async function promoteStable(tx: Prisma.TransactionClient, workspaceId: string) {
-  await tx.$executeRaw`UPDATE Workspace AS w SET stableGenerationId=p.generationId
-    FROM Publication p JOIN Generation g ON g.workspaceId=p.workspaceId AND g.id=p.generationId
-    WHERE w.id=${workspaceId} AND w.id=p.workspaceId AND w.publicationId=p.id
-      AND w.stableGenerationId IS NOT p.generationId
-      AND EXISTS (SELECT 1 FROM json_each(coalesce(p.details->'$.applied.manifest',g.manifest), '$.selected') s WHERE s.value->>'enabled')
-      AND NOT EXISTS (
-        SELECT 1 FROM json_each(coalesce(p.details->'$.applied.manifest',g.manifest), '$.selected') s
-        LEFT JOIN Module m ON m.workspaceId=p.workspaceId AND m.name=s.value->>'name'
-        LEFT JOIN ModuleActivation a ON a.activationId=(SELECT activationId FROM ModuleActivation
-          WHERE moduleId=m.id AND candidateHash=m.activeHash ORDER BY createdAt DESC, activationId DESC LIMIT 1)
-        WHERE s.value->>'enabled' AND (m.status IS NOT 'active' OR m.runtimeHold IS NOT NULL OR m.dataSchema IS NOT (s.value->>'schema')
-          OR NOT EXISTS (SELECT 1 FROM ModuleVersion v WHERE v.moduleId=m.id AND v.hash=m.activeHash AND v.status='approved') OR m.activeHash IS NOT (s.value->>'hash')
-          OR json_extract(p.observed, '$.' || m.name) IS NOT m.activeHash OR a.status='failed'
-          OR ((s.value->>'registration') AND json_extract(a.checks, '$.registration.state') IS NOT 'ready'))
-      )`;
+  const { publicationId, stableGenerationId } = await tx.workspace.findUniqueOrThrow({ where: { id: workspaceId },
+    select: { publicationId: true, stableGenerationId: true } });
+  if (!publicationId) return;
+  const publication = await tx.publication.findUniqueOrThrow({ where: { id: publicationId, workspaceId }, include: { generation: true } });
+  if (publication.generationId === stableGenerationId) return;
+  const [verification] = await publicationVerification(tx, workspaceId, [publication]);
+  if (verification.status !== "observed") return;
+  // Only approved, active members matching this publication's hash and schema can become stable.
+  const active = await runtimeMembers(tx, { workspaceId });
+  if (active.length !== verification.observations.length) return;
+  await tx.workspace.update({ where: { id: workspaceId, publicationId }, data: { stableGenerationId: publication.generationId } });
 }
 
 async function observePublication(ports: StewardPorts, instance: Instance, event: ModuleEvent, id: string) {

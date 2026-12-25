@@ -9,14 +9,19 @@ import { moduleManifestSchema, resolveKernelSettings, validateSettings } from "@
 import { moduleVersionGit, type ModuleContext } from "./module-context";
 import type { Snapshot } from "@chrona/runtime-config/declarations";
 
-export async function installedGeneration(tx: Prisma.TransactionClient, workspaceId: string) {
+export async function runtimeProjection(tx: Prisma.TransactionClient, workspaceId: string) {
   const modules = await tx.module.findMany({ where: { workspaceId, activeHash: { not: null } }, orderBy: { name: "asc" },
     select: { id: true, name: true, status: true, runtimeHold: true, activeHash: true, activationId: true, dataSchema: true } });
   const { settings, publicationId, stableGenerationId } = await tx.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
-  const publication = publicationId ? await tx.publication.findUniqueOrThrow({ where: { id: publicationId, workspaceId } }) : null;
   const { moduleSettings, generationRevision } = settings as { moduleSettings?: unknown; generationRevision?: string };
   const baseline = createHash("sha256").update(JSON.stringify([workspaceId, publicationId, modules, moduleSettings, generationRevision, currentKernelSettings(settings)])).digest("hex");
-  return { baseline, modules, stableGenerationId, generationId: publication?.generationId ?? null, publicationId };
+  return { baseline, modules, stableGenerationId, publicationId };
+}
+export async function installedGeneration(tx: Prisma.TransactionClient, workspaceId: string) {
+  const state = await runtimeProjection(tx, workspaceId);
+  const publication = state.publicationId ? await tx.publication.findUniqueOrThrow({ where: { id: state.publicationId, workspaceId },
+    select: { generationId: true } }) : null;
+  return { ...state, generationId: publication?.generationId ?? null };
 }
 
 import { contractDigest, generationKey, type GenerationManifest } from "./generation-runtime";
@@ -78,10 +83,9 @@ export async function commitGeneration(tx: Prisma.TransactionClient, context: Mo
     (previous?.details as { previousWeb?: string } | undefined)?.previousWeb;
   const createdAt = new Date(Math.max(context.now().getTime(), (previous?.createdAt.getTime() ?? 0) + 1));
   await tx.workspace.update({ where: { id: workspaceId }, data: { publicationId: operationId } });
-  await tx.publication.create({ data: { id: operationId, workspaceId, generationId, previousId: state.generationId, baseline: state.baseline,
+  const { baseline } = await runtimeProjection(tx, workspaceId);
+  await tx.publication.create({ data: { id: operationId, workspaceId, generationId, previousId: state.generationId, baseline,
     details: previousWeb ? { ...input.details, previousWeb } : input.details, createdAt } });
-  const { baseline } = await installedGeneration(tx, workspaceId);
-  await tx.publication.update({ where: { id: operationId }, data: { baseline } });
   await tx.audit.create({ data: { workspaceId, actorKey: input.actorKey, kind: "generation_activated", subjectId: generationId,
     details: { operationId, previousId: state.generationId } } });
   return { generationId, baseline };
