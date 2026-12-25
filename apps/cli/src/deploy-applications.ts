@@ -1,34 +1,30 @@
-import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { evaluateDeclarations } from "@chrona/runtime-config/declarations";
-import { confirmAction } from "./confirm-action";
 import { isDeepStrictEqual } from "node:util";
-import { listenPaths, matchesContract, moduleManifestSchema, secretNames } from "@chrona/contracts/steward";
+import { matchesContract, moduleManifestSchema } from "@chrona/contracts/steward";
 import { buildPending, moduleContext, moduleGitHash, moduleSupervisor, moduleVersionGit, proposeInitialGit, rejectionSummary } from "@chrona/kernel";
+import { evaluateDeclarations } from "@chrona/runtime-config/declarations";
 import { readRepository, repositoryAt, selectEntry, sourceIdentity, withEntry } from "@chrona/runtime-config/repository";
 import type { systemSelection } from "@chrona/runtime-config/plan";
 import { capture, type ApplicationLock, type SystemLock } from "@chrona/runtime-config/workspace";
-import { withModuleSource, type ModuleSourceItem } from "./inspect-source";
+import { applicationSummary } from "./application-summary";
+import { confirmAction } from "./confirm-action";
+import { withInstalledDatabase, withModuleSource, type ModuleSourceItem } from "./inspect-source";
 import type { prepareChronaRuntime } from "./runtime";
-import { fetchSetupRelease } from "./setup-git";
+import { withSetupRepository } from "./setup-git";
 
 type Runtime = Awaited<ReturnType<typeof prepareChronaRuntime>>;
 type Context = ReturnType<typeof moduleContext>;
 const workspaceId = "ws_default";
 
-
-async function submitGit(context: Context, item: ModuleSourceItem, web?: string) {
+async function submitGit(context: Context, { item, checkout }: Pending, web?: string) {
   const { source, commit, repository, root, digest } = item;
   const { name } = item.declaration.manifest;
-  const dir = dirname(root);
-  if (item.kind === "package") {
-    if (!existsSync(join(dir, `${name}.bundle`))) throw new Error(`No matching Git bundle for ${name}`);
-    return fetchSetupRelease(context, name, commit!, { retry: true, root: dir, prepared: { url: repository!, digest, web } });
-  }
+  const dir = checkout ?? dirname(root);
+  const runtime = checkout ? { root: dirname(root), digest } : undefined;
   const branch = source === "official" ? "main" : "git" in source ? source.branch : undefined;
   const upstream = branch && repository?.startsWith("https:") ? { url: repository.replace(/\.git$/, ""), branch } : undefined;
-  return proposeInitialGit(context, { name, commit: commit!, upstream, root: dirname(dir), dir: basename(dir), retry: true, prepare: { web } });
+  return proposeInitialGit(context, { name, commit: commit!, upstream, runtime, root: dirname(dir), dir: basename(dir), retry: true, prepare: { web } });
 }
 async function submitPackage(runtime: Runtime, item: ModuleSourceItem, web?: string) {
   const { ports, service } = runtime.steward;
@@ -74,33 +70,20 @@ function verifyLock(pin: ApplicationLock, version: Awaited<ReturnType<typeof sub
     throw new Error("Application material differs from chrona.lock. Review the source and update explicitly.");
   }
 }
-type Pending = { item: ModuleSourceItem; pin?: ApplicationLock };
-function summary(config: Config, { item }: Pending) {
-  const { manifest, build } = item.declaration;
-  const { name, version, admin, uses, effects, packages, publicListen, data } = manifest;
-  const source = sourceIdentity(config, config.modules[name]!.source);
-  const oauth = manifest.secrets.flatMap(s => typeof s === "object" && s.oauth ? [s.name] : []);
-  const list = (items: string[]) => items.join(", ") || "无";
-  return [
-    `${name} ${version}  来源 ${JSON.stringify(source)}${item.commit ? " @ " + item.commit : ""}`,
-    `  材料 ${item.digest}  数据格式 ${data.schema}  构建 ${list(build.map(step => step.type + " " + step.toolchain))}`,
-    `  管理员 ${admin ? "是" : "否"}  凭据 ${list(secretNames(manifest))}  OAuth ${list(oauth)}  系统程序 ${list(packages)}`,
-    `  监听 ${list(listenPaths(manifest))}  公开入口 ${list(publicListen ?? [])}  操作 ${list(effects)}`,
-    `  调用 ${list(uses)}`,
-  ].join("\n");
-}
-async function installReviewed(runtime: Runtime, config: Config, pending: Pending[], hashes: Record<string, string>, yes: boolean) {
-  if (!pending.length) return;
-  const preview = pending.map(entry => summary(config, entry)).join("\n");
-  await confirmAction(preview + "\n应用会以当前系统用户的权限运行。确认准备、检查并批准以上应用，检查通过后应用到当前配置？", yes);
+type Pending = { item: ModuleSourceItem; pin?: ApplicationLock; checkout?: string };
+export type InstallApplications = (runtime: Runtime) => Promise<Record<string, string>>;
+async function installReviewed(runtime: Runtime, pending: Pending[], hashes: Record<string, string>) {
+  await moduleSupervisor(runtime.steward.ports).stop();
   const context = moduleContext(runtime.steward.ports, workspaceId);
-  for (const { item, pin } of pending) {
+  for (const entry of pending) {
+    const { item, pin } = entry;
     if (item.kind === "source" && !item.commit && evaluateDeclarations(await capture(item.root, { module: true })).revision !== item.digest) {
       throw new Error("Application source changed during confirmation");
     }
-    const candidate = item.commit ? await submitGit(context, item, hashes.web) : await submitPackage(runtime, item, hashes.web);
+    const candidate = item.commit ? await submitGit(context, entry, hashes.web) : await submitPackage(runtime, item, hashes.web);
     hashes[item.declaration.manifest.name] = (await approve(runtime, candidate, item, pin)).hash;
   }
+  return hashes;
 }
 type Config = ReturnType<typeof systemSelection.parse>;
 export function lockedSelection(config: Config, spec: Config["modules"][string], previous?: ApplicationLock) {
@@ -108,8 +91,8 @@ export function lockedSelection(config: Config, spec: Config["modules"][string],
   if (!spec.version || matchesContract(previous.version, spec.version)) return previous;
 }
 type Indexes = Map<string, Awaited<ReturnType<typeof readRepository>>>;
-async function resolveItem(input: { config: Config; root: string }, indexes: Indexes, name: string, pin: ApplicationLock | undefined,
-  use: (item: ModuleSourceItem) => Promise<void>) {
+async function resolveItem<T>(input: { config: Config; root: string }, indexes: Indexes, name: string, pin: ApplicationLock | undefined,
+  use: (item: ModuleSourceItem) => Promise<T>) {
   const { config, root } = input, spec = config.modules[name]!;
   const declared = spec.source ?? config.defaultSource ?? "official";
   const options = { name, root, version: pin?.version ?? spec.version };
@@ -125,39 +108,49 @@ async function resolveItem(input: { config: Config; root: string }, indexes: Ind
   console.log(`${name} ${entry.version} (${declared}, SHA-256 ${entry.sha256})`);
   return withEntry(repo, entry, directory => withModuleSource({ package: directory }, { ...options, version: entry.version }, use));
 }
-export async function prepareApplications(runtime: Runtime, input: {
+function approvedVersion(name: string, hash: string) {
+  return withInstalledDatabase(db => db.moduleVersion.findFirst({ where: { module: { workspaceId, name }, hash, status: "approved" } }));
+}
+export async function withReviewedApplications<T>(input: {
   config: Config; root: string; lock?: SystemLock; refresh: Set<string>;
-}, yes: boolean) {
+}, yes: boolean, use: (install: InstallApplications) => Promise<T>) {
   const { config, lock, refresh } = input;
   const { modules } = config;
-  const { ports } = runtime.steward;
-  await moduleSupervisor(ports).stop();
   const hashes: Record<string, string> = {};
   const indexes: Indexes = new Map();
   const names = Object.keys(modules).sort((a, b) => Number(b === "web") - Number(a === "web"));
   const pending: Pending[] = [];
   // Keep temporary downloads and Git checkouts alive until the whole selection has been reviewed.
-  async function review(index: number): Promise<void> {
+  async function review(index: number): Promise<T> {
     const name = names[index];
-    if (!name) return installReviewed(runtime, config, pending, hashes, yes);
+    if (!name) {
+      if (pending.length) {
+        const preview = pending.map(({ item }) => applicationSummary(item.declaration,
+          sourceIdentity(config, modules[item.declaration.manifest.name]!.source), item.digest, item.commit));
+        await confirmAction(preview.join("\n") + "\n应用会以当前系统用户的权限运行。确认停服后准备、检查并批准以上应用，检查通过后应用到当前配置？", yes);
+      }
+      return use(runtime => installReviewed(runtime, pending, hashes));
+    }
     const spec = modules[name]!;
     const pin = refresh.has(name) ? undefined : lockedSelection(config, spec, lock?.modules[name]);
     if (spec.hash) { hashes[name] = spec.hash; return review(index + 1); }
     if (pin) {
-      const row = await ports.db.moduleVersion.findFirst({ where: { module: { workspaceId, name }, hash: pin.hash, status: "approved" } });
+      const row = await approvedVersion(name, pin.hash);
       if (row) { verifyLock(pin, row); hashes[name] = pin.hash; return review(index + 1); }
     }
-    await resolveItem(input, indexes, name, pin, async item => {
+    return resolveItem(input, indexes, name, pin, async item => {
       const hash = item.commit ? moduleGitHash(name, item.commit) : item.kind === "package" ? item.digest : undefined;
       if (hash && pin && hash !== pin.hash) throw new Error(`Locked material unavailable for ${name}`);
-      const known = hash && await ports.db.moduleVersion.findFirst({ where: { module: { workspaceId, name }, hash, status: "approved" } });
-      if (known) {
-        if (pin) verifyLock(pin, known);
-        hashes[name] = known.hash;
+      const known = !pin && hash && await approvedVersion(name, hash);
+      if (known) hashes[name] = known.hash;
+      else if (item.commit && item.kind === "package") {
+        return withSetupRepository(name, item.commit, dirname(item.root), async checkout => {
+          pending.push({ item, pin, checkout });
+          return review(index + 1);
+        });
       } else pending.push({ item, pin });
-      await review(index + 1);
+      return review(index + 1);
     });
   }
-  await review(0);
-  return hashes;
+  return review(0);
 }

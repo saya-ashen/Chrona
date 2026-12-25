@@ -1,7 +1,7 @@
 import type { Command } from "commander";
-import type { SystemLock } from "@chrona/runtime-config/workspace";
 import type { configView } from "@chrona/kernel";
-import { createInterface } from "node:readline/promises";
+import { confirmAction } from "./confirm-action";
+import { publications, rollbackTarget } from "./manager-publications";
 import { registerInit } from "./config-root";
 
 type View = Awaited<ReturnType<typeof configView>>;
@@ -9,15 +9,11 @@ async function history(commit?: string) {
   const { runAdmin } = await import("./admin");
   return await runAdmin("config-view", commit ? [commit] : [], { quiet: true }) as View;
 }
-async function restore(commit: string) {
+async function restore(commit: string, { yes }: { yes?: boolean }) {
   const view = await history(commit);
   console.log(JSON.stringify({ changes: view.changes, impacts: view.impacts }, null, 2));
   if (view.blockers.length) throw new Error(view.blockers.join("\n"));
-  if (process.stdin.isTTY) {
-    const prompt = createInterface(process.stdin, process.stdout);
-    try { if (await prompt.question("Restore these settings? [y/N] ") !== "y") return; }
-    finally { prompt.close(); }
-  }
+  await confirmAction("Restore these settings?", yes);
   const { controlConfig } = await import("./config");
   if (!await controlConfig({ commit, revision: view.revision })) {
     await (await import("./admin")).runAdmin("config-restore", [commit, view.revision]);
@@ -25,15 +21,12 @@ async function restore(commit: string) {
 }
 async function rollback(id?: string) {
   const { runAdmin } = await import("./admin");
-  const rows = await runAdmin("history", [], { quiet: true }) as { previousId: string | null; generationId: string }[];
-  // History is newest first. Reactivating a generation preserves its original predecessor.
-  const target = id ?? rows.findLast(row => row.generationId === rows[0]?.generationId)?.previousId;
-  if (!target || !rows.some(row => row.generationId === target)) throw new Error("No matching previous generation");
-  const lock = await runAdmin("target-lock", [target], { quiet: true }) as SystemLock;
-  if (lock.kernel) await (await import("./manager-kernel")).verifyKernel(lock.kernel);
+  const target = id ?? rollbackTarget(publications()).generationId;
+  const { kernel, baseline } = await runAdmin("rollback-target", [target], { quiet: true }) as { kernel?: unknown; baseline: string };
+  if (kernel) await (await import("./manager-kernel")).verifyKernel(kernel);
   const { startKernel, stopKernel } = await import("./manager-process");
   const running = await stopKernel(true);
-  try { await runAdmin("activate-generation", [target]); }
+  try { await runAdmin("activate-generation", [target, baseline]); }
   finally { if (running) await startKernel(); }
 }
 export function registerConfiguration(program: Command, config: Command) {
@@ -50,5 +43,6 @@ export function registerConfiguration(program: Command, config: Command) {
   config.command("commit [message]").description("Save the current files as a Git version").action(async message => {
     await (await import("./admin")).runAdmin("config-save", [message ?? "Save configuration"]);
   });
-  config.command("restore <commit>").description("Restore settings while keeping selected software versions").action(restore);
+  config.command("restore <commit>").description("Restore settings while keeping selected software versions")
+    .option("--yes", "Confirm restoration of the selected settings").action(restore);
 }

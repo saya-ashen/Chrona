@@ -11,9 +11,10 @@ import { capture, readLock } from "@chrona/runtime-config/workspace";
 import { applyManaged, runAdmin } from "./admin";
 import { bindConfig, configRoot } from "./config";
 import { confirmAction } from "./confirm-action";
-import { lockedSelection, prepareApplications } from "./deploy-applications";
+import { lockedSelection, withReviewedApplications, type InstallApplications } from "./deploy-applications";
 import { configuredKernel, kernelDirectory, kernelLaunch, kernelSelection, prepareKernel, verifyKernel, type Kernel } from "./manager-kernel";
 import { publishedLock, reportRunningKernel, startKernel, stopKernel } from "./manager-process";
+import { ensurePortableGit } from "./portable-git";
 import { prepareChronaRuntime } from "./runtime";
 import { findResourceDir, getChronaDataDir, resolveMigrationsDir } from "./start-server";
 import { showManagedWeb } from "./setup";
@@ -37,14 +38,14 @@ async function target(options: Deployment) {
   const lock = await readLock(root);
   return { root, config, refresh, kernel, lock, revision: evaluation.revision };
 }
-async function prepare(input: Awaited<ReturnType<typeof target>>, kernel: Kernel, yes: boolean) {
+async function prepare(kernel: Kernel, install: InstallApplications) {
   const databaseUrl = chronaDatabaseUrl();
   process.env.DATABASE_URL = databaseUrl;
   Object.assign(process.env, kernelLaunch(kernel).env);
   process.env.CHRONA_MIGRATIONS_DIR ??= resolveMigrationsDir(findResourceDir());
   const runtime = await prepareChronaRuntime({ databaseUrl });
   try {
-    return await prepareApplications(runtime, input, yes);
+    return await install(runtime);
   } finally { await runtime.stop(); }
 }
 async function beforeKernelChange(kernel: Kernel) {
@@ -71,7 +72,7 @@ async function deploymentKernel(input: Target, options: Deployment) {
 async function selectKernel(input: Target, options: Deployment) {
   const { root } = input;
   const { selected: source } = kernelSelection(input.kernel, undefined, false);
-  const active = await publishedLock();
+  const { lock: active, baseline } = await publishedLock() ?? {};
   ensurePrivateDirectory(getChronaDataDir());
   if (source !== "official" && !isDeepStrictEqual(active?.kernel?.source, source) && !process.env.CHRONA_PREPARED_KERNEL) {
     await confirmAction(`Use the kernel selected by ${root}/chrona.config.ts with local user privileges?`, options.yes);
@@ -82,16 +83,12 @@ async function selectKernel(input: Target, options: Deployment) {
   console.log(`Kernel ${kernel.version} ${kernel.artifact}\nConfiguration: ${root}\nApplications: ${Object.keys(input.config.modules).join(", ") || "none"}`);
   const change = !!active && (active.kernel?.artifact !== kernel.artifact || !isDeepStrictEqual(active.kernel.source, kernel.source));
   if (change) await confirmAction(`Switch to kernel ${kernel.version} ${kernel.artifact} during maintenance?`, options.yes);
-  return { kernel, change, active, resources: { CHRONA_RESOURCE_DIR, CHRONA_MIGRATIONS_DIR } };
+  return { kernel, change, active, baseline, resources: { CHRONA_RESOURCE_DIR, CHRONA_MIGRATIONS_DIR } };
 }
-async function publish(input: Target, kernel: Kernel, yes: boolean) {
-  const { root, lock, revision } = input;
-  const hashes = await prepare(input, kernel, yes);
+async function checkTarget({ root, lock, revision }: Target) {
   if (evaluateDeclarations(await capture(root, {})).revision !== revision || !isDeepStrictEqual(await readLock(root), lock)) {
     throw new Error("Configuration or lock changed during preparation. Review the new target.");
   }
-  await bindConfig(root);
-  return await applyManaged(root, hashes, kernel) as { status?: string };
 }
 type Selection = Awaited<ReturnType<typeof selectKernel>>;
 async function restoreKernel({ active, resources }: Selection, previous: string | null) {
@@ -103,14 +100,18 @@ async function restoreKernel({ active, resources }: Selection, previous: string 
   if (active?.kernel) await verifyKernel(active.kernel);
   await runAdmin("activate-generation", [previous], { quiet: true });
 }
-async function switchOffline(input: Target, selection: Selection, yes: boolean) {
+async function switchOffline(input: Target, selection: Selection, install: InstallApplications) {
   const { kernel, change } = selection;
+  await checkTarget(input);
   const running = await stopKernel(true);
   let previous: string | null = null;
   let switched = false;
   try {
     if (change) previous = await beforeKernelChange(kernel);
-    const result = await publish(input, kernel, yes);
+    const hashes = await prepare(kernel, install);
+    await checkTarget(input);
+    await bindConfig(input.root);
+    const result = await applyManaged(input.root, hashes, kernel, selection.baseline) as { status?: string };
     if (result.status === "pending_approval") {
       console.error("Keep Chrona stopped. Review the migration and data loss risk with chrona admin approvals.");
       process.exitCode = 1;
@@ -133,6 +134,7 @@ export async function deploy(options: Deployment) {
     Object.entries(input.config.modules).every(([name, spec]) => lockedSelection(input.config, spec, selection.active!.modules[name]))) {
     if (await (await import("./config")).applySettingsOnly(input.root)) return showManagedWeb(await reportRunningKernel());
   }
-  const web = await switchOffline(input, selection, !!options.yes);
+  await ensurePortableGit(getChronaDataDir());
+  const web = await withReviewedApplications(input, !!options.yes, install => switchOffline(input, selection, install));
   if (web !== false && !updating) await showManagedWeb(web);
 }

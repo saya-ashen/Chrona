@@ -5,10 +5,9 @@ import { isDeepStrictEqual } from "node:util";
 import { binding, fetchEntry, readRepository, repositoryAt, selectEntry, type Repository } from "@chrona/runtime-config/repository";
 import { matchesContract, releaseVersion } from "@chrona/contracts/steward";
 import { z } from "zod";
-import { verifyReleaseIdentity } from "../../../scripts/build/release-identity";
 import { buildTargets } from "../../../scripts/build/manifest";
 import { version } from "../package.json";
-import { buildIdentity, checkFeed, extractKernel, fetchRelease, probeKernel, sha, target } from "./update-source";
+import { checkRelease, checkFeed, extractKernel, fetchRelease, probeKernel, sha, target } from "./update-source";
 import { getChronaDataDir } from "./start-server";
 
 declare const CHRONA_BUNDLED_KERNEL: string;
@@ -26,12 +25,6 @@ export function kernelDirectory(kernel: Kernel) { return join(store(), kernel.ar
 function development() {
   return { source: "official", version, platform: target, development: true,
     artifact: sha(`development:${version}:${Bun.version}:${target}`) } as const;
-}
-async function checkRelease(dir: string, expected?: string) {
-  const info = await buildIdentity(dir);
-  if (expected && info.digest !== expected) throw new Error("Kernel identity differs from chrona.lock");
-  await verifyReleaseIdentity(dir);
-  return info;
 }
 export async function verifiedKernelBinary(dir: string, expected: string) {
   await checkRelease(dir, expected);

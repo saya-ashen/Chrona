@@ -48,7 +48,13 @@ test("[CLI-069] [KERNEL-246] live configuration, Git restore, frozen settings an
     await run("config", "switch", "--plan", plan.planId);
     expect((await show()).effective.modules.sample.settings.thinking).toBe("high");
     await run("config", "commit", "higher");
-    await run("config", "restore", original);
+    const unconfirmed = await command("config", "restore", original);
+    expect(unconfirmed.code).toBe(1);
+    expect(unconfirmed.stderr).toContain("--yes");
+    expect(unconfirmed.stdout).toContain("thinking");
+    expect(await readFile(file, "utf8")).toBe(source("high"));
+    expect((await show()).effective.modules.sample.settings.thinking).toBe("high");
+    await run("config", "restore", original, "--yes");
     expect(await readFile(file, "utf8")).toBe(source("low"));
     await run("disable", "sample");
     expect((await show()).effective.modules.sample.enabled).toBe(false);
@@ -87,6 +93,11 @@ test("[CLI-069] [KERNEL-246] live configuration, Git restore, frozen settings an
     expect((await status()).modules[0].version).toBe("1.2.0");
     expect(await readFile(lockPath, "utf8")).toBe(latestLock);
     await run("rollback");
+    expect(await readFile(lockPath, "utf8")).toBe(middleLock);
+    await run("stop");
+    const offline = await command("config", "restore", original);
+    expect(offline.code).toBe(1);
+    expect(offline.stderr).toContain("--yes");
     expect(await readFile(lockPath, "utf8")).toBe(middleLock);
   } finally {
     await command("stop");

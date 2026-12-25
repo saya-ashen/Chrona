@@ -1,9 +1,8 @@
-import { Database } from "bun:sqlite";
+import { publications, rollbackTarget, type Publication } from "./manager-publications";
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { Command } from "commander";
-import { applyChronaRuntimeConfigToEnv, chronaDatabaseUrl, chronaDataDir } from "@chrona/runtime-config";
-import { sqlitePathFromFileUrl } from "@chrona/db/sqlite-url";
+import { applyChronaRuntimeConfigToEnv, chronaDataDir } from "@chrona/runtime-config";
 import { evaluateDeclarations } from "@chrona/runtime-config/declarations";
 import { capture, readLock } from "@chrona/runtime-config/workspace";
 import { systemSelection } from "@chrona/runtime-config/plan";
@@ -19,26 +18,11 @@ import { sha } from "./update-source";
 
 declare const CHRONA_BUNDLED_KERNEL: string;
 
-// Select the published kernel independently of uncommitted edits to chrona.lock.
-async function publishedKernel(rollback?: string) {
-  const file = sqlitePathFromFileUrl(chronaDatabaseUrl());
-  if (!file || !existsSync(file)) return;
-  const db = new Database(file, { readonly: true });
-  try {
-    if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='Publication'").get()) return;
-    const rows = db.query<{ generationId: string; previousId: string | null; digest: string; active: number }, []>(
-      `SELECT p.generationId, p.previousId, w.publicationId=p.id AS active, coalesce(p.details->>'$.applied.digest', g.digest) AS digest
-       FROM Publication p JOIN Generation g ON g.workspaceId=p.workspaceId AND g.id=p.generationId
-       JOIN Workspace w ON w.id=p.workspaceId WHERE p.workspaceId='ws_default' ORDER BY p.createdAt DESC`).all();
-    const current = rows.find(row => row.active);
-    const id = rollback === undefined ? current?.generationId : rollback || rows.findLast(row => row.generationId === current?.generationId)?.previousId;
-    const row = rows.find(item => item.generationId === id);
-    if (!row) return;
-    if (!/^[a-f0-9]{64}$/.test(row.digest)) throw new Error("Invalid configuration digest");
-    const bytes = Buffer.from(await Bun.file(join(chronaDataDir(), "platform/generations/sha256", row.digest, "bytes")).arrayBuffer());
-    if (sha(bytes) !== row.digest) throw new Error("Damaged generation configuration");
-    return JSON.parse(bytes.toString()).kernelLock as Kernel;
-  } finally { db.close(); }
+async function publishedKernel(row: Publication) {
+  if (!/^[a-f0-9]{64}$/.test(row.digest)) throw new Error("Invalid configuration digest");
+  const bytes = Buffer.from(await Bun.file(join(chronaDataDir(), "platform/generations/sha256", row.digest, "bytes")).arrayBuffer());
+  if (sha(bytes) !== row.digest) throw new Error("Damaged generation configuration");
+  return JSON.parse(bytes.toString()).kernelLock as Kernel | undefined;
 }
 
 async function bootstrap(args: string[], root: string) {
@@ -64,9 +48,17 @@ function commandRoot(args: string[]) {
 
 async function run(args: string[]) {
   const root = commandRoot(args);
-  const active = args[0] === "rollback" ? await publishedKernel(args[1] ?? "") : await publishedKernel();
-  let kernel = active;
-  if (!active && args[0] === "rollback") throw new Error("No matching previous generation");
+  const rows = publications();
+  if (args[0] === "rollback") {
+    const target = rollbackTarget(rows, args[1]);
+    const kernel = await publishedKernel(target);
+    if (!kernel) throw new Error("No kernel in the selected generation");
+    await verifyKernel(kernel);
+    return execute(kernel, ["rollback", target.generationId, ...args.slice(2)], false);
+  }
+  const current = rows.find(item => item.active);
+  let kernel = current && await publishedKernel(current);
+  const prepared = !kernel;
   if (!kernel && args[0] === "inspect" && typeof CHRONA_BUNDLED_KERNEL === "string") {
     return inspectOffline(args);
   }
@@ -76,7 +68,7 @@ async function run(args: string[]) {
     kernel = await bootstrap(args, root);
   }
   await verifyKernel(kernel);
-  await execute(kernel, args, !active);
+  await execute(kernel, args, prepared);
 }
 
 async function inspectOffline(args: string[]) {
@@ -91,14 +83,22 @@ async function execute(kernel: Kernel, args: string[], prepared: boolean) {
   if (prepared) childEnv.CHRONA_PREPARED_KERNEL = JSON.stringify(kernel);
 
   const binary = command[0]!;
+  const argv = [...command, ...args];
   if (process.platform !== "win32" && "execve" in process && typeof process.execve === "function") {
-    process.execve(binary, [binary, ...args], childEnv);
+    process.execve(binary, argv, childEnv);
   }
-  process.exitCode = await Bun.spawn([binary, ...args], { env: childEnv, stdio: ["inherit", "inherit", "inherit"] }).exited;
+  process.exitCode = await Bun.spawn(argv, { env: childEnv, stdio: ["inherit", "inherit", "inherit"] }).exited;
 }
 
 async function main(args: string[]) {
   const op = args[1];
+  if (args[0] === "generation" && op === "list") {
+    new Command("chrona generation list").action(() => {
+      applyChronaRuntimeConfigToEnv();
+      console.log(JSON.stringify(publications(), null, 2));
+    }).parse(args.slice(2), { from: "user" });
+    return;
+  }
   if (args[0] === "inspect") {
     const program = new Command("chrona");
     registerInspect(program, () => run(args));
@@ -129,4 +129,8 @@ async function main(args: string[]) {
 }
 
 if (typeof CHRONA_BUNDLED_KERNEL === "string") process.env.CHRONA_OFFLINE_RESOURCES = join(dirname(process.execPath), "resources");
-main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; });
+main(process.argv.slice(2)).catch(error => {
+  console.error(error.message);
+  if (process.argv[2] === "doctor") console.error("Use chrona generation list to inspect local history and chrona rollback <id> to recover.");
+  process.exitCode = 1;
+});

@@ -8,9 +8,8 @@ import { kernelUpdateInput, moduleManifestSchema, secretNames, updatePreferences
 import { createSecrets, moduleSupervisor } from "@chrona/kernel";
 import { version } from "../package.json";
 import { migrationCheck, summarizeDataState, assertKernelCompatibility } from "../../../scripts/deployment-controls";
-import { verifyReleaseIdentity } from "../../../scripts/build/release-identity";
 import { createKernelUpdater, readRecord, saveRecord } from "./kernel-update";
-import { buildIdentity } from "./update-source";
+import { checkRelease } from "./update-source";
 import { getChronaDataDir, type ChronaStartOptions } from "./start-server";
 import { prepareManagedWeb } from "./setup";
 import type { prepareChronaRuntime } from "./runtime";
@@ -48,10 +47,6 @@ export function idleDatabase(url: string, release?: string, stopped = false) {
     return state.unsettledRuns + state.unsettledCalls + state.unsettledInvocations + state.unsettledCommands + state.pendingCallbacks === 0;
   } finally { db.close(); }
 }
-async function verify(dir: string, digest: string) {
-  await verifyReleaseIdentity(dir);
-  if ((await buildIdentity(dir)).digest !== digest) throw new Error("Staged kernel changed");
-}
 function recordFailure(release: string, failedDigest: string, error: string) {
   const last = readRecord(resultPath());
   saveRecord(resultPath(), { ...(last?.release === release && last), release, failedDigest, error });
@@ -84,7 +79,7 @@ export async function selectKernel(url: string, held?: SqliteRuntimeLock) {
   const trial = readRecord(trialPath());
   if (trial) {
     if (!held || trial.release !== active || trial.pid !== process.pid) throw new Error("Interrupted kernel switch. Inspect trial.json and the backup before recovery.");
-    try { await verify(active, trial.digest); }
+    try { await checkRelease(active, trial.digest ?? ""); }
     catch (error) {
       console.error("Candidate verification failed", error);
       rollback(url, held, trial);
@@ -101,7 +96,7 @@ export async function selectKernel(url: string, held?: SqliteRuntimeLock) {
   }
   const last = readRecord(resultPath());
   if (last?.release && last.release !== active) {
-    if (last.digest) await verify(last.release, last.digest);
+    if (last.digest) await checkRelease(last.release, last.digest);
     launch(last.release, held);
   }
 }
@@ -113,7 +108,7 @@ function stopFailed(digest: string, error: unknown): never {
 async function switchRelease(runtime: Runtime, http: { stop(): Promise<void>; idle(): boolean }, url: string,
   release: string, status: UpdateStatus): Promise<false> {
   const digest = status.candidate!.digest;
-  await verify(release, digest);
+  await checkRelease(release, digest);
   if (!idleDatabase(url, release) || !http.idle() || !runtime.steward.tryQuiesce()) return false;
   const deadline = setTimeout(() => stopFailed(digest, "Shutdown timed out"), 30_000);
   try {

@@ -15,9 +15,9 @@ function deployment(command: Command) {
 }
 async function apply(options: Deployment) { await (await import("./deploy")).deploy(options); }
 async function status() {
-  const { kernelStatus, publishedLock } = await import("./manager-process");
+  const { kernelStatus, publishedKernel } = await import("./manager-process");
   const state = await kernelStatus();
-  console.log(JSON.stringify({ ...state, kernel: (await publishedLock())?.kernel }, null, 2));
+  console.log(JSON.stringify({ ...state, kernel: await publishedKernel() }, null, 2));
 }
 export function registerManager(program: Command) {
   deployment(program.command("apply [directory]").description("Deploy the configuration and start its selected kernel"))

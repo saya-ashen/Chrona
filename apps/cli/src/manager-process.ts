@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { inspectSqliteRuntimeLock } from "@chrona/db/sqlite-runtime-lock";
 import { sqlitePathFromFileUrl } from "@chrona/db/sqlite-url";
 import { chronaDatabaseUrl } from "@chrona/runtime-config";
-import { activeLock } from "./admin";
+import { activeLock, runAdmin } from "./admin";
 import { kernelLaunch, verifyKernel, type Kernel } from "./manager-kernel";
 import { getChronaDataDir } from "./start-server";
 import type { ManagedWeb } from "./setup";
@@ -38,15 +38,19 @@ export async function stopKernel(maintenance = false): Promise<boolean> {
   return true;
 }
 
-export async function publishedLock() {
+function hasDatabase() {
   const file = sqlitePathFromFileUrl(chronaDatabaseUrl());
-  return file && existsSync(file) ? activeLock() : null;
+  return file && existsSync(file);
+}
+export const publishedLock = () => hasDatabase() ? activeLock() : null;
+export async function publishedKernel() {
+  if (hasDatabase()) return await runAdmin("kernel-lock", [], { quiet: true }) as Kernel | null;
 }
 async function launchOptions() {
-  const kernel = (await publishedLock())?.kernel;
+  const kernel = await publishedKernel();
   if (!kernel) return;
   await verifyKernel(kernel);
-  const { command, env } = kernelLaunch(kernel as Kernel);
+  const { command, env } = kernelLaunch(kernel);
   return { command, env: { ...process.env, ...env, CHRONA_MANAGER_KERNEL: String(kernel.artifact), CHRONA_UPDATE_MANAGED: "external" } };
 }
 /** A direct start by the service or owner must select the published kernel even with an edited working tree. */
@@ -92,7 +96,6 @@ export async function startKernel() {
 }
 export async function showLogs(name?: string) {
   if (name) {
-    const { runAdmin } = await import("./admin");
     const rows = await runAdmin("modules", [], { quiet: true }) as { name: string; runs: unknown[]; health: unknown }[];
     const row = rows.find(item => item.name === name);
     if (!row) throw new Error(`Unknown application: ${name}`);
