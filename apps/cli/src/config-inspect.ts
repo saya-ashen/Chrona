@@ -1,4 +1,3 @@
-import { buildDeclaration } from "@chrona/host";
 import { lstatSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
@@ -6,7 +5,7 @@ import { capture, lockedCatalog, readInput } from "@chrona/runtime-config/worksp
 import { authoredModule, evaluateDeclarations, validInputPath } from "@chrona/runtime-config/declarations";
 import { moduleDeclaration, planConfiguration, systemSelection } from "@chrona/runtime-config/plan";
 
-type Options = { catalog?: string; update?: string[]; module?: boolean; build?: boolean; cache?: string };
+type Options = { catalog?: string; update?: string[]; module?: boolean };
 async function readCatalog(root: string, catalog?: string) {
   if (!catalog || !validInputPath(catalog)) throw new Error("Provide a relative --catalog path");
   const path = join(await realpath(root), catalog), stat = lstatSync(path);
@@ -15,10 +14,6 @@ async function readCatalog(root: string, catalog?: string) {
 }
 export async function inspectConfig(op: "check" | "eval" | "plan", root: string, options: Options, inventory?: unknown) {
   const inspectModule = options.module && op === "eval";
-  if (inspectModule && options.build) {
-    const { declaration, revision } = await buildDeclaration(root, options.cache);
-    return { declaration, revision };
-  }
   const snapshot = await capture(root, options);
   if (inspectModule && authoredModule(snapshot.sources["module.config.ts"]!)) {
     return { source: { path: root }, kind: "source", status: "build-required", entry: "module.config.ts",

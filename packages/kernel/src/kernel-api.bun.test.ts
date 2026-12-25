@@ -91,7 +91,9 @@ test("[KERNEL-236] [KERNEL-228] managed changes use published source ownership a
   expect(await f.db.publication.count()).toBe(published);
   const reply = await callSync(f.ports, web.origin, "modules.switch", { generation: managed, planId: revised.planId }, { key: "managed" });
   expect(reply.output).toMatchObject({ status: "configured" });
-  await expect(preview(patch)).rejects.toThrow("revision changed");
+  const current = await preview(source);
+  await expect(preview(patch)).rejects.toThrow("generation changed");
+  await expect(preview({ ...patch, baseline: current.baseline })).rejects.toThrow("revision changed");
 });
 
 test("[KERNEL-239] stateless failure cannot replace one member of a generation", async () => {

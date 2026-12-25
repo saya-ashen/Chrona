@@ -187,6 +187,11 @@ export async function withModuleSource<T>(source: ModuleSource, options: Options
   }
   if (source !== "official" && "path" in source) {
     const root = resolve(options.root ?? ".", source.path);
+    if (options.build) {
+      const { buildDeclaration } = await import("@chrona/host");
+      const { declaration, revision } = await buildDeclaration(root, options.cache);
+      return consume({ root, source, kind: "source", declaration, digest: revision });
+    }
     const { revision, result } = evaluateDeclarations(await capture(root, { module: true }));
     return consume({ root, source, kind: "source", declaration: moduleDeclaration(result, root), digest: revision });
   }

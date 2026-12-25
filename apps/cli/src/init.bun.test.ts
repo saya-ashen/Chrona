@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { systemSelection } from "@chrona/runtime-config/plan";
 import { evaluateDeclarations } from "@chrona/runtime-config/declarations";
 import { configHistory, readConfigCommit } from "@chrona/runtime-config/history";
 import { capture, readLock } from "@chrona/runtime-config/workspace";
@@ -22,9 +23,10 @@ test("[CLI-071] Manager init records four enabled managed applications inheritin
   expect(result.exitCode, result.stderr.toString()).toBe(0);
   const snapshot = await capture(config, {});
   expect(snapshot.managed).toEqual({ web: "modules/web.ts", store: "modules/store.ts", chat: "modules/chat.ts", direct: "modules/direct.ts" });
-  expect(evaluateDeclarations(snapshot).result.systemConfig).toEqual({ kernel: { settings: {} }, modules: {
-    web: { enabled: true }, store: { enabled: true }, chat: { enabled: true }, direct: { enabled: true },
-  } });
+  const source = evaluateDeclarations(snapshot).result.systemConfig;
+  expect(source).toEqual({ kernel: {}, modules: { web: {}, store: {}, chat: {}, direct: {} } });
+  const { modules } = systemSelection.parse(source);
+  for (const app of Object.values(modules)) expect(app.enabled).toBe(true);
   const lock = await readLock(config);
   expect(lock).toEqual({ modules: {} });
   const history = await configHistory(config);
@@ -38,7 +40,7 @@ test("[CLI-071] init --minimal creates a kernel-only configuration in the select
   const result = await init("--minimal", "minimal");
   expect(result.exitCode, result.stderr.toString()).toBe(0);
   expect(await readdir(join(config, "modules"))).toEqual([]);
-  expect(evaluateDeclarations(await capture(config, {})).result.systemConfig).toEqual({ kernel: { settings: {} }, modules: {} });
+  expect(evaluateDeclarations(await capture(config, {})).result.systemConfig).toEqual({ kernel: {}, modules: {} });
   expect(await configHistory(config)).toHaveLength(1);
 });
 

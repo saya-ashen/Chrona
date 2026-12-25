@@ -213,12 +213,12 @@ async function inspectRepository(name: string, options: InspectOptions) {
 }
 async function inspectDirectory(source: { path: string }, options: InspectOptions) {
   const { inspectConfig } = await import("./config-inspect");
-  const item = await inspectConfig("eval", source.path, { module: true, build: options.build, cache: options.cache });
+  const item = await inspectConfig("eval", source.path, { module: true });
   if ("message" in item && item.status === "build-required") {
     if (options.template || options.settings) throw new Error(item.message);
     return console.log(options.json ? JSON.stringify(item, null, 2) : item.message);
   }
-  if (!("declaration" in item) || !item.declaration) throw new Error("Missing application declaration");
+  if (!("declaration" in item)) throw new Error("Missing application declaration");
   return console.log(render({ root: source.path, source, kind: "source", declaration: item.declaration, digest: item.revision }, options));
 }
 export function registerInspect(program: Command, otherwise: (input: string, options: InspectOptions) => Promise<void>) {
@@ -233,7 +233,7 @@ export function registerInspect(program: Command, otherwise: (input: string, opt
       if (options.template && (options.json || options.settings)) throw new Error("Use --template separately from --json and --settings");
       const source = sourceFor(input);
       checkInspectOptions(source, options);
-      if (source !== "official" && "path" in source) return inspectDirectory(source, options);
+      if (!options.build && source !== "official" && "path" in source) return inspectDirectory(source, options);
       if (!options.installed && source === "official" && await inspectRepository(input, options)) return;
       await otherwise(input, options);
     });
