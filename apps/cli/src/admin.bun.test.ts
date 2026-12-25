@@ -290,6 +290,7 @@ test.skipIf(process.platform !== "linux" || !Bun.which("bwrap"))("[KERNEL-238] [
   await runAdmin("switch", [], selected);
   const history = () => runAdmin("history", [], options);
   expect(await history()).toMatchObject([{ status: "awaiting-registration", details: { trial: { webHash, registrations: [{ hash: good }] } } }]);
+  await f.db.publication.updateMany({ data: { observed: { client: good, web: webHash } } });
   for (const [state, expected] of [["running", "awaiting-registration"], ["retrying", "awaiting-registration"],
     ["failed", "registration-failed"], ["ready", "observed"]]) {
     await f.db.moduleActivation.updateMany({ where: { moduleId: f.module.id }, data: { status: "verified", observedCapabilities: ["tool:read"],
@@ -348,6 +349,11 @@ test("[CLI-064] [CLI-059] [KERNEL-238] [KERNEL-233] [KERNEL-229] [CLI-043] [KERN
   await f.db.moduleActivation.updateMany({ where: { candidateHash: web }, data: { observedCapabilities: ["tool:page-set"] } });
   expect(await history()).toMatchObject([{ status: "awaiting-verification" }]);
   await f.db.moduleActivation.updateMany({ where: { candidateHash: web }, data: { observedCapabilities: ["tool:page-set", "tool:view"] } });
+  expect(await history()).toMatchObject([{ status: "awaiting-verification" }]);
+  const { publicationId } = await f.db.workspace.findUniqueOrThrow({ where: { id: "ws_default" } });
+  await f.db.publication.update({ where: { id: publicationId! }, data: { observed: { web, chat, files } } });
+  expect(await history()).toMatchObject([{ status: "awaiting-verification" }]);
+  await f.db.publication.update({ where: { id: publicationId! }, data: { observed: { web, chat, files, unrelated: f.module.activeHash! } } });
   expect(await history()).toMatchObject([{ status: "observed" }]);
   await f.db.moduleActivation.updateMany({ where: { candidateHash: chat }, data: { checks: { registration: { state: "failed" } } } });
   expect(await history()).toMatchObject([{ status: "registration-failed" }]);
