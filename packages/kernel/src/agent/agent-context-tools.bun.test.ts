@@ -78,7 +78,7 @@ async function fixture(selectedTargets: AgentRunTool[] | ((moduleId: string) => 
   const origin = await db.module.create({ data: { workspaceId, name: "context-origin", status: "active" } });
   const other = await db.module.create({ data: { workspaceId, name: "context-peer", status: "active" } });
   for (const [module, tools] of [[origin, [
-    tool("observe"), tool("self"), { ...tool("bounce"), agentTool: true }, tool("unselected"),
+    { ...tool("observe"), readOnly: true }, tool("self"), { ...tool("bounce"), agentTool: true }, tool("unselected"),
     { ...tool("mutate", ["owner"]), agentTool: false }, { ...tool("capture"), agentTool: false },
     { ...tool("internal"), agentCallable: false },
     { ...tool("delegate", ["kernel"]), parameters: { type: "object", properties: { moduleId: { type: "string" }, recipientId: { type: "string" } }, required: ["moduleId", "recipientId"] } },
@@ -100,6 +100,23 @@ async function fixture(selectedTargets: AgentRunTool[] | ((moduleId: string) => 
   const invoke = (name: string, candidate = context) => callContextTool(ports, candidate, name, {}, { deadline: Date.now() + 5000 });
   return { db, ports, workspaceId, origin, other, run, context, principal, request, invoke };
 }
+
+test("[KERNEL-248] Run reads replay until confirmed stop; write receipts survive", async () => {
+  const f = await fixture(["context-origin.observe", "context-peer.inspect"]);
+  const tools = createTools(f.ports), runs = createRuns(f.ports, f.workspaceId);
+  const read = () => tools.call(f.run.token, "m_context_origin_observe", {}, { key: "read" });
+  const first = await read();
+  expect(await read()).toEqual(first);
+  await tools.call(f.run.token, "m_context_peer_inspect", { value: "write" }, { key: "effect" });
+  const receipts = async () => (await f.db.moduleInvocation.findMany({ where: { runId: f.run.id },
+    select: { tool: true }, orderBy: { tool: "asc" } })).map(row => row.tool);
+  expect(await receipts()).toEqual(["inspect", "observe"]);
+  const outcome = { outcome: "finished" as const, sessionId: null, error: null };
+  await runs.finish(f.run.id, outcome, {});
+  expect(await receipts()).toEqual(["inspect", "observe"]);
+  await runs.finish(f.run.id, outcome, { stopEvidence: "provider_exited" });
+  expect(await receipts()).toEqual(["inspect"]);
+});
 
 test.each(["new", "registered", "active"])("a tool explicitly marked ask still confirms submission (%s)", async kind => {
   const f = await fixture([], undefined, false, false, ["author.*"]);
