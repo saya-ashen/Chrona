@@ -110,6 +110,28 @@ test("[KERNEL-244] managed edits cannot adopt projection drift, revive another f
   expect(await db.module.findUniqueOrThrow({ where: { id: moduleId } })).toMatchObject({ status: "paused", runtimeHold: "fault" });
 });
 
+test("[CLI-057] [KERNEL-246] applying settings preserves the committed switch and reports the effective revision", async () => {
+  const { db, context, workspace, module, manifest, hash } = await fixture();
+  const { activateGeneration, applySettings, installedGeneration } = await import("./module-generation");
+  const { buildGeneration } = await import("./generation-store");
+  const { currentGeneration } = await import("./generation-preview");
+  const { trackGeneration } = await import("./generation-progress");
+  const { evaluateDeclarations } = await import("@chrona/runtime-config/declarations");
+  await db.moduleVersion.create({ data: { moduleId: module.id, hash, manifest, source: "user", status: "approved", intent: { prepare: true }, report: {} } });
+  const snapshot = (timezone: string) => ({ sources: {
+    "chrona.config.ts": `export const systemConfig = {modules:{example:{}}, kernel:{timezone:"${timezone}"}};`,
+  } });
+  const lock = { example: hash }, target = await buildGeneration(context, snapshot("UTC"), lock);
+  const { baseline } = await installedGeneration(db, workspace.id), planId = "a".repeat(64);
+  const switched = await trackGeneration(context.ports, workspace.id, { operation: "switch", planId, baseline, total: 1 },
+    operationId => activateGeneration(context, target.id, baseline, { operationId, planId }));
+  const next = snapshot("Asia/Tokyo"), revision = evaluateDeclarations(next).revision;
+  await applySettings(context, next, lock, switched.baseline, { planId: "b".repeat(64) });
+  expect(await currentGeneration(context.ports, workspace.id)).toMatchObject({ generationId: target.id,
+    progress: { state: "committed", selected: target.id, planId }, last: { current: true, planId, revision } });
+  await expect(applySettings(context, next, lock, switched.baseline, {})).rejects.toThrow("Installed generation changed");
+});
+
 test("approved application activation returns its own activation without creating calendar work", async () => {
   const f = await fixture();
   await f.db.moduleVersion.create({ data: { moduleId: f.module.id, hash: f.hash, manifest: f.manifest, source: "user", status: "approved", intent: {}, report: {} } });

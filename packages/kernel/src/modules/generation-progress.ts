@@ -65,8 +65,8 @@ export async function generationProgress(ports: StewardPorts, workspaceId: strin
     return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : { state: "unavailable" };
   }
   const now = ports.now().getTime();
-  const committed = row.operation === "switch" && await ports.db.publication.findFirst({ where: { id: row.id, generation: { workspaceId },
-    details: { path: "$.configuration.planId", equals: row.planId } }, select: { generationId: true } });
+  const committed = row.operation === "switch" && await ports.db.publication.findUnique({
+    where: { id: row.id, workspaceId }, select: { generationId: true } });
   return { ...row, state: committed ? "committed" : classify(row, now), ...(committed ? { selected: committed.generationId } : {}),
     elapsedMs: Math.max(0, (row.state === "running" ? now : Date.parse(row.heartbeat)) - Date.parse(row.startedAt)) };
 }

@@ -149,7 +149,7 @@ test("[KERNEL-232] [KERNEL-226] online switch binds the preview, refuses other a
   expect((await f.db.module.findUniqueOrThrow({ where: { id: tool.row.id } })).activeHash).toBe(hash);
   const latest = await callSync(f.ports, web.origin, "modules.compatibility", { currentGeneration: true });
   expect(latest.output).toMatchObject({ generation: { last: { planId,
-    observations: [{ name: "probe", status: "awaiting-verification" }] } } });
+    observations: ["other", "probe", "web"].map(name => ({ name, status: "awaiting-verification" })) } } });
   expect(JSON.stringify(latest.output)).not.toContain("systemConfig");
   await expect(apply(web.origin, "stale")).rejects.toThrow();
   const stateful = { sources: { "chrona.config.ts": "export const systemConfig = " +

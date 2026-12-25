@@ -13,7 +13,7 @@ import "./module-effects";
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
 
-test("[KERNEL-248] [KERNEL-219] [KERNEL-208] registration retries separately from unconfirmed activation and follows dependency changes", async () => {
+test("[KERNEL-243] [KERNEL-248] [KERNEL-219] [KERNEL-208] registration retries separately from unconfirmed activation and follows dependency changes", async () => {
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp(join(tmpdir(), "chrona-register-"));
   const workspace = await db.workspace.create({ data: { name: "Registration" } });
   let clock = Date.now(), initialized = 0, calls = 0, failing = true;
@@ -59,11 +59,14 @@ test("[KERNEL-248] [KERNEL-219] [KERNEL-208] registration retries separately fro
   await refresh();
   for (const advance of [30000, 60000, 120000, 240000]) { clock += advance; await refresh(); }
   expect(supervisor.registration(app.id, hash)).toMatchObject({ state: "failed", attempts: 4 });
+  const { currentGeneration } = await import("./generation-preview");
+  expect(await currentGeneration(ports, workspace.id)).toMatchObject({ last: { status: "registration-failed" } });
   expect(await outcome()).toMatchObject({ checks: { registration: { state: "failed", attempts: 4, reason: "not_dispatched" } } });
   failing = false;
   expect(await supervisor.requestRegistration(app.id, "stale")).toBe(false);
   expect(await supervisor.requestRegistration(app.id, hash)).toBe(true);
   expect(await refresh()).toMatchObject({ state: "ready", attempts: 1 });
+  expect(await currentGeneration(ports, workspace.id)).toMatchObject({ last: { status: "awaiting-verification" } });
   expect(calls).toBe(8);
   await db.module.update({ where: { id: registry.id }, data: { activationId: crypto.randomUUID() } });
   await refresh();

@@ -12,7 +12,7 @@ import { assertExternalModule, assertModuleOperation } from "./module-identity";
 import { publishFiles } from "./config-workspace";
 import { currentRelease, recoveryTarget, withConfiguration } from "./generation-runtime";
 import { installedGeneration, evaluateTarget, storedConfiguration, commitGeneration, projectTargetSettings, buildManagedChange,
-  readConfiguration, contractDigest,
+  readConfiguration, contractDigest, runtimeProjection,
   type GenerationManifest } from "./generation-store";
 export { installedGeneration } from "./generation-store";
 import { ActivationConflict, assertGenerationCompatibility } from "./module-compatibility";
@@ -139,7 +139,7 @@ export async function activateGenerationIn(context: ModuleContext, tx: Prisma.Tr
   if (baseline !== state.baseline) throw new ActivationConflict("Installed generation changed");
   const selections = historicalSelections(state.modules, manifest, options);
   if (manifest.trial && !options.trial) throw new ActivationConflict("Missing isolated trial");
-  const meta = publicationMetadata({ id, digest: row.digest, revision: row.revision, manifest }, options);
+  const meta = publicationMetadata(id, manifest, options);
   const projection = await projectMembers(context, tx, selections, options, { manifest, revision: row.revision });
   await checkActivation(tx, context, state, options, id);
   const files = await publishFiles(context, tx, row, { historical: !options.managed && !options.admission && !options.planId, draft: options.draft });
@@ -152,20 +152,17 @@ export async function applySettings(context: ModuleContext, snapshot: import("@c
   if (!current) throw new ActivationConflict("No active generation");
   const { kernelLock } = await storedConfiguration(context, current.digest);
   const target = await evaluateTarget(context, snapshot, lock, context.db, { trial: !!current.manifest.trial, kernelLock });
-  return context.db.$transaction(async tx => {
-    const state = await installedGeneration(tx, context.workspaceId);
-    if (state.baseline !== expected) throw new ActivationConflict("Installed generation changed");
-    return applySettingsIn(context, tx, target, options);
-  }, { timeout: 60_000 });
+  return context.db.$transaction(tx => applySettingsIn(context, tx, target, options, expected), { timeout: 60_000 });
 }
 
 export async function applySettingsIn(context: ModuleContext, tx: Prisma.TransactionClient,
-  target: Awaited<ReturnType<typeof evaluateTarget>>, options: Transition) {
+  target: Awaited<ReturnType<typeof evaluateTarget>>, options: Transition, expected?: string) {
   const { workspaceId } = context;
+  const state = await installedGeneration(tx, workspaceId);
+  if (expected !== undefined && state.baseline !== expected) throw new ActivationConflict("Installed generation changed");
   const current = await currentRelease(tx, workspaceId);
   const { manifest, digest, revision } = target;
   if (!current || !sameSoftware(current.manifest, manifest)) throw new ActivationConflict("Changing software requires a generation");
-  const state = await installedGeneration(tx, workspaceId);
   await checkActivation(tx, context, state, { ...options, planId: undefined }, target.id);
   const selections = historicalSelections(state.modules, manifest, options);
   if (selections.length) await projectMembers(context, tx, selections, { ...options, onlineActor: undefined }, target);
@@ -179,9 +176,8 @@ export async function applySettingsIn(context: ModuleContext, tx: Prisma.Transac
   const where = { id: current.publicationId };
   const publication = await tx.publication.findUniqueOrThrow({ where });
   const applied = { manifest, digest, revision, checksum: target.id };
-  const details = { ...publication.details as Prisma.InputJsonObject, applied,
-    configuration: { revision, digest, planId: options.planId ?? target.id } };
-  const { baseline } = await installedGeneration(tx, workspaceId);
+  const details = { ...publication.details as Prisma.InputJsonObject, applied };
+  const { baseline } = await runtimeProjection(tx, workspaceId);
   await publishFiles(context, tx, target, { settings: true, draft: options.draft });
   await tx.publication.update({ where, data: { details, baseline } });
   return { generationId: current.id, baseline, changes: selections, status: selectionStatus(0, selections.filter(item => item.disable).length) };
@@ -190,15 +186,13 @@ function sameSoftware(left: GenerationManifest, right: GenerationManifest) {
   return left.selected.length === right.selected.length && left.selected.every((item, index) =>
     item.name === right.selected[index]!.name && item.hash === right.selected[index]!.hash);
 }
-function publicationMetadata({ id, digest, revision, manifest }: {
-  id: string; digest: string; revision: string; manifest: GenerationManifest }, options: Transition) {
+function publicationMetadata(id: string, manifest: GenerationManifest, options: Transition) {
   const { onlineActor, planId = id, operationId = randomUUID() } = options;
   const configured = (options.configured ?? Object.keys(manifest.settings)).filter(name =>
     manifest.selected.some(item => item.name === name && item.enabled));
   const source = onlineActor ? "online" : options.managed ?? (options.admission && !options.planId ? "managed" : "cli");
   const { trial } = options;
-  const configuration = { digest, revision, planId, operationId };
-  return { id, onlineActor, operationId, configured, source, trial, configuration };
+  return { id, onlineActor, operationId, configured, source, trial, planId };
 }
 async function projectMembers(context: ModuleContext, tx: Prisma.TransactionClient, selections: RecoverySelection[], options: Transition,
   { manifest, revision }: { manifest: GenerationManifest; revision: string }) {
@@ -220,24 +214,27 @@ async function projectMembers(context: ModuleContext, tx: Prisma.TransactionClie
 }
 async function finishActivation(context: ModuleContext, tx: Prisma.TransactionClient,
   { members, disabled }: Awaited<ReturnType<typeof projectMembers>>,
-  { id, onlineActor, operationId, configured, source, trial, configuration, state, admission, history }:
+  { id, onlineActor, operationId, configured, source, trial, planId, state, admission, history }:
     ReturnType<typeof publicationMetadata> & { state: Awaited<ReturnType<typeof installedGeneration>>; admission?: Transition["admission"]; history: { commit?: string } }) {
   const outcomes = [];
-  const activations: Record<string, string> = Object.create(null), registrations: string[] = [];
   for (const member of members) {
-    const { current, manifest, hash } = member;
+    const { current, hash } = member;
     const outcome = await recordModuleActivation(context, tx, { moduleId: current.id, previousHash: current.activeHash, hash,
       dataHandling: admission?.moduleIds.includes(current.id) ? admission.dataHandling : undefined });
     outcomes.push(outcome);
-    if (!member.enabled) continue;
-    activations[current.name] = outcome.activationId;
-    if (manifest.register) registrations.push(current.name);
   }
   const changes = [...disabled, ...members.map(({ current, hash }) => ({ name: current.name, previousHash: current.activeHash,
     previousStatus: current.status, hash }))];
-  const details = { source, ...history, baseline: state.baseline, changes, configuration, activations, registrations, configured, ...(trial ? { trial } : {}) };
+  // A retained instance keeps its activation, but business observations start afresh on every publication.
+  const bindings = await tx.$queryRaw<{ name: string; activationId: string }[]>`
+    SELECT m.name, a.activationId FROM Module m JOIN ModuleActivation a ON a.activationId=(
+      SELECT activationId FROM ModuleActivation WHERE moduleId=m.id AND candidateHash=m.activeHash
+      ORDER BY createdAt DESC, activationId DESC LIMIT 1)
+    WHERE m.workspaceId=${context.workspaceId} AND m.activeHash IS NOT NULL`;
+  const activations = Object.fromEntries(bindings.map(row => [row.name, row.activationId]));
+  const details = { source, ...history, baseline: state.baseline, changes, planId, activations, configured, ...(trial ? { trial } : {}) };
   const result = await commitGeneration(tx, context, state, { operationId, actorKey: onlineActor ?? "user", details, generationId: id });
-  return { ...result, outcomes, changes, status: selectionStatus(Object.keys(activations).length + configured.length, disabled.length) };
+  return { ...result, outcomes, changes, status: selectionStatus(members.filter(item => item.enabled).length + configured.length, disabled.length) };
 }
 /** A failed recovery must roll back independently of the already committed runtime pause. */
 export async function recoverStable(context: ModuleContext, failed: { moduleId: string; hash: string; publicationId: string }) {
