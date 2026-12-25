@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { moduleManifestSchema, type AgentProviderRegistration } from "@chrona/contracts/steward";
 import { providerSnapshot, providerDigest, pruneAgentProviders, registerAgentProvider, selectAgentProvider, assertProviderBinding, callProviderEndpoint, listAgentProviders } from "./agent-provider";
 import { admitContextPrimitive } from "./agent-context";
+import { moduleRequestDigest } from "../modules/module-request-digest";
 import { moduleSupervisor } from "../modules/module-supervisor";
 import { testModuleProcess } from "../__testing__/module-test-process";
 import { testDb } from "../__testing__/test-db";
@@ -134,13 +135,20 @@ test("only approved active own kernel endpoints can register; pinned contracts c
   expect(f.requests).toHaveLength(before);
 });
 
-test("new context pins its provider, request replay keeps the same Run, and another available provider requires selection", async () => {
+test("[KERNEL-030] new context pins its provider, request replay keeps the same Run, and another available provider requires selection", async () => {
   const f = await fixture(), backend = await f.install("backend-original"), caller = await f.install("entry-application");
-  await registerAgentProvider(f.ports, f.workspaceId, backend.caller, declaration());
   const principal = { workspaceId: f.workspaceId, ownerId: "owner", caller: caller.caller };
-  const request = { providerRegistration: true, requestKey: "first-request", prompt: "offline test", providerOptions: {}, attachments: [], tools: [], lane: "background", kind: "conversation" };
+  const request = { requestKey: "first-request", prompt: "offline test", providerOptions: {}, attachments: [], tools: [], lane: "background", kind: "conversation" };
+  await expect(admitContextPrimitive(f.ports, principal, "run", request)).rejects.toMatchObject({ code: "unavailable" });
+  await registerAgentProvider(f.ports, f.workspaceId, backend.caller, declaration());
   const result = await admitContextPrimitive(f.ports, principal, "run", request) as { contextId: string; runId: string };
+  // Replay a receipt written with the former registration marker and attachment field.
+  const { attachments, ...args } = request;
+  await f.db.agentCommand.updateMany({ where: { operation: "run" }, data: {
+    requestDigest: moduleRequestDigest({ ...args, providerRegistration: true, content: attachments }),
+  } });
   expect(await admitContextPrimitive(f.ports, principal, "run", request)).toEqual(result);
+  expect(f.requests.map(item => item.name)).toEqual(["health"]);
   const pinned = await f.db.agentRunProvider.findUniqueOrThrow({ where: { runId: result.runId } });
   const context = await f.db.agentContext.findUniqueOrThrow({ where: { id: result.contextId } });
   expect(context).toMatchObject({ providerId: "offline", providerRevision: pinned.revision });

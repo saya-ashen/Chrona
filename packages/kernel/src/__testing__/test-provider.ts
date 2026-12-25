@@ -2,7 +2,7 @@ import { installTestModuleVersion, selectTestVersion, storeTestModuleMaterial } 
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
-import type { AgentProviderRegistration } from "@chrona/contracts/steward";
+import type { AgentProviderRegistration, ProviderAdapter } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { callSync, kernelOrigin } from "../modules/module-calls";
 import { testProviderManifest, testProviderProcess } from "./test-provider-process";
@@ -17,6 +17,11 @@ type Fixture = { ports?: TestProviderPorts; install(workspaceId: string): Promis
 const fixtures = new WeakMap<StewardPorts["db"], Fixture>();
 const moduleName = "test-provider";
 
+export const admissionProvider: ProviderAdapter = {
+  name: "admission-provider", supportsRunModel: true,
+  async health() { return { available: true, sandboxed: false, error: null }; },
+  start() { throw new Error("Admission tests must not start a Provider operation"); },
+};
 
 /** Prepare fixture state without installing a module or taking over the kernel's agent namespace. */
 export function registerTestProvider(db: StewardPorts["db"]): StewardPorts["db"] {

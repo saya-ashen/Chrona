@@ -1,13 +1,11 @@
-import { agentTurnSource } from "@chrona/contracts/steward";
+import { agentTurnSource, type agentRunInput, type AgentRunTool, type ModuleManifest, type providerAnswerSchema } from "@chrona/contracts/steward";
 import { join } from "node:path";
 import { Prisma } from "@chrona/db";
-import type { agentRunInput, providerAnswerSchema } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { CallError } from "../modules/module-call-error";
 import { createRuns } from "../execution/runs";
 import { validateExecutionAnswer } from "./provider-channel";
 import { contextRunTools, type selectContextTools } from "./agent-context-tools";
-import type { AgentRunTool } from "@chrona/contracts/steward";
 import { runExpired } from "../execution/run-finish";
 import { moduleCallbackContractHash } from "../modules/module-tool-contract";
 import { assertProviderBinding, providerDigest, providerSnapshot, type ProviderBinding } from "./agent-provider";
@@ -16,19 +14,25 @@ import { agentCommandId, assertApprovedAgentPrincipal, assertRunReceiptOwner, co
 
 export { assertApprovedAgentPrincipal } from "./agent-context-state";
 
-export type ContextCommand = {
+type Command = {
   principal: ModulePrincipal;
-  name: string;
   args: Record<string, unknown>;
   settle: boolean;
   settledOutput?: Prisma.InputJsonValue;
+};
+type RunCommand = Command & {
+  name: "run";
   selection?: Awaited<ReturnType<typeof selectContextTools>>;
-  binding?: ProviderBinding;
+  binding: ProviderBinding;
   cwd?: string;
-  preparedRun?: { contextId: string; cwd: string };
+  preparedRun: { contextId: string; cwd: string };
   delegationTarget?: ReturnType<typeof agentRunInput.parse>["delegationTarget"];
+};
+type ControlCommand = Command & {
+  name: "interrupt" | "respond" | "write" | "native" | "clear-tool-allowances";
   answer?: ReturnType<typeof providerAnswerSchema.parse>;
 };
+export type ContextCommand = RunCommand | ControlCommand;
 type CommandReceipt = Prisma.AgentCommandGetPayload<Record<string, never>>;
 
 /** A lifecycle fence may block new work, but not cancellation of this exact version's own admitted Run. */
@@ -50,7 +54,7 @@ async function replayReceipt(tx: Prisma.TransactionClient, receipt: CommandRecei
   const { principal, name, args, settle, settledOutput } = command;
   if (receipt.workspaceId !== principal.workspaceId || receipt.moduleId !== principal.caller.moduleId ||
     receipt.hash !== principal.caller.hash) throw new CallError("forbidden", "Agent command belongs to another module version");
-  if (receipt.operation !== name || receipt.requestDigest !== contextRequestDigest(args)) throw new CallError("conflict", "Agent request identity changed");
+  if (receipt.operation !== name || receipt.requestDigest !== contextRequestDigest(name, args)) throw new CallError("conflict", "Agent request identity changed");
   await assertApprovedAgentPrincipal(tx, principal);
   if (name === "run") await assertRunReceiptOwner(tx, principal, receipt.output);
   const confirmed = await confirmedInterrupt(tx, receipt, command);
@@ -64,28 +68,18 @@ async function replayReceipt(tx: Prisma.TransactionClient, receipt: CommandRecei
   return { output: receipt.output, duplicate: true };
 }
 
-async function createContext(ports: StewardPorts, tx: Prisma.TransactionClient, principal: ModulePrincipal) {
-  const context = await tx.agentContext.create({ data: {
-    workspaceId: principal.workspaceId, ownerId: principal.ownerId, moduleId: principal.caller.moduleId, hash: principal.caller.hash,
-    createdAt: ports.now(), lastActivityAt: ports.now(),
-  } });
-  return { contextId: context.id };
-}
-
-async function runContext(ports: StewardPorts, tx: Prisma.TransactionClient, command: ContextCommand) {
+async function runContext(ports: StewardPorts, tx: Prisma.TransactionClient, command: RunCommand) {
   const { principal, args, binding } = command;
-  if (!binding) return ownedContext(tx, principal, String(args.contextId));
   if (args.contextId) return continuationContext(tx, principal, String(args.contextId));
   return tx.agentContext.create({ data: {
-    id: command.preparedRun!.contextId, workspaceId: principal.workspaceId, ownerId: principal.ownerId,
+    id: command.preparedRun.contextId, workspaceId: principal.workspaceId, ownerId: principal.ownerId,
     moduleId: principal.caller.moduleId, hash: principal.caller.hash,
     providerId: binding.providerId, providerRevision: binding.revision, createdAt: ports.now(), lastActivityAt: ports.now(),
   } });
 }
 
-async function assertRunProvider(tx: Prisma.TransactionClient, context: Awaited<ReturnType<typeof runContext>>, command: ContextCommand) {
+async function assertRunProvider(tx: Prisma.TransactionClient, context: Awaited<ReturnType<typeof runContext>>, command: RunCommand) {
   const { principal, binding, args } = command;
-  if (!binding) return;
   const declaration = await assertProviderBinding(tx, principal.workspaceId, binding);
   if (context.providerId !== binding.providerId) throw new CallError("conflict", "Context provider cannot change");
   const kind = args.kind === "completion" ? "completion" : "conversation";
@@ -109,7 +103,7 @@ async function priorConversationBinding(tx: Prisma.TransactionClient, context: A
   return previous;
 }
 
-function canResumeWithBinding(previous: Awaited<ReturnType<typeof priorConversationBinding>>, binding: ProviderBinding, command: ContextCommand) {
+function canResumeWithBinding(previous: Awaited<ReturnType<typeof priorConversationBinding>>, binding: ProviderBinding, command: RunCommand) {
   const oldDeclaration = providerSnapshot(previous.declaration), newDeclaration = providerSnapshot(binding.declaration);
   const previousOptions = previous.providerOptions as Record<string, unknown> | null;
   const newOptions = providerOptionsForRun(command);
@@ -120,9 +114,9 @@ function canResumeWithBinding(previous: Awaited<ReturnType<typeof priorConversat
     storageOptions.every(key => providerDigest([previousOptions?.[key]]) === providerDigest([newOptions[key]]));
 }
 
-async function rebindContinuation(tx: Prisma.TransactionClient, context: Awaited<ReturnType<typeof runContext>>, command: ContextCommand) {
+async function rebindContinuation(tx: Prisma.TransactionClient, context: Awaited<ReturnType<typeof runContext>>, command: RunCommand) {
   const { principal, binding, args } = command;
-  if (!binding || !args.contextId || context.hash === principal.caller.hash && context.providerRevision === binding.revision) return;
+  if (!args.contextId || context.hash === principal.caller.hash && context.providerRevision === binding.revision) return;
   const current = await tx.agentProvider.findUnique({ where: { workspaceId_id: { workspaceId: principal.workspaceId, id: binding.providerId } } });
   if (current?.revision !== binding.revision) throw new CallError("conflict", "Context provider changed during admission");
   if (args.kind === "completion" || args.parentRunId) throw incompatibleContinuation();
@@ -136,11 +130,10 @@ async function rebindContinuation(tx: Prisma.TransactionClient, context: Awaited
     providerRevision: binding.revision, toolAllowances: Prisma.DbNull } });
 }
 
-async function reserveCompletion(ports: StewardPorts, tx: Prisma.TransactionClient, command: ContextCommand): Promise<Prisma.InputJsonValue | undefined> {
+async function reserveCompletion(ports: StewardPorts, tx: Prisma.TransactionClient, command: RunCommand, manifest: ModuleManifest) {
   const { principal, args } = command;
   const { workspaceId } = principal;
   if (args.kind !== "completion") return;
-  const { manifest } = await assertApprovedAgentPrincipal(tx, principal, false);
   const options = (args.providerOptions ?? {}) as Record<string, unknown>;
   const maxOutputTokens = options.maxOutputTokens === undefined ? 1024 : Number(options.maxOutputTokens);
   if (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > 32000) throw new CallError("invalid",
@@ -153,7 +146,7 @@ async function reserveCompletion(ports: StewardPorts, tx: Prisma.TransactionClie
   return { reservationId: reservation.id, limits: reservation.effectiveHardLimits!, maxOutputTokens };
 }
 
-function providerOptionsForRun({ args, delegationTarget }: ContextCommand) {
+function providerOptionsForRun({ args, delegationTarget }: RunCommand) {
   const { __chronaTurnSource: _reserved, __chronaParentRunId: _parent, chronaRestrictedDelegation: _restricted,
     chronaRestrictedParentRunId: _restrictedParent, chronaRestrictedRoot: _restrictedRoot,
     __chronaLocalDelegationRoot: _localRoot, ...options } = (args.providerOptions ?? {}) as Record<string, unknown>;
@@ -163,10 +156,9 @@ function providerOptionsForRun({ args, delegationTarget }: ContextCommand) {
   return options;
 }
 
-async function bindProviderRun(ports: StewardPorts, tx: Prisma.TransactionClient, runId: string, command: ContextCommand) {
+async function bindProviderRun(ports: StewardPorts, tx: Prisma.TransactionClient, runId: string, command: RunCommand, manifest: ModuleManifest) {
   const { binding, args } = command;
-  if (!binding) return;
-  const completion = await reserveCompletion(ports, tx, command);
+  const completion = await reserveCompletion(ports, tx, command, manifest);
   const providerOptions = providerOptionsForRun(command);
   if (args.turnSource && !completion) {
     const source = agentTurnSource.parse(args.turnSource);
@@ -176,15 +168,15 @@ async function bindProviderRun(ports: StewardPorts, tx: Prisma.TransactionClient
   await tx.agentRunProvider.create({ data: { runId, providerId: binding.providerId, moduleId: binding.moduleId, hash: binding.hash,
     revision: binding.revision, declaration: binding.declaration as Prisma.InputJsonValue, providerOptions: providerOptions as Prisma.InputJsonValue,
     kind: args.kind === "completion" ? "completion" : "conversation", ...(completion ? { completion } : {}) } });
-  await tx.run.update({ where: { id: runId }, data: { provider: providerSnapshot(binding.declaration).id } });
+  await tx.run.update({ where: { id: runId }, data: { provider: binding.providerId } });
 }
 
-function runToolBindings(entries: NonNullable<ContextCommand["selection"]>["entries"],
+function runToolBindings(entries: NonNullable<RunCommand["selection"]>["entries"],
   provider: Awaited<ReturnType<typeof assertRunProvider>>, completion: boolean, timeoutSeconds?: number) {
-  if (provider && entries.some(entry => entry.direct) && (completion || !provider.startToolFields.direct)) {
+  if (entries.some(entry => entry.direct) && (completion || !provider.startToolFields.direct)) {
     throw new CallError("unsupported", "Provider does not support direct Run tools");
   }
-  if (provider && !provider.startToolFields.minimumWaitSeconds && (timeoutSeconds ?? 0) > 60 && entries.some(entry => entry.confirmation)) {
+  if (!provider.startToolFields.minimumWaitSeconds && (timeoutSeconds ?? 0) > 60 && entries.some(entry => entry.confirmation)) {
     throw new CallError("unsupported", "This provider only supports 1 minute for tool confirmation. Select 1 minute or update the provider.");
   }
   return entries.map(entry => ({ target: `${entry.module.name}.${entry.tool.name}`, moduleId: entry.module.id,
@@ -204,9 +196,8 @@ function delegatedOptions(raw: unknown, defaults: Record<string, unknown>, cwd: 
     ...(cwd === undefined ? {} : { remoteCwd: cwd }) };
 }
 
-function assertDelegationProvider(binding: ProviderBinding | undefined, parent: ProviderBinding, remoteCwd: unknown,
-  target: ContextCommand["delegationTarget"]) {
-  if (!binding) throw new CallError("unsupported", "A delegated Run requires a registered Provider");
+function assertDelegationProvider(binding: ProviderBinding, parent: ProviderBinding, remoteCwd: unknown,
+  target: RunCommand["delegationTarget"]) {
   const capabilities = providerSnapshot(binding.declaration).capabilities;
   if (!capabilities.restrictedDelegation) {
     throw new CallError("unsupported", "Provider cannot restrict delegated execution to its admitted tools");
@@ -224,7 +215,7 @@ function assertDelegationProvider(binding: ProviderBinding | undefined, parent: 
   }
 }
 
-async function inheritRun(ports: StewardPorts, tx: Prisma.TransactionClient, command: ContextCommand) {
+async function inheritRun(ports: StewardPorts, tx: Prisma.TransactionClient, command: RunCommand) {
   const { principal, args, binding } = command;
   const parent = await ownedRun(tx, principal, String(args.parentRunId));
   if (parent.status !== "running" || parent.cancelRequestedAt || runExpired(parent, ports.now())) {
@@ -236,7 +227,7 @@ async function inheritRun(ports: StewardPorts, tx: Prisma.TransactionClient, com
   const target = command.delegationTarget;
   assertDelegationProvider(binding, launch, parentOptions.remoteCwd, target);
   const remoteCwd = target ? (target.locality === "remote" ? target.path : undefined) : parentOptions.remoteCwd;
-  const options = delegatedOptions(args.providerOptions, binding?.providerId === launch.providerId ? parentOptions : {}, remoteCwd);
+  const options = delegatedOptions(args.providerOptions, binding.providerId === launch.providerId ? parentOptions : {}, remoteCwd);
   const actual = await contextRunTools({ db: tx }, parent);
   const requested = args.tools as AgentRunTool[];
   const entries = actual?.entries.flatMap(entry => {
@@ -258,17 +249,17 @@ async function assertIdleContext(tx: Prisma.TransactionClient, workspaceId: stri
 }
 
 async function bindRunDirectory(ports: StewardPorts, tx: Prisma.TransactionClient, context: { id: string; cwd: string | null },
-  command: ContextCommand, inherited: string | undefined) {
+  command: RunCommand, inherited: string | undefined) {
   const { cwd: requested, preparedRun } = command;
   const cwd = inherited ?? context.cwd ?? requested ?? join(ports.dataDir, "sessions", context.id);
-  if (preparedRun?.cwd !== cwd || preparedRun.contextId !== context.id || (requested ?? cwd) !== cwd) {
+  if (preparedRun.cwd !== cwd || preparedRun.contextId !== context.id || (requested ?? cwd) !== cwd) {
     throw new CallError("conflict", "Context working directory cannot change");
   }
   if (!context.cwd) await tx.agentContext.update({ where: { id: context.id }, data: { cwd } });
   return cwd;
 }
 
-async function admitRun(ports: StewardPorts, tx: Prisma.TransactionClient, command: ContextCommand) {
+async function admitRun(ports: StewardPorts, tx: Prisma.TransactionClient, command: RunCommand, manifest: ModuleManifest) {
   const { principal, args, selection } = command;
   const { workspaceId } = principal;
   const inherited = args.parentRunId ? await inheritRun(ports, tx, command) : undefined;
@@ -287,11 +278,11 @@ async function admitRun(ports: StewardPorts, tx: Prisma.TransactionClient, comma
     } : {}) }, tx);
   await tx.agentRunAdmission.create({ data: { runId: run.id, moduleId: principal.caller.moduleId, hash: principal.caller.hash,
     targets, attachments: args.attachments as string[] } });
-  await bindProviderRun(ports, tx, run.id, inherited ? { ...command, args: { ...args, providerOptions: inherited.options } } : command);
+  await bindProviderRun(ports, tx, run.id, inherited ? { ...command, args: { ...args, providerOptions: inherited.options } } : command, manifest);
   return view(run);
 }
 
-async function controlRun(ports: StewardPorts, tx: Prisma.TransactionClient, command: ContextCommand) {
+async function controlRun(ports: StewardPorts, tx: Prisma.TransactionClient, command: ControlCommand) {
   const { principal, name, args, answer } = command;
   const { workspaceId } = principal;
   const run = await ownedRun(tx, principal, String(args.runId));
@@ -308,8 +299,9 @@ async function controlRun(ports: StewardPorts, tx: Prisma.TransactionClient, com
 }
 
 async function applyCommand(ports: StewardPorts, tx: Prisma.TransactionClient, command: ContextCommand) {
-  if (command.name === "context") return createContext(ports, tx, command.principal);
-  if (command.name === "run") return admitRun(ports, tx, command);
+  // Interrupts may cross the drain fence, but controlRun still requires the exact owned Run.
+  const { manifest } = await assertApprovedAgentPrincipal(tx, command.principal, command.name === "interrupt");
+  if (command.name === "run") return admitRun(ports, tx, command, manifest);
   if (command.name === "clear-tool-allowances") {
     const context = await ownedContext(tx, command.principal, String(command.args.contextId));
     await tx.agentContext.update({ where: { id: context.id }, data: { toolAllowances: Prisma.DbNull } });
@@ -327,14 +319,13 @@ export async function executeContextCommand(ports: StewardPorts, tx: Prisma.Tran
   const { workspaceId } = principal;
   await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${workspaceId}`;
   const key = agentCommandId(principal, name, args.requestKey);
-  const hash = contextRequestDigest(args), previous = await tx.agentCommand.findUnique({ where: { id: key } });
+  const previous = await tx.agentCommand.findUnique({ where: { id: key } });
   // Replaying or settling an exact admitted receipt cannot authorize another effect during drain.
   if (previous) return replayReceipt(tx, previous, command);
   if (settle) throw new CallError("not_found", "Agent control receipt not found");
-  if (name === "interrupt") await assertAgentInterruptPrincipal(tx, principal, String(args.runId));
-  else await assertApprovedAgentPrincipal(tx, principal, false);
   const output = await applyCommand(ports, tx, command);
   await tx.agentCommand.create({ data: { id: key, workspaceId, moduleId: principal.caller.moduleId, hash: principal.caller.hash,
-    operation: name, requestDigest: hash, output: output as Prisma.InputJsonValue, settled: controlSettled(name, output), createdAt: ports.now() } });
+    operation: name, requestDigest: contextRequestDigest(name, args), output: output as Prisma.InputJsonValue,
+    settled: controlSettled(name, output), createdAt: ports.now() } });
   return { output, duplicate: false };
 }
