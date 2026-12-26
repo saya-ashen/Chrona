@@ -6,12 +6,12 @@ import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { moduleWireMessageSchema, moduleWireTransport } from "../packages/contracts/src/steward/module-wire";
 import { publicSystemTools } from "../packages/kernel/src/system/tool-contract-declarations";
 import { normalizedToolInputSchema } from "../packages/kernel/src/modules/module-tool-input";
-import { renderCallsDeclaration, type CallContracts } from "../packages/app-sdk/typecheck/calls";
+import { renderCallsDeclaration, tsType, type JsonSchema, type CallContracts } from "../packages/app-sdk/typecheck/calls";
 
 export const contractSchemasDirectory = resolve(import.meta.dirname, "../packages/contracts/schemas");
 export const appSdkDirectory = resolve(import.meta.dirname, "../packages/app-sdk");
 export const appSdkCallsDeclarationPath = resolve(appSdkDirectory, "calls.d.ts");
-const sdkTypeEntrypoints = ["sdk.ts", "helpers.ts", "testing.ts", "module-entry.ts", "preview.ts", "process.ts", "transport.ts"] as const;
+const sdkTypeEntrypoints = ["sdk.ts", "helpers.ts", "testing.ts", "module-entry.ts", "storage.ts", "preview.ts", "process.ts", "transport.ts"] as const;
 
 /** Public declarations only: do not import host registration, Agent or application runtimes here. */
 export function generateContractSchemas() {
@@ -76,7 +76,8 @@ if (import.meta.main) {
     } else await writeFile(path, expected);
   }
   const callsExpected = generateAppSdkCallsDeclaration(schemas);
-  const declarations = { "calls.d.ts": callsExpected, ...generateAppSdkDeclarations(callsExpected) };
+  const manifest = tsType(schemas["module-manifest.json"] as JsonSchema);
+  const declarations = { "manifest.d.ts": `export type Manifest = ${manifest};\n`, "calls.d.ts": callsExpected, ...generateAppSdkDeclarations(callsExpected) };
   for (const [name, expected] of Object.entries(declarations)) {
     const path = resolve(appSdkDirectory, name);
     if (check) {

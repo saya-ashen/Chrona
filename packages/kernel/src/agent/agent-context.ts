@@ -2,14 +2,13 @@ import { lstat, mkdir, realpath, rmdir, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { Prisma } from "@chrona/db";
-import { providerAnswerSchema } from "@chrona/contracts/steward";
+import { providerAnswerSchema, type agentRunInput } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { CallError } from "../modules/module-call-error";
 import { createProviderControl } from "./provider-channel";
-import { assertApprovedAgentPrincipal } from "./agent-context-admission";
 import { selectContextTools } from "./agent-context-tools";
-import { selectAgentProvider, providerSnapshot, providerView, type ProviderBinding } from "./agent-provider";
-import { agentCommandId, assertRunReceiptOwner, contextRequestDigest, continuationContext, modulePrincipal, ownedContext, ownedRun, type AgentPrincipal, type ModulePrincipal } from "./agent-context-state";
+import { selectAgentProvider, providerSnapshot, providerView } from "./agent-provider";
+import { agentCommandId, assertApprovedAgentPrincipal, assertRunReceiptOwner, contextRequestDigest, continuationContext, modulePrincipal, ownedRun, type AgentPrincipal, type ModulePrincipal } from "./agent-context-state";
 import { executeContextCommand, type ContextCommand } from "./agent-context-admission";
 
 export { ownedRun, view, type ModulePrincipal } from "./agent-context-state";
@@ -27,11 +26,9 @@ async function preparedCwd(value: unknown) {
   }
 }
 
-async function selectContextProvider(ports: StewardPorts, principal: ModulePrincipal, args: Record<string, unknown>) {
-  const requested = args.providerId as string | undefined;
+async function continuationProvider(ports: StewardPorts, principal: ModulePrincipal, context: Awaited<ReturnType<typeof continuationContext>>,
+  requested?: string) {
   const { workspaceId } = principal;
-  if (!args.contextId) return selectAgentProvider(ports, workspaceId, requested);
-  const context = await continuationContext(ports.db, principal, String(args.contextId));
   const { providerId, providerRevision } = context;
   if (!providerId || !providerRevision) throw new CallError("conflict", "Context has no registered provider binding");
   if (requested && providerId !== requested) throw new CallError("conflict", "Context provider cannot change");
@@ -48,11 +45,11 @@ async function selectContextProvider(ports: StewardPorts, principal: ModulePrinc
   return binding;
 }
 
-async function registeredRunReceipt(ports: StewardPorts, principal: ModulePrincipal, args: Record<string, unknown>) {
+async function runReceipt(ports: StewardPorts, principal: ModulePrincipal, args: Record<string, unknown>) {
   const prior = await ports.db.agentCommand.findUnique({ where: { id: agentCommandId(principal, "run", args.requestKey) } });
   if (!prior) return;
   await assertApprovedAgentPrincipal(ports.db, principal);
-  if (prior.hash !== principal.caller.hash || prior.requestDigest !== contextRequestDigest(args)) throw new CallError("conflict",
+  if (prior.hash !== principal.caller.hash || prior.requestDigest !== contextRequestDigest("run", args)) throw new CallError("conflict",
     "Agent request identity changed");
   await assertRunReceiptOwner(ports.db, principal, prior.output);
   return prior;
@@ -77,13 +74,13 @@ function duplicateOutput(name: string, output: unknown) {
 }
 
 async function applyEffects(ports: StewardPorts, command: ContextCommand, output: unknown) {
-  const { principal, name, args, answer } = command;
+  const { principal, name, args } = command;
   const { workspaceId } = principal;
   if (name === "run") void ports.onQueued?.().catch(error => {
     console.error(JSON.stringify({ component: "agent", event: "queue_wake.failed", workspaceId, error: String(error) }));
   });
   if (name === "respond") {
-    await createProviderControl(ports, workspaceId).answer(String(args.questionId), answer!);
+    await createProviderControl(ports, workspaceId).answer(String(args.questionId), command.answer!);
     await admitContextPrimitive(ports, principal, name, args, true);
     return { accepted: true };
   }
@@ -91,8 +88,7 @@ async function applyEffects(ports: StewardPorts, command: ContextCommand, output
   return output;
 }
 
-async function prepareRunDirectory(args: Record<string, unknown>) {
-  const target = args.delegationTarget as ContextCommand["delegationTarget"];
+async function prepareRunDirectory(args: Record<string, unknown>, target: ReturnType<typeof agentRunInput.parse>["delegationTarget"]) {
   if (target?.locality === "local") {
     const [root, cwd] = await Promise.all([preparedCwd(target.root), preparedCwd(target.path)]);
     const delta = relative(root, cwd);
@@ -142,45 +138,48 @@ async function executePreparedCommand(ports: StewardPorts, command: ContextComma
   let result: Awaited<ReturnType<typeof executeContextCommand>> | undefined;
   try {
     result = await ports.db.$transaction(tx => executeContextCommand(ports, tx, command));
-    return result;
   } finally {
     if (createdSession && (!result || result.duplicate)) await discardUnusedSession(ports, createdSession);
   }
+  if (result.duplicate) return duplicateOutput(command.name, result.output);
+  return applyEffects(ports, command, result.output);
 }
 
-async function prepareRun(ports: StewardPorts, principal: ModulePrincipal, args: Record<string, unknown>, binding?: ProviderBinding) {
-  await assertApprovedAgentPrincipal(ports.db, principal, false);
-  const cwd = await prepareRunDirectory(args);
-  const inherited = args.parentRunId ? cwd ?? (await ownedRun(ports.db, principal, String(args.parentRunId))).cwd : undefined;
-  const context = args.contextId && binding ? await continuationContext(ports.db, principal, String(args.contextId))
-    : !binding ? await ownedContext(ports.db, principal, String(args.contextId)) : null;
-  return { cwd, ...await prepareSessionDirectory(ports.dataDir, context?.id, inherited ?? context?.cwd ?? cwd) };
+async function selectRunInputs(ports: StewardPorts, principal: ModulePrincipal, args: Record<string, unknown>) {
+  const requested = args.providerId as string | undefined;
+  if (args.parentRunId) {
+    const parent = await ownedRun(ports.db, principal, String(args.parentRunId));
+    const previous = await ports.db.agentRunProvider.findUnique({ where: { runId: parent.id } });
+    if (!previous) throw new CallError("unavailable", "Parent Agent provider is unavailable");
+    await assertApprovedAgentPrincipal(ports.db, principal, false);
+    const binding = !requested || requested === previous.providerId ? previous : await selectAgentProvider(ports, principal.workspaceId, requested);
+    return { binding, parent };
+  }
+  const context = args.contextId ? await continuationContext(ports.db, principal, String(args.contextId)) : null;
+  const binding = context ? await continuationProvider(ports, principal, context, requested)
+    : await selectAgentProvider(ports, principal.workspaceId, requested);
+  return { binding, context, selection: await selectRunTools(ports, principal, args) };
 }
 
-async function selectAdmissionProvider(ports: StewardPorts, principal: ContextCommand["principal"], args: Record<string, unknown>) {
-  if (typeof args.parentRunId !== "string") return selectContextProvider(ports, principal, args);
-  const parent = await ownedRun(ports.db, principal, args.parentRunId);
-  const previous = await ports.db.agentRunProvider.findUnique({ where: { runId: parent.id } });
-  if (!previous) throw new CallError("unavailable", "Parent Agent provider is unavailable");
-  return !args.providerId || args.providerId === previous.providerId ? previous : selectContextProvider(ports, principal, args);
+async function prepareRun(ports: StewardPorts, principal: ModulePrincipal, args: Record<string, unknown>) {
+  const { binding, selection, context, parent } = await selectRunInputs(ports, principal, args);
+  const delegationTarget = args.delegationTarget as ReturnType<typeof agentRunInput.parse>["delegationTarget"];
+  const cwd = await prepareRunDirectory(args, delegationTarget);
+  const directory = await prepareSessionDirectory(ports.dataDir, context?.id, context?.cwd ?? cwd ?? parent?.cwd);
+  return { binding, selection, delegationTarget, cwd, ...directory };
 }
 
 /** Kernel retains only scoped context identity, admission receipts and durable Run evidence. */
-export async function admitContextPrimitive(ports: StewardPorts, rawPrincipal: AgentPrincipal, name: string, args: Record<string, unknown>,
+export async function admitContextPrimitive(ports: StewardPorts, rawPrincipal: AgentPrincipal, name: ContextCommand["name"], args: Record<string, unknown>,
   ...[settle = false, settledOutput]: [settle?: boolean, settledOutput?: Prisma.InputJsonValue]) {
   const principal = modulePrincipal(rawPrincipal);
-  let binding: ProviderBinding | undefined;
-  if (name === "run" && args.providerRegistration === true) {
-    const prior = await registeredRunReceipt(ports, principal, args);
+  const input = { principal, args, settle, settledOutput };
+  if (name === "run") {
+    const prior = await runReceipt(ports, principal, args);
     if (prior) return prior.output;
-    binding = await selectAdmissionProvider(ports, principal, args);
+    const { createdSession, ...run } = await prepareRun(ports, principal, args);
+    return executePreparedCommand(ports, { ...input, name, ...run }, createdSession);
   }
-  const selection = name === "run" && !args.parentRunId ? await selectRunTools(ports, principal, args) : undefined;
   const answer = name === "respond" ? parseAnswer(args.answer) : undefined;
-  const { cwd, preparedRun, createdSession } = name === "run" ? await prepareRun(ports, principal, args, binding) : {};
-  const command: ContextCommand = { principal, name, args, settle, settledOutput, binding, selection, answer, cwd, preparedRun,
-    delegationTarget: args.delegationTarget as ContextCommand["delegationTarget"] };
-  const result = await executePreparedCommand(ports, command, createdSession);
-  if (result.duplicate) return duplicateOutput(name, result.output);
-  return applyEffects(ports, command, result.output);
+  return executePreparedCommand(ports, { ...input, name, answer });
 }

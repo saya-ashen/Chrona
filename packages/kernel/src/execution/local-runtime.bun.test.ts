@@ -57,7 +57,7 @@ async function fixture(provider?: ProviderAdapter, sandbox?: TestProviderPorts["
     } };
 }
 
-test("registered Provider uses JSON operations; waiting does not block injection or cancellation", async () => {
+test("[KERNEL-248] registered Provider uses JSON operations; waiting does not block injection or cancellation", async () => {
   const completed = Promise.withResolvers<Outcome>();
   let seen = "", interrupted = false;
   const f = await fixture({ name: "fixture", health, start() {
@@ -70,7 +70,7 @@ test("registered Provider uses JSON operations; waiting does not block injection
     await handle.abort(); expect(interrupted).toBe(true);
     expect(await handle.done).toEqual(finished);
     const records = await f.ports.db.moduleInvocation.findMany({ where: { target: "test-provider" } });
-    expect(records.map(row => row.tool)).toEqual(expect.arrayContaining(["health", "start", "inject", "abort", "release"]));
+    expect(records.map(row => row.tool)).toEqual(["start"]);
     expect(records.every(row => JSON.stringify(row.args) === "{}" && row.output === null)).toBe(true);
     expect(JSON.stringify(records)).not.toContain("private prompt");
     expect(JSON.stringify(records)).not.toContain("private message");
@@ -242,7 +242,7 @@ test("same-request admission preserves identity; abort acknowledgement never pro
   } finally { completed.resolve(finished); await f.close(); }
 });
 
-test("unconfirmed Provider failure retains the operation and never exposes adapter error bodies", async () => {
+test("[KERNEL-248] unconfirmed Provider failure retains the operation and never exposes adapter error bodies", async () => {
   const f = await fixture({ name: "fixture", health, start() {
     return { done: Promise.reject(new Error("private raw adapter payload")), async inject() {}, async abort() {} };
   } });
@@ -253,33 +253,31 @@ test("unconfirmed Provider failure retains the operation and never exposes adapt
     expect(await callFailure(f.endpoint(input.runId, "release"))).toMatchObject({ code: "conflict" });
     await expect(startLocalProvider(f.ports, f.workspaceId, input)).rejects.toMatchObject({ code: "unknown" });
     const records = await f.ports.db.moduleInvocation.findMany();
-    expect(records.find(row => row.target === "test-provider" && row.tool === "release")).toMatchObject({ status: "failed", errorCode: "conflict", error: "Private operation failed" });
+    expect(records.some(row => row.target === "test-provider" && row.tool === "release")).toBe(false);
     expect(JSON.stringify(records)).not.toContain("private raw adapter payload");
   } finally { await f.close(); }
 });
 
-test("Provider output contracts reject extra fields and installed applications cannot shadow callbacks", async () => {
+test("[KERNEL-248] Provider output contracts reject extra fields and installed applications cannot shadow callbacks", async () => {
   const f = await fixture({ name: "fixture", health: async () => ({ available: true, sandboxed: false, error: null, privatePayload: "must not escape" }), start() { throw new Error("unused"); } });
   try {
     const row = await f.ports.db.agentProvider.findFirstOrThrow({ where: { workspaceId: f.workspaceId } });
     await expect(callProviderEndpoint(f.ports, f.workspaceId, { ...row, providerId: row.id }, "health", {})).rejects.toMatchObject({ code: "failed" });
     const records = await f.ports.db.moduleInvocation.findMany({ where: { target: "test-provider" } });
-    expect(records).toHaveLength(1);
-    expect(records[0]).toMatchObject({ args: {}, output: null, error: "Private operation failed" });
-    expect(JSON.stringify(records)).not.toContain("must not escape");
+    expect(records).toHaveLength(0);
     await f.ports.db.module.create({ data: { workspaceId: f.workspaceId, name: "runtime-callback" } });
     await expect(runtimeCall(f.ports, f.workspaceId, "runtime-callback.event", {})).rejects.toMatchObject({ code: "conflict" });
   } finally { await f.close(); }
 });
 
-test("admitted Provider contracts and paused modules remain fenced before launch", async () => {
+test("[KERNEL-027] tampered published Provider declarations and paused modules cannot launch", async () => {
   const f = await fixture({ name: "fixture", health, start() { throw new Error("must not launch"); } });
   try {
     const input = await f.authorize("fenced"), binding = await runProviderBinding(f.ports, f.workspaceId, input.runId);
     const version = await f.ports.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: binding.moduleId, hash: binding.hash } } });
     const manifest = version.manifest as { tools: { name: string; description: string }[] };
     await f.ports.db.moduleVersion.update({ where: { id: version.id }, data: { manifest: { ...manifest, tools: manifest.tools.map(tool => tool.name === "start" ? { ...tool, output: { type: "string" } } : tool) } } });
-    await expect(startLocalProvider(f.ports, f.workspaceId, input)).rejects.toMatchObject({ code: "conflict" });
+    await expect(startLocalProvider(f.ports, f.workspaceId, input)).rejects.toMatchObject({ code: "forbidden" });
     await f.ports.db.moduleVersion.update({ where: { id: version.id }, data: { manifest: version.manifest! } });
     await f.ports.db.module.update({ where: { id: binding.moduleId }, data: { status: "paused" } });
     await expect(startLocalProvider(f.ports, f.workspaceId, input)).rejects.toMatchObject({ code: "forbidden" });

@@ -1,4 +1,4 @@
-import { Prisma } from "@chrona/db";
+import { generationRoots, Prisma } from "@chrona/db";
 import { join } from "node:path";
 import { collectMaterialObjects, withMaterialPublication } from "./modules/module-artifacts";
 import { sweepModuleDirectories } from "./modules/module-files";
@@ -15,14 +15,10 @@ async function expireVersions(db: StewardPorts["db"], cutoff: Date, live: Set<st
   return db.$executeRaw(Prisma.sql`DELETE FROM "ModuleVersion" WHERE "id" IN (
     SELECT v."id" FROM "ModuleVersion" v JOIN "Module" m ON m."id" = v."moduleId"
     WHERE v."createdAt" < ${cutoff} AND v."status" IN ('approved', 'rejected', 'cancelled', 'failed')
-      AND (v."source" != 'git' OR v."status" != 'approved')
       AND v."hash" IS NOT m."activeHash"
-      ${live.size ? Prisma.sql`AND v."hash" NOT IN (${Prisma.join([...live])})` : Prisma.empty}
+      ${live.size ? Prisma.sql`AND v."hash" NOT IN (SELECT value FROM json_each(${JSON.stringify([...live])}))` : Prisma.empty}
       AND NOT EXISTS (SELECT 1 FROM "ModuleMigration" g WHERE m."status" = 'migrating'
         AND g."moduleId" = v."moduleId" AND g."hash" = v."hash")
-      AND v."hash" IS NOT (SELECT a."previousHash" FROM "ModuleActivation" a
-        WHERE a."moduleId" = m."id" AND a."candidateHash" = m."activeHash"
-        ORDER BY a."createdAt" DESC, a."activationId" DESC LIMIT 1)
       AND NOT EXISTS (SELECT 1 FROM "CandidateMember" b JOIN "CandidateReceipt" r ON r."id" = b."receiptId"
         WHERE b."versionId" = v."id" AND r."state" NOT IN ('approved', 'rejected'))
       AND NOT EXISTS (SELECT 1 FROM "ModuleInstallation" i WHERE i."workspaceId" = m."workspaceId"
@@ -35,9 +31,7 @@ async function expireVersions(db: StewardPorts["db"], cutoff: Date, live: Set<st
           SELECT 1 FROM json_each(v."intent", '$.changes') change WHERE change.value = s."marker")))
       AND NOT EXISTS (SELECT 1 FROM "Approval" p WHERE p."moduleId" = m."id" AND p."action" = 'activate_module'
         AND json_extract(p."payload", '$.hash') = v."hash"
-        AND (p."status" = 'open' OR (p."status" = 'approved' AND p."resolvedAt" IS NOT NULL
-          AND json_type(p."payload", '$.restore') = 'object' AND NOT EXISTS (
-            SELECT 1 FROM "ModuleActivation" a WHERE a."moduleId" = m."id" AND a."createdAt" > p."resolvedAt"))))
+        AND p."status" = 'open')
     ORDER BY v."createdAt", v."id" LIMIT ${MAX_VERSIONS})`);
 }
 
@@ -48,17 +42,30 @@ export async function collectStore(ports: StewardPorts, now: Date) {
   const platform = join(ports.dataDir, "platform");
   return withMaterialPublication(platform, async () => {
     const live = moduleSupervisor(ports).liveHashes();
-    const versionsRemoved = await expireVersions(ports.db, new Date(at - VERSION_RETENTION_MS), live);
     const cutoff = new Date(at - VERSION_RETENTION_MS);
-    const [legacy, gitRuntime, modules] = await Promise.all([
-      ports.db.moduleVersion.findMany({ where: { source: { not: "git" } }, distinct: ["hash"], select: { hash: true } }),
-      ports.db.moduleVersion.findMany({ where: { source: "git", OR: [{ status: { not: "approved" } },
-        { createdAt: { gte: cutoff } }, { module: { status: "migrating" } }] }, select: { hash: true } }),
-      ports.db.module.findMany({ where: { activeHash: { not: null } }, select: { activeHash: true } }),
-    ]);
-    const materials = new Set(legacy.map(version => version.hash));
-    const retained = new Set([...live, ...materials, ...gitRuntime.map(version => version.hash)]);
-    for (const module of modules) retained.add(module.activeHash!);
+    const pins = await ports.db.$queryRaw<{ hash: string }[]>`
+      WITH ${Prisma.raw(generationRoots)}, pendingCalls AS (
+        SELECT callerHash, targetHash FROM ModuleInvocation
+        WHERE status IN ('queued','running','waiting','unknown') OR (reply AND repliedAt IS NULL AND replyAttempts < 3)
+      ), pendingRuns AS (
+        SELECT id FROM Run WHERE status IN ('queued','running') OR stopStatus='unknown'
+      )
+      SELECT hash FROM (SELECT json_extract(item.value, '$.hash') AS hash FROM roots r
+        JOIN Generation g ON g.workspaceId=r.workspaceId AND g.id=r.id, json_each(g.manifest, '$.selected') item
+      UNION SELECT json_extract(p.details, '$.previousWeb') FROM Publication p JOIN Workspace w ON w.publicationId=p.id
+      UNION SELECT callerHash FROM pendingCalls
+      UNION SELECT targetHash FROM pendingCalls
+      UNION SELECT hash FROM AgentRunProvider WHERE runId IN pendingRuns
+      UNION SELECT hash FROM AgentRunAdmission WHERE runId IN pendingRuns
+      UNION SELECT coalesce(t.value->>'launchHash', t.value->>'expectedHash', t.value->>'activeHash')
+        FROM AgentRunAdmission a, json_each(a.targets) t WHERE a.runId IN pendingRuns
+      ) WHERE hash IS NOT NULL`;
+    for (const { hash } of pins) if (hash) live.add(hash);
+    const versionsRemoved = await expireVersions(ports.db, cutoff, live);
+    const versions = await ports.db.$queryRaw<{ hash: string; digest: string }[]>`
+      SELECT hash, coalesce(report->>'$.git.runtimeDigest', hash) AS digest FROM ModuleVersion`;
+    const materials = new Set(versions.map(version => version.digest));
+    const retained = new Set([...live, ...versions.map(version => version.hash)]);
     const checkoutsRemoved = await sweepModuleDirectories(platform, "store", retained);
     const objects = await collectMaterialObjects(platform, materials);
     const dependenciesRemoved = await ports.packages?.collectUnusedNpmDependencies?.(restoringModuleCheckouts, now);

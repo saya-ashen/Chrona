@@ -21,13 +21,13 @@ export function updateDrain() {
       });
     }
     function abort() {
-      if (remove()) cancelReader();
-    }
-    function maintenance() {
       if (!remove()) return;
-      stream.enqueue(new TextEncoder().encode('\n\nevent: chrona-maintenance\ndata: {}\n\n'));
       stream.close();
       cancelReader();
+    }
+    function maintenance() {
+      stream.enqueue(new TextEncoder().encode('\n\nevent: chrona-maintenance\ndata: {}\n\n'));
+      abort();
     }
     return new Response(new ReadableStream<Uint8Array>({
       start(controller) {
@@ -44,7 +44,7 @@ export function updateDrain() {
           else controller.enqueue(chunk.value);
         } catch (error) { if (remove()) controller.error(error); }
       },
-      cancel: abort,
+      cancel() { if (remove()) cancelReader(); },
     }), { headers });
   }
   return { track, idle: (pending: number) => pending === subscriptions.size,

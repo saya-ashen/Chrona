@@ -21,6 +21,92 @@ afterAll(async () => {
   if (helperDir) await rm(helperDir, { recursive: true, force: true });
 });
 
+localTest("[SDK-078] derived resources publish only successful builds and invalidate dependent revisions", async () => {
+  const root = await mkdtemp(join(tmpdir(), "chrona-derived-"));
+  try {
+    await writeFile(join(root, "test.ts"), `import { storage } from "chrona/storage";
+      import assert from "node:assert/strict";
+      assert.throws(() => storage.resource("summary", "derived"));
+      const { fail } = await Bun.stdin.json();
+      const built = [];
+      const prepare = () => storage.prepareDerived({ async index({name, output}) {
+        built.push(name);
+        const value = name === "summary" ? await Bun.file(storage.resource("tokens", "derived") + "/text").text() : "words";
+        await Bun.write(output + "/text", value);
+        if (fail && name === "summary") throw new Error("interrupted");
+      }});
+      await Promise.all([prepare(), prepare()]);
+      console.log(JSON.stringify({ built, path: storage.resource("summary", "derived") }));`);
+    const run = (version: number, fail = false) => sandbox.runModule({ codeDir: root, dataDir: root, entry: "test.ts", input: { fail },
+      resources: {
+        summary: { kind: "derived", sources: ["tokens"], version: 1, rebuild: "index" },
+        tokens: { kind: "derived", sources: ["items"], version, rebuild: "index" }, items: { kind: "kv" },
+      } });
+    const first = JSON.parse((await run(1)).output);
+    expect(first.built).toEqual(["tokens", "summary"]);
+    expect(JSON.parse((await run(1)).output)).toEqual({ built: [], path: first.path });
+    expect((await run(2, true)).status).not.toBe("succeeded");
+    const retry = JSON.parse((await run(2)).output);
+    expect(retry.built).toEqual(["summary"]);
+    expect(retry.path).not.toBe(first.path);
+    for (const dir of [first.path, retry.path]) expect(await readFile(join(dir, "text"), "utf8")).toBe("words");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+localTest("[SDK-076] scratch follows process lifetime and derived revisions do not overwrite each other", async () => {
+  const { storageSchema } = await import("@chrona/contracts/steward");
+  const derived = { kind: "derived", sources: ["items"], rebuild: "rebuild", version: 1 };
+  expect(storageSchema.safeParse({ index: derived, items: { ...derived, sources: ["index"] } }).success).toBe(false);
+  expect(storageSchema.safeParse({ index: derived, items: { kind: "cache" } }).success).toBe(false);
+  const root = await mkdtemp(join(tmpdir(), "chrona-resources-"));
+  try {
+    await writeFile(join(root, "test.ts"), `import { storage } from "chrona/storage";
+      await storage.prepareDerived({ rebuild() {} });
+      const paths = [storage.resource("scratch", "temporary"), storage.resource("memo", "cache"), storage.resource("index", "derived")];
+      for (const path of paths) await Bun.write(path + "/file", "ok");
+      console.log(JSON.stringify(paths));`);
+    const run = async (version: number) => {
+      const resources = storageSchema.parse({ items: { kind: "kv" }, scratch: { kind: "temporary" }, memo: { kind: "cache" }, index: { ...derived, version } });
+      const result = await sandbox.runModule({ codeDir: root, dataDir: root, resources, entry: "test.ts", input: {} });
+      expect(result.status).toBe("succeeded");
+      const [scratch, memo, index] = JSON.parse(result.output);
+      expect(existsSync(scratch)).toBe(false);
+      expect(existsSync(memo)).toBe(false);
+      return index;
+    };
+    const first = await run(1), second = await run(2);
+    expect(first).not.toBe(second);
+    expect(await readFile(join(first, "file"), "utf8")).toBe("ok");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+localTest.each([false, true])("[HOST-049] [HOST-046] private IPC works without host data or writable code (trial=%s)", async trial => {
+  const root = await mkdtemp(join(tmpdir(), "chrona-tool-")), codeDir = join(root, "code");
+  const channel = await createModuleChannel({ unix: true, onCall: async call => ({ id: call.id, result: { output: null } }) });
+  let handle: ReturnType<typeof sandbox.startModule> | undefined;
+  try {
+    await mkdir(codeDir);
+    await writeFile(join(root, "outside"), "private");
+    await writeFile(join(codeDir, "index.ts"), `import { on } from "chrona";
+      on("tool", async () => ({ result: {
+        outside: await Bun.file("../outside").exists(), home: process.env.HOME,
+        content: process.env.CHRONA_CONTENT ?? null,
+        writable: await Bun.write("./changed", "bad").then(() => true, () => false),
+        data: await Bun.write(process.env.CHRONA_DATA + "/temp", "ok")
+      } }));`);
+    handle = sandbox.startModule({ trial, stateless: !trial, codeDir, dataDir: root, contentDir: root,
+      entry: "index.ts", ipcEndpoint: channel.endpoint, ipcToken: channel.token });
+    const tool = handle;
+    await Promise.race([channel.ready, tool.exited.then(() => { throw new Error(tool.stderr()); })]);
+    const now = new Date().toISOString();
+    expect(await channel.send({ trigger: { kind: "tool", id: "probe", args: {}, firedAt: now }, now, params: {} }, 3000))
+      .toMatchObject({ result: { result: { outside: false, home: "/tmp", writable: false, data: 2, content: trial ? "/tmp/content" : null } } });
+    expect(existsSync(join(root, "temp"))).toBe(false);
+  } finally {
+    handle?.kill(); await handle?.exited; await channel.close(); await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("removed isolation mode fails explicitly", () => {
   expect(() => createScriptSandbox({ executionMode: "required-isolation" as never })).toThrow("隔离执行模式已移除");
 });

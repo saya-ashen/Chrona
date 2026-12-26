@@ -5,6 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
 import { testDb } from "../__testing__/test-db";
 import type { StewardPorts } from "../ports";
 import { callSync, listSystemModules, moduleCallbackContractHash, type Caller } from "./module-calls";
@@ -40,13 +41,13 @@ const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.
 }] });
 async function active(f: Awaited<ReturnType<typeof fixture>>, name = "target") {
   const module = await f.db.module.create({ data: { workspaceId: f.workspace.id, name, activeHash: "v1" } });
-  await f.db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", manifest: { ...manifest, name }, source: "user", status: "approved", intent: {}, report: {} } });
-  return module;
+  const activeHash = await installTestModuleVersion(f.ports, module, { ...manifest, name });
+  return { ...module, activeHash };
 }
 
 test("[KERNEL-118] describing an application by ID or exact name returns its metadata", async () => {
   const f = await fixture(), module = await active(f);
-  const metadata = { id: module.id, name: "target", status: "active", activeHash: "v1", description: null };
+  const metadata = { id: module.id, name: "target", status: "active", activeHash: module.activeHash, description: null };
   expect(await f.call("modules.describe", { moduleId: module.id })).toEqual(metadata);
   expect(await f.call("modules.describe", { name: module.name })).toEqual(metadata);
   for (const args of [{}, { moduleId: module.id, name: module.name }, { target: { moduleId: module.id, tool: "read" } }]) {
@@ -67,7 +68,7 @@ test("references expose the current public contracts without runtime execution",
   expect(detailed).toMatchObject({ items: [{ target: "modules.health", inputSchema: expect.any(Object) }] });
   for (const reference of index) expect(reference).not.toHaveProperty("contractHash");
   expect(listSystemModules().find(module => module.name === "modules")!.tools.map(tool => tool.name)).toEqual([
-    "compatibility", "list", "describe", "tools", "health", "admit", "source", "submit", "receipt", "register", "enable", "disable", "rollback", "remove", "operation",
+    "switch", "compatibility", "list", "describe", "tools", "health", "admit", "source", "submit", "receipt", "register", "enable", "disable", "remove", "operation",
   ]);
   const diagnostics = listSystemModules().find(module => module.name === "modules")!.tools.find(tool => tool.name === "health")!;
   expect(await f.call("modules.tools", { target: "modules.health" })).toMatchObject({ target: "modules.health",
@@ -117,7 +118,7 @@ test("app output references preserve original JSON Schema", async () => {
   const f = await fixture(), module = await active(f, "typed");
   const schema = { type: "object", properties: { zeta: { type: "string" }, alpha: { type: "integer" } }, required: ["zeta", "alpha"], additionalProperties: false };
   const tool = { ...manifest.tools[0]!, parameters: { type: "object", properties: { filters: { type: "array", items: { type: "object", properties: { state: { type: "string", enum: ["ready", "done"] }, limit: { type: "number" } }, required: ["state"] } } }, required: ["filters"] }, output: schema };
-  await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: module.id, hash: "v1" } }, data: { manifest: moduleManifestSchema.parse({ ...manifest, name: "typed", tools: [tool] }) } });
+  await installTestModuleVersion(f.ports, module, moduleManifestSchema.parse({ ...manifest, name: "typed", tools: [tool] }));
   const reference = await f.call("modules.tools", { target: "typed.read" }) as { outputSchema: unknown; inputSchema: { properties: { filters: { items: { additionalProperties: boolean } } } } };
   expect(JSON.stringify(reference.outputSchema)).toBe(JSON.stringify(schema));
   expect(reference.inputSchema.properties.filters.items.additionalProperties).toBe(false);
@@ -153,17 +154,30 @@ test("reference source follows the selected approved version without falling bac
   const f = await fixture();
   expect(await activeModuleReferences(f.ports, f.workspace.id)).toEqual([]);
   const module = await active(f), target = "target.read";
-  const next = await f.db.moduleVersion.create({ data: { moduleId: module.id, hash: "v2", source: "candidate", status: "approved",
-    manifest: { ...manifest, tools: [{ ...manifest.tools[0], description: "Read v2", output: { type: "string" } }] }, intent: {}, report: {} } });
   const source = (hash: string) => ({ kind: "module" as const, hash });
-  expect(await interfaceReference(f.ports, f.workspace.id, target)).toMatchObject({ source: source("v1"), description: "Read", outputSchema: {} });
-  await f.db.module.update({ where: { id: module.id }, data: { activeHash: next.hash } });
-  expect(await interfaceReference(f.ports, f.workspace.id)).toContainEqual({ target, source: source("v2"), description: "Read v2" });
-  expect(await interfaceReference(f.ports, f.workspace.id, target)).toMatchObject({ source: source("v2"), outputSchema: { type: "string" } });
-  await f.db.moduleVersion.update({ where: { id: next.id }, data: { status: "rejected" } });
+  expect(await interfaceReference(f.ports, f.workspace.id, target)).toMatchObject({ source: source(module.activeHash), description: "Read", outputSchema: {} });
+  const next = await installTestModuleVersion(f.ports, module, { ...manifest,
+    tools: [{ ...manifest.tools[0], description: "Read v2", output: { type: "string" } }] });
+  expect(await interfaceReference(f.ports, f.workspace.id)).toContainEqual({ target, source: source(next), description: "Read v2" });
+  expect(await interfaceReference(f.ports, f.workspace.id, target)).toMatchObject({ source: source(next), outputSchema: { type: "string" } });
+  await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: module.id, hash: next } }, data: { status: "rejected" } });
   expect(await activeModuleReferences(f.ports, f.workspace.id)).toEqual([]);
   await expect(interfaceReference(f.ports, f.workspace.id, target)).rejects.toMatchObject({ code: "not_found" });
   await expect(interfaceReference(f.ports, f.workspace.id, "target")).rejects.toMatchObject({ code: "not_found" });
+});
+
+test("[KERNEL-063] Store rejects discovery and calls from wildcard applications", async () => {
+  const f = await fixture();
+  const create = async (name: string) => {
+    const app = await f.db.module.create({ data: { workspaceId: f.workspace.id, name, activeHash: "v1" } });
+    const hash = await installTestModuleVersion(f.ports, app, { ...manifest, name, uses: ["*"], admin: true });
+    return { kind: "module" as const, module: name, moduleId: app.id, hash };
+  };
+  const store = await create("store");
+  const other = await create("other"), web = await create("web");
+  await expect(f.call("modules.tools", { target: "store.read" }, other)).rejects.toMatchObject({ code: "not_found" });
+  await expect(f.call("store.read", {}, other)).rejects.toMatchObject({ code: "forbidden" });
+  expect(await f.call("modules.tools", { target: "store.read" }, web)).toMatchObject({ target: { moduleId: store.moduleId, tool: "read" } });
 });
 
 test("discovery stays workspace scoped and honors the current caller admission", async () => {
@@ -171,10 +185,10 @@ test("discovery stays workspace scoped and honors the current caller admission",
   const other = await f.db.workspace.create({ data: { name: "other" } });
   const outside = await f.db.module.create({ data: { workspaceId: other.id, name: "outside", activeHash: "private" } });
   await f.db.moduleVersion.create({ data: { moduleId: outside.id, hash: "private", manifest: { ...manifest, name: "outside" }, status: "approved", source: "user", intent: {}, report: {} } });
-  expect(await f.call("modules.tools", { target: "target.read" })).toMatchObject({ source: { kind: "module", hash: "v1" }, outputSchema: {} });
+  expect(await f.call("modules.tools", { target: "target.read" })).toMatchObject({ source: { kind: "module", hash: module.activeHash }, outputSchema: {} });
   expect(JSON.stringify(await f.call("modules.tools"))).not.toContain("outside.read");
   await expect(f.call("modules.tools", { target: "outside.read" })).rejects.toMatchObject({ code: "not_found" });
-  const caller: Caller = { kind: "module", module: "target", moduleId: module.id, hash: "v1" };
+  const caller: Caller = { kind: "module", module: "target", moduleId: module.id, hash: module.activeHash };
   expect(await f.call("modules.tools", { target: "modules.tools" }, caller)).toMatchObject({ target: "modules.tools" });
   await expect(f.call("modules.tools", { target: "approvals.resolve" }, caller)).rejects.toMatchObject({ code: "not_found" });
 });
@@ -182,7 +196,7 @@ test("discovery stays workspace scoped and honors the current caller admission",
 test("live directory exposes discovery and fixed material authoring without retired build tools", async () => {
   const f = await fixture();
   const module = await active(f);
-  const caller: Caller = { kind: "module", module: "target", moduleId: module.id, hash: "v1" };
+  const caller: Caller = { kind: "module", module: "target", moduleId: module.id, hash: module.activeHash };
   const directory = await f.call("modules.tools", {}, caller) as { items: { target: string }[] };
   const targets = directory.items.map(item => item.target);
   for (const current of ["modules.tools", "modules.health", "modules.receipt"]) expect(targets).toContain(current);
@@ -190,33 +204,33 @@ test("live directory exposes discovery and fixed material authoring without reti
 });
 
 test("exact references do not enumerate unrelated modules or manifests", async () => {
-  const f = await fixture(); await active(f);
+  const f = await fixture(), module = await active(f);
   const reads: string[] = [];
-  const db = f.db.$extends({ query: { $allModels: { async $allOperations({ model, operation, args, query }) { reads.push(`${model}.${operation}`); return query(args); } } } });
+  const db = f.db.$extends({ query: { async $allOperations({ model, operation, args, query }) { reads.push(model ? `${model}.${operation}` : operation); return query(args); } } });
   const ports = { ...f.ports, db } as StewardPorts;
   {
     expect(await interfaceReference(ports, f.workspace.id, "modules.list")).toMatchObject({ target: "modules.list" });
-    expect(await interfaceReference(ports, f.workspace.id, "target.read")).toMatchObject({ source: { hash: "v1" }, outputSchema: {} });
-    expect(reads).toEqual(["Module.findFirst", "ModuleVersion.findUnique"]);
+    expect(await interfaceReference(ports, f.workspace.id, "target.read")).toMatchObject({ source: { hash: module.activeHash }, outputSchema: {} });
+    expect(reads).toEqual(["Module.findFirst", "$queryRaw"]);
   }
 });
 
 test("discovery batches current versions and reads caller authority once per request, never across requests", async () => {
   const f = await fixture(), module = await active(f);
-  const caller: Caller = { kind: "module", module: "target", moduleId: module.id, hash: "v1" };
+  const caller: Caller = { kind: "module", module: "target", moduleId: module.id, hash: module.activeHash };
   const reads: string[] = [];
-  const db = f.db.$extends({ query: { $allModels: { async $allOperations({ model, operation, args, query }) { reads.push(`${model}.${operation}`); return query(args); } } } });
+  const db = f.db.$extends({ query: { async $allOperations({ model, operation, args, query }) { reads.push(model ? `${model}.${operation}` : operation); return query(args); } } });
   const context = { ports: { ...f.ports, db } as StewardPorts, workspaceId: f.workspace.id, caller, chain: [], path: [] };
   const discover = () => systemModules.handle(context, "tools", { limit: 100 });
   {
     expect(JSON.stringify(await discover())).toContain('"tool":"read"');
-    expect(reads).toEqual(["Module.findFirst", "Module.findMany", "ModuleVersion.findMany"]);
+    expect(reads).toEqual(["$queryRaw", "$queryRaw"]);
     await f.db.module.update({ where: { id: module.id }, data: { status: "paused" } });
     expect(await discover()).toMatchObject({ items: [] });
     await expect(interfaceReference(f.ports, f.workspace.id, "modules.tools", caller)).rejects.toMatchObject({ code: "not_found" });
     await f.db.module.update({ where: { id: module.id }, data: { status: "active", activeHash: "v2" } });
     expect(await discover()).toMatchObject({ items: [] });
-    await f.db.module.update({ where: { id: module.id }, data: { activeHash: "v1" } });
+    await f.db.module.update({ where: { id: module.id }, data: { activeHash: module.activeHash } });
     await f.db.moduleVersion.updateMany({ where: { moduleId: module.id }, data: { status: "rejected" } });
     expect(await discover()).toMatchObject({ items: [] });
     await f.db.moduleVersion.updateMany({ where: { moduleId: module.id }, data: { status: "approved" } });
@@ -227,12 +241,13 @@ test("discovery batches current versions and reads caller authority once per req
 });
 
 
-test("discovery batches more than SQLite expression depth without admitting rejected versions", async () => {
+test("[KERNEL-245] discovery filters more than SQLite expression depth of unselected and rejected rows", async () => {
   const f = await fixture();
+  const included = await active(f, "scale-selected");
   const rows = Array.from({ length: 1001 }, (_, index) => ({ id: crypto.randomUUID(), workspaceId: f.workspace.id, name: `scale-${index}`, activeHash: "v1" }));
   await f.db.module.createMany({ data: rows });
   await f.db.moduleVersion.createMany({ data: rows.map((row, index) => ({ moduleId: row.id, hash: "v1", manifest: { ...manifest, name: row.name }, source: "user", status: index === 1000 ? "rejected" : "approved", intent: {}, report: {} })) });
   const result = await references(f.ports, f.workspace.id);
-  expect(result.filter(entry => entry.target.startsWith("scale-")).length).toBe(1000);
+  expect(result.filter(entry => entry.target.startsWith("scale-")).map(entry => entry.moduleId)).toEqual([included.id]);
   expect(result.some(entry => entry.target === "scale-1000.read")).toBe(false);
 });

@@ -10,6 +10,7 @@ export type LoopbackHttpEndpoint = { endpoint: string; token: string };
 export type LoopbackChannelOptions = {
   onMessage(value: unknown): void;
   onDisconnect?(error: Error): void;
+  unix?: boolean;
   authTimeoutMs?: number;
   maxPendingConnections?: number;
 };
@@ -68,7 +69,7 @@ function readFrames(socket: Socket, limit: () => number, onValue: (value: unknow
 }
 
 /** A single authenticated module connection; unauthenticated peers cannot claim its identity. */
-export async function createLoopbackChannel({ onMessage, onDisconnect, authTimeoutMs = AUTH_TIMEOUT_MS, maxPendingConnections = 16 }: LoopbackChannelOptions): Promise<LoopbackChannel> {
+export async function createLoopbackChannel({ unix, onMessage, onDisconnect, authTimeoutMs = AUTH_TIMEOUT_MS, maxPendingConnections = 16 }: LoopbackChannelOptions): Promise<LoopbackChannel> {
   if (!Number.isFinite(authTimeoutMs) || authTimeoutMs <= 0 || !Number.isInteger(maxPendingConnections) || maxPendingConnections < 1) throw new Error("Invalid channel limits");
   const token = randomBytes(32).toString("hex");
   const ready = deferred<void>(), httpReady = deferred<LoopbackHttpEndpoint>(), closedWithError = deferred<Error>();
@@ -120,12 +121,14 @@ export async function createLoopbackChannel({ onMessage, onDisconnect, authTimeo
   await new Promise<void>((resolve, reject) => {
     const failed = () => reject(new Error("Module channel listener failed"));
     server.once("error", failed);
-    server.listen(0, "127.0.0.1", () => { server.off("error", failed); resolve(); });
+    const listening = () => { server.off("error", failed); resolve(); };
+    if (unix) server.listen(`/tmp/chrona-${randomBytes(16).toString("hex")}.sock`, listening);
+    else server.listen(0, "127.0.0.1", listening);
   });
   const address = server.address();
-  if (!address || typeof address === "string") throw new Error("Module channel listener failed");
+  if (!address) throw new Error("Module channel listener failed");
   return {
-    endpoint: `tcp://127.0.0.1:${address.port}`, token,
+    endpoint: typeof address === "string" ? `unix://${address}` : `tcp://127.0.0.1:${address.port}`, token,
     ready: ready.promise, httpReady: httpReady.promise, closedWithError: closedWithError.promise,
     connected: () => !ended && !!active && !active.destroyed,
     send(value) {
@@ -149,10 +152,10 @@ export function connectLoopbackChannel({ endpoint, token, onMessage, onDisconnec
   onMessage(value: unknown): void;
   onDisconnect?(error: Error): void;
 }): LoopbackConnection {
-  const port = portOf(endpoint, "tcp");
+  const path = /^unix:\/\/(\/tmp\/chrona-[a-f0-9]{32}\.sock)$/.exec(endpoint)?.[1];
   if (!TOKEN_PATTERN.test(token)) throw new Error("Invalid channel token");
   const ready = deferred<void>();
-  const socket = createConnection({ host: "127.0.0.1", port });
+  const socket = path ? createConnection(path) : createConnection({ host: "127.0.0.1", port: portOf(endpoint, "tcp") });
   let authenticated = false, ended = false, pending: Buffer[] = [], pendingBytes = 0, closing: Promise<void> | undefined;
   const timer = setTimeout(() => fail(new Error("Module channel handshake timed out")), AUTH_TIMEOUT_MS);
   function fail(error: Error) {

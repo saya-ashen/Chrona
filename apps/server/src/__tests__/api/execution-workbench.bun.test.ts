@@ -1,4 +1,4 @@
-import { installTestModuleVersion } from "../../../../../packages/kernel/src/__testing__/module-release-test-fixture";
+import { storeTestModuleMaterial, seedTestGeneration, installTestModuleVersion } from "../../../../../packages/kernel/src/__testing__/module-release-test-fixture";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -9,7 +9,7 @@ import { PrismaBunSqlite } from "prisma-adapter-bun-sqlite";
 import { testDb } from "@chrona/kernel/test-support";
 import { registerTestProvider, testProviderPorts } from "../../../../../packages/kernel/src/__testing__/test-provider";
 import { moduleContext } from "../../../../../packages/kernel/src/modules/module-context";
-import { switchActiveIn } from "../../../../../packages/kernel/src/modules/module-generation";
+import { activateIn } from "../../../../../packages/kernel/src/modules/module-generation";
 import { requestRemove } from "../../../../../packages/kernel/src/modules/module-remove";
 import { requestStatus } from "../../../../../packages/kernel/src/modules/module-status";
 import { createServerApp } from "../../app";
@@ -87,6 +87,7 @@ chrona.serve(async request => {
 catch (error) { return Response.json({ error: { code: error.code, message: error.message } }, { status: 409 }); } });`);
   entry = { id: module.id, hash };
   await boot();
+  await seedTestGeneration(runtime.ports, workspaceId, [manifest.name, "test-provider"]);
 }, 30_000);
 afterEach(async () => {
   for (const run of fake?.started ?? []) run.finish({ outcome: "failed", sessionId: null, error: "Test cleanup" });
@@ -124,7 +125,11 @@ function direct(who: Parameters<typeof callSync>[1]["caller"], tool: string, arg
 async function lifecycleRefused() {
   const context = moduleContext(runtime.ports, workspaceId);
   await expect(requestStatus(context, entry.id, "paused", "fixture pause")).rejects.toMatchObject({ code: "conflict" });
-  await expect(db.$transaction(tx => switchActiveIn(context, tx, entry.id, "replacement"))).rejects.toMatchObject({ code: "conflict" });
+  const manifest = moduleManifestSchema.parse((await db.moduleVersion.findFirstOrThrow({ where: { moduleId: entry.id, hash: entry.hash } })).manifest);
+  const hash = await storeTestModuleMaterial(context.platform, manifest, "replacement");
+  await db.moduleVersion.create({ data: { moduleId: entry.id, hash, manifest, status: "approved", source: "user", intent: {}, report: {} } });
+  await expect(db.$transaction(tx => activateIn(context, tx, { moduleId: entry.id, hash, reason: "activate" })))
+    .rejects.toMatchObject({ code: "conflict", message: expect.stringContaining("Agent") });
   await expect(requestRemove(context, entry.id, "fixture removal")).rejects.toMatchObject({ code: "conflict" });
 }
 
@@ -159,11 +164,10 @@ test("HTTP Agent Runs retain auth, actual SDK caller identity, private fences, q
     await expect(direct(who, "test-provider.abort", { operationId: view.runId })).rejects.toMatchObject({ code: "forbidden" });
   }
   expect(run.aborted).toBe(0);
-  const other = await db.module.create({ data: { workspaceId, name: "other-execution-test", activeHash: "other-fixture" } });
-  await db.moduleVersion.create({ data: { moduleId: other.id, hash: "other-fixture", source: "user", status: "approved", intent: {}, report: {},
-    manifest: moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: other.name, entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["agent.read", "agent.write", "agent.stop"],
-      tools: [{ name: "noop", description: "Unused identity fixture", visibility: ["owner"], parameters: { type: "object", properties: {} }, output: {} }] }) } });
-  const intruder = { kind: "module" as const, module: other.name, moduleId: other.id, hash: "other-fixture" };
+  const other = await db.module.create({ data: { workspaceId, name: "other-execution-test" } });
+  const hash = await installTestModuleVersion(runtime.ports, other, moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: other.name, entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["agent.read", "agent.write", "agent.stop"],
+      tools: [{ name: "noop", description: "Unused identity fixture", visibility: ["owner"], parameters: { type: "object", properties: {} }, output: {} }] }));
+  const intruder = { kind: "module" as const, module: other.name, moduleId: other.id, hash };
   await expect(direct(intruder, "agent.read", target(view))).rejects.toMatchObject({ code: "not_found" });
   await expect(direct(intruder, "agent.write", { ...target(view), input: { kind: "message", text: "foreign" } }, "foreign-write")).rejects.toMatchObject({ code: "not_found" });
   await expect(direct(intruder, "agent.stop", target(view), "foreign-stop")).rejects.toMatchObject({ code: "not_found" });

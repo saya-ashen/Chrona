@@ -1,10 +1,13 @@
+import { moduleContext } from "../modules/module-context";
+import { assertExecutionModuleIdle } from "../execution/execution-module-guard";
+import { activateIn } from "../modules/module-generation";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { createModuleRuntimePorts } from "../../../host/src/runtime/module-runtime";
-import { installTestModuleVersion, storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
+import { seedTestGeneration, installTestModuleVersion, storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
 import { openScenarioDatabase, scenarioProviderId, scenarioProviderManifest, scenarioProviderSource, scenarioTool, untilScenario } from "../__testing__/scenario-provider.fixture";
 import { callSync, kernelOrigin } from "../modules/module-calls";
 import { moduleSupervisor } from "../modules/module-supervisor";
@@ -91,12 +94,13 @@ async function fixture() {
   const entry = await makeApp("drain-entry");
   const hash = await installTestModuleVersion(ports, entry, moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: entry.name, entry: "index.ts", tools: [scenarioTool("unused")], uses: ["agent.providers", "agent.run", "agent.read", "agent.stop", "child-tool.run"] }));
   const tool = await makeApp("child-tool");
-  await installTestModuleVersion(ports, tool, moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: tool.name, entry: "index.ts", keepAlive: true, tools: [
+  const toolHash = await installTestModuleVersion(ports, tool, moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: tool.name, entry: "index.ts", keepAlive: true, tools: [
     scenarioTool("run", { loseEvidence: { type: "boolean" } }), scenarioTool("stop"),
   ] }), "child", toolSource);
   const backend = await db.module.create({ data: { workspaceId, name: scenarioProviderId, dataSchema: scenarioProviderManifest.data.schema } });
   const manifest = { ...scenarioProviderManifest, uses: [...scenarioProviderManifest.uses, "child-tool.stop"] };
   const originalHash = await installTestModuleVersion(ports, backend, manifest, "original", scenarioProviderSource(concurrentTurn));
+  await seedTestGeneration(ports, workspaceId, [entry.name, tool.name, backend.name]);
   const folder = join(dataDir, "platform/data", backend.id);
   const file = (name: string) => Bun.file(join(folder, name));
   const release = () => writeFile(join(folder, "release-stop"), "release");
@@ -120,9 +124,14 @@ async function fixture() {
   async function replacement() {
     const hash = await storeTestModuleMaterial(join(dataDir, "platform"), manifest, "replacement", scenarioProviderSource(replacementTurn));
     await db.moduleVersion.create({ data: { moduleId: backend.id, hash, manifest, source: "user", status: "approved", intent: {}, report: {} } });
-    return { hash, switchVersion: () => service.forWorkspace(workspaceId).modules.rollback(backend.id, hash) };
+    return { hash, switchVersion: async () => {
+      await db.$transaction(tx => activateIn(moduleContext(ports, workspaceId), tx, { moduleId: backend.id, hash, reason: "activate" }));
+      await supervisor.reconcile();
+      return db.module.findUniqueOrThrow({ where: { id: backend.id } });
+    } };
   }
-  return { file, release, tick, providerReady, originalHash, start, read, stop, replacement,
+  return { file, release, tick, providerReady, originalHash, start, read, stop, replacement, toolHash,
+    checkToolIdle: () => db.$transaction(tx => assertExecutionModuleIdle(tx, tool.id)),
     launchChild: (prompt: string) => start(prompt, "original-run", { tools: [{ moduleId: tool.id, tool: "run" }] }),
     pids: () => Bun.file(join(dataDir, "platform/data", tool.id, "processes.json")),
   };
@@ -151,6 +160,10 @@ test.skipIf(withoutNativeDescendantProof)("[KERNEL-182] drains a live stream and
   const f = await fixture();
   const { run, parent, descendant } = await activeChild(f, "verified evidence");
   const replacement = await f.replacement();
+  await expect(f.checkToolIdle()).rejects.toThrow("工具仍由未结算");
+  await expect(replacement.switchVersion()).rejects.toMatchObject({ code: "conflict" });
+  expect((await f.read(run)).run).toMatchObject({ status: "running", active: true });
+  expect(await f.file("late-sent").exists()).toBe(false);
   expect(await f.stop(run)).toMatchObject({ status: "running", active: true, stopConfirmed: false });
   await expect(replacement.switchVersion()).rejects.toMatchObject({ code: "conflict" });
   await assertFence(f, run);
@@ -160,12 +173,9 @@ test.skipIf(withoutNativeDescendantProof)("[KERNEL-182] drains a live stream and
   expect(stopped.run).toMatchObject({ status: "cancelled", active: false });
   expect(await f.file("child-stop.json").json()).toMatchObject({ state: "stopped", scope: "descendants", treeClean: true });
   for (const pid of [parent, descendant]) expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
-  expect(stopped.items).toContainEqual(expect.objectContaining({ kind: "tool-result", payload: expect.objectContaining({
-    value: expect.objectContaining({ hash: expect.any(String), status: "unknown", output: null }),
-  }) }));
+  await f.checkToolIdle();
   expect(stopped.items.filter(item => item.kind === "tool-result").map(item => item.payload.value)).toMatchObject([
-    { callId: expect.any(String), status: "unknown" },
-    { callId: stopped.items.find(item => item.kind === "tool-result")!.payload.value.callId, status: "succeeded", output: { value: "old tool output" } },
+    { callId: expect.any(String), hash: f.toolHash, status: "succeeded", output: { value: "old tool output", stop: { treeClean: true } } },
   ]);
 
   expect(await replacement.switchVersion()).toMatchObject({ status: "active", activeHash: replacement.hash });

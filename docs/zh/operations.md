@@ -6,6 +6,57 @@
 
 ## 启动与数据
 
+声明式部署只需解压 `chrona-<平台>-manager.tar.gz`，使用其中的单文件 `chrona`。新建配置、检查并部署可依次运行以下命令。
+
+```sh
+chrona init ./my-chrona
+chrona config check ./my-chrona
+chrona apply ./my-chrona
+```
+
+`chrona init [目录]` 默认在 `modules/` 下生成 `web.ts`、`store.ts`、`chat.ts` 和 `direct.ts`，四个应用均启用并跟随默认源。只需要内核和空应用列表时，改用 `chrona init --minimal ./my-chrona`。两种方式都会把系统入口、应用声明和初始 `chrona.lock` 保存为本地 Git 版本。初始化不会启动服务或覆盖已有配置。已有配置可直接执行 `chrona apply <目录>`。
+
+内核默认按锁从签名发行源获取。使用本地内核包时，将 `kernel.source` 设为 `{ package: "../chrona-linux-x64-kernel.tar.gz" }`，路径相对配置目录。离线应用可分别指定本地运行包。完整离线套件和轻量套件需保留解压目录结构。
+
+### 用户配置和编辑器提示
+
+可以直接新建 `chrona.config.ts`，不必先运行 init。以下示例需要软件源中有对应的发行包。
+
+```ts
+export default {
+  kernel: { timezone: "Asia/Shanghai", runTimeoutMinutes: 30 },
+  modules: {
+    web: {}, chat: { defaultProvider: "pi" }, pi: { thinking: "high" },
+    notify: {},
+    mail: { accounts: { personal: { provider: "gmail", user: "me@example.org" } } },
+  },
+};
+```
+
+空对象表示启用并使用默认设置；默认来源是 official。需要固定内核时，直接在 kernel 内加 version 或 source。邮箱等集合以对象键为身份，列表使用数组。凭据在应用设置中单独填写或授权；安装成功不代表已登录。缺少可选依赖只会禁用对应能力。
+
+应用后，在配置目录执行 `chrona config types . > chrona.types.d.ts`，根据锁定的模块契约生成编辑器提示。将主文件末尾的 `};` 换成 `} satisfies import("./chrona.types").Config;`。拆分时将模块对象原样提到 `modules/mail.ts`，以 `export default` 导出，可用 `satisfies import("../chrona.types").Modules["mail"]`；主文件的 modules 中用 `...managedModules()` 替换原来的 mail 项。更换版本后重新生成类型。声明文件不参与求值。
+
+### 具名软件源
+
+在开发仓库中运行 `bun scripts/build/repository.ts ../repository dist/releases/chrona-linux-x64-kernel.tar.gz ../release`，把同平台内核和验证过的应用运行包目录发布到本地目录。保留已有版本，同版本同平台内容发生变化时需换版本或改用全新目录。将整个目录作为静态 HTTP(S) 站点即可提供网络源。
+
+在新的默认配置目录中从本地源部署空内核，再单独安装 Web。下面的路径换成实际目录。应用名由文件名决定。相对源路径以配置目录为基准。
+
+```sh
+chrona init --minimal
+chrona source add local /absolute/path/to/repository
+chrona source default local
+chrona source list
+chrona inspect web
+chrona apply
+chrona install web
+```
+
+若想在首次 `apply` 时一并安装 Web，可提前在 `modules/web.ts` 中写入 `export const moduleConfig = { enabled: true };`，省略最后的 `chrona install web`。显式 `source` 优先，未指定时跟随 `defaultSource`。删除未使用的源用 `chrona source remove local`。
+
+网络源可在 `systemConfig` 中配置 `sources: { team: { url: "https://example.org/repo", mirrors: ["https://mirror.example.org/repo"] } }, defaultSource: "team"`。镜像按顺序提供归档，索引与摘要来自原站。只使用你信任的原站，公网使用 HTTPS。修改后执行 `chrona apply`。刷新指定应用用 `chrona update pi`，更新内核与所有配置应用用 `chrona update --all`。
+
 源码使用 `bun run dev` 或 `bun run server:start`；打包 CLI 使用 `chrona start --no-open`。默认监听 `127.0.0.1:3101`。空内核可启动，不提供应用首页；应用安装与批准完成前，连接成功不表示业务可用。
 
 `CHRONA_DATA_DIR` 选择实例文件根；默认 Linux 使用 `$XDG_DATA_HOME/chrona` 或 `~/.local/share/chrona`，macOS 使用 `~/Library/Application Support/chrona`，Windows 使用 `%APPDATA%/chrona` 或用户目录下 `AppData/Roaming/chrona`。数据库默认 `<dataDir>/chrona.db`，显式 `DATABASE_URL` 优先。建议为每个开发实例指定独立目录：
@@ -26,7 +77,7 @@ schema 和唯一初始 SQL 位于 `packages/db/prisma/`，Client 生成路径为
 
 停服后可在交互式终端运行 `chrona admin install <package>`，从固定发行材料构建并继续原安装回执。内核若产生待批版本，命令会展示该版本并询问是否激活。`--request-key <key>` 保留原有脚本排队入口，查询未知结果使用原 key，明确重试才使用新 key。已有应用用 `--update` 提交更新。首次登录链接过期时，停服后运行 `chrona setup --login-link` 补发。
 
-Git checkout、worktree、历史和可选 bundle 由 Author 或发行方通过现有工具维护。内核不提供 Git 关联或推送命令；安装、源码导出与回滚使用精确 SHA256 完整材料。参见[材料与 Git 边界](module-git.md)。
+Git 版本按完整提交构建并保留批准的运行包。恢复历史代际使用保存的运行包，无需连接上游或重新编译。参见[材料与 Git 边界](module-git.md)。
 
 `chrona doctor` 检查本地运行配置、数据库、完整性、权限、锁、迁移及显式安装资源。它不调用真实模型、不验证应用业务。确认进程退出后才使用 `--repair-stale-lock`；畸形锁须核对原因。
 

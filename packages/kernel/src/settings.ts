@@ -45,13 +45,16 @@ export async function modelUsage(db: StewardPorts["db"], workspaceId: string, se
   }
   return [...usage.values()].sort((a, b) => a.module.localeCompare(b.module));
 }
+export function currentKernelSettings(settings: unknown) {
+  return { wake: timerWakeSettings(settings), timezone: budgetTimezone(settings),
+    runTimeoutMinutes: runTimeoutMinutes(settings), moduleModel: moduleModelSettings(settings) };
+}
 /** Kernel settings facts only; application readiness is composed by the entry application. */
 export function createSettings({ db, workspaceId, now, caller }: RecordContext) {
   async function get() {
     const row = await db.workspace.findUnique({ where: { id: workspaceId } });
     if (!row) throw new StewardError("not_found", "Workspace not found");
-    return { wake: timerWakeSettings(row.settings), timezone: budgetTimezone(row.settings),
-      runTimeoutMinutes: runTimeoutMinutes(row.settings), moduleModel: moduleModelSettings(row.settings) };
+    return currentKernelSettings(row.settings);
   }
   return { get, update: async (raw: unknown) => {
     const input = parseInput(kernelUpdateSettingsSchema, raw);
@@ -61,6 +64,7 @@ export function createSettings({ db, workspaceId, now, caller }: RecordContext) 
       }
       const row = await tx.workspace.findUnique({ where: { id: workspaceId } });
       if (!row) throw new StewardError("not_found", "Workspace not found");
+      if (row.publicationId) throw new StewardError("conflict", "Change managed settings through configuration");
       const timezone = input.timezone ?? budgetTimezone(row.settings);
       validateTimezone(timezone, now());
       const previous = row.settings && typeof row.settings === "object" && !Array.isArray(row.settings) ? row.settings : {};

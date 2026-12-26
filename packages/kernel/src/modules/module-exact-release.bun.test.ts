@@ -1,3 +1,4 @@
+import { activateGeneration, installedGeneration } from "./module-generation";
 import { afterEach, expect, test } from "bun:test";
 import "./module-effects";
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -49,7 +50,8 @@ async function fixture(name = "pi") {
   await writeFile(join(code, "index.ts"), 'import { on } from "chrona";\n// next release\non("tool", async () => ({ result: { available: true } }));\n');
   const release = await resolveExternalRelease(ports, name);
   const request = (key: string) => ({ package: name as "pi", mode: "update" as const, requestKey: key });
-  return { db, ports, context, release, code, local, active, request, tests: () => tests, failTests: (value: boolean) => { fail = value; }, select: (key: string) => installExternal(ports, workspace.id, request(key)) };
+  const original = (await installedGeneration(db, workspace.id)).generationId!;
+  return { db, ports, context, original, release, code, local, active, request, tests: () => tests, failTests: (value: boolean) => { fail = value; }, select: (key: string) => installExternal(ports, workspace.id, request(key)) };
 }
 
 test("changed release selects exact SHA256 material through checks; ordinary SDK health executes through sandbox", async () => {
@@ -138,8 +140,7 @@ test("identity drift during startup is rejected before activation", async () => 
 
 test("an old approved release cannot be reused as a new exact update approval", async () => {
   const f = await fixture(); await f.select("first"); await buildPending(f.context);
-  const api = createStewardService(f.ports).forWorkspace(f.context.workspaceId);
-  await api.modules.rollback(f.local.moduleId!, f.local.hash);
+  await activateGeneration(f.context, f.original);
   expect((await f.db.module.findUniqueOrThrow({ where: { id: f.local.moduleId! } })).activeHash).toBe(f.local.hash);
   expect(await f.select("after-rollback")).toMatchObject({ status: "failed" });
   await buildPending(f.context);
@@ -166,13 +167,13 @@ async function alternateApproved(f: Awaited<ReturnType<typeof fixture>>) {
   await writeFile(join(root, "pi/index.ts"), "// intermediate source\nexport {};\n");
   const alternate = await propose(f.context, { root, dir: "pi", intent: { changes: ["Intermediate"] } }, "user");
   await buildPending(f.context);
-  const api = createStewardService(f.ports).forWorkspace(f.context.workspaceId);
-  await api.modules.rollback(f.local.moduleId!, f.local.hash);
-  return { alternate, api };
+  const other = (await installedGeneration(f.db, f.context.workspaceId)).generationId!;
+  await activateGeneration(f.context, f.original);
+  return { alternate, other };
 }
 
 test.each([false, true])("exact drain preserves unknown stop; changed lifecycle identity rejects old key and permits fresh selection (returnToA=%s)", async returnToA => {
-  const f = await fixture(), { alternate, api } = await alternateApproved(f);
+  const f = await fixture(), { alternate, other } = await alternateApproved(f);
   const initial = await f.db.module.findUniqueOrThrow({ where: { id: f.local.moduleId! } });
   const session = await f.db.agentContext.create({ data: { workspaceId: f.context.workspaceId, ownerId: "owner", moduleId: f.local.moduleId!, hash: f.local.hash } });
 
@@ -182,19 +183,19 @@ test.each([false, true])("exact drain preserves unknown stop; changed lifecycle 
   await runs.finish(run.id, { outcome: "failed", sessionId: null, error: null });
   await f.select("draining"); await buildPending(f.context);
   expect(await f.select("draining")).toMatchObject({ status: "pending_approval", approvalId: null });
-  expect(await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.local.moduleId!, hash: f.release.hash } } })).toMatchObject({ status: "pending_review", report: { activationWait: { activeHash: f.local.hash, activationId: initial.activationId } } });
+  expect(await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.local.moduleId!, hash: f.release.hash } } })).toMatchObject({ status: "pending_review", report: { checkedActivation: { activeHash: f.local.hash, activationId: initial.activationId } } });
   await buildPending(f.context);
   expect(await f.db.run.findUniqueOrThrow({ where: { id: run.id } })).toMatchObject({ stopStatus: "unknown" });
-  await expect(api.modules.rollback(f.local.moduleId!, alternate.hash)).rejects.toMatchObject({ code: "conflict" });
+  await expect(activateGeneration(f.context, other)).rejects.toMatchObject({ code: "conflict" });
   await runs.finish(run.id, { outcome: "finished", sessionId: null, error: null }, { stopEvidence: "provider_exited" });
-  await api.modules.rollback(f.local.moduleId!, alternate.hash);
-  if (returnToA) await api.modules.rollback(f.local.moduleId!, f.local.hash);
+  await activateGeneration(f.context, other);
+  if (returnToA) await activateGeneration(f.context, f.original);
   const changed = await f.db.module.findUniqueOrThrow({ where: { id: f.local.moduleId! } });
   expect(changed.activationId).not.toBe(initial.activationId);
   expect(changed.activeHash).toBe(returnToA ? f.local.hash : alternate.hash);
   await buildPending(f.context);
   expect(await f.select("draining")).toMatchObject({ status: "failed", error: { message: expect.stringContaining("Approved active identity changed") } });
-  if (!returnToA) await api.modules.rollback(f.local.moduleId!, f.local.hash);
+  if (!returnToA) await activateGeneration(f.context, f.original);
   expect(await f.select("fresh-after-drain")).toMatchObject({ status: "building" });
   await buildPending(f.context);
   expect(await f.select("fresh-after-drain")).toMatchObject({ status: "installed", hash: f.release.hash });
@@ -225,7 +226,7 @@ test("stale candidates do not starve a healthy tail and explicit retry with a fr
   await assertPoisonedHeadDoesNotStarveTail({ windowSize: 3,
     seedBlockedHead: async count => {
       for (let i = 0; i < count; i++) {
-        const name = `stale-${i}`, bad = await f.db.module.create({ data: { workspaceId: f.context.workspaceId, name, activeHash: "changed" } });
+        const name = `stale-${i}`, bad = await f.db.module.create({ data: { workspaceId: f.context.workspaceId, name, activeHash: null } });
         await f.db.moduleVersion.create({ data: { moduleId: bad.id, hash: String(i).repeat(64), source: "user", status: "building", manifest: { name }, intent: {}, report: { tests: [], exactReleaseUpdate: { activeHash: "old", versionId: "gone", activationId: null } } } });
       }
     }, seedHealthyTail: async () => { await f.select("healthy-tail"); }, tick: async () => { await buildPending(f.context); },
@@ -249,13 +250,13 @@ test("build completion before or after receipt refresh converges; repeated and c
   expect(await f.select("same")).toMatchObject({ status: "installed" });
 }, 30_000);
 
-test.each([false, true])("failed exact-release startup rolls back once and permits removal (read before failure=%s)", async readBeforeFailure => {
+test.each([false, true])("[KERNEL-239] failed exact-release startup keeps the selected generation and permits removal (read before failure=%s)", async readBeforeFailure => {
   const f = await fixture(), moduleId = f.local.moduleId!;
   const api = createStewardService(f.ports).forWorkspace(f.context.workspaceId);
   const live = join(f.context.platform, "data", moduleId);
   const state = join(live, "state");
   await mkdir(live, { recursive: true });
-  await writeFile(state, "kept through rollback and removal");
+  await writeFile(state, "kept through failure and removal");
   await writeFile(join(f.code, "index.ts"), `
     import { existsSync } from "node:fs";
     import { join } from "node:path";
@@ -288,17 +289,14 @@ test.each([false, true])("failed exact-release startup rolls back once and permi
     await api.modules.buildPending();
   }
   await supervisor.reconcile();
-  expect(await describe()).toMatchObject({ activeHash: f.local.hash, status: "active" });
+  expect(await describe()).toMatchObject({ activeHash: release.hash, status: "active" });
   const settled = await select();
   if (earlyReceipt) expect(settled).toEqual(earlyReceipt);
-  else expect(settled).toMatchObject({ status: "failed", moduleId, hash: release.hash, error: { code: "conflict", reason: "candidate_inactive" } });
-  expect(await readFile(state, "utf8")).toBe("kept through rollback and removal");
-  const now = f.ports.now().toISOString();
-  const health = await supervisor.deliver(moduleId, f.local.hash, { trigger: { kind: "tool", id: "health", caller: owner, args: {}, firedAt: now }, params: {}, now });
-  expect(health).toMatchObject({ result: { result: { available: true } } });
-  expect(starts).toEqual([{ hash: release.hash, live: false }, { hash: release.hash, live: true }, { hash: f.local.hash, live: true }]);
+  expect(settled).toMatchObject({ status: "installed", moduleId, hash: release.hash });
+  expect(await readFile(state, "utf8")).toBe("kept through failure and removal");
+  expect(starts).toEqual([{ hash: release.hash, live: false }, { hash: release.hash, live: true }]);
 
-  const target = "modules.remove", key = "remove-restored", args = { moduleId, reason: "remove restored release" };
+  const target = "modules.remove", key = "remove-restored", args = { moduleId, deleteData: true, reason: "remove restored release" };
   const submission = await call(target, args, key);
   const pending = lifecycleOperationSchema.parse(submission.output);
   if (pending.status !== "pending_approval") throw new Error(`Expected pending removal approval, received ${pending.status}`);
@@ -319,9 +317,9 @@ test.each([false, true])("failed exact-release startup rolls back once and permi
   const removed = join(f.context.platform, "removed");
   const backups = await readdir(removed);
   expect(backups).toHaveLength(1);
-  expect(await readFile(join(removed, backups[0]!, "data", "state"), "utf8")).toBe("kept through rollback and removal");
+  expect(await readFile(join(removed, backups[0]!, "data", "state"), "utf8")).toBe("kept through failure and removal");
   expect(await select()).toEqual(settled);
-  expect(starts).toHaveLength(3);
+  expect(starts).toHaveLength(2);
 }, 30_000);
 
 const exactBaseline = { activeHash: "a".repeat(64), versionId: "approved-v1", activationId: "activation-v1" };

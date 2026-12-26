@@ -9,6 +9,10 @@
       "types": "./sdk.d.ts",
       "default": "./sdk.ts"
     },
+    "./storage": {
+      "types": "./storage.d.ts",
+      "default": "./storage.ts"
+    },
     "./testing": {
       "types": "./testing.d.ts",
       "default": "./testing.ts"

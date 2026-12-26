@@ -1,4 +1,4 @@
-import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
+import { seedTestGeneration, installTestModuleVersion, storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import fc from "fast-check";
 import { mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
@@ -20,8 +20,8 @@ import { testDb } from "../__testing__/test-db";
 import type { StewardPorts } from "../ports";
 import "../modules/module-effects";
 import { registerSystemModules } from "../system/system-modules";
-import { fenceAgentModule, fenceAgentVersionChange } from "./module-drain";
-import { switchActiveIn } from "../modules/module-generation";
+import { fenceAgentModule } from "./module-drain";
+import { activateIn } from "../modules/module-generation";
 import { ensureVersionMaterial } from "../modules/module-source";
 import { finishRunFromProviderStatus } from "./agent-provider-finalization";
 import { requestRemove } from "../modules/module-remove";
@@ -449,7 +449,7 @@ async function replaceHookVersion(f: Awaited<ReturnType<typeof hookRun>>, module
   await installTestModuleVersion(f.ports, { id: moduleId, activeHash: hash }, moduleManifestSchema.parse(version.manifest), "replacement");
 }
 
-test("source version replacement prevents an in-flight Hook callback from using the old scope", async () => {
+test("[KERNEL-065] source version replacement prevents an in-flight Hook callback from using the old scope", async () => {
   const f = await hookRun();
   const entered = latch(), release = latch();
   f.setHookReply(async () => { entered.resolve(); await release.promise; return contextReference; });
@@ -461,8 +461,8 @@ test("source version replacement prevents an in-flight Hook callback from using 
       await Promise.race([entered.promise, response]);
       await replaceHookVersion(f, f.caller.moduleId, f.caller.hash);
     } finally { release.resolve(); }
-    expect(await response).toEqual([]);
-    expect(await run.readHook()).toEqual([]);
+    await expect(response).rejects.toMatchObject({ code: "forbidden" });
+    await expect(run.readHook()).rejects.toMatchObject({ code: "forbidden" });
     expect(f.count("before-agent-start")).toBe(1);
     expect(f.count("agent-hook-scope")).toBe(1);
     expect(log.mock.calls.map(([line]) => JSON.parse(String(line)))).toContainEqual(expect.objectContaining({
@@ -471,7 +471,17 @@ test("source version replacement prevents an in-flight Hook callback from using 
   } finally { log.mockRestore(); await run.finish(); }
 });
 
-// Expected: only the unchanged side survives. Actual: the old Context reference or channel system is also returned.
+test("[KERNEL-065] cached contributions exclude replaced members on the next read", async () => {
+  const f = await hookRun();
+  const run = await f.launch({ channelModuleId: f.channel.moduleId });
+  try {
+    expect(await run.readHook()).toEqual([channelSystem, contextReference]);
+    await replaceHookVersion(f, f.channel.moduleId, f.channel.hash);
+    expect(await run.readHook()).toEqual([contextReference]);
+    expect(f.count("before-agent-start")).toBe(2);
+  } finally { await run.finish(); }
+});
+
 async function expectOldContributionDiscarded(side: "context" | "channel") {
   const f = await hookRun();
   const entered = latch(), release = latch();
@@ -495,8 +505,8 @@ async function expectOldContributionDiscarded(side: "context" | "channel") {
   } finally { await run.finish(); }
 }
 
-test.skip("a replaced Context contributor cannot return a contribution from its old active version", () => expectOldContributionDiscarded("context"));
-test.skip("a replaced channel contributor cannot return a contribution from its old active version", () => expectOldContributionDiscarded("channel"));
+test("[KERNEL-065] a replaced Context contributor cannot return a contribution from its old active version", () => expectOldContributionDiscarded("context"));
+test("[KERNEL-065] a replaced channel contributor cannot return a contribution from its old active version", () => expectOldContributionDiscarded("channel"));
 
 test("Agent Context projects queued, running and cancelled states and accepts continuation after stop", async () => {
   const f = await fixture();
@@ -567,6 +577,7 @@ test("inspection negotiates the declared scope and version and uses the owned Ru
 test("a new application version recovers its drained Run without gaining context access", async () => {
   const f = await fixture();
   await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  await seedTestGeneration(f.ports, f.workspaceId, [f.caller.module, f.backendCaller.module]);
   const key = "old-command";
   const original = { ...kernelOrigin(f.workspaceId), caller: f.caller };
   const { runId, contextId } = (await callSync(f.ports, original, "agent.run", { prompt: "private" }, { key })).output as { runId: string; contextId: string };
@@ -578,12 +589,13 @@ test("a new application version recovers its drained Run without gaining context
   } });
   const oldVersion = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.caller.moduleId, hash: f.caller.hash } } });
   const module = await f.db.module.findUniqueOrThrow({ where: { id: f.caller.moduleId } });
-  const hash = await installTestModuleVersion(f.ports, module, oldVersion.manifest as Record<string, unknown>, "successor");
-  await f.db.module.update({ where: { id: module.id }, data: { activeHash: f.caller.hash } });
-  await fenceAgentVersionChange(f.ports, f.workspaceId, module.id, hash);
+  const hash = await storeTestModuleMaterial(join(f.ports.dataDir, "platform"), oldVersion.manifest as Record<string, unknown>, "successor");
+  await f.db.moduleVersion.create({ data: { moduleId: module.id, hash, manifest: moduleManifestSchema.parse(oldVersion.manifest), source: "user",
+    status: "approved", intent: {}, report: {} } });
+  await fenceAgentModule(f.ports, f.workspaceId, module.id);
   const context = moduleContext(f.ports, f.workspaceId);
   await ensureVersionMaterial(context, await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: module.id, hash } } }));
-  const activate = () => f.db.$transaction(tx => switchActiveIn(context, tx, module.id, hash));
+  const activate = () => f.db.$transaction(tx => activateIn(context, tx, { moduleId: module.id, hash: hash, reason: "activate" }));
   await expect(activate()).rejects.toMatchObject({ code: "conflict" });
   const outcome = { outcome: "finished", sessionId: null, error: null } as const;
   await callSync(f.ports, { ...kernelOrigin(f.workspaceId), caller: f.backendCaller }, "runtime-callback.event", {
@@ -767,6 +779,13 @@ test("a terminal Run keeps transcript delivery pending until its Provider become
     .rejects.toMatchObject({ code: "not_found" });
 });
 
+test("[KERNEL-245] an approved Provider outside the current generation cannot register", async () => {
+  const f = await fixture();
+  await f.db.workspace.update({ where: { id: f.workspaceId }, data: { publicationId: null } });
+  await expect(registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration)).rejects.toMatchObject({ code: "forbidden" });
+  expect(await f.db.agentProvider.count()).toBe(0);
+});
+
 test("[INV-001] a declared credential is delivered separately from the Provider prompt and masked in diagnostics", async () => {
   const f = await fixture();
   const name = "fixture_managed";
@@ -775,7 +794,7 @@ test("[INV-001] a declared credential is delivered separately from the Provider 
   const version = await f.db.moduleVersion.findUniqueOrThrow({ where });
   const previous = moduleManifestSchema.parse(version.manifest);
   const manifest = { ...previous, uses: [...previous.uses, "secrets.get"], secrets: [name] };
-  await f.db.moduleVersion.update({ where, data: { manifest } });
+  f.caller.hash = await installTestModuleVersion(f.ports, { id: f.caller.moduleId, activeHash: f.caller.hash }, manifest);
   const origin = kernelOrigin(f.workspaceId);
   await callSync(f.ports, { ...origin, caller: { kind: "owner", via: null } }, "secrets.set", { name, value: { apiKey: credential } });
   expect((await callSync(f.ports, { ...origin, caller: f.caller }, "secrets.get", { name })).output).toEqual({ value: { apiKey: credential } });
@@ -945,7 +964,10 @@ test("callbacks require the exact provider and operation, and raw retention expo
   await send(f.backendCaller, { kind: "raw", value: { type: "event", authorization: "secret", exact: [1, 2, 3] } });
   await send(f.backendCaller, { kind: "raw", value: { type: "oversize", body: "x".repeat(17000) } });
   for (let index = 0; index < 301; index++) await channel.events.raw!({ type: "more", index });
+  await send(f.backendCaller, { kind: 'session', value: { type: 'compaction', id: 'one', state: 'completed', tokensBefore: 45000 } });
   await channel.close();
+  const compact = await f.db.runEvent.findFirst({ where: { runId: admitted.runId, kind: 'session' } });
+  expect(compact?.payload).toMatchObject({ value: { state: 'completed', tokensBefore: 45000 } });
   const rows = await f.db.runEvent.findMany({ where: { runId: admitted.runId, kind: "raw" }, orderBy: { sequence: "asc" } });
   expect(rows).toHaveLength(301);
   expect(rows.at(-1)!.payload).toMatchObject({ value: { type: "chrona_raw_gap", reason: "retention_limit", retainedEvents: 300 } });
@@ -956,12 +978,17 @@ test("callbacks require the exact provider and operation, and raw retention expo
   await handle.done;
 }, 30000);
 
-test("completion uses the same queue and admitted token and time budgets", async () => {
+test("[KERNEL-230] a queued completion keeps its budget after the next generation changes limits", async () => {
   const f = await fixture();
-  await f.db.workspace.update({ where: { id: f.workspaceId }, data: { settings: { moduleModel: { maxCallsPerEvent: 2, maxOutputTokens: 20, dailyCalls: 10, eventTimeoutMs: 5000 } } } });
+  const budget = (maxOutputTokens: number) => seedTestGeneration(f.ports, f.workspaceId, [f.caller.module, f.backendCaller.module], [], {
+    moduleModel: { maxCallsPerEvent: 2, maxOutputTokens, dailyCalls: 10, eventTimeoutMs: 5000 },
+  });
+  await budget(20);
   await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, { ...declaration, configuration: { tool: "configure", revision: "completion-config-old" } });
   await expect(f.run("over-budget", { kind: "completion", providerOptions: { maxOutputTokens: 21 } })).rejects.toMatchObject({ code: "failed" });
   const admitted = await f.run("completion", { kind: "completion", providerOptions: { maxOutputTokens: 10 } });
+  await budget(5);
+  await expect(f.run("new-budget", { kind: "completion", providerOptions: { maxOutputTokens: 10 } })).rejects.toMatchObject({ code: "failed" });
   await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, { ...declaration, configuration: { tool: "configure", revision: "completion-config-new" } });
   const input = await f.claim(admitted.runId);
   expect(input.deadline!.getTime() - Date.now()).toBeLessThanOrEqual(5000);

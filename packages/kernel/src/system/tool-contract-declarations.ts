@@ -1,7 +1,7 @@
 import { z } from "zod";
-import { contractAppSchema, kernelUpdateInput, kernelUpdateOutput, updatePreferences } from "@chrona/contracts/steward";
+import { settingValue, contractAppSchema, moduleVersionHashSchema, gitPreviewSchema, kernelUpdateInput, kernelUpdateOutput, updatePreferences } from "@chrona/contracts/steward";
 import { resourceOutput, resourceState } from "./resource-contract";
-import { kernelAgentInputs, kernelAgentOutputs, APPROVAL_STATUSES, settingsSchema as kernelSettingsSchema, candidateAdmissionInputSchema, candidateAdmissionOutputSchema, candidateSourceInputSchema, candidateSourceOutputSchema, candidateSubmitInputSchema, fixedCandidateSubmitInputSchema, moduleSourceCommitSchema, candidateSubmitOutputSchema, candidateCheckOutputSchema, modulesToolInputSchemas, pageInput, pageOutput, timerSetInput, timerViewSchema, lifecycleOperationSchema, updateSettingsSchema } from "@chrona/contracts/steward";
+import { kernelAgentInputs, kernelAgentOutputs, APPROVAL_STATUSES, settingsSchema as kernelSettingsSchema, candidateAdmissionInputSchema, candidateAdmissionOutputSchema, candidateSourceInputSchema, candidateSourceOutputSchema, candidateSubmitInputSchema, fixedCandidateSubmitInputSchema, candidateSubmitOutputSchema, candidateCheckOutputSchema, modulesToolInputSchemas, pageInput, pageOutput, timerSetInput, timerViewSchema, lifecycleOperationSchema, updateSettingsSchema } from "@chrona/contracts/steward";
 import * as outputs from "./system-outputs";
 import { moduleDiagnosticsOutputSchema, moduleHealthSummarySchema } from "../modules/module-diagnostics";
 import { activityRecordsOutput } from "../activity";
@@ -13,9 +13,26 @@ export const ackInput = z.object({ revision: z.string().min(1), ids: z.array(z.s
 export const withdrawalsInput = z.object({ revision: z.string().min(1), keys: z.array(z.string().max(4000)).min(1).max(100) }).strict();
 const consumerOutput = z.object({ moduleId: z.string().nullable(), revision: z.string() });
 
+const managedEdit = z.union([
+  z.strictObject({ name: z.string().min(1), replacement: z.string().max(256000) }),
+  z.strictObject({ name: z.string().min(1), settings: z.record(z.string(), settingValue) }),
+]);
+const baseline = z.string().regex(/^[a-f0-9]{64}$/);
+const configPatch = z.strictObject({ revision: baseline, baseline, edits: z.array(z.strictObject({
+  file: z.string().min(1), oldText: z.string(), newText: z.string(),
+})).min(1).max(128) });
+const generationInput = z.union([
+  z.strictObject({ generationId: baseline, baseline }),
+  z.strictObject({ kernel: updateSettingsSchema, revision: baseline, baseline }),
+  z.strictObject({ sources: z.record(z.string(), z.string()), inputs: z.record(z.string(), z.string()).optional(),
+          managed: z.record(z.string(), z.string()).optional(), baseline: baseline.optional(),
+          update: z.array(z.string()).max(128).optional() }),
+  z.strictObject({ change: z.union([managedEdit, z.array(managedEdit).min(1).max(128)]),
+    revision: baseline, baseline })]);
 const readers = ["modules", "owner"] as const;
 const agentGuidance: Record<keyof typeof kernelAgentInputs, string> = {
   register: "Register this caller's Provider declaration.",
+  prune: "Withdraw this application's Provider registrations absent from its complete configured ID list. An empty list withdraws all.",
   providers: "Discover available Providers and their capabilities before selecting one.",
   inspect: "Inspect a declared versioned Provider or owned Run query without starting a Run.",
   run: "Accept a caller-owned Run and return its identity without waiting for model completion. Persist the call key and exact arguments before sending; recover a lost response with the same key and arguments. Read progress with agent.read.",
@@ -32,7 +49,7 @@ export const publicSystemTools = {
     const key = name as keyof typeof kernelAgentInputs;
     return tool(key, `Kernel Agent ${key}. ${agentGuidance[key]} Call synchronously (mode: sync); mode: async is unsupported. callStatus can observe a keyed synchronous invocation receipt, not live Run progress or new stop evidence. Provider identity and Run ownership are checked by the kernel.`, {}, [], {
       agentCallable: key === "providers", visibility: key === "providers" ? ["modules", "owner"] : ["modules"],
-      idempotent: ["register", "providers", "inspect", "read", "recover"].includes(key), input: kernelAgentInputs[key], output: kernelAgentOutputs[key],
+      idempotent: ["register", "prune", "providers", "inspect", "read", "recover"].includes(key), input: kernelAgentInputs[key], output: kernelAgentOutputs[key],
     });
   })),
   activity: declaredSystemTools("activity", [
@@ -65,10 +82,26 @@ export const publicSystemTools = {
     tool("withdraw", "Withdraw a pending application request when the operation is no longer valid. Application callers may withdraw their own version’s requests. Owner or kernel admin may withdraw any application request.", { approval: text(), reason: text() }, ["approval", "reason"], { agentCallable: false, visibility: ["owner", "modules"], idempotent: true, input: z.object({ approval: z.string().min(1).max(128), reason: z.string().trim().min(1).max(500) }).strict(), output: z.lazy(() => outputs.approvalOutput) }),
   ]),
   modules: declaredSystemTools("modules", [
+    tool("switch", "Apply an exact reviewed online generation.", {}, [], { agentCallable: false, adminOnly: true, visibility: ["owner"],
+      input: z.union([z.strictObject({ generation: generationInput, planId: baseline }),
+        z.strictObject({ configCommit: z.strictObject({ revision: baseline, message: z.string() }) }),
+        z.strictObject({ configRestore: z.strictObject({ revision: baseline, commit: z.string() }) })]),
+      output: z.union([z.strictObject({ commit: z.string() }), z.strictObject({ generationId: z.string(), baseline: z.string(),
+        changes: z.array(z.json()), status: z.enum(["awaiting-verification", "disabled", "configured"]) })]) }),
     tool("compatibility", "Validate a manifest, or plan an array of contract projections. Offline skips installed application checks.", {}, [], { agentCallable: false, idempotent: true, visibility: ["modules", "owner"],
-      input: z.union([z.strictObject({ manifest: z.json(), offline: z.boolean().optional() }),
-        z.strictObject({ candidates: z.array(contractAppSchema).min(1).max(128) })]),
+      input: z.union([z.strictObject({ manifest: z.json(), offline: z.boolean().optional(),
+          page: z.string().max(262144).optional() }),
+        z.strictObject({ git: gitPreviewSchema }),
+        z.strictObject({ candidates: z.array(contractAppSchema).min(1).max(128) }),
+        z.strictObject({ generation: generationInput }), z.strictObject({ currentGeneration: z.literal(true) }),
+        z.strictObject({ settingsModuleId: z.string().min(1) }), z.strictObject({ webSdk: moduleVersionHashSchema }),
+        z.strictObject({ repository: z.literal(true) }),
+        z.strictObject({ configHistory: z.literal(true), commit: z.string().optional() })]),
       output: z.object({ blockers: z.array(z.string()), warnings: z.array(z.string()), dependencyConflict: z.boolean().optional(),
+        candidate: contractAppSchema.extend({ description: z.string().optional() }).optional(), requiresBuild: z.boolean().optional(),
+        repository: z.array(z.object({ name: z.string(), version: z.string(), source: z.string(), sha256: z.string(),
+          manifest: z.record(z.string(), z.json()), installedVersion: z.string().optional() })).optional(),
+        config: z.json().optional(), generation: z.json().optional(), webSdk: z.string().optional(),
         plan: z.object({ order: z.array(z.string()), prerequisites: z.record(z.string(), z.array(z.string())),
         blocked: z.array(z.object({ name: z.string(), reasons: z.array(z.string()) })) }).optional() }).strict() }),
     tool("list", "List installed application identities and active hashes. Filter by exact name. Set detail for health and recent history.", {}, [], { idempotent: true, visibility: [...readers], input: pageInput.extend({ name: z.string().min(1).max(100).optional(), detail: z.boolean().optional() }), output: pageOutput(z.union([outputs.modulesListOutput.element, outputs.modulesListOutput.element.pick({ id: true, name: true, status: true, activeHash: true })])) }),
@@ -86,12 +119,13 @@ export const publicSystemTools = {
     ]).describe("Use the receipt ID or the original submission key. Include the admission ID when querying by key outside the submitter's identity."), output: candidateCheckOutputSchema }),
     tool("register", "Request idempotent registration of the active version.", {}, [], { agentCallable: false, adminOnly: true, visibility: ["owner"],
       input: z.object({ moduleId: z.string().min(1), hash: z.string().min(1) }).strict(), output: z.object({ requested: z.boolean() }).strict() }),
-    ...(["enable", "disable", "rollback", "remove"] as const).map(name => {
-      const action = z.object({ moduleId: z.string().min(1), reason: z.string().min(1) }).strict();
-      const input = name === "rollback" ? z.union([action.extend({ hash: moduleSourceCommitSchema }), action.extend({ commit: moduleSourceCommitSchema })]) : action;
+    ...(["enable", "disable", "remove"] as const).map(name => {
+      const input = z.strictObject({ moduleId: z.string().min(1), reason: z.string().min(1),
+        ...(name === "enable" && { installHash: moduleVersionHashSchema.optional() }),
+        ...(name === "remove" && { deleteData: z.boolean().optional() }) });
       return tool(name, `Governed application ${name}.`, {}, [], { agentCallable: false, adminOnly: true, visibility: ["owner"], input, output: lifecycleOperationSchema });
     }),
-    tool("operation", "Read the durable result of a lifecycle operation.", {}, [], { agentCallable: false, adminOnly: true, idempotent: true, visibility: ["owner"], readOnly: true, input: z.union([z.object({ operationId: z.string() }).strict(), z.object({ moduleId: z.string(), action: z.enum(["enable", "disable", "rollback", "remove"]), key: z.string() }).strict()]), output: lifecycleOperationSchema }),
+    tool("operation", "Read the durable result of a lifecycle operation.", {}, [], { agentCallable: false, adminOnly: true, idempotent: true, visibility: ["owner"], readOnly: true, input: z.union([z.object({ operationId: z.string() }).strict(), z.object({ moduleId: z.string(), action: z.enum(["enable", "disable", "remove"]), key: z.string() }).strict()]), output: lifecycleOperationSchema }),
   ]),
   timers: declaredSystemTools("timers", [
     tool("set", "Set the caller's persistent timer by stable ID. No call key is needed. An identical enabled plan keeps its next wake. A keyless call leaves an unknown delivery stopped.", {}, [], { agentCallable: false, idempotent: true, input: timerSetInput, output: timerViewSchema }),
@@ -107,6 +141,16 @@ export const publicSystemTools = {
       { name: text(), provider: text("google | microsoft"), scopes: { type: "array", items: { type: "string" } }, account: text("Optional account key") }, ["name", "provider", "scopes"], { agentCallable: false, visibility: [...readers], output: z.lazy(() => outputs.secretAuthorizeOutput) }),
     tool("token", "A short-lived OAuth access token for a credential this module declares, refreshed by the kernel; error reauthorize when the user must authorize again. Never log, store or return it.",
       { name: text(), provider: text("google | microsoft"), account: text("Optional account key") }, ["name", "provider"], { agentCallable: false, idempotent: true, output: z.lazy(() => outputs.secretTokenOutput) }),
+  ]),
+  config: declaredSystemTools("config", [
+    tool("read", "Read Chrona TypeScript configuration, effective settings and editing guidance. Use these tools instead of editing host files.", {}, [],
+      { visibility: [...readers], readOnly: true, input: z.strictObject({ file: z.string().optional(), module: z.string().optional() }), output: z.json() }),
+    tool("edit", "Prepare exact, unique source replacements without writing. Returns the source diff and preview. Use empty oldText for a new file.", {}, [],
+      { visibility: [...readers], readOnly: true, input: configPatch, output: z.json() }),
+    tool("preview", "Check a source patch or the current working copy against the installed generation without applying it.", {}, [],
+      { visibility: [...readers], readOnly: true, input: configPatch.partial({ edits: true }), output: z.json() }),
+    tool("apply", "Apply the exact edits and planId from the reviewed preview. Preserve existing approval and maintenance requirements.", {}, [],
+      { visibility: [...readers], input: configPatch.partial({ edits: true }).extend({ planId: baseline }), output: z.json() }),
   ]),
   settings: declaredSystemTools("settings", [
     tool("kernel-update", "Inspect or confirm a kernel release by content digest.", {}, [], {

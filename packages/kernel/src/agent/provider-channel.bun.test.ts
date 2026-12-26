@@ -4,6 +4,7 @@ import { mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createProviderChannel } from "./provider-channel";
+import { contextInteractions } from "./agent-context-read";
 import { providerRuns } from "./provider-journal";
 import { providerStartGate } from "./provider-start";
 import { createStewardService } from "../runtime/service";
@@ -22,7 +23,7 @@ beforeEach(async () => {
 });
 afterEach(async () => { await Promise.all(channels.splice(0).map(channel => channel.close())); liveRuns.clear(); await db.$disconnect(); });
 async function fixture(observer?: (request: ProviderInteraction) => Promise<void>) {
-  const session = await createTestAgentContext(db, workspaceId);
+  const session = await createTestAgentContext(ports, workspaceId);
   await api.runs.enqueue({ sessionId: session.id, lane: "foreground", trigger: "message", prompt: "Work" });
   const run = (await api.runs.claimNext("foreground"))!, controller = new AbortController(), channel = createProviderChannel(ports, run, observer); channels.push(channel);
   liveRuns.set(run.id, { done: new Promise(() => {}), inject: async () => {}, abort: async () => { controller.abort(); await channel.close(); await api.runs.finish(run.id, { outcome: "failed", sessionId: null, error: "Abort" }); } });
@@ -75,6 +76,26 @@ test("wrong workspace, invalid option and duplicate answer never reach the Provi
   const replies = await Promise.allSettled([api.provider.answer(request.id, { decision: "submit", value: 1 }), api.provider.answer(request.id, { decision: "cancel" })]);
   expect(replies.filter(item => item.status === "fulfilled")).toHaveLength(1); expect(await result).toEqual({ decision: "submit", value: 1 });
 });
+test("[KERNEL-060] an answer in flight excludes duplicates and a failed lookup releases the question", async () => {
+  const f = await fixture(), result = f.channel.events.question(question("confirm", 10_000), f.controller.signal);
+  const request = await waiting(), run = await db.run.findUniqueOrThrow({ where: { id: f.run.id } });
+  const entered = Promise.withResolvers<void>(), lookup = Promise.withResolvers<void>();
+  const findFirst = db.run.findFirst;
+  Object.assign(db.run, { findFirst: async () => { entered.resolve(); await lookup.promise; throw new Error("lookup failed"); } });
+  const answer = { decision: "submit", value: true } as const;
+  const first = api.provider.answer(request.id, answer);
+  await entered.promise;
+  Object.assign(db.run, { findFirst });
+  try {
+    await expect(api.provider.answer(request.id, answer)).rejects.toMatchObject({ code: "conflict" });
+    expect((await api.provider.list())[0]!.interactions[0]!.status).toBe("interrupted");
+    expect((await contextInteractions(ports, run))[0]!.status).toBe("interrupted");
+  } finally { lookup.resolve(); await expect(first).rejects.toThrow("lookup failed"); }
+  expect((await contextInteractions(ports, run))[0]!.status).toBe("pending");
+  expect((await waiting()).id).toBe(request.id);
+  await api.provider.answer(request.id, answer);
+  expect(await result).toEqual(answer);
+});
 test.each([null, 1] as const)("question wait stays bounded with run timeout %s", async minutes => {
   await db.workspace.update({ where: { id: workspaceId }, data: { settings: { runTimeoutMinutes: minutes } } });
   const f = await fixture(), result = f.channel.events.question(question("confirm", 120_000), f.controller.signal), request = await waiting();
@@ -109,7 +130,7 @@ test("[KERNEL-060] [KERNEL-061] a later question on the same run has its own not
 test("restart/no live process cannot reuse pending requests", async () => {
   const f = await fixture(), result = f.channel.events.question(question(), f.controller.signal), request = await waiting();
   liveRuns.delete(f.run.id);
-  const views = await providerRuns({ db, workspaceId, now: ports.now }, {}, () => false, () => false);
+  const views = await providerRuns({ db, workspaceId, now: ports.now }, {}, () => false, () => null);
   expect(views[0]!.interactions[0]!.status).toBe("interrupted");
   await expect(api.provider.answer(request.id, { decision: "submit", value: true })).rejects.toMatchObject({ code: "conflict" });
   f.controller.abort(); expect(await result).toEqual({ decision: "cancel" });
@@ -179,7 +200,7 @@ test("a failed reply receipt never releases a positive answer", async () => {
   } finally { await db.$executeRawUnsafe("DROP TRIGGER fail_provider_receipt"); }
 });
 test("a durable queued cancel is never claimed after restart", async () => {
-  const session = await createTestAgentContext(db, workspaceId);
+  const session = await createTestAgentContext(ports, workspaceId);
   const run = await api.runs.enqueue({ sessionId: session.id, lane: "background", trigger: "schedule", prompt: "Keep" });
   await db.run.update({ where: { id: run.id }, data: { cancelRequestedAt: new Date() } });
   expect(await api.runs.claimNext("background")).toBeNull();

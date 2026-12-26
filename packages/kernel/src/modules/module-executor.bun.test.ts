@@ -1,4 +1,4 @@
-import { installTestModuleVersion, seedTestModuleRelease } from "../__testing__/module-release-test-fixture";
+import { seedTestGeneration, installTestModuleVersion, seedTestModuleRelease } from "../__testing__/module-release-test-fixture";
 import { afterEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -44,6 +44,8 @@ async function fixture({ effects = [], uses = ["notify.send"], readTool = false 
   await writeFile(join(dir, "index.ts"), source);
   await writeFile(join(dir, "test.ts"), "process.exit(0)");
   await seedTestModuleRelease(root, "price-watch");
+  await installNotifyTarget(ports, workspace.id, true);
+  await seedTestGeneration(ports, workspace.id, ["notify"]);
   const proposal = await service.modules.propose({ root, dir: "price-watch", intent: { changes: ["Watch prices"], preserves: [] } }, "provider");
   expect(proposal.status).toBe("building");
   await service.modules.buildPending();
@@ -51,7 +53,6 @@ async function fixture({ effects = [], uses = ["notify.send"], readTool = false 
   // Start from the module's own notices: its auto-activation digest is covered in modules.bun.test.ts.
   await db.moduleInvocation.deleteMany({ where: { target: "notify", tool: "send" } });
   await db.kernelFact.deleteMany();
-  await installNotifyTarget(ports, workspace.id, true);
   const moduleId = proposal.moduleId!;
   async function fire(delay = 0) {
     now = new Date(now.getTime() + Math.max(1, delay));
@@ -60,16 +61,14 @@ async function fixture({ effects = [], uses = ["notify.send"], readTool = false 
   return { db, dataDir, service, ports, workspace, moduleId, hash: proposal.hash, calls, fire, setResult: (value: ModuleResult) => { result = value; } };
 }
 
-test("approved module executes a routed tool without a Provider Run and scopes notification dedupe to each event", async () => {
+test("[KERNEL-248] approved module executes a routed tool without a Provider Run and scopes notification dedupe to each event", async () => {
   const f = await fixture({ effects: ["network"] });
   expect(await f.fire(123)).toEqual({ result: null });
   expect(f.calls).toHaveLength(1);
   expect(f.calls[0]).toMatchObject({ codeDir: join(f.dataDir, "platform/store", f.hash), dataDir: join(f.dataDir, "platform/data", f.moduleId), entry: "index.ts", input: { trigger: { id: "inspect", kind: "tool", args: {}, caller: { kind: "owner" } }, params: { threshold: 42 } }, network: true, timeoutMs: 60_000, maxOutputBytes: 64 * 1024 });
   expect(await f.db.run.count()).toBe(0);
   expect(await f.db.timer.count()).toBe(0);
-  const records = await f.db.moduleRun.findMany({ where: { moduleId: f.moduleId } });
-  expect(records).toHaveLength(1);
-  expect(records[0]).toMatchObject({ hash: f.hash, triggerId: "tool:inspect", exitCode: 0, output: {}, error: null });
+  expect(await f.db.moduleRun.count({ where: { moduleId: f.moduleId } })).toBe(0);
   await f.fire();
   await callsSettled(f.ports);
   expect((await notices(f.db)).map(row => row.body)).toEqual([notify.body, notify.body]);
@@ -93,18 +92,18 @@ test.each(["json", "schema", "exit", "timeout", "throw"])("routed module failure
   expect(await f.db.run.count()).toBe(0);
 });
 
-test("rolling back a paused module restores routed execution without recreating calendar work", async () => {
+test("resuming a paused module restores routed execution without recreating calendar work", async () => {
   const f = await fixture();
   f.setResult({ status: "failed", exitCode: 1, output: "", error: "boom" });
   for (let i = 0; i < 3; i++) await expect(f.fire()).rejects.toThrow();
   expect((await f.db.module.findUniqueOrThrow({ where: { id: f.moduleId } })).status).toBe("paused");
-  await f.service.modules.rollback(f.moduleId, f.hash);
+  await f.service.modules.lifecycle("enable", f.moduleId, {}, true);
   f.setResult({ status: "succeeded", exitCode: 0, output: '{"result":{"restored":true}}', error: null });
   expect(await f.fire()).toEqual({ result: { restored: true } });
   expect(await f.db.timer.count()).toBe(0);
 });
 
-test("successful routed execution resets consecutive failures", async () => {
+test("[KERNEL-248] successful routed execution resets consecutive failures", async () => {
   const f = await fixture();
   f.setResult({ status: "failed", exitCode: 1, output: "", error: "boom" });
   for (let i = 0; i < 2; i++) await expect(f.fire()).rejects.toThrow();
@@ -113,7 +112,7 @@ test("successful routed execution resets consecutive failures", async () => {
   f.setResult({ status: "failed", exitCode: 1, output: "", error: "boom again" });
   for (let i = 0; i < 2; i++) await expect(f.fire()).rejects.toThrow();
   expect((await f.db.module.findUniqueOrThrow({ where: { id: f.moduleId } })).status).toBe("active");
-  expect(await f.db.moduleRun.count()).toBe(5);
+  expect(await f.db.moduleRun.count()).toBe(4);
 });
 
 test.each(["paused", "hash", "missing", "foreign"])("ineligible module %s cannot be routed to a sandbox", async kind => {
@@ -141,17 +140,15 @@ test.each(["version", "manifest", "tool"])("invalid module metadata %s fails bef
   expect((await f.db.module.findUniqueOrThrow({ where: { id: f.moduleId } })).status).toBe("active");
 });
 
-test("a module caller with a replaced hash loses its declared secret access after rollback", async () => {
+test("a module caller with a replaced hash loses its declared secret access after activation", async () => {
   const f = await fixture({ uses: ["secrets.get"] });
   const current = await f.db.moduleVersion.findFirstOrThrow({ where: { moduleId: f.moduleId } });
   const manifest = { ...current.manifest as object, secrets: ["demo_key"] };
-  await f.db.moduleVersion.update({ where: { id: current.id }, data: { manifest } });
+  const hash = await installTestModuleVersion(f.ports, { id: f.moduleId, activeHash: f.hash }, manifest, "with-secret");
   f.ports.secrets = async () => ({ token: "private-token" });
-  const origin = { workspaceId: f.workspace.id, caller: { kind: "module" as const, moduleId: f.moduleId, module: "price-watch", hash: f.hash }, chain: [], path: [] };
+  const origin = { workspaceId: f.workspace.id, caller: { kind: "module" as const, moduleId: f.moduleId, module: "price-watch", hash }, chain: [], path: [] };
   expect(await callSync(f.ports, origin, "secrets.get", { name: "demo_key" })).toMatchObject({ output: { value: { token: "private-token" } } });
-  const replacement = await installTestModuleVersion(f.ports, { id: f.moduleId, activeHash: f.hash }, manifest, "replacement");
-  await f.db.module.update({ where: { id: f.moduleId }, data: { activeHash: f.hash } });
-  await f.service.modules.rollback(f.moduleId, replacement);
+  await installTestModuleVersion(f.ports, { id: f.moduleId, activeHash: hash }, manifest, "replacement");
   await expect(callSync(f.ports, origin, "secrets.get", { name: "demo_key" })).rejects.toMatchObject({ code: "forbidden" });
   expect(f.calls).toHaveLength(0);
   expect(await f.db.moduleRun.count()).toBe(0);
@@ -180,7 +177,7 @@ on('tool', async event => {
   expect(await f.fire()).toEqual({ result: { count: 2 } });
   await callsSettled(f.ports);
   expect(await readFile(join(f.dataDir, "platform/data", f.moduleId, "counter"), "utf8")).toBe("2");
-  expect(await f.db.moduleRun.count({ where: { moduleId: f.moduleId, error: null, exitCode: 0 } })).toBe(3);
+  expect(await f.db.moduleRun.count({ where: { moduleId: f.moduleId } })).toBe(0);
   const invocations = await f.db.moduleInvocation.findMany({ where: { target: "notify", tool: "send", status: "succeeded" } });
   expect(invocations).toHaveLength(2);
   for (const invocation of invocations) expect(invocation.output).toMatchObject({ id: expect.any(String), status: "queued", duplicate: false });

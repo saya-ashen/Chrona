@@ -36,7 +36,7 @@ test("an oversized display result retains a complete independent receipt only fo
   const run = await store.run.create({ data: { workspaceId: workspace.id, lane: "foreground", trigger: "source", provider: "fake", tokenHash: "receipt", prompt: "", cwd: "/tmp" } });
   const receipt = { receiptId: "delivery" };
   const result = { id: "large-call", runId: run.id, target: "author", tool: "stage", targetModuleId: "app", targetHash: "version",
-    targetContractHash: null, status: "succeeded", output: { diagnostics: "x".repeat(140000), receipt } };
+    status: "succeeded", output: { diagnostics: "x".repeat(140000), receipt } };
   const at = new Date();
   const publicEvent = await store.$transaction(async tx => appendRunToolResultIn(tx, result, at, false));
   expect(publicEvent?.payload).toMatchObject({ value: { callId: "large-call", outputState: "omitted", output: null, receipt } });
@@ -51,7 +51,7 @@ test("Run finalization retains outstanding tool identity as unknown and a late a
   db = testDb();
   const workspace = await db.workspace.create({ data: { name: "interrupted tool" } });
   const run = await db.run.create({ data: { workspaceId: workspace.id, lane: "foreground", trigger: "source", provider: "fake", tokenHash: "interrupted", prompt: "", cwd: "/tmp", status: "running" } });
-  const call = await db.moduleInvocation.create({ data: { workspaceId: workspace.id, runId: run.id, caller: "module:entry", target: "result", tool: "write", key: "one", args: { input: "not part of result evidence" }, mode: "sync", status: "running", targetBound: true, targetModuleId: "exact-application", targetHash: "old-version", targetContractHash: "a".repeat(64) } });
+  const call = await db.moduleInvocation.create({ data: { workspaceId: workspace.id, runId: run.id, caller: "module:entry", target: "result", tool: "write", key: "one", args: { input: "not part of result evidence" }, mode: "sync", status: "running", targetBound: true, targetModuleId: "exact-application", targetHash: "old-version" } });
   const { createRuns } = await import("./runs");
   const ports = { db, dataDir: "/tmp", publicUrl: null, now: () => new Date() };
   await createRuns(ports, workspace.id).finish(run.id, { outcome: "failed", sessionId: null, error: "Provider exited" }, { stopEvidence: "provider_exited" });

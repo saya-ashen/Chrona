@@ -6,11 +6,13 @@ import { join } from "node:path";
 import type { Prisma } from "@chrona/db";
 import type { ProviderAdapter, RunLane, RunTrigger } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
-import { runTimeoutMinutes } from "../settings";
+import { currentRelease } from "../modules/generation-runtime";
 import { audit } from "../audit";
 import { StewardError } from "../errors";
-import { authenticateRun } from "./run-auth";
-import { bindQueuedProviderIn, providerCompletionBudgetSchema } from "../agent/agent-provider";
+import { requireRuntimeMember } from "../modules/module-owner";
+import { CallError } from "../modules/module-call-error";
+import { assertRunOwner, authenticateRun } from "./run-auth";
+import { assertProviderBinding, bindQueuedProviderIn, providerCompletionBudgetSchema } from "../agent/agent-provider";
 
 export { liveRuns } from "./run-live";
 
@@ -21,8 +23,12 @@ type EnqueueRun = { sessionId?: string; lane: RunLane; trigger: RunTrigger; prom
 type RunRow = Prisma.RunGetPayload<{ include: { session: true } }>;
 type RunOutcome = Awaited<ReturnType<ProviderAdapter["start"]>["done"]>;
 
-async function completionTimeout(tx: Prisma.TransactionClient, runId: string, timeoutMs: number | null) {
-  const binding = await tx.agentRunProvider.findUnique({ where: { runId } });
+async function claimTimeout(tx: Prisma.TransactionClient, run: RunRow, minutes: number | null) {
+
+  await assertRunOwner(tx, run);
+  const binding = await tx.agentRunProvider.findUnique({ where: { runId: run.id } });
+  if (binding) await assertProviderBinding(tx, run.workspaceId, binding);
+  let timeoutMs = minutes === null ? null : minutes * 60_000;
   if (binding?.kind === "completion") {
     const budget = providerCompletionBudgetSchema.parse(binding.completion);
     timeoutMs = Math.min(timeoutMs ?? Infinity, budget.limits.eventTimeoutMs);
@@ -43,11 +49,7 @@ class RunService {
     const context = sessionId ? await tx.agentContext.findFirst({ where: { id: sessionId, workspaceId, status: "active" } }) : null;
     if (!context) throw new StewardError(sessionId ? "not_found" : "invalid", "Active Agent context not found");
     if (!context.moduleId) throw new StewardError("forbidden", "Agent context owner is missing");
-    const module = await tx.module.findFirst({ where: { id: context.moduleId, workspaceId, activeHash: context.hash, status: "active",
-      executionFenceAt: null }, select: { id: true } });
-    const version = module ? await tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: context.hash } },
-      select: { status: true } }) : null;
-    if (version?.status !== "approved") throw new StewardError("forbidden", "Agent context module is no longer its approved active version for new work");
+    await requireRuntimeMember(tx, workspaceId, { moduleId: context.moduleId, hash: context.hash });
     return context;
   }
   async enqueue(input: EnqueueRun, tx?: Prisma.TransactionClient): Promise<Prisma.RunGetPayload<Record<string, never>>> {
@@ -69,7 +71,13 @@ class RunService {
     return run;
   }
   private async claimQueued(tx: Prisma.TransactionClient, run: RunRow, now: Date, timeoutMinutes: number | null) {
-    const timeoutMs = await completionTimeout(tx, run.id, timeoutMinutes === null ? null : timeoutMinutes * 60_000);
+    let timeoutMs;
+    try { timeoutMs = await claimTimeout(tx, run, timeoutMinutes); }
+    catch (error) {
+      if (!(error instanceof CallError)) throw error;
+      await this.finishRunIn(tx, run.id, { outcome: "failed", sessionId: null, error: error.message }, now, "never_started");
+      return null;
+    }
     const token = randomBytes(32).toString("hex");
     const expires = Math.min(run.deadlineAt?.getTime() ?? Infinity, timeoutMs === null ? Infinity : now.getTime() + timeoutMs);
     const deadlineAt = Number.isFinite(expires) ? new Date(expires) : null;
@@ -83,8 +91,7 @@ class RunService {
     return this.ports.db.$transaction(async tx => {
       const { workspaceId } = this;
       await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${workspaceId}`;
-      const settings = (await tx.workspace.findUniqueOrThrow({ where: { id: workspaceId } })).settings;
-      const timeoutMinutes = runTimeoutMinutes(settings);
+      const timeoutMinutes = (await currentRelease(tx, workspaceId))?.manifest.kernel.runTimeoutMinutes ?? null;
       // A queued lease from the former daily quota must not delay a Run.
       const waiting = { workspaceId, lane, status: "queued" };
       for (const run of await tx.run.findMany({ where: waiting, include: { session: true }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] })) {

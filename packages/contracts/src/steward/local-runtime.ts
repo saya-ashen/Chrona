@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { providerQuestionSchema, providerProgressSchema, providerUsageSchema, providerResourcesSchema, providerOutputSchema } from "./provider";
+import { sessionEventSchema, providerQuestionSchema, providerProgressSchema, providerUsageSchema, providerResourcesSchema, providerOutputSchema } from "./provider";
 import { subagentProjectionSchema } from "./subagent-projection";
 
 /** Local capability modules use the routed JSON contract; handles and callbacks stay inside their owner. */
@@ -24,7 +24,9 @@ function transcriptSchema<T extends z.ZodType>(projection: T) {
   return z.array(z.discriminatedUnion("kind", [
     z.object({ id: z.string().optional(), messageId, at: z.string(), kind: z.literal("text"), text: z.string(), thinking: z.literal(true).optional(), partial: z.literal(true).optional() }).strict(),
     z.object({ id: z.string().optional(), at: z.string(), kind: z.literal("user"), inputDigest: z.string().regex(/^[0-9a-f]{64}$/) }).strict(),
-    z.object({ id: z.string().optional(), messageId, at: z.string(), kind: z.literal("tool"), callId: z.string().optional(), tool: z.string(), args: z.string(), output: z.string().max(24_000).optional(), subagent }).strict(),
+    z.object({ id: z.string().optional(), messageId, at: z.string(), kind: z.literal("tool"), callId: z.string().optional(), tool: z.string(), args: z.string(),
+      partial: z.literal(true).optional(), argumentChars: z.number().int().nonnegative().optional(),
+      toolPhase: z.enum(["generating", "ready", "executing", "interrupted"]).optional(), output: z.string().max(24_000).optional(), subagent }).strict(),
     z.object({ id: z.string().optional(), at: z.string(), kind: z.literal("result"), callId: z.string().optional(), tool: z.string(), text: z.string(), error: z.boolean(), batchDetails: runtimeBatchDetailsSchema.optional(), subagent }).strict(),
   ])).max(300);
 }
@@ -56,6 +58,7 @@ export const runtimeStartSchema = z.object({
 }).strict();
 export const runtimeEventSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("output"), value: providerOutputSchema }).strict(),
+  z.strictObject({ kind: z.literal('session'), value: sessionEventSchema }),
   z.object({ kind: z.literal("raw"), value: z.record(z.string(), z.json()) }).strict(),
   z.object({ kind: z.literal("settled"), operationId: runtimeOperationSchema.shape.operationId, outcome: runtimeOutcomeSchema }).strict(),
   z.object({ kind: z.literal("progress"), value: providerProgressSchema }).strict(),

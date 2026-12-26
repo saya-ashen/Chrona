@@ -1,10 +1,11 @@
 import { apiPage } from "../api-page";
 import { publicSystemTools } from "./tool-contract-declarations";
-import { secretNames, moduleManifestSchema, type ModuleManifest } from "@chrona/contracts/steward";
+import { runtimeMembers } from "../modules/generation-runtime";
+import { secretNames, type ModuleManifest } from "@chrona/contracts/steward";
 import { CallError, type SystemModule } from "../modules/module-calls";
 import { createSecrets } from "../secrets/secrets";
 import { authorizeOAuth, hiddenField, invalidatePendingOAuth, locked, oauthToken } from "../secrets/oauth";
-import { resolveOAuthDefinition } from "../secrets/oauth-definition";
+import { definitions, resolveOAuthDefinition } from "../secrets/oauth-definition";
 import { kernelField } from "../secrets/secret-fields";
 import { audit } from "../audit";
 import type { StewardPorts } from "../ports";
@@ -18,11 +19,8 @@ import { currentCallerManifest } from "../modules/module-owner";
 const SECRET_NAME = /^[a-z][a-z0-9_]{1,40}$/;
 async function declaredSecrets(db: StewardPorts["db"], workspaceId: string) {
   const declared = new Map<string, string[]>();
-  for (const module of await db.module.findMany({ where: { workspaceId, status: "active", activeHash: { not: null } }, select: { id: true, name: true, activeHash: true } })) {
-    const version = await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: module.activeHash! } } });
-    const manifest = version?.status === "approved" ? moduleManifestSchema.safeParse(version.manifest).data : null;
-    if (manifest?.name !== module.name) continue;
-    for (const secret of secretNames(manifest)) declared.set(secret, [...declared.get(secret) ?? [], module.name]);
+  for (const module of await runtimeMembers(db, { workspaceId })) {
+    for (const secret of secretNames(module.manifest)) declared.set(secret, [...declared.get(secret) ?? [], module.name]);
   }
   return declared;
 }
@@ -77,7 +75,12 @@ async function readSecret(ports: StewardPorts, store: ReturnType<typeof createSe
   });
   if (!value) throw new CallError("unavailable", "Secret not configured", "unconfigured");
   // Refresh tokens the kernel manages stay in the kernel (v2-30 §4); modules get access tokens from secrets.token.
-  return json({ value: Object.fromEntries(Object.entries(value).filter(([field]) => !hiddenField(field, value))) });
+  const linked = manifest.secrets.some(spec => typeof spec !== "string" && spec.name === secret && spec.accounts);
+  const binding = linked ? definitions(manifest).get(secret) : undefined;
+  const authorizedAccounts = binding?.definition.accounts && value.clientId ? Object.keys(value)
+    .filter(key => key.startsWith("oauthBinding_") && value[key] === binding.identity)
+    .map(key => key.slice("oauthBinding_".length)).filter(id => !!value["refreshToken_" + id]) : undefined;
+  return json({ value: Object.fromEntries(Object.entries(value).filter(([field]) => !hiddenField(field, value))), authorizedAccounts });
 }
 /** Field edits preserve omitted values, but changing a client invalidates its OAuth authorizations. */
 function mergeCredentialFields(current: Record<string, string> | null, value: Record<string, string>) {

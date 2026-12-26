@@ -22,12 +22,14 @@ export function createTools(ports: StewardPorts) {
     });
   }
   async function invoke(run: Awaited<ReturnType<typeof authenticateRun>>["run"], name: string, raw: unknown,
-    options: { key: string; deadline: number; delegate?: RunToolDelegate }, duplicate: boolean) {
+    options: { key: string; deadline: number; delegate?: RunToolDelegate }, { duplicate, keyed }: { duplicate: boolean; keyed: boolean }) {
     const replay = duplicate ? replayToolConfirmation(ports, run.id, options.key) : undefined;
     if (replay) return replay;
     const context = await contextRunTools(ports, run, name);
     if (!context) throw new StewardError("forbidden", "Provider tools require an application Agent context");
-    return callContextTool(ports, context, name, raw, options);
+    // A generated confirmation identity is needed only for the decision, not for ordinary tool history.
+    const key = keyed || context.entries.some(entry => entry.name === name && entry.confirmation) ? options.key : undefined;
+    return callContextTool(ports, context, name, raw, { ...options, key });
   }
   /** `timeoutSeconds` (v2-13): how long the caller waits; tools that wait stop by then, and never past the run's deadline. */
   async function call(token: string, name: string, raw: unknown, options: { timeoutSeconds?: number; key?: string; delegate?: RunToolDelegate } = {}) {
@@ -35,7 +37,7 @@ export function createTools(ports: StewardPorts) {
     const requestKey = key === undefined ? null : moduleRequestDigest([name, key]);
     const digest = requestKey ? moduleRequestDigest(raw) : null;
     const claim = await db.$transaction(async tx => {
-      const auth = await authenticateRun(tx, token, now(), name);
+      const auth = await authenticateRun(tx, token, now());
       const calls = Array.isArray(auth.run.toolCalls) ? auth.run.toolCalls as Prisma.InputJsonObject[] : [];
       const prior = requestKey ? calls.findIndex(call => call.requestKey === requestKey) : -1;
       if (prior >= 0) {
@@ -54,7 +56,7 @@ export function createTools(ports: StewardPorts) {
     let ok = false;
     try {
       const callKey = `provider:${run.id}:${createHash("sha256").update(requestKey ?? String(index)).digest("hex")}`;
-      const result = await invoke(run, name, raw, { deadline, delegate, key: callKey }, claim.duplicate);
+      const result = await invoke(run, name, raw, { deadline, delegate, key: callKey }, { duplicate: claim.duplicate, keyed: !!requestKey });
       ok = true;
       return result;
     } finally {
@@ -62,7 +64,7 @@ export function createTools(ports: StewardPorts) {
     }
   }
   return { catalog: async (token: string) => {
-    const { run } = await authenticateRun(db, token, now());
+    const { run } = await authenticateRun(ports.db, token, now());
     const context = await contextRunTools(ports, run);
     if (context) return context.catalog;
     return [];

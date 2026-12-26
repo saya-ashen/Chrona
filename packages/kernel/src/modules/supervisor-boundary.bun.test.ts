@@ -45,14 +45,14 @@ async function fixture(handler: Parameters<typeof testModuleProcess>[0] = async 
     row.activeHash = hash;
     return { row, hash, manifest, deliver: (input = event, options = {}) => supervisor.deliver(row.id, hash, input, options) };
   }
-  return { db, dataDir, workspace, supervisor, peer, app, ...fakeClock };
+  return { db, dataDir, workspace, supervisor, peer, ports, app, ...fakeClock };
 }
 
 test.each(["paused-entry"])("installed paused %s cannot launch through events, HTTP, reconciliation or activation announcements", async name => {
   const seen: ModuleEvent[] = [];
   const f = await fixture(async input => { seen.push(input); return {}; });
   const paused = await f.app(name, { keepAlive: true, activated: true, listen: `/api/${name}` });
-  await f.db.module.update({ where: { id: paused.row.id }, data: { status: "paused" } });
+  await f.db.module.update({ where: { id: paused.row.id }, data: { status: "paused", runtimeHold: "fault" } });
   const ordinary = await f.app("ordinary", { keepAlive: true, activated: true, listen: "/api/ordinary" });
   await expect(paused.deliver()).rejects.toMatchObject({ stage: "unavailable" });
   expect(await f.supervisor.listener(`/api/${name}`)).toBeNull();
@@ -83,10 +83,11 @@ test.each(["health", "calendar", "undeclared-tool", "undeclared-activation", "st
     const timer = await f.db.timer.create({ data: { workspaceId: f.workspace.id, moduleId: foreign.row.id, status: "done", timerId: "once", rule: {}, payload: {}, lastAt: now,} });
     trigger = { kind: "schedule", id: "timer", firedAt, scheduleId: timer.id, payload: {} };
   }
+  const audits = await f.db.audit.count();
   await expect(app.deliver({ ...event, trigger } as ModuleEvent)).rejects.toMatchObject({ stage: "unavailable" });
   expect(f.peer.processes).toHaveLength(0);
   expect(await f.db.moduleRun.count()).toBe(0);
-  expect(await f.db.audit.count()).toBe(0);
+  expect(await f.db.audit.count()).toBe(audits);
   expect(await f.db.module.findUniqueOrThrow({ where: { id: app.row.id } })).toMatchObject({ status: "active" });
 });
 
@@ -104,6 +105,11 @@ for (const model of [false, true]) test(`literal params ignore caller/workspace 
     expect(seen.at(-1)!.params).toEqual({ limit: 7, enabled: false, label: "literal" });
   }
   await f.db.workspace.update({ where: { id: f.workspace.id }, data: { settings: { moduleModel: null, limit: 123 } } });
+  f.delays.length = 0;
+  await app.deliver();
+  expect(f.delays[0]).toBe(ceiling);
+  const { seedTestGeneration } = await import("../__testing__/module-release-test-fixture");
+  await seedTestGeneration(f.ports, f.workspace.id, [app.row.name]);
   f.delays.length = 0;
   await app.deliver();
   expect(f.delays[0]).toBe(RUN_LIMITS.jobTimeoutMs);

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { Prisma } from "@chrona/db";
 import { agentProviderRegisterInput as agentRegisterSchema, matchesUse, moduleManifestSchema, runtimeHealthSchema, type ModuleToolParameter } from "@chrona/contracts/steward";
+import { requireRuntimeMember } from "../modules/module-owner";
 import type { Caller } from "../modules/module-call-types";
 import type { StewardPorts } from "../ports";
 import { CallError } from "../modules/module-call-error";
@@ -46,15 +47,14 @@ function providerStartToolFields(manifest: ReturnType<typeof moduleManifestSchem
   const fields: Partial<Record<"direct" | "namespace" | "minimumWaitSeconds", ModuleToolParameter>> = item?.type === "object" ? item.properties : {};
   return { direct: fields.direct?.type === "boolean", namespace: fields.namespace?.type === "object", minimumWaitSeconds: fields.minimumWaitSeconds?.type === "number" };
 }
-async function declaredProvider(tx: Prisma.TransactionClient, workspaceId: string, { moduleId, hash }: Pick<ProviderBinding, "moduleId" |
-  "hash">, declaration: ProviderDeclaration, allowFenced = false) {
-  const module = await tx.module.findFirst({ where: { id: moduleId, workspaceId, activeHash: hash, status: "active", ...(allowFenced ? {
-    } : { executionFenceAt: null }) } });
-  const version = await tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } } });
-  if (!module || version?.status !== "approved") throw new CallError("forbidden", "Provider registration requires its approved active module");
-
-  const manifest = moduleManifestSchema.parse(version.manifest);
+async function providerManifest(tx: Prisma.TransactionClient, workspaceId: string, caller: Pick<ProviderBinding, "moduleId" | "hash">, allowFenced = false) {
+  const { manifest } = await requireRuntimeMember(tx, workspaceId, caller, allowFenced);
   if (!matchesUse(manifest.uses, "agent", "register")) throw new CallError("forbidden", "Provider manifest must declare agent.register");
+  return manifest;
+}
+async function declaredProvider(tx: Prisma.TransactionClient, workspaceId: string, binding: Pick<ProviderBinding, "moduleId" | "hash">,
+  declaration: ProviderDeclaration, allowFenced = false) {
+  const manifest = await providerManifest(tx, workspaceId, binding, allowFenced);
   const contracts = providerContracts(manifest, declaration);
   return { snapshot: { ...declaration, contracts } satisfies ProviderSnapshot,
     startToolFields: providerStartToolFields(manifest, declaration.endpoints.start), manifest };
@@ -86,6 +86,16 @@ export async function registerAgentProvider(ports: StewardPorts, workspaceId: st
   // Registration may run inside the provider's activated handler. A health call back
   // into that same serialized module would wait for this registration to finish.
   return providerView(ports, workspaceId, { ...row, providerId: row.id }, false);
+}
+export async function pruneAgentProviders(ports: StewardPorts, workspaceId: string, caller: Caller, keep: string[]) {
+  if (caller.kind !== "module") throw new CallError("forbidden", "Only the registering application can withdraw providers");
+  return ports.db.$transaction(async tx => {
+    await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${workspaceId}`;
+    const manifest = await providerManifest(tx, workspaceId, caller);
+    if (!matchesUse(manifest.uses, "agent", "prune")) throw new CallError("forbidden", "Provider manifest must declare agent.prune");
+    const { count } = await tx.agentProvider.deleteMany({ where: { workspaceId, moduleId: caller.moduleId, id: { notIn: keep } } });
+    return { removed: count };
+  });
 }
 const lastAvailabilityError = new Map<string, string | null>();
 /** Health is polled often; log only transitions so the reason is visible without flooding the journal. */
@@ -123,16 +133,17 @@ export async function providerView(ports: StewardPorts, workspaceId: string, bin
     // An installed registration remains discoverable while its module is unavailable.
     if (observeHealth) error = String(failure instanceof Error ? failure.message : failure).slice(0, 300);
   }
-  logAvailabilityChange(`${workspaceId}:${binding.moduleId}:${binding.providerId}`, snapshot.id, error);
+  if (observeHealth) logAvailabilityChange(`${workspaceId}:${binding.moduleId}:${binding.providerId}`, snapshot.id, error);
   const { contracts: _contracts, ...declaration } = snapshot;
   return { ...declaration, moduleId: binding.moduleId, hash: binding.hash, revision: binding.revision, available };
 }
-export async function listAgentProviders(ports: StewardPorts, workspaceId: string, args: { id?: string; cursor?: string; limit?: number }) {
+export async function listAgentProviders(ports: StewardPorts, workspaceId: string,
+  args: { declarationsOnly?: boolean; id?: string; cursor?: string; limit?: number }) {
   const limit = args.limit ?? 50;
   const rows = await ports.db.agentProvider.findMany({ where: { workspaceId, ...((args.id || args.cursor) ? { id: { ...(args.id ? {
     equals: args.id } : {}), ...(args.cursor ? { gt: args.cursor } : {}) } } : {}) }, orderBy: { id: "asc" }, take: limit + 1 });
   const page = rows.slice(0, limit);
-  return { items: await Promise.all(page.map(row => providerView(ports, workspaceId, { ...row, providerId: row.id }))),
+  return { items: await Promise.all(page.map(row => providerView(ports, workspaceId, { ...row, providerId: row.id }, !args.declarationsOnly))),
     nextCursor: rows.length > limit ? page.at(-1)!.id : null };
 }
 export async function selectAgentProvider(ports: StewardPorts, workspaceId: string, providerId?: string) {
@@ -185,6 +196,7 @@ export async function runProviderBinding(ports: StewardPorts, workspaceId: strin
 /** Internal queue admissions choose once, without making external calls inside the writer transaction. */
 export async function bindQueuedProviderIn(tx: Prisma.TransactionClient, workspaceId: string, runId: string, providerId?: string,
   providerOptions: Prisma.InputJsonObject = {}) {
+
   const rows = await tx.agentProvider.findMany({ where: { workspaceId, ...(providerId ? { id: providerId } : {}) }, orderBy: { id: "asc" } });
   if (!rows.length) { if (providerId) throw new CallError("unavailable", "Selected registered provider is unavailable"); return; }
   const candidates = [];

@@ -14,7 +14,7 @@ test.skipIf(!supported)("[HOST-041] rejects unverified archives and removes stag
     let requests = 0;
     await expect(ensurePortableGit(root, async () => { requests++; return new Response("wrong digest"); })).rejects.toThrow("SHA-256 mismatch");
     expect(requests).toBe(1);
-    expect(await readdir(join(root, "platform", "runtime", "git"))).toEqual([]);
+    expect(await readdir(join(root, "cache", "git"))).toEqual([]);
     expect(process.env.PATH).toBe(root);
   } finally {
     if (previous === undefined) delete process.env.PATH;

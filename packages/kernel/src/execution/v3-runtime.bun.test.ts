@@ -1,3 +1,4 @@
+import { seedTestGeneration } from "../__testing__/module-release-test-fixture";
 import { createTestAgentContext } from "../__testing__/test-provider";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import fc from "fast-check";
@@ -11,14 +12,21 @@ import type { StewardPorts } from "../ports";
 let db: ReturnType<typeof testDb>, ports: StewardPorts, workspaceId: string, sessionId: string;
 beforeEach(async () => {
   db = testDb(); workspaceId = (await db.workspace.create({ data: { name: "runtime" } })).id;
-  sessionId = (await createTestAgentContext(db, workspaceId)).id;
+
   ports = { db, dataDir: await mkdtemp(join(tmpdir(), "chrona-runtime-")), now: () => new Date("2026-10-15T04:00:00Z"), publicUrl: null };
+  sessionId = (await createTestAgentContext(ports, workspaceId)).id;
 });
 afterEach(async () => {
   const databases = await db.$queryRawUnsafe<{ name: string; file: string }[]>("PRAGMA database_list");
   await db.$disconnect();
   await rm(dirname(databases.find(row => row.name === "main")!.file), { recursive: true, force: true });
   await rm(ports.dataDir, { recursive: true, force: true });
+});
+test("[KERNEL-230] lease deadlines ignore changes to the settings projection", async () => {
+  const runs = createRuns(ports, workspaceId);
+  await runs.enqueue({ sessionId, lane: "foreground", trigger: "message", prompt: "Work" });
+  await db.workspace.update({ where: { id: workspaceId }, data: { settings: { runTimeoutMinutes: 5 } } });
+  expect(await runs.claimNext("foreground")).toMatchObject({ deadlineAt: null, leaseUntil: null });
 });
 test("run cwd and context belong to the session", async () => {
   const run = await createRuns(ports, workspaceId).enqueue({ sessionId, lane: "foreground", trigger: "message", prompt: "Work" });
@@ -37,11 +45,11 @@ test.each(["foreground", "background"] as const)("%s defaults to no deadline pas
 test.each(["foreground", "background"] as const)("%s uses the setting at claim; clearing only affects new claims", async lane => {
   const runs = createRuns(ports, workspaceId), started = ports.now();
   await runs.enqueue({ sessionId, lane, trigger: "message", prompt: "Configured work" });
-  await db.workspace.update({ where: { id: workspaceId }, data: { settings: { runTimeoutMinutes: 2 } } });
+  await seedTestGeneration(ports, workspaceId, ["context-test-owner"], [], { runTimeoutMinutes: 2 });
   const bounded = (await runs.claimNext(lane))!;
   const boundary = new Date(started.getTime() + 2 * 60_000);
   expect(bounded).toMatchObject({ deadlineAt: boundary, leaseUntil: boundary });
-  await db.workspace.update({ where: { id: workspaceId }, data: { settings: { runTimeoutMinutes: null } } });
+  await seedTestGeneration(ports, workspaceId, ["context-test-owner"]);
   expect(await db.run.findUniqueOrThrow({ where: { id: bounded.id } })).toMatchObject({ deadlineAt: boundary, leaseUntil: boundary });
   ports.now = () => new Date(boundary.getTime() - 1);
   expect((await runs.authenticate(bounded.token)).run.id).toBe(bounded.id);
@@ -56,7 +64,7 @@ test.each(["foreground", "background"] as const)("%s uses the setting at claim; 
   await runs.enqueue({ sessionId, lane, trigger: "message", prompt: "Unlimited work" });
   const unlimited = (await runs.claimNext(lane))!;
   expect(unlimited).toMatchObject({ deadlineAt: null, leaseUntil: null });
-  await db.workspace.update({ where: { id: workspaceId }, data: { settings: { runTimeoutMinutes: 1 } } });
+  await seedTestGeneration(ports, workspaceId, ["context-test-owner"], [], { runTimeoutMinutes: 1 });
   ports.now = () => new Date(boundary.getTime() + 21 * 60_000);
   expect(await runs.expireLeases()).toBe(0);
   expect((await runs.authenticate(unlimited.token)).run.id).toBe(unlimited.id);
@@ -67,7 +75,7 @@ test("one session never runs two lanes concurrently; other sessions remain indep
   await runs.enqueue({ sessionId, lane: "background", trigger: "schedule", prompt: "Two" });
   expect(await runs.claimNext("foreground")).not.toBeNull();
   expect(await runs.claimNext("background")).toBeNull();
-  const other = await createTestAgentContext(db, workspaceId);
+  const other = await createTestAgentContext(ports, workspaceId);
   await runs.enqueue({ sessionId: other.id, lane: "background", trigger: "schedule", prompt: "Separate" });
   expect((await runs.claimNext("background"))?.sessionId).toBe(other.id);
 });
@@ -94,7 +102,7 @@ for (const cwd of [undefined, "prepared"] as const) test(`Run binds ${cwd ?? "de
 
 test("a long queue blocked by running and unknown Runs still admits its tail", async () => {
   const runs = createRuns(ports, workspaceId);
-  const unknown = await createTestAgentContext(db, workspaceId);
+  const unknown = await createTestAgentContext(ports, workspaceId);
   const active = await runs.enqueue({ sessionId, lane: "foreground", trigger: "source", prompt: "Active" });
   const lost = await runs.enqueue({ sessionId: unknown.id, lane: "background", trigger: "source", prompt: "Lost observer" });
   expect((await runs.claimNext("foreground"))?.id).toBe(active.id);
@@ -118,7 +126,7 @@ test("a long queue blocked by running and unknown Runs still admits its tail", a
     },
     async seedHealthyTail() {
       ports.now = () => new Date(started + 2000);
-      const session = await createTestAgentContext(db, workspaceId);
+      const session = await createTestAgentContext(ports, workspaceId);
       healthyId = (await runs.enqueue({ sessionId: session.id, lane: "background", trigger: "source", prompt: "Healthy" })).id;
     },
     async tick() { claimedId = (await runs.claimNext("background"))?.id; },
@@ -139,7 +147,7 @@ test("lane claim races preserve one active Run per Context even when Contexts sh
   const outcome = { outcome: "finished", sessionId: null, error: null } as const;
 
   await fc.assert(fc.asyncProperty(schedule, schedule, invalidCapability, async (first, second, invalidToken) => {
-    const contexts = await Promise.all([createTestAgentContext(db, workspaceId), createTestAgentContext(db, workspaceId)]);
+    const contexts = await Promise.all([createTestAgentContext(ports, workspaceId), createTestAgentContext(ports, workspaceId)]);
     const queued = [];
     for (const [index, sequence] of [first, second].entries()) {
       for (const lane of sequence) {

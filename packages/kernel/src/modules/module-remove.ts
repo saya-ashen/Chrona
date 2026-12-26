@@ -1,26 +1,24 @@
+import { activateGenerationIn } from "./module-generation";
+import { buildManagedChange } from "./generation-store";
 import { assertCanDisable } from "./module-compatibility";
 import { fenceAgentModule } from "../agent/module-drain";
 import { cp, mkdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { Prisma } from "@chrona/db";
 import { audit } from "../audit";
-import { createApprovals, withdrawApplicationRequests } from "../approvals";
+import { createApprovals } from "../approvals";
 import { moduleRemovePayloadSchema } from "./module-remove-payload";
 import { StewardError } from "../errors";
 import { requireModule, type ModuleContext } from "./module-context";
 import { moduleSupervisor } from "./module-supervisor";
 import { setStatusIn } from "./module-status";
 import type { ApprovedAction } from "../ports";
-import { assertModuleOperation } from "./module-identity";
+import { assertNoPendingWork, assertModuleOperation, assertExternalModule } from "./module-identity";
 import { readVersionMaterial } from "./module-source";
 import { moduleRepository } from "./module-git";
 import { checkoutModule, moduleRelativePath } from "./module-files";
 import { assertExecutionModuleIdle } from "../execution/execution-module-guard";
 
-/**
- * Removing an app deletes its records, data, files, grants and settings after a once-only `delete_data` approval.
- * It is never bound to the module row (which the removal deletes); a backup is kept first.
- */
 type Db = Prisma.TransactionClient | ModuleContext["db"];
 type Row = Awaited<ReturnType<typeof requireModule>>;
 
@@ -31,17 +29,18 @@ async function assertRemovable(db: Db, module: Row) {
   await assertCanDisable(db, module.workspaceId, module.id);
   await assertNoPendingWork(db, module);
 }
-async function assertNoPendingWork(db: Db, module: Row) {
-  if (await db.run.count({ where: { workspaceId: module.workspaceId, session: { moduleId: module.id }, OR: [{ status: { in: ["queued", "running"] } }, { stopStatus: "unknown" }] } })) throw new StewardError("conflict", "关联会话仍有排队、运行或停止待确认的工作，请先停止并核对结果");
-  if (await db.moduleInvocation.count({ where: { workspaceId: module.workspaceId, AND: [
-    { OR: [{ callerModuleId: module.id }, { target: module.name }] },
-    { OR: [{ status: { in: ["queued", "running", "waiting", "unknown"] } }, { reply: true, repliedAt: null }] },
-    // Removal settles the app's own pending decisions in the deletion transaction.
-    { NOT: { callerModuleId: module.id, status: 'waiting', targetIdentity: 'system:approvals', tool: 'request' } },
-  ] } })) throw new StewardError("conflict", "应用仍有未结束、结果未知的调用或未处理回调，请先核对调用结果");
-  if (await db.moduleCall.count({ where: { moduleId: module.id, OR: [{ status: { in: ["pending", "queued", "running", "waiting", "unknown"] } }, { status: "failed", error: { in: ["unknown", "internal"] } }] } })) throw new StewardError("conflict", "应用仍有未核实的执行记录，请先核对已有结果");
+
+export async function detachModule(context: ModuleContext, moduleId: string) {
+  return context.db.$transaction(async tx => {
+    const current = await assertExternalModule(tx, context.workspaceId, moduleId, "remove");
+    if (!current.activeHash) throw new StewardError("conflict", "Module has no active version");
+    const target = await buildManagedChange(context, tx, current.name, null);
+    await activateGenerationIn(context, tx, target.id, { managed: "user", removing: current.name });
+    return { moduleId, status: "removed" as const };
+  });
 }
 
+/** Only an explicit request to destroy application data enters the approval flow. */
 export async function requestRemove(context: ModuleContext, moduleId: string, reason: string) {
   const module = await requireModule(context, context.db, moduleId);
   if (!module.activeHash) throw new StewardError("conflict", "Module has no active version");
@@ -75,7 +74,7 @@ export async function removeApproved(context: ModuleContext, action: ApprovedAct
   await moduleSupervisor(ports).settleModule(moduleId);
   const backup = join(platform, "removed", `${name}-${ports.now().toISOString().replace(/[:.]/g, "-")}`);
   const parts = [[join(platform, "data", moduleId), "data"], [join(platform, "content", moduleId), "content"], [moduleRepository(platform, moduleId), "repository"], [join(platform, "store", hash), "code"]] as const;
-  const material = await readVersionMaterial(context, moduleId, hash);
+  const material = await readVersionMaterial(context, moduleId, hash, { runtime: true });
   await mkdir(backup, { recursive: true });
   await checkoutModule(platform, moduleRelativePath(platform, join(backup, "material")), material);
   for (const [from, to] of parts) if (await exists(from)) await cp(from, join(backup, to), { recursive: true });
@@ -83,14 +82,9 @@ export async function removeApproved(context: ModuleContext, action: ApprovedAct
     const current = await requireModule(context, tx, moduleId);
     if (current.activeHash !== hash || current.name !== name || current.status !== "paused") throw new StewardError("conflict", "应用在备份期间发生变化，请重新申请删除");
     await assertRemovable(tx, current);
-    const workspace = await tx.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
-    const settings = (workspace.settings ?? {}) as { moduleSettings?: Record<string, unknown> };
-    if (settings.moduleSettings && name in settings.moduleSettings) {
-      const { [name]: _removed, ...rest } = settings.moduleSettings;
-      await tx.workspace.update({ where: { id: workspaceId }, data: { settings: { ...settings, moduleSettings: rest } as Prisma.InputJsonValue } });
-    }
+    const target = await buildManagedChange(context, tx, name, null);
+    await activateGenerationIn(context, tx, target.id, { managed: "user", removing: name });
     await tx.moduleRemoval.create({ data: { moduleId, workspaceId, name, hash, createdAt: ports.now() } });
-    await withdrawApplicationRequests(tx, current, 'Requesting application removed', ports.now());
     await tx.module.delete({ where: { id: moduleId } });
     await audit(tx, { workspaceId, actor: "user", kind: "module_removed", subjectId: moduleId, details: { name, hash, backup } });
   });

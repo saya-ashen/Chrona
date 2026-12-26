@@ -53,6 +53,8 @@
       "@chrona/db/*": [
         "./packages/db/src/*"
       ],
+      "@chrona/runtime-config/plan": ["./packages/runtime-config/src/plan.ts"],
+      "@chrona/runtime-config/declarations": ["./packages/runtime-config/src/declarations.ts"],
       "@chrona/runtime-config": [
         "./packages/runtime-config/src/runtime-config.ts"
       ],

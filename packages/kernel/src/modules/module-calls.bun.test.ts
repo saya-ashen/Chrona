@@ -1,4 +1,4 @@
-import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
+import { installTestModuleVersion, selectTestVersion } from "../__testing__/module-release-test-fixture";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import "./module-effects";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -45,7 +45,12 @@ async function fixture(handlers: { alpha: Handler; beta: Handler }) {
   let time = Date.parse("2026-10-24T00:00:00Z");
   const ports: StewardPorts = { db, dataDir, now: () => new Date(time), publicUrl: null, sandbox: { available: true, isolated: true, startModule: peer.startModule } };
   cleanups.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
-  return { db, ports, workspace, hashes, alpha: modules.alpha!, beta: modules.beta!, ...peer, advance: (ms: number) => { time += ms; },
+  async function publish(manifest: ReturnType<typeof moduleManifestSchema.parse>) {
+    const { name } = manifest;
+    const hash = await installTestModuleVersion(ports, { ...modules[name]!, activeHash: hashes[name]! }, manifest);
+    return hashes[name] = hash;
+  }
+  return { db, ports, workspace, hashes, publish, alpha: modules.alpha!, beta: modules.beta!, ...peer, advance: (ms: number) => { time += ms; },
     fire: (id = "pong") => moduleSupervisor(ports).deliver(modules.alpha!.id, hashes.alpha!, { ...startEvent, trigger: { ...startEvent.trigger, id } }) };
 }
 const output = (reply: unknown) => (reply as { result: { result: unknown } }).result.result;
@@ -140,7 +145,7 @@ test("structured native arguments survive sync and async routed delivery", async
       type: "object", properties: { states: { type: "array", items: { type: "string", enum: ["open", "closed"] } } }, required: ["states"]
     } } }, required: ["filters"]
   };
-  await f.db.moduleVersion.update({ where: { id: row.id }, data: { manifest } });
+  await f.publish(manifest);
   const args = { filters: [{ states: ["open", "closed"] }] }, origin = { workspaceId: f.workspace.id, caller: { kind: "module" as const, module: "alpha", moduleId: f.alpha.id, hash: f.hashes.alpha! }, chain: [], path: [] };
   expect((await callSync(f.ports, origin, "beta.echo", args)).output).toEqual(args);
   const queued = await enqueueCall({ tx: f.db, ports: f.ports, origin, target: "beta.echo", raw: args }, { key: "native-args", reply: false });
@@ -180,7 +185,7 @@ test("saved target expectations fence sync, enqueue and duplicate keys without g
   expect(calls).toBe(2);
 });
 
-test("a saved sync target survives a schema update while waiting in the supervisor queue", async () => {
+test("[KERNEL-019] a saved sync target survives a schema update while waiting in the supervisor queue", async () => {
   let calls = 0, release!: () => void, entered!: () => void;
   const blocked = new Promise<void>(resolve => { release = resolve; }), started = new Promise<void>(resolve => { entered = resolve; });
   const f = await fixture({ alpha: async () => ({}), beta: async () => { calls++; entered(); await blocked; return { result: 42 }; } });
@@ -188,9 +193,9 @@ test("a saved sync target survives a schema update while waiting in the supervis
   const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.beta.id, hash: f.hashes.beta! } } });
   const manifest = moduleManifestSchema.parse(version.manifest);
   const expectedTarget = { moduleId: f.beta.id };
-  const first = callSync(f.ports, origin, "beta.echo", {});
+  const first = callSync(f.ports, origin, "beta.echo", {}, { key: "first" });
   await started;
-  const second = callSync(f.ports, origin, "beta.echo", {}, { expectedTarget }).then(value => ({ value }), error => ({ error }));
+  const second = callSync(f.ports, origin, "beta.echo", {}, { key: "second", expectedTarget }).then(value => ({ value }), error => ({ error }));
   try {
     for (let i = 0; i < 100 && await f.db.moduleInvocation.count() < 2; i++) await Bun.sleep(1);
     expect(await f.db.moduleInvocation.count()).toBe(2);
@@ -257,7 +262,7 @@ test("claimed activation conflicts stay unmarked on failure and replay", async (
   const blocked = new Promise<void>(resolve => { release = resolve; }), started = new Promise<void>(resolve => { entered = resolve; });
   const f = await fixture({ alpha: async () => ({}), beta: async () => { calls++; entered(); await blocked; return { result: 42 }; } });
   const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.beta.id, hash: f.hashes.beta! } } });
-  await f.db.moduleVersion.update({ where: { id: version.id }, data: { manifest: { ...moduleManifestSchema.parse(version.manifest), activated: true } } });
+  await f.publish({ ...moduleManifestSchema.parse(version.manifest), activated: true });
   const origin = kernelOrigin(f.workspace.id), now = f.ports.now().toISOString();
   const first = moduleSupervisor(f.ports).deliver(f.beta.id, f.hashes.beta!, {
     trigger: { kind: "activated", id: "activated", firedAt: now }, now, params: {},
@@ -324,7 +329,7 @@ test.each([
   expect(calls).toBe(1);
 });
 
-test.each(["not_dispatched", "submission_refused"] as const)("real SDK receives inner %s and scopes its rethrow at the outer handler", async reason => {
+test.each(["not_dispatched", "submission_refused"] as const)("[KERNEL-248] real SDK receives inner %s and scopes its rethrow at the outer handler", async reason => {
   let innerCalls = 0;
   const f = await fixture({ alpha: async () => { innerCalls++; throw new CallError("unavailable", "Inner refusal", "submission_refused"); }, beta: async () => ({}) });
   const runtime = createScriptSandbox({ executionMode: "trusted-local", dataDir: f.ports.dataDir });
@@ -352,7 +357,7 @@ test.each(["not_dispatched", "submission_refused"] as const)("real SDK receives 
   for (let attempt = 0; attempt < 2; attempt++) await expect(callSync(f.ports, origin, "beta.echo", { text: "forward" }, options)).rejects.toMatchObject({ code: "unavailable", reason: expected });
   expect(await f.db.moduleInvocation.findFirstOrThrow({ where: { target: "beta", key: options.key } })).toMatchObject({ status: "failed", errorReason: expected ?? null });
   expect(await f.db.moduleInvocation.findMany({ where: { target: "alpha" }, select: { errorReason: true } })).toEqual([{ errorReason: reason }, { errorReason: reason }]);
-  expect(await f.db.moduleRun.count({ where: { moduleId: f.beta.id } })).toBe(2);
+  expect(await f.db.moduleRun.count({ where: { moduleId: f.beta.id } })).toBe(1);
   expect(innerCalls).toBe(reason === "submission_refused" ? 2 : 0);
 });
 
@@ -362,14 +367,14 @@ test("missing callbacks keep explicit never-sent attribution across several unav
   const original = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.beta.id, hash: f.hashes.beta! } } });
   await f.db.module.delete({ where: { id: f.beta.id } });
   const queued = await enqueueCall({ tx: f.db, ports: f.ports, origin: kernelOrigin(f.workspace.id), target: "beta.echo", raw: {} }, { key: "missing-target" });
-  expect(await f.db.moduleInvocation.findUnique({ where: { id: queued.callId } })).toMatchObject({ targetModuleId: null, targetContractHash: null });
+  expect(await f.db.moduleInvocation.findUnique({ where: { id: queued.callId } })).toMatchObject({ targetModuleId: null });
   for (let i = 0; i < 2; i++) { await runDueCalls(f.ports, f.workspace.id); f.advance(120_000); }
   expect(calls).toBe(0);
-  const replacement = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "beta", activeHash: f.hashes.beta! } });
+  const replacement = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "beta", activeHash: f.hashes.beta!, dataSchema: 1 } });
   await f.db.moduleVersion.create({ data: { moduleId: replacement.id, hash: f.hashes.beta!, manifest: moduleManifestSchema.parse(original.manifest), source: "user", intent: {}, report: {}, status: "approved" } });
   await runDueCalls(f.ports, f.workspace.id);
   expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: queued.callId } })).toMatchObject({ status: "succeeded", attempts: 3, output: "late-bound" });
-  expect(await f.db.moduleInvocation.findUnique({ where: { id: queued.callId } })).toMatchObject({ targetModuleId: replacement.id, targetContractHash: null });
+  expect(await f.db.moduleInvocation.findUnique({ where: { id: queued.callId } })).toMatchObject({ targetModuleId: replacement.id });
   expect(calls).toBe(1);
 });
 
@@ -392,11 +397,11 @@ test("paused callbacks retain their app identity across a tool schema update", a
   const f = await fixture({ alpha: async () => ({}), beta: async () => { calls++; return { result: 42 }; } });
   await f.db.module.update({ where: { id: f.beta.id }, data: { status: "paused" } });
   const queued = await enqueueCall({ tx: f.db, ports: f.ports, origin: kernelOrigin(f.workspace.id), target: "beta.echo", raw: {} }, { key: "paused-target" });
-  expect(await f.db.moduleInvocation.findUnique({ where: { id: queued.callId } })).toMatchObject({ targetModuleId: f.beta.id, targetContractHash: null });
+  expect(await f.db.moduleInvocation.findUnique({ where: { id: queued.callId } })).toMatchObject({ targetModuleId: f.beta.id });
   const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.beta.id, hash: f.hashes.beta! } } });
   const manifest = moduleManifestSchema.parse(version.manifest);
   manifest.tools[0]!.output = { type: "number" };
-  await f.db.moduleVersion.update({ where: { id: version.id }, data: { manifest } });
+  await f.publish(manifest);
   await f.db.module.update({ where: { id: f.beta.id }, data: { status: "active" } });
   await runDueCalls(f.ports, f.workspace.id);
   expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: queued.callId } })).toMatchObject({ status: "succeeded", output: 42 });
@@ -408,16 +413,17 @@ test("callback delivery survives a schema update between resolution and binding"
   const f = await fixture({ alpha: async () => ({}), beta: async () => { calls++; return { result: 42 }; } });
   const queued = await enqueueCall({ tx: f.db, ports: f.ports, origin: kernelOrigin(f.workspace.id), target: "beta.echo", raw: {} }, { key: "racing-contract" });
   let armed = true;
-  f.ports.db = f.db.$extends({ query: { moduleVersion: { async findUnique({ args, query }) {
-    const version = await query(args);
-    if (armed && version?.moduleId === f.beta.id) {
+  const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.beta.id, hash: f.hashes.beta! } } });
+  f.ports.db = f.db.$extends({ query: { async $queryRaw({ args, query }) {
+    const result = await query(args);
+    if (armed && Array.isArray(result) && result[0]?.id === f.beta.id) {
       armed = false;
       const manifest = moduleManifestSchema.parse(version.manifest);
       manifest.tools[0]!.output = { type: "number" };
-      await f.db.moduleVersion.update({ where: { id: version.id }, data: { manifest } });
+      await f.publish(manifest);
     }
-    return version;
-  } } } }) as typeof f.db;
+    return result;
+  } } }) as typeof f.db;
   await runDueCalls(f.ports, f.workspace.id);
   expect(armed).toBe(false);
   expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: queued.callId } })).toMatchObject({ status: "succeeded", output: 42 });
@@ -429,19 +435,20 @@ test("expired callbacks recover only attributed idempotent delivery; unknown wor
     let calls = 0;
     const f = await fixture({ alpha: async () => ({}), beta: async () => { calls++; return { result: "recovered" }; } });
     const queued = await enqueueCall({ tx: f.db, ports: f.ports, origin: kernelOrigin(f.workspace.id), target: scenario === "unknown" ? "beta.echo" : "beta.again", raw: {} }, { key: `recovery-${scenario}` });
+    const deliveredHash = f.hashes.beta!;
     if (scenario === "legacy") await f.db.moduleInvocation.update({ where: { id: queued.callId }, data: { targetBound: false } });
     if (scenario === "changed") {
       const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.beta.id, hash: f.hashes.beta! } } });
       const manifest = moduleManifestSchema.parse(version.manifest);
       manifest.tools.find(tool => tool.name === "again")!.output = { type: "number" };
-      await f.db.moduleVersion.update({ where: { id: version.id }, data: { manifest } });
+      await f.publish(manifest);
     }
-    await f.db.moduleInvocation.update({ where: { id: queued.callId }, data: { status: "running", attempts: 1, leaseToken: "expired", leaseUntil: new Date(f.ports.now().getTime() - 1) } });
+    await f.db.moduleInvocation.update({ where: { id: queued.callId }, data: { status: "running", attempts: 1, targetHash: deliveredHash, leaseToken: "expired", leaseUntil: new Date(f.ports.now().getTime() - 1) } });
     await runDueCalls(f.ports, f.workspace.id);
-    const expected = scenario === "idempotent" ? "succeeded" : scenario === "changed" ? "failed" : "unknown";
+    const expected = scenario === "idempotent" ? "succeeded" : "unknown";
     expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: queued.callId } })).toMatchObject({ status: expected });
     await runDueCalls(f.ports, f.workspace.id);
-    expect(calls).toBe(scenario === "idempotent" || scenario === "changed" ? 1 : 0);
+    expect(calls).toBe(scenario === "idempotent" ? 1 : 0);
   }
 });
 
@@ -480,7 +487,7 @@ test("[KERNEL-186] approved uses match exact tools, module wildcards and global 
   for (const [uses, canCallSelf, canCallPeer] of [[[], false, false], [["beta.echo"], false, true],
     [["beta.*"], false, true], [["alpha.*"], true, false], [["*"], true, true]] as const) {
     const manifest = moduleManifestSchema.parse({ ...row.manifest as object, uses });
-    await f.db.moduleVersion.update({ where: { id: row.id }, data: { manifest } });
+    caller.hash = await f.publish(manifest);
     for (const [visibility, kernelOnly] of [[["modules"], false], [["owner"], false], [["modules", "kernel"], false], [["kernel"], true]] as const) {
       const target = moduleManifestSchema.parse({ ...manifest, tools: [tool("echo", { visibility })] }).tools[0]!;
       expect(await admitted(f.db, caller, target, f.workspace.id, self)).toBe(!kernelOnly && canCallSelf);
@@ -490,55 +497,72 @@ test("[KERNEL-186] approved uses match exact tools, module wildcards and global 
   }
 });
 
-test("A calls B through Chrona: B sees the real caller and the call is recorded", async () => {
+test("[KERNEL-007] [KERNEL-248] A calls B through Chrona: B sees the real caller without keyless history", async () => {
   const f = await fixture({
     alpha: async (_event, call) => ({ result: await call("call", { target: "beta.echo", args: { text: "hi" } } as never) }),
     beta: async event => ({ result: { echo: (event.trigger as unknown as { args: { text: string } }).args.text, caller: (event.trigger as { caller?: unknown }).caller } }),
   });
+  await f.db.$executeRawUnsafe(`CREATE TRIGGER no_keyless_receipt BEFORE INSERT ON ModuleInvocation
+    BEGIN SELECT RAISE(FAIL, 'Unexpected keyless receipt'); END`);
   expect(output(await f.fire())).toMatchObject({ result: { output: { echo: "hi", caller: { kind: "module", module: "alpha", moduleId: f.alpha.id, hash: f.hashes.alpha! } } } });
-  expect(await f.db.moduleInvocation.findFirstOrThrow()).toMatchObject({ caller: `module:${f.alpha.id}`, callerModuleId: f.alpha.id, target: "beta", tool: "echo", mode: "sync", status: "succeeded", chain: ["alpha"] });
+  expect(await f.db.moduleInvocation.count()).toBe(0);
+  expect(await f.db.moduleRun.count({ where: { moduleId: f.beta.id } })).toBe(0);
+  expect(await f.db.moduleRun.findFirstOrThrow({ where: { moduleId: f.alpha.id } })).toMatchObject({ exitCode: 0, output: null });
   expect(await f.db.moduleCall.count({ where: { method: "call", status: { not: "rejected" } } })).toBe(0);
 });
 
-test("keyless app observations write no invocation or run history; keyed observations retain exact replies", async () => {
+test.each(["look", "echo"])("[KERNEL-248] keyless %s leaves no history and a fixed key replays the exact result", async tool => {
   const body = "x".repeat(4096);
   let reads = 0;
   const f = await fixture({
-    alpha: async (event, call) => ({ result: await call("call", { target: "beta.look", args: { text: "page" }, ...(event.trigger.id === "start" ? { key: "read-k1" } : {}) } as never) }),
+    alpha: async (event, call) => ({ result: await call("call", { target: `beta.${tool}`, args: { text: "page" }, ...(event.trigger.id === "start" ? { key: "read-k1" } : {}) } as never) }),
     beta: async () => { reads++; return { result: { body } }; },
   });
   expect(output(await f.fire("pong"))).toMatchObject({ result: { output: { body } } });
-  expect(output(await f.fire("start"))).toMatchObject({ result: { output: { body } } });
-  const calls = await f.db.moduleInvocation.findMany({ where: { tool: "look" } });
-  expect(calls).toHaveLength(1);
-  expect(calls[0]).toMatchObject({ status: "succeeded", key: "read-k1", output: { body } });
   expect(await f.db.moduleRun.count({ where: { moduleId: f.beta.id } })).toBe(0);
+  expect(output(await f.fire("start"))).toMatchObject({ result: { output: { body } } });
+  const calls = await f.db.moduleInvocation.findMany({ where: { tool } });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ status: "succeeded", key: "read-k1", args: {}, output: { body } });
+  const runs = await f.db.moduleRun.findMany({ where: { moduleId: f.beta.id }, select: { output: true } });
+  expect(runs).toEqual(tool === "look" ? [] : [{ output: null }]);
   expect(await f.db.moduleExecutionResult.count({ where: { moduleId: f.beta.id } })).toBe(0);
   await f.fire("start");
   expect(reads).toBe(2);
 });
-test("declared app outputs fail synchronously with callee diagnostics and no lifecycle incident", async () => {
+
+test("[KERNEL-248] keyless model-capable events keep the budget identity without a response body", async () => {
+  const f = await fixture({ alpha: async () => ({}), beta: async () => ({ result: "live output" }) });
+  const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.beta.id, hash: f.hashes.beta! } } });
+  const manifest = moduleManifestSchema.parse(version.manifest);
+  const hash = await f.publish({ ...manifest, uses: ["agent.run"], model: { maxCalls: 1, maxOutputTokens: 100 } });
+  const response = await callSync(f.ports, kernelOrigin(f.workspace.id), "beta.echo", { text: "input" });
+  expect(response.output).toBe("live output");
+  expect(await f.db.moduleInvocation.count()).toBe(0);
+  expect(await f.db.moduleRun.findFirstOrThrow({ where: { moduleId: f.beta.id } })).toMatchObject({ hash, exitCode: 0, output: null });
+});
+
+test("[KERNEL-009] [KERNEL-248] declared app outputs fail synchronously with callee diagnostics and no lifecycle incident", async () => {
   const f = await fixture({ alpha: async (_event, call) => ({ result: await call("call", { target: "beta.echo", args: {} } as never) }), beta: async () => ({ result: { wrong: "secret payload" } }) });
   const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.beta.id, hash: f.hashes.beta! } } });
   const manifest = moduleManifestSchema.parse(version.manifest);
   manifest.tools[0]!.output = { type: "object", properties: { echo: { type: "string" } }, required: ["echo"], additionalProperties: false };
-  await f.db.moduleVersion.update({ where: { id: version.id }, data: { manifest } });
+  await f.publish(manifest);
   const result = output(await f.fire());
   expect(result).toMatchObject({ error: { code: "failed", message: expect.stringContaining("beta.echo: output contract mismatch") } });
-  const call = await f.db.moduleInvocation.findFirstOrThrow({ where: { target: "beta", tool: "echo" } });
-  expect(call.status).toBe("failed");
-  expect(call.error).not.toContain("secret payload");
-  expect(await f.db.audit.findFirstOrThrow({ where: { kind: "module_output_mismatch", subjectId: f.beta.id } })).toMatchObject({ details: { hash: f.hashes.beta!, tool: "echo", callId: call.id, issues: ["echo (invalid_type)", "$ (unrecognized_keys)"] } });
+  expect(await f.db.moduleInvocation.count()).toBe(0);
+  expect(JSON.stringify(result)).not.toContain("secret payload");
+  expect(await f.db.audit.findFirstOrThrow({ where: { kind: "module_output_mismatch", subjectId: f.beta.id } })).toMatchObject({ details: { hash: f.hashes.beta!, tool: "echo", callId: expect.any(String), issues: ["echo (invalid_type)", "$ (unrecognized_keys)"] } });
   expect(await f.db.audit.count({ where: { kind: "module_runtime_incident", subjectId: f.beta.id } })).toBe(0);
 });
 
-test("a schema mismatch does not mark a prior callee failure recovered or restart transport", async () => {
+test("[KERNEL-009] [KERNEL-248] a schema mismatch does not mark a prior callee failure recovered or restart transport", async () => {
   let wrong = false;
   const f = await fixture({ alpha: async () => ({}), beta: async () => ({ result: wrong ? { wrong: "private" } : { echo: "ok" } }) });
   const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.beta.id, hash: f.hashes.beta! } } });
   const manifest = moduleManifestSchema.parse(version.manifest);
   manifest.tools[0]!.output = { type: "object", properties: { echo: { type: "string" } }, required: ["echo"], additionalProperties: false };
-  await f.db.moduleVersion.update({ where: { id: version.id }, data: { manifest } });
+  await f.publish(manifest);
   expect((await callSync(f.ports, kernelOrigin(f.workspace.id), "beta.echo", {})).output).toEqual({ echo: "ok" });
   await recordModuleFailure(f.db, { workspaceId: f.workspace.id, moduleId: f.beta.id, hash: f.hashes.beta!, now: f.ports.now(), retry: false,
     evidence: { phase: "event", reason: "synthetic prior failure", runId: "prior", triggerId: "tool:echo", delivery: "handler", pid: null, exitCode: 1, signal: null, stderr: "" } });
@@ -546,7 +570,7 @@ test("a schema mismatch does not mark a prior callee failure recovered or restar
   wrong = true;
   await expect(callSync(f.ports, kernelOrigin(f.workspace.id), "beta.echo", {})).rejects.toMatchObject({ code: "failed" });
   expect(await moduleIncidents(f.db, f.workspace.id, f.beta.id)).toEqual(before);
-  expect(await f.db.moduleRun.count({ where: { moduleId: f.beta.id } })).toBe(2);
+  expect(await f.db.moduleRun.count({ where: { moduleId: f.beta.id } })).toBe(0);
 });
 
 test("async output mismatches fail once, persist a callee diagnostic, and do not become transport-unknown", async () => {
@@ -554,7 +578,7 @@ test("async output mismatches fail once, persist a callee diagnostic, and do not
   const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.beta.id, hash: f.hashes.beta! } } });
   const manifest = moduleManifestSchema.parse(version.manifest);
   manifest.tools[0]!.output = { type: "object", properties: { echo: { type: "string" } }, required: ["echo"], additionalProperties: false };
-  await f.db.moduleVersion.update({ where: { id: version.id }, data: { manifest } });
+  await f.publish(manifest);
   const queued = await enqueueCall({ tx: f.db, ports: f.ports, origin: kernelOrigin(f.workspace.id), target: "beta.echo", raw: {} }, { key: "bad-output", reply: false });
   await runDueCalls(f.ports, f.workspace.id);
   const call = await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: queued.callId } });
@@ -570,7 +594,7 @@ test("output mismatch audit persistence failure stays a call failure without tra
   const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.beta.id, hash: f.hashes.beta! } } });
   const manifest = moduleManifestSchema.parse(version.manifest);
   manifest.tools[0]!.output = { type: "object", properties: { echo: { type: "string" } }, required: ["echo"], additionalProperties: false };
-  await f.db.moduleVersion.update({ where: { id: version.id }, data: { manifest } });
+  await f.publish(manifest);
   const db = f.db as unknown as { $transaction: (callback: (tx: any) => unknown) => unknown };
   const transaction = db.$transaction.bind(f.db);
   db.$transaction = callback => transaction((tx: any) => callback(new Proxy(tx, {
@@ -671,7 +695,7 @@ test("lifecycle barriers reject an actual cross-event wait cycle", async () => {
   });
   for (const module of [f.alpha, f.beta]) {
     const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: module.id, hash: module.id === f.alpha.id ? f.hashes.alpha! : f.hashes.beta! } } });
-    await f.db.moduleVersion.update({ where: { id: version.id }, data: { manifest: { ...moduleManifestSchema.parse(version.manifest), activated: true } } });
+    await f.publish({ ...moduleManifestSchema.parse(version.manifest), activated: true });
   }
   const supervisor = moduleSupervisor(f.ports), deliver = supervisor.deliver.bind(supervisor);
   const observed = spyOn(supervisor, "deliver").mockImplementation((moduleId, hash, event, options) => {
@@ -757,6 +781,28 @@ test("pre-delivery failure releases the lease for retry", async () => {
   expect(received).toHaveLength(1);
 });
 
+test("[KERNEL-005] interrupted idempotent delivery never switches to a different target version", async () => {
+  const received: string[] = [];
+  const f = await fixture({ alpha: async () => ({}), beta: async (_event, _call, input) => {
+    received.push(input.identity.hash);
+    if (received.length === 1) {
+      f.processes.find(process => process.input === input)!.kill();
+      await new Promise(() => {});
+    }
+    return { result: "unexpected retry" };
+  } });
+  const queued = await enqueueCall({ tx: f.db, ports: f.ports, origin: kernelOrigin(f.workspace.id), target: "beta.again", raw: {} }, { key: "lost" });
+  const row = () => f.db.moduleInvocation.findUniqueOrThrow({ where: { id: queued.callId } });
+  await runDueCalls(f.ports, f.workspace.id);
+  expect(await row()).toMatchObject({ status: "queued", targetHash: f.hashes.beta });
+  await betaV2(f);
+  await selectTestVersion(f.ports, f.beta.id, f.hashes.betaV2!);
+  f.advance(60_000);
+  await runDueCalls(f.ports, f.workspace.id);
+  expect(await row()).toMatchObject({ status: "unknown", targetHash: f.hashes.beta });
+  expect(received).toEqual([f.hashes.beta!]);
+});
+
 test("delivery outcomes: never-delivered retries, lost after sending is unknown, restarts redeliver only idempotent calls", async () => {
   const seen: string[] = [];
   const f = await fixture({ alpha: async () => ({}), beta: async (event, _call, input) => {
@@ -782,7 +828,7 @@ test("delivery outcomes: never-delivered retries, lost after sending is unknown,
   // Chrona stopped mid-delivery (lease expired while running): only the idempotent call is sent again.
   for (const [target, key] of [["beta.echo", "interrupted"], ["beta.again", "interrupted-idempotent"]] as const) {
     const queued = await enqueueCall({ tx: f.db, ports: f.ports, origin, target, raw: {} }, { key });
-    await f.db.moduleInvocation.update({ where: { id: queued.callId }, data: { status: "running", attempts: 1, leaseToken: "old", leaseUntil: new Date(f.ports.now().getTime() - 1) } });
+    await f.db.moduleInvocation.update({ where: { id: queued.callId }, data: { status: "running", attempts: 1, targetHash: f.hashes.beta!, leaseToken: "old", leaseUntil: new Date(f.ports.now().getTime() - 1) } });
   }
   seen.length = 0;
   await runDueCalls(f.ports, f.workspace.id);
@@ -791,17 +837,18 @@ test("delivery outcomes: never-delivered retries, lost after sending is unknown,
   expect(seen).toEqual(["again"]);
 });
 
-test.each(["owner"] as const)("%s tool calls preserve unknown delivery outcomes", async audience => {
+test.each([undefined, "lost-reply"])("[KERNEL-012] [KERNEL-248] owner tool calls preserve unknown outcomes with key %s", async key => {
   const f = await fixture({ alpha: async () => ({}), beta: async (_event, _call, input) => {
     f.processes.find(process => process.input === input)!.kill();
     await new Promise(() => {});
   } });
   const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.beta.id, hash: f.hashes.beta! } } });
   const manifest = moduleManifestSchema.parse(version.manifest);
-  manifest.tools[0]!.visibility = [audience];
-  await f.db.moduleVersion.update({ where: { id: version.id }, data: { manifest } });
-  await expect(callModuleTool(f.ports, { workspaceId: f.workspace.id }, "m_beta_echo", {})).rejects.toMatchObject({ code: "unknown", message: expect.stringContaining("outcome unknown") });
-  expect(await f.db.moduleInvocation.findFirstOrThrow({ where: { target: "beta" } })).toMatchObject({ status: "unknown", attempts: 1 });
+  manifest.tools[0]!.visibility = ["owner"];
+  await f.publish(manifest);
+  await expect(callModuleTool(f.ports, { workspaceId: f.workspace.id, key }, "m_beta_echo", { text: "sensitive" })).rejects.toMatchObject({ code: "unknown", message: expect.stringContaining("outcome unknown") });
+  expect(await f.db.moduleInvocation.findFirstOrThrow({ where: { target: "beta" } })).toMatchObject({
+    status: "unknown", attempts: 1, args: {}, output: null, requestDigest: key ? expect.any(String) : null, targetHash: f.hashes.beta });
   expect(await f.db.moduleRun.count({ where: { moduleId: f.beta.id } })).toBe(1);
 });
 
@@ -816,12 +863,12 @@ test("[KERNEL-008] wildcard uses reach owner and module tools while kernel-only 
     beta: async event => ({ result: { tool: (event.trigger as { id: string }).id } }),
   });
   const alpha = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "alpha", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["*"], tools: [tool("pong")] });
-  await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: f.alpha.id, hash: f.hashes.alpha! } }, data: { manifest: alpha } });
+  await f.publish(alpha);
   const results = output(await f.fire()) as Record<string, { result?: { output: unknown }; error?: { code: string } }>;
   expect(results["beta.hidden"]).toMatchObject({ result: { output: { tool: "hidden" } } });
   expect(results["beta.echo"]).toMatchObject({ result: { output: { tool: "echo" } } });
   expect(results["beta.private"]).toMatchObject({ error: { code: "forbidden" } });
-  expect(await f.db.moduleCall.findMany({ where: { method: "call" }, select: { status: true, error: true } })).toEqual([{ status: "rejected", error: "forbidden" }]);
+  expect(await f.db.moduleCall.count({ where: { method: "call" } })).toBe(0);
   // Discovery applies the same uses and kernel-only admission as dispatch.
   expect((results["modules.tools"]!.result!.output as { items: { target: { moduleId: string; tool: string } | string }[] }).items.flatMap(entry => typeof entry.target !== "string" && entry.target.moduleId === f.beta.id ? [`beta.${entry.target.tool}`] : [])).toEqual(["beta.again", "beta.bounce", "beta.crash", "beta.echo", "beta.hidden", "beta.look", "beta.unlisted"]);
 });
@@ -875,10 +922,11 @@ test("installed paused apps stay undiscoverable and never dispatch sync or queue
 
 test("paused installed apps stay absent from owner and provider tool catalogs", async () => {
   const f = await fixture({ alpha: async () => ({}), beta: async () => ({}) });
-  for (const name of [...pausedNames, "ordinary"]) {
+  for (const name of ["ordinary", ...pausedNames]) {
     const module = await f.db.module.create({ data: { workspaceId: f.workspace.id, name, status: name === "ordinary" ? "active" : "paused", activeHash: `${name}-v1` } });
     const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [tool("echo", { visibility: ["owner"] })] });
-    await f.db.moduleVersion.create({ data: { moduleId: module.id, hash: `${name}-v1`, manifest, source: "user", status: "approved", intent: {}, report: {} } });
+    if (name === "ordinary") await installTestModuleVersion(f.ports, module, manifest);
+    else await f.db.moduleVersion.create({ data: { moduleId: module.id, hash: name + "-v1", manifest, source: "user", status: "approved", intent: {}, report: {} } });
   }
   const catalog = await moduleToolCatalog(f.ports, { workspaceId: f.workspace.id });
   expect(catalog.map(item => item.name)).toContain("m_ordinary_echo");
@@ -895,7 +943,7 @@ test("paused installed callers cannot invoke active tools or receive deferred re
   const caller = origin;
   await expect(callSync(f.ports, caller, "beta.echo", {})).rejects.toMatchObject({ code: "forbidden" });
   await expect(enqueueCall({ tx: f.db, ports: f.ports, origin: caller, target: "beta.echo", raw: {} }, { key: "paused-caller" })).rejects.toMatchObject({ code: "forbidden" });
-  await expect(enqueueCall({ tx: f.db, ports: f.ports, origin: caller, target: "missing.echo", raw: {} }, { key: "paused-missing" })).rejects.toMatchObject({ code: "not_found" });
+  await expect(enqueueCall({ tx: f.db, ports: f.ports, origin: caller, target: "missing.echo", raw: {} }, { key: "paused-missing" })).rejects.toMatchObject({ code: "forbidden" });
   await expect(enqueueCall({ tx: f.db, ports: f.ports, origin: caller, target: "beta.echo", raw: {} }, { key: "old-callback", reply: true })).rejects.toMatchObject({ code: "forbidden" });
   await runDueCalls(f.ports, f.workspace.id);
   expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: queued.callId } })).toMatchObject({ repliedAt: null, replyAttempts: 0 });
@@ -917,8 +965,7 @@ test("only the current approved caller version confers discovery and dispatch pe
   const target = { moduleId: f.beta.id, tool: "hidden" };
   const manifest = (uses: string[]) => moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "alpha", entry: "index.ts", tests: ["test.ts"],
     effects: [], uses: ["modules.tools", ...uses], tools: [tool("pong")] });
-  await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: f.alpha.id, hash: origin.caller.hash } },
-    data: { manifest: manifest(["beta.hidden"]) } });
+  origin.caller.hash = await f.publish(manifest(["beta.hidden"]));
   const discover = async (caller: typeof origin | typeof owner) =>
     (await callSync(f.ports, caller, "modules.tools", { query: "  BETA.HIDDEN  " })).output;
   expect(await discover(origin)).toMatchObject({ items: [{ target }], nextCursor: null });
@@ -931,7 +978,9 @@ test("only the current approved caller version confers discovery and dispatch pe
   const hash = await installTestModuleVersion(f.ports, { ...f.alpha, activeHash: null }, manifest([]), "alpha-v2");
   const current = { ...origin, caller: { ...origin.caller, hash } };
   await runDueCalls(f.ports, workspaceId);
-  expect(await callStatus(f.ports, origin, queued.callId)).toMatchObject({ status: "failed", error: expect.stringContaining("forbidden") });
+  await expect(callStatus(f.ports, origin, queued.callId)).rejects.toMatchObject({ code: "forbidden" });
+  expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: queued.callId } }))
+    .toMatchObject({ status: "failed", error: expect.stringContaining("forbidden") });
   await expect(callStatus(f.ports, current, receipt.callId)).rejects.toMatchObject({ code: "forbidden" });
   await expect(callStatus(f.ports, owner, receipt.callId)).rejects.toMatchObject({ code: "not_found" });
   expect(await discover(current)).toEqual({ items: [], nextCursor: null });
@@ -968,7 +1017,9 @@ test("[INV-003] an async reply to a superseded caller is withheld from its repla
     await running;
   }
   await runDueCalls(f.ports, workspaceId);
-  expect(await callStatus(f.ports, origin, queued.callId)).toMatchObject({ status: "succeeded", output: { original: true } });
+  await expect(callStatus(f.ports, origin, queued.callId)).rejects.toMatchObject({ code: "forbidden" });
+  expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: queued.callId } }))
+    .toMatchObject({ status: "succeeded", output: { original: true } });
   expect(replies).toEqual([]);
 });
 
@@ -1006,7 +1057,7 @@ test("ordinary async calls reject absent Notify and other absent apps before que
 async function betaV2(f: Awaited<ReturnType<typeof fixture>>) {
   const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.beta.id, hash: f.hashes.beta! } } });
   f.hashes.betaV2 = await installTestModuleVersion(f.ports, { ...f.beta, activeHash: null }, moduleManifestSchema.parse(version.manifest), "beta-v2");
-  await f.db.module.update({ where: { id: f.beta.id }, data: { activeHash: f.hashes.beta! } });
+  await selectTestVersion(f.ports, f.beta.id, f.hashes.beta!);
 }
 
 test("reviewed hash rejects a version changed since the prior read before any tool dispatch", async () => {
@@ -1015,19 +1066,19 @@ test("reviewed hash rejects a version changed since the prior read before any to
   const reviewed = await f.db.module.findUniqueOrThrow({ where: { id: f.beta.id } });
   const expectedTarget = { moduleId: reviewed.id, hash: reviewed.activeHash! }, origin = kernelOrigin(f.workspace.id);
   await betaV2(f);
-  await f.db.module.update({ where: { id: f.beta.id }, data: { activeHash: f.hashes.betaV2! } });
+  await selectTestVersion(f.ports, f.beta.id, f.hashes.betaV2!);
   await expect(callSync(f.ports, origin, { moduleId: f.beta.id, tool: "echo" }, {}, { expectedTarget })).rejects.toMatchObject({ code: "conflict" });
   await expect(enqueueCall({ tx: f.db, ports: f.ports, origin, target: "beta.echo", raw: {} }, { key: "reviewed", expectedTarget })).rejects.toMatchObject({ code: "conflict" });
   expect(hashes).toEqual([]);
   expect(await f.db.moduleInvocation.count()).toBe(0);
-  await f.db.module.update({ where: { id: f.beta.id }, data: { activeHash: f.hashes.beta! } });
+  await selectTestVersion(f.ports, f.beta.id, f.hashes.beta!);
   const result = await callSync(f.ports, origin, "beta.echo", {}, { expectedTarget, key: "reviewed-sync" });
   expect(result.output).toBe("approved");
   expect(hashes).toEqual([f.hashes.beta!]);
   expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: result.callId } })).toMatchObject({ targetModuleId: reviewed.id, targetHash: f.hashes.beta! });
 });
 
-test("dispatch fence rejects a hash switch after resolution and allows A to B to A only on resolved A", async () => {
+test("[KERNEL-019] [KERNEL-248] dispatch fence rejects a hash switch after resolution and allows A to B to A only on resolved A", async () => {
   for (const restore of [false, true]) {
     const hashes: string[] = [];
     const f = await fixture({ alpha: async () => ({}), beta: async (_event, _call, input) => { hashes.push(input.codeDir.split("/").at(-1)!); return { result: "A" }; } });
@@ -1040,8 +1091,8 @@ test("dispatch fence rejects a hash switch after resolution and allows A to B to
       // Keyless route resolution is the first name read. The second is the real beforeDelivery fence.
       // Change activation BEFORE the query so the fence observes the new state, not an old snapshot.
       if (args.where?.name === "beta" && ++reads === 2) {
-        await f.db.module.update({ where: { id: f.beta.id }, data: { activeHash: f.hashes.betaV2! } });
-        if (restore) await f.db.module.update({ where: { id: f.beta.id }, data: { activeHash: f.hashes.beta! } });
+        await selectTestVersion(f.ports, f.beta.id, f.hashes.betaV2!);
+        if (restore) await selectTestVersion(f.ports, f.beta.id, f.hashes.beta!);
       }
       return query(args);
     } } } }) as typeof f.db;
@@ -1049,7 +1100,7 @@ test("dispatch fence rejects a hash switch after resolution and allows A to B to
     if (restore) {
       const receipt = await result;
       expect(receipt.output).toBe("A");
-      expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: receipt.callId } })).toMatchObject({ targetModuleId: f.beta.id, targetHash: f.hashes.beta! });
+      expect(await f.db.moduleInvocation.findUnique({ where: { id: receipt.callId } })).toBeNull();
       expect(hashes).toEqual([f.hashes.beta!]);
     } else {
       await expect(result).rejects.toMatchObject({ code: "conflict" });
@@ -1067,7 +1118,7 @@ test("async pinned command preserves its hash and original replay across activat
   const input = { tx: f.db, ports: f.ports, origin, target: "beta.again", raw: { text: "original" } };
   const options = { key: "pinned-replay", expectedTarget };
   const queued = await enqueueCall(input, options);
-  await f.db.module.update({ where: { id: f.beta.id }, data: { activeHash: f.hashes.betaV2! } });
+  await selectTestVersion(f.ports, f.beta.id, f.hashes.betaV2!);
   expect(await enqueueCall(input, options)).toMatchObject({ callId: queued.callId, duplicate: true });
   await expect(enqueueCall(input, { ...options, expectedTarget: { ...expectedTarget, hash: "beta-v2" } })).rejects.toMatchObject({ code: "conflict" });
   await expect(enqueueCall({ ...input, raw: { text: "changed" } }, options)).rejects.toMatchObject({ code: "conflict" });
@@ -1075,10 +1126,10 @@ test("async pinned command preserves its hash and original replay across activat
   expect(await callStatus(f.ports, origin, queued.callId)).toMatchObject({ status: "failed", error: expect.stringContaining("conflict") });
   expect(calls).toBe(0);
   // A fresh command may execute once A returns; later replay returns its original result even with B active.
-  await f.db.module.update({ where: { id: f.beta.id }, data: { activeHash: f.hashes.beta! } });
+  await selectTestVersion(f.ports, f.beta.id, f.hashes.beta!);
   const second = await enqueueCall(input, { ...options, key: "pinned-success" });
   await runDueCalls(f.ports, f.workspace.id);
-  await f.db.module.update({ where: { id: f.beta.id }, data: { activeHash: f.hashes.betaV2! } });
+  await selectTestVersion(f.ports, f.beta.id, f.hashes.betaV2!);
   expect(await enqueueCall(input, { ...options, key: "pinned-success" })).toMatchObject({ callId: second.callId, duplicate: true });
   expect(await callStatus(f.ports, origin, second.callId)).toMatchObject({ status: "succeeded", output: "original" });
   await runDueCalls(f.ports, f.workspace.id);
@@ -1107,7 +1158,7 @@ test("pinned sync replay keeps the original result after upgrade and rejects reb
   const options = { key: "original-sync", expectedTarget };
   const original = await callSync(f.ports, origin, "beta.echo", {}, options);
   await betaV2(f);
-  await f.db.module.update({ where: { id: f.beta.id }, data: { activeHash: f.hashes.betaV2! } });
+  await selectTestVersion(f.ports, f.beta.id, f.hashes.betaV2!);
   expect(await callSync(f.ports, origin, "beta.echo", {}, options)).toEqual(original);
   await expect(callSync(f.ports, origin, "beta.echo", {}, { ...options, expectedTarget: { ...expectedTarget, hash: "beta-v2" } })).rejects.toMatchObject({ code: "conflict" });
   expect(calls).toBe(1);
@@ -1120,7 +1171,7 @@ test("moduleId-only commands remain unpinned and can use a newer active version"
   const queued = await enqueueCall({ tx: f.db, ports: f.ports, origin, target: "beta.echo", raw: {} }, { key: "identity-only", expectedTarget });
   expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: queued.callId } })).toMatchObject({ targetHash: null });
   await betaV2(f);
-  await f.db.module.update({ where: { id: f.beta.id }, data: { activeHash: f.hashes.betaV2! } });
+  await selectTestVersion(f.ports, f.beta.id, f.hashes.betaV2!);
   await runDueCalls(f.ports, f.workspace.id);
   expect(await callStatus(f.ports, origin, queued.callId)).toMatchObject({ status: "succeeded", output: "compatible" });
   expect((await callSync(f.ports, origin, "beta.echo", {}, { expectedTarget })).output).toBe("compatible");

@@ -290,9 +290,10 @@ test("receipts reflect actual approval, paused selection, inactive approval and 
 });
 
 test.each([
+  { report: { continuity: { status: "failed", fromSchema: 1, toSchema: 2, reason: "schema 升级需要 migrate" } }, summary: "Data schema 1 → 2: schema 升级需要 migrate" },
   { report: { errors: ["First build error", "Second build error"] }, summary: "First build error" },
   { report: { tests: [{ exitCode: 0, stderr: "harmless" }, { exitCode: 1, stderr: "Test failed token=secret-value" }] }, summary: "Test failed credential=[Redacted]" },
-])("rejection summary uses the first useful error: $summary", ({ report, summary }) => {
+])("[KERNEL-211] rejection summary uses the first useful error: $summary", ({ report, summary }) => {
   expect(rejectionSummary(report)).toBe(summary);
 });
 
@@ -324,13 +325,19 @@ test("rejected official update emits one lifecycle notice with its cause and ret
   expect(await f.db.module.findUniqueOrThrow({ where: { id: first.moduleId! } })).toMatchObject({ activeHash: first.hash });
 });
 
-test("an explicit checked external update preserves paused selection", async () => {
+test("[KERNEL-092] an explicit checked external update preserves paused selection with active consumers", async () => {
   const f = await fixture(), request = { package: "files" as const, mode: "install" as const, requestKey: "initial" };
+  const provides = { pages: "1.1.0" };
+  await f.resource("files", { provides });
   const first = await installExternal(f.ports, f.workspaceId, request);
   await buildPending(moduleContext(f.ports, f.workspaceId));
   await refreshInstallationReceipts(f.ports, f.workspaceId);
-  await f.db.module.update({ where: { id: first.moduleId! }, data: { status: "paused" } });
-  await f.resource("files", { description: "Owner explicitly selected update" });
+  await f.resource("consumer", { requires: { "files.pages": "^1.1.0" } });
+  const consumer = await installExternal(f.ports, f.workspaceId, { ...request, package: "consumer", requestKey: "consumer" });
+  await buildPending(moduleContext(f.ports, f.workspaceId));
+  expect(await f.db.module.findUniqueOrThrow({ where: { id: consumer.moduleId! } })).toMatchObject({ status: "active" });
+  await f.db.module.update({ where: { id: first.moduleId! }, data: { status: "paused", runtimeHold: "fault" } });
+  await f.resource("files", { provides, description: "Owner explicitly selected update" });
   const update = { ...request, mode: "update" as const, requestKey: "paused-update" };
   const candidate = await installExternal(f.ports, f.workspaceId, update);
   expect(candidate).toMatchObject({ status: "building" });
@@ -363,7 +370,27 @@ test("identical local source and an external release share the same material has
   expect(result.hash).toBe(release.hash);
 });
 
-test("offline update refuses local changes and preserves the selected application", async () => {
+test("[KERNEL-212] a rollback uses its own installed baseline despite a later receipt", async () => {
+  const f = await fixture(), context = moduleContext(f.ports, f.workspaceId);
+  const install = async (requestKey: string, mode: "install" | "update") => {
+    const request = { package: "files", requestKey, mode };
+    const candidate = await installExternal(f.ports, f.workspaceId, request);
+    expect(candidate.status).toBe("building");
+    await buildPending(context);
+    await refreshInstallationReceipts(f.ports, f.workspaceId);
+    expect((await installExternal(f.ports, f.workspaceId, request)).status).toBe("installed");
+    return candidate;
+  };
+  const first = await install("one", "install");
+  await f.resource("files", { description: "Second release" });
+  await install("two", "update");
+  const { activateIn } = await import("./module-generation");
+  await f.db.$transaction(tx => activateIn(context, tx, { moduleId: first.moduleId!, hash: first.hash!, reason: "rollback" }));
+  await f.resource("files", { description: "Third release" });
+  await install("three", "update");
+});
+
+test("[KERNEL-212] offline update refuses local changes and preserves the selected application", async () => {
   const f = await fixture();
   const first = await installExternal(f.ports, f.workspaceId, { package: "files", mode: "install", requestKey: "initial" });
   const context = moduleContext(f.ports, f.workspaceId);

@@ -50,7 +50,7 @@ for (const lane of ["foreground", "background"] as const) test(`retired build se
   const f = await fixture();
   await f.db.workspace.update({ where: { id: f.workspaceId }, data: { settings: { builds: { timeoutMinutes: 120 } } } });
   const runs = createRuns(f.ports, f.workspaceId);
-  const session = await createTestAgentContext(f.db, f.workspaceId);
+  const session = await createTestAgentContext(f.ports, f.workspaceId);
   await runs.enqueue({ sessionId: session.id, lane, trigger: "message", prompt: "Other work" });
   const run = (await runs.claimNext(lane))!;
   expect(run.prompt).toBe("Other work");

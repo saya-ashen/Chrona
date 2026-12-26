@@ -103,7 +103,7 @@ test("selected Agent tool delivery carries its authenticated Run and original mo
   expect(f.providerCalls).toEqual(["health"]);
 });
 
-test("ordinary module wire calls cannot spoof Run provenance or caller through arguments", async () => {
+test("[KERNEL-248] ordinary module wire calls cannot spoof Run provenance or caller through arguments", async () => {
   const f = await fixture();
   // A real Run is outstanding for this same caller. Its existence must not confer provenance.
   const args = { ...f.spoof, executionRunId: f.run.id };
@@ -111,8 +111,7 @@ test("ordinary module wire calls cannot spoof Run provenance or caller through a
   expect(f.received).toHaveLength(1);
   expect(f.received[0]).toMatchObject({ args, caller: f.caller, call: { attempt: 1 } });
   expect(f.received[0]!.call).not.toHaveProperty("executionRunId");
-  const row = await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: f.received[0]!.call!.id } });
-  expect(row.runId).toBeNull();
+  expect(await f.db.moduleInvocation.findUnique({ where: { id: f.received[0]!.call!.id } })).toBeNull();
   // Even an internal origin with a real Run ID lacks the private Agent-entry proof.
   await callSync(f.ports, { ...f.origin, run: { executionRunId: f.run.id } }, "provenance-target.observe", args);
   expect(f.received).toHaveLength(2);
@@ -130,7 +129,7 @@ test("nested calls inherit the original delivery fence without gaining an SDK Ru
   expect(reply.output).toMatchObject({ result: { output: { error: { code: "failed" } } } });
 });
 
-test("retained delivery preserves the original Run and caller after a newer Run starts", async () => {
+test("[KERNEL-248] retained delivery preserves the original Run and caller after a newer Run starts", async () => {
   const f = await fixture();
   await f.gateway.call(f.run.token, "m_provenance_target_observe", f.spoof, { timeoutSeconds: 5, key: "retained" });
   const original = f.received[0]!;
@@ -140,9 +139,9 @@ test("retained delivery preserves the original Run and caller after a newer Run 
   expect(newer.run.id).not.toBe(f.run.id);
   expect(newer.run.sessionId).toBe(f.run.sessionId);
   // Stage the real identity-bound receipt as an interrupted retained delivery. The worker
-  // accepts async rows; keep its original runId, caller, target binding, args and call key.
+  // consumes async rows, so supply the payload that sync receipts omit.
   await f.db.moduleInvocation.update({ where: { id: original.call!.id }, data: {
-    mode: "async", status: "running", attempts: 1, leaseToken: "expired-provenance-delivery", leaseUntil: new Date(0), finishedAt: null,
+    mode: "async", args: f.spoof, status: "running", attempts: 1, leaseToken: "expired-provenance-delivery", leaseUntil: new Date(0), finishedAt: null,
   } });
   expect(await runDueCalls(f.ports, f.workspaceId)).toBe(1);
   const settled = await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: original.call!.id } });

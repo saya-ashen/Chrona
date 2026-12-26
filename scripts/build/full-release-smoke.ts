@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { strict as assert } from "node:assert";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { requireSupervisedStop, spawnSupervised } from "../../packages/process/src/index";
@@ -122,17 +122,23 @@ async function waitForChatPage(call: ReturnType<typeof api>) {
 
 async function chat(call: ReturnType<typeof api>, baseUrl: string) {
   const modules = await (await call("modules")).json() as { id: string; name: string; status: string }[];
-  for (const name of ["web", "direct", "chat", "store"]) {
+  for (const name of ["web", "direct", "chat", "store", "author"]) {
     assert(modules.some(module => module.name === name && module.status === "active"), `${name} is not active`);
   }
   const direct = modules.find(module => module.name === "direct")!;
   const page = await waitForChatPage(call);
   const settings = `modules/${direct.id}/settings`;
-  await call("secrets/direct_model_api", { value: { apiKey: key } });
-  await call(settings, { action: "write", values: { model: "fixture-model", baseUrl } });
+  const values = { model: "fixture-model", baseUrl };
+  const { base: directBase } = await (await call(settings)).json();
+  const validation = await (await call(settings, { action: "validate", input: { action: "write", values } })).json();
+  assert(validation.ok && validation.credentialField);
+  await call("secrets/direct_model_api", { value: { [validation.credentialField]: key } });
+  await call(settings, { action: "write", base: directBase, values });
   assert.equal((await (await call(settings, { action: "test-connection" })).json() as { ok: boolean }).ok, true);
   const chatModule = modules.find(module => module.name === "chat")!;
-  await call(`modules/${chatModule.id}/settings`, { action: "write", values: { defaultProvider: "direct" } });
+  const path = `modules/${chatModule.id}/settings`;
+  const { base } = await (await call(path)).json();
+  await call(path, { action: "write", base, values: { defaultProvider: "direct" } });
   await call("onboarding", { status: "complete", step: "configure", selected: ["direct"], preferred: "direct" });
   async function tool<T>(name: string, args: object): Promise<T> {
     const result = await (await call("call", { target: `chat.${name}`, args, page })).json() as { json: string };
@@ -154,7 +160,7 @@ async function chat(call: ReturnType<typeof api>, baseUrl: string) {
 
 async function checkPackagedGuardian(release: string, binary: string, cwd: string, env: NodeJS.ProcessEnv) {
   const executable = windows ? "chrona-process-guardian.exe" : "chrona-process-guardian";
-  const helperPath = join(release, "resources", "process", `${process.platform}-${process.arch}`, executable);
+  const helperPath = join(release, "kernel", "resources", "process", `${process.platform}-${process.arch}`, executable);
   const child = spawnSupervised(binary, ["--help"], { helperPath, cwd, env, timeoutMs: 10_000 });
   child.process.stdin.end();
   child.process.stdout.resume();
@@ -171,24 +177,43 @@ async function assertOfficialBootstrap(database: string, release: string) {
   try {
     const rows = db.query<{ name: string; source: string; report: string }, []>(`SELECT m.name, v.source, v.report FROM Module m
       JOIN ModuleVersion v ON v.moduleId = m.id AND v.hash = m.activeHash ORDER BY m.name`).all();
-    assert.deepEqual(rows.map(row => row.name), ["store", "web"]);
+    assert.deepEqual(rows.map(row => row.name), Object.keys(pins).sort());
+    const publications = db.query<{ manifest: string }, []>(`SELECT g.manifest FROM Publication p
+      JOIN Generation g ON g.workspaceId = p.workspaceId AND g.id = p.generationId`).all();
+    assert.equal(publications.length, 1);
+    const selected = JSON.parse(publications[0]!.manifest).selected as { name: string; artifact: string }[];
+    assert.deepEqual(selected.map(item => item.name), Object.keys(pins).sort());
     for (const { name, source, report } of rows) {
       assert.equal(source, "git");
       const { git } = JSON.parse(report);
       assert.equal(git.commit, pins[name]);
+      assert.match(git.runtimeDigest, /^[a-f0-9]{64}$/);
+      assert.equal(selected.find(item => item.name === name)?.artifact, git.runtimeDigest);
       assert.equal(git.upstream.url, `https://github.com/chrona-core/chrona-module-${name}`);
     }
+    return !!pins.chat;
   } finally { db.close(); }
 }
 
-async function fullSmokeEnvironment(root: string) {
+async function fullSmokeEnvironment(root: string, bundled: boolean) {
   const env = releaseSmokeEnvironment(join(root, "data"), join(root, "config"));
   const system = process.env.SystemRoot ?? "C:\\Windows";
   env.PATH = windows ? [join(system, "System32"), join(system, "System32", "WindowsPowerShell", "v1.0")].join(";") : "/usr/bin:/bin";
   const git = Bun.which("git");
-  if (git && !Bun.which("git", { PATH: env.PATH })) env.PATH += delimiter + dirname(await realpath(git));
+  if (bundled && !windows) {
+    const bin = join(root, "bin");
+    await mkdir(bin);
+    for (const program of ["sh", "tar", "gzip"]) await symlink(Bun.which(program)!, join(bin, program));
+    env.PATH = bin;
+  }
+  if (bundled) assert.equal(Bun.which("git", { PATH: env.PATH }), null);
+  else if (process.platform === "linux") {
+    const bin = join(root, "bin");
+    await mkdir(bin);
+    for (const program of ["git", "bwrap"]) await symlink(Bun.which(program)!, join(bin, program));
+    env.PATH = bin + delimiter + env.PATH;
+  } else if (git && !Bun.which("git", { PATH: env.PATH })) env.PATH += delimiter + dirname(await realpath(git));
   assert.equal(Bun.which("bun", { PATH: env.PATH }), null);
-  if (process.env.BUN_INSTALL_CACHE_DIR) env.BUN_INSTALL_CACHE_DIR = resolve(process.env.BUN_INSTALL_CACHE_DIR);
   env.CHRONA_STEWARD_TICK_SECONDS = "1";
   return env;
 }
@@ -208,7 +233,7 @@ async function main() {
     return Response.json({ choices: [{ message: { content } }], usage: { prompt_tokens: 10, completion_tokens: 8 } });
   } });
   try {
-    const env = await fullSmokeEnvironment(root);
+    const env = await fullSmokeEnvironment(root, await Bun.file(join(release, "resources/setup/web/chrona-material.json")).exists());
     if (windows || macos) await checkPackagedGuardian(release, binary, root, env);
     const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
     const origin = new URL(reservation.url.href);
@@ -216,14 +241,12 @@ async function main() {
     const server = startSetup(binary, root, env, origin);
     try {
       const link = await server.link;
-      if (windows || macos) {
-        await checkWebRuntime(link.origin);
-        console.log("Web served its browser runtime and chunks");
-      }
+      await checkWebRuntime(link.origin);
+      console.log("Web served its browser runtime and chunks");
       const call = await firstLogin(link);
-      await assertOfficialBootstrap(join(root, "data", "chrona.db"), release);
-      await installOnboardingApps(call);
-      console.log("First login and separate Git app approvals succeeded");
+      const bundled = await assertOfficialBootstrap(join(root, "data", "chrona.db"), release);
+      if (!bundled) await installOnboardingApps(call);
+      console.log(bundled ? "First login and four bundled Git apps verified" : "First login and separate Git app approvals succeeded");
       await chat(call, new URL("/v1", model.url).href);
       console.log("Chat received the model reply");
     }

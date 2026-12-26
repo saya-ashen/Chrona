@@ -2,6 +2,10 @@ import type { StartCommandOptions } from "./program.js";
 
 async function startServer(options: StartCommandOptions) {
   const [{ startChrona }, { startChronaServer }] = await Promise.all([import("./run"), import("./start-server.js")]);
+  const { applyStartOptions } = await import("./start-server");
+  applyStartOptions(options);
+  (await import("@chrona/runtime-config")).applyChronaRuntimeConfigToEnv();
+  await (await import("./manager-process")).selectManagedKernel(options);
   await startChronaServer(startChrona, options);
 }
 

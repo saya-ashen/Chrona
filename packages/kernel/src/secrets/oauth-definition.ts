@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { moduleManifestSchema, type ModuleManifest, type SecretSpec } from "@chrona/contracts/steward";
+import { runtimeMembers } from "../modules/generation-runtime";
+import type { ModuleManifest, SecretSpec } from "@chrona/contracts/steward";
 import { CallError } from "../modules/module-call-error";
 import type { StewardPorts } from "../ports";
 
@@ -20,7 +21,7 @@ export function oauthDefinitionIdentity(name: string, definition: OAuthDefinitio
     [...new Set(definition.scopes)].sort(), definition.accounts === true, Object.entries(definition.authorizationParams ?? {}).sort(([a],
       [b]) => a < b ? -1 : a > b ? 1 : 0)])).digest("hex");
 }
-function definitions(manifest: Pick<ModuleManifest, "secrets">) {
+export function definitions(manifest: Pick<ModuleManifest, "secrets">) {
   const result = new Map<string, OAuthBinding>();
   for (const secret of manifest.secrets) {
     if (typeof secret === "string" || !secret.oauth) continue;
@@ -40,13 +41,11 @@ export function addsOAuthDefinitions(next: Pick<ModuleManifest, "secrets">, prev
 export async function resolveOAuthDefinition(ports: StewardPorts, workspaceId: string, name: string, provider: string,
   callerModuleId?: string): Promise<ApprovedOAuth> {
   const found = new Map<string, ApprovedOAuth>();
-  const modules = await ports.db.module.findMany({ where: { workspaceId, status: "active", activeHash: { not: null }, ...(callerModuleId ? {
-    id: callerModuleId } : {}) }, select: { id: true, activeHash: true } });
-  for (const module of modules) {
-    const version = await ports.db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: module.activeHash! } } });
-    if (version?.status !== "approved") continue;
-    const manifest = moduleManifestSchema.parse(version.manifest), definition = definitions(manifest).get(name);
-    if (definition && definition.definition.provider === provider) found.set(definition.identity, { ...definition, moduleId: module.id });
+  for (const module of await runtimeMembers(ports.db, { workspaceId })) {
+    if (callerModuleId && module.id !== callerModuleId) continue;
+    const definition = definitions(module.manifest).get(name);
+    if (definition?.definition.provider !== provider) continue;
+    found.set(definition.identity, { ...definition, moduleId: module.id });
   }
   if (found.size !== 1) throw new CallError("forbidden", "No unambiguous approved OAuth definition for this credential and provider");
   return found.values().next().value!;

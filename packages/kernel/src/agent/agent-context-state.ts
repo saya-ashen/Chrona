@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Prisma } from "@chrona/db";
+import { requireRuntimeMember } from "../modules/module-owner";
 import { CallError } from "../modules/module-call-error";
 import { moduleRequestDigest } from "../modules/module-request-digest";
 
@@ -10,11 +11,8 @@ export type AgentPrincipal = {
 };
 export type ModulePrincipal = AgentPrincipal & { caller: { kind: "module"; moduleId: string; hash: string } };
 
-export async function assertApprovedAgentPrincipal(tx: Prisma.TransactionClient, principal: ModulePrincipal, allowFenced = true) {
-  const { workspaceId, caller } = principal;
-  const module = await tx.module.findFirst({ where: { workspaceId, id: caller.moduleId, activeHash: caller.hash, status: "active",
-    ...(allowFenced ? {} : { executionFenceAt: null }), versions: { some: { hash: caller.hash, status: "approved" } } }, select: { id: true } });
-  if (!module) throw new CallError("forbidden", "Agent caller is no longer its approved active module");
+export function assertApprovedAgentPrincipal(tx: Prisma.TransactionClient, principal: ModulePrincipal, allowFenced = true) {
+  return requireRuntimeMember(tx, principal.workspaceId, principal.caller, allowFenced);
 }
 
 export function agentCommandId(principal: ModulePrincipal, operation: string, requestKey: unknown) {
@@ -22,10 +20,10 @@ export function agentCommandId(principal: ModulePrincipal, operation: string, re
   return `agent-command:${createHash("sha256").update(JSON.stringify(identity)).digest("hex")}`;
 }
 /** Delivery-local accounting scope is charged only on first admission, not part of the caller's durable request. */
-export function contextRequestDigest(args: Record<string, unknown>) {
+export function contextRequestDigest(name: string, args: Record<string, unknown>) {
   const { callScope: _callScope, attachments, ...request } = args;
-  // Preserve existing request digests for the same admitted attachment references.
-  return moduleRequestDigest(attachments === undefined ? request : { ...request, content: attachments });
+  // Preserve the original Run receipt format after removing the registration switch and renaming content.
+  return moduleRequestDigest(name === "run" ? { ...request, providerRegistration: true, content: attachments } : request);
 }
 export function modulePrincipal(principal: AgentPrincipal): ModulePrincipal {
   if (principal.caller.kind !== "module") throw new CallError("forbidden", "Agent context requires a module caller");

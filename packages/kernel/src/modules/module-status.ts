@@ -1,8 +1,11 @@
-import { assertCompatible, assertCanDisable } from "./module-compatibility";
+import { buildManagedChange, currentRelease } from "./generation-store";
+import { applySettingsIn } from "./module-generation";
+import { assertCanDisable } from "./module-compatibility";
+import { runtimeMembers } from "./generation-runtime";
+import { ensureVersionMaterial } from "./module-source";
 import { randomUUID } from "node:crypto";
 import { fenceAgentModule } from "../agent/module-drain";
-import { moduleManifestSchema } from "@chrona/contracts/steward";
-import type { Prisma } from "@chrona/db";
+import { Prisma } from "@chrona/db";
 import { audit } from "../audit";
 import { StewardError } from "../errors";
 import { requireModule, type ModuleContext } from "./module-context";
@@ -14,11 +17,32 @@ export type ModuleStatus = "paused" | "active";
 type PauseCause = { source: string; reason?: string; incidentId?: string };
 
 /** Status transitions never create or resume calendar work. */
-export function setStatusIn(context: ModuleContext, tx: Prisma.TransactionClient, moduleId: string, status: ModuleStatus, cause: string |
+export async function setStatusIn(context: ModuleContext, tx: Prisma.TransactionClient, moduleId: string, status: ModuleStatus, cause: string |
   PauseCause): Promise<{ moduleId: string; status: ModuleStatus }> {
   const input = typeof cause === "string" ? { source: cause } : cause;
-  return status === "paused" ? pauseIn(context, tx, moduleId, input) : resumeIn(context, tx, moduleId, input.source);
+  if (["automatic", "remove"].includes(input.source)) return pauseIn(context, tx, moduleId, input);
+  const before = await requireModule(context, tx, moduleId);
+  if (!before.activeHash) throw new StewardError("conflict", "Module has no active version");
+  const enabled = status === "active";
+  await assertResumeAllowed(tx, before, enabled);
+  const selected = (await currentRelease(tx, context.workspaceId))?.manifest.selected.find(item => item.name === before.name);
+  if (!selected || selected.hash !== before.activeHash || selected.schema !== before.dataSchema) {
+    throw new StewardError("conflict", "Application does not match the current generation");
+  }
+  if (selected.enabled === enabled) return enabled ? resumeIn(context, tx, before, input.source) : { moduleId, status };
+  const target = await buildManagedChange(context, tx, before.name, { enabled });
+  await applySettingsIn(context, tx, target, { managed: input.source });
+  await recordStatus(context, tx, moduleId, enabled ? "module_enabled" : "module_disabled",
+    enabled ? { source: input.source } : pauseDetails(input));
+  return { moduleId, status };
 }
+async function assertResumeAllowed(tx: Prisma.TransactionClient, module: { id: string; executionFenceAt: Date | null }, enabled: boolean) {
+  if (!enabled || !module.executionFenceAt) return;
+  const pending = await tx.approval.count({ where: { moduleId: module.id, status: "open", action: "activate_module",
+    payload: { path: "$.restore", not: Prisma.AnyNull } } });
+  if (pending) throw new StewardError("conflict", "Approve or reject pending data recovery before resuming");
+}
+function pauseDetails(input: PauseCause) { return { ...input, reason: input.reason ?? input.source }; }
 const statusKinds = ["module_disabled", "module_enabled"];
 function latestStatus(tx: Prisma.TransactionClient, workspaceId: string, moduleId: string) {
   return tx.audit.findFirst({ where: { workspaceId, subjectId: moduleId, kind: { in: statusKinds } }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] });
@@ -37,24 +61,25 @@ export async function pauseIn(context: ModuleContext, tx: Prisma.TransactionClie
   if (module.status === "migrating") throw new StewardError("conflict", "Module is migrating");
   if (source !== "automatic") await assertCanDisable(tx, context.workspaceId, moduleId);
   await assertExecutionModuleIdle(tx, moduleId);
-  await tx.module.update({ where: { id: moduleId }, data: { status: "paused" } });
+  await tx.module.update({ where: { id: moduleId }, data: { status: "paused", runtimeHold: source === "automatic" ? "fault" : source } });
   await recordStatus(context, tx, moduleId, "module_disabled", { source, reason, ...(incidentId ? { incidentId } : {}) });
   return result;
 }
-async function resumeIn(context: ModuleContext, tx: Prisma.TransactionClient, moduleId: string, source: string) {
-  const module = await requireModule(context, tx, moduleId), result = { moduleId, status: "active" as const };
+async function resumeIn(context: ModuleContext, tx: Prisma.TransactionClient, module: Awaited<ReturnType<typeof requireModule>>, source: string) {
+  const moduleId = module.id, result = { moduleId, status: "active" as const };
   assertModuleOperation(module, "enable");
-  if (module.status === "active" && !module.executionFenceAt) return result;
+  if (module.status === "active" && !module.runtimeHold && !module.executionFenceAt) return result;
   if ((module.status !== "paused" && module.status !== "active") || !module.activeHash) throw new StewardError("conflict", "Module is not paused");
-  const current = await tx.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId, hash: module.activeHash } }, select: { manifest: true } });
-  await assertCompatible(tx, context.workspaceId, module.name, moduleManifestSchema.parse(current.manifest));
+  const current = await tx.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId, hash: module.activeHash } } });
+  if (current.status !== "approved") throw new StewardError("conflict", "Module version is not approved");
+  const member = (await runtimeMembers(tx, { moduleId, hash: current.hash }, true)).at(0);
+  if (!member?.enabled) throw new StewardError("conflict", "Module is not enabled in the current generation");
+  await ensureVersionMaterial(context, current, { prepare: false });
   if (module.executionFenceAt) {
     // A failed pause can leave an active module fenced. Only confirmed drain permits reopening it.
     await assertExecutionModuleIdle(tx, moduleId);
-    if (!await tx.moduleVersion.findFirst({ where: { moduleId, hash: module.activeHash,
-      status: "approved" } })) throw new StewardError("conflict", "Module version is not approved");
   }
-  await tx.module.update({ where: { id: moduleId }, data: { status: "active", ...(module.status === "paused" ? {
+  await tx.module.update({ where: { id: moduleId }, data: { status: "active", runtimeHold: null, ...(module.status === "paused" ? {
     activationId: randomUUID() } : {}), executionFenceAt: null } });
   await recordStatus(context, tx, moduleId, "module_enabled", { source });
   return result;
@@ -65,7 +90,6 @@ export async function requestStatus(context: ModuleContext, moduleId: string, st
   const module = await requireModule(context, context.db, moduleId);
   if (status === "active") assertModuleOperation(module, "enable");
   if (!module.activeHash) throw new StewardError("conflict", "Module has no active version");
-  if (module.status === status && !(status === "active" && module.executionFenceAt)) return { moduleId, status };
   if (status === "active" && module.status !== "paused" && module.status !== "active") throw new StewardError("conflict", "Module is not paused");
   if (status === "paused") await fenceAgentModule(context.ports, context.workspaceId, moduleId);
   return context.db.$transaction(async tx => {

@@ -8,6 +8,7 @@ import type { StewardPorts } from "../ports";
 import type { CallScope } from "./module-supervisor";
 import { finishCompletionIn, refused, reserveCompletionIn } from "./module-model-budget";
 import { createSettings, modelUsage } from "../settings";
+import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
 import { testDb } from "../__testing__/test-db";
 import { testProviderPorts } from "../__testing__/test-provider";
 import { registerSystemModules } from "../system/system-modules";
@@ -283,8 +284,8 @@ async function completionFixture(dailyCalls: number) {
   const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [],
     tools: [{ name: "noop", description: "Caller identity fixture", parameters: { type: "object", properties: {} }, output: {} }],
     uses: ["agent.run", "agent.read"], model: { maxCalls: 2, maxOutputTokens: 1024 } });
-  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", status: "approved", source: "user", intent: {}, report: {}, manifest } });
-  const origin = { ...kernelOrigin(workspace.id), caller: { kind: "module" as const, module: module.name, moduleId: module.id, hash: "v1" } };
+  const hash = await installTestModuleVersion(ports, module, manifest);
+  const origin = { ...kernelOrigin(workspace.id), caller: { kind: "module" as const, module: module.name, moduleId: module.id, hash } };
   const call = (key: string, maxOutputTokens?: number) => callSync(ports, { ...origin, run: { eventKey: `execution:${key}` } },
     "agent.run", { kind: "completion", prompt: params.prompt, providerOptions: {
       model: "fixture/model", ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
@@ -304,7 +305,7 @@ async function completionFixture(dailyCalls: number) {
   return { db, module, requests, start, call, drain, execute, usage };
 }
 
-test("a failed agent.run command receipt rolls back the completion reservation and allows the same request to retry", async () => {
+test("[KERNEL-076] a failed agent.run command receipt rolls back the completion reservation and allows the same request to retry", async () => {
   const f = await completionFixture(1);
   // Require a pending reservation when the receipt write fails so the rollback exercises both writes.
   await f.db.$executeRawUnsafe(`CREATE TRIGGER fail_completion_receipt BEFORE INSERT ON "AgentCommand"
@@ -324,7 +325,7 @@ test("a failed agent.run command receipt rolls back the completion reservation a
   expect(f.start).not.toHaveBeenCalled();
 });
 
-test("completion admission defaults to 1024 tokens and usage keeps the overrun reservation without reporting excess tokens", async () => {
+test("[KERNEL-077] completion admission defaults to 1024 tokens and usage keeps the overrun reservation without reporting excess tokens", async () => {
   const f = await completionFixture(2);
   await expect(f.call("request-over-limit", 1025)).rejects.toMatchObject({ code: "failed", message: expect.stringContaining("budget_exceeded") });
   expect(f.requests).toEqual([]);

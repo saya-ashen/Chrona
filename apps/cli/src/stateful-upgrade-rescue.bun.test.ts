@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { moduleManifestSchema, timerViewSchema } from "@chrona/contracts/steward";
 import { inspectSqliteRuntimeLock, sqliteRuntimeLockPath } from "@chrona/db/sqlite-runtime-lock";
-import { createStewardService } from "@chrona/kernel";
+import { buildManagedChange } from "../../../packages/kernel/src/modules/generation-store";
+import { createStewardService, installedGeneration, moduleContext } from "@chrona/kernel";
 import { installTestModuleVersion, storeTestModuleMaterial, installScenarioProvider,
   openScenarioDatabase, resumableScenarioTurn, scenarioProviderId, untilScenario } from "@chrona/kernel/test-support";
 import { cliTestEnv, spawnCli } from "./cli-process.fixture";
@@ -73,6 +74,10 @@ async function fixture() {
     { hash: broken, status: "approved", manifest },
     { hash: absent, status: "approved", manifest },
   ].map(version => ({ ...version, moduleId: entry.id, source: "user", intent: {}, report: {} })) });
+  const context = moduleContext(ports, workspaceId);
+  const originalId = (await installedGeneration(db, workspaceId)).generationId!;
+  const brokenId = (await buildManagedChange(context, db, entry.name, { hash: broken })).id;
+  const absentId = (await buildManagedChange(context, db, entry.name, { hash: absent })).id;
   const activation = await createStewardService(ports).forWorkspace(workspaceId).approvals.create({ action: "activate_module", moduleId: entry.id,
     title: "Upgrade populated entry", detail: "Migrate application data", preview: "schema 1 to 2", payload: { kind: "activate_module", moduleId: entry.id, hash: failed } });
 
@@ -110,7 +115,7 @@ async function fixture() {
   }
   const read = (run: Run) => call<RunRead>("agent.read", { runId: run.runId, view: "native" });
   const run = (prompt: string, contextId?: string) => call<Run>("agent.run", { providerId: scenarioProviderId, prompt, contextId }, { key: prompt });
-  return { start, stop, cli, call, read, run, request, original, failed, broken, absent, activation, databaseUrl, entry,
+  return { start, stop, cli, call, read, run, request, original, failed, broken, originalId, brokenId, absentId, activation, databaseUrl, entry,
     wakeLog: () => Bun.file(join(dataDir, "platform/data", control.id, "wake.log")),
     selection: () => db.module.findUniqueOrThrow({ where: { id: entry.id } }),
     appState: () => readFile(join(folder, "state"), "utf8"),
@@ -147,32 +152,33 @@ async function populate(f: Rescue) {
 }
 
 async function restoreEntry(f: Rescue) {
-  const rollback = (hash: string) => f.cli("admin", "rollback", f.entry.name, hash);
-  expect(await rollback(f.broken)).toMatchObject({ code: 0 });
+  const activate = (id: string) => f.cli("generation", "activate", id);
+  expect(await activate(f.brokenId)).toMatchObject({ code: 0 });
   await f.start();
-  expect((await f.request("/")).status).toBe(404);
+  expect((await f.request("/")).status).toBe(503);
   const doctor = await untilScenario("recorded listener startup failure", () => f.cli("doctor"), result => result.stdout.includes("rescue-entry (/):"));
   expect(doctor.code, doctor.stderr).toBe(1);
   expect(doctor.stdout).toMatch(/\[error\] externalApps: rescue-entry \(\/\): .*Module process exited/);
   expect(doctor.stdout).toContain("chrona admin diagnostics rescue-entry");
-  expect(await rollback(f.original)).toMatchObject({ code: 1, stderr: expect.stringContaining("already in use") });
+  expect(await activate(f.originalId)).toMatchObject({ code: 1, stderr: expect.stringContaining("already in use") });
   expect((await f.selection()).activeHash).toBe(f.broken);
   await f.stop();
 
   const lock = sqliteRuntimeLockPath(f.databaseUrl);
   await writeFile(lock, "malformed-lock", { mode: 0o600 });
-  expect(await rollback(f.original)).toMatchObject({ code: 1, stderr: expect.stringContaining("incomplete database maintenance lock") });
+  expect(await activate(f.originalId)).toMatchObject({ code: 1, stderr: expect.stringContaining("incomplete database maintenance lock") });
   expect(await readFile(lock, "utf8")).toBe("malformed-lock");
   expect((await f.selection()).activeHash).toBe(f.broken);
   await rm(lock);
-  for (const [hash, error] of [[f.failed, /not approved/], [f.absent, /material|ENOENT/i]] as const) {
-    const rejected = await rollback(hash);
+  for (const [attempt, error] of [[() => f.cli("admin", "prepare", f.entry.name, f.failed), /not approved/],
+    [() => activate(f.absentId), /material|ENOENT/i]] as const) {
+    const rejected = await attempt();
     expect(rejected.code).toBe(1);
     expect(rejected.stderr).toMatch(error);
     expect((await f.selection()).activeHash).toBe(f.broken);
     expect(inspectSqliteRuntimeLock(f.databaseUrl).state).toBe("missing");
   }
-  expect(await rollback(f.original)).toMatchObject({ code: 0, stdout: expect.stringContaining(f.original) });
+  expect(await activate(f.originalId)).toMatchObject({ code: 0, stdout: expect.stringContaining(f.originalId) });
   await f.start();
   await expectEntry(f);
   expect((await f.cli("doctor")).code).toBe(0);

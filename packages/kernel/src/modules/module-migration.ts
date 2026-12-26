@@ -3,17 +3,20 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { z } from "zod";
 import type { Prisma } from "@chrona/db";
-import type { moduleManifestSchema } from "@chrona/contracts/steward";
+import { RUN_LIMITS, type moduleManifestSchema } from "@chrona/contracts/steward";
 import { StewardError } from "../errors";
 import { notifyLifecycle } from "../notify-user";
 import { json, type ModuleContext, type ModuleVersion, type BuildReport, type TestReport, type requireModule } from "./module-context";
-import { migrationDirectory, migrationPathExists, prepareData, publishDataBackup, recoverDataBackup, runOffline, type Restore } from "./module-data";
-import { activateIn } from "./module-generation";
+import { migrationDirectory, migrationPathExists, prepareData, publishDataBackup, recoverDataBackup, type Restore } from "./module-data";
+import { activateGenerationIn, activateIn } from "./module-generation";
+import type { trialPages } from "./generation-trial";
 import { assertExternalModule } from "./module-identity";
 import { ensureVersionMaterial } from "./module-source";
 import { findCandidateSet, setCandidateSetStateIn } from "./module-candidate-records";
 
-export type PreparedMigration = { module: Awaited<ReturnType<typeof requireModule>>; version: ModuleVersion;
+export type MigrationTarget = { generationId: string; baseline: string; planId: string; operationId: string; configured: string[] };
+export type PreparedMigration = { target?: MigrationTarget; trial?: Awaited<ReturnType<typeof trialPages>>;
+  module: Awaited<ReturnType<typeof requireModule>>; version: ModuleVersion;
   manifest: z.output<typeof moduleManifestSchema>; from: number | null; to: number; startedAt: Date };
 async function withMigrationOwner<T>(context: ModuleContext, prepared: PreparedMigration, reason: "activate" | "rollback",
   work: (tx: Prisma.TransactionClient) => Promise<T>) {
@@ -37,11 +40,24 @@ async function migrationFailed(context: ModuleContext, tx: Prisma.TransactionCli
     `${restore ? "module-restore-failed" : "module-migration-failed"}:${version.id}`, { kind: "module-migration-failed", app: module.name,
     restore: !!restore, module: module.id });
 }
+const recoveryWindowMs = 15 * 60_000;
+const timeoutReason = "数据迁移超时（含准备副本共 15 分钟），旧数据未切换";
+
 async function runMigration(context: ModuleContext, prepared: PreparedMigration, next: string) {
   const { manifest, from, to, version } = prepared;
   if (!manifest.data.migrate) throw new Error("Migration entry missing");
-  return runOffline(context.ports, join(context.store, version.hash), next, manifest.data.migrate, { migrate: { from, to },
-    now: context.ports.now().toISOString() });
+  const now = context.ports.now();
+  const remaining = recoveryWindowMs - Math.max(0, now.getTime() - prepared.startedAt.getTime());
+  if (remaining <= 0) return { succeeded: false, output: { stdout: "", stderr: timeoutReason, exitCode: 1 } };
+  const { sandbox } = context.ports;
+  if (!sandbox?.available || !sandbox.runModule) throw new Error("Sandbox unavailable");
+  const limit = RUN_LIMITS.jobOutputBytes;
+  const result = await sandbox.runModule({ codeDir: join(context.store, version.hash), dataDir: next, resources: manifest.storage,
+    entry: manifest.data.migrate, input: { migrate: { from, to }, now: now.toISOString() },
+    network: false, timeoutMs: remaining, maxOutputBytes: limit });
+  const output = { stdout: result.output.slice(0, limit), exitCode: result.exitCode ?? 1,
+    stderr: result.status === "timed_out" ? timeoutReason : (result.error ?? "").slice(0, limit) };
+  return { output, succeeded: result.status === "succeeded" && result.exitCode === 0 && Buffer.byteLength(result.output) <= limit };
 }
 function restoreSwap(live: string, old: string, discarded: string) {
   if (!migrationPathExists(old)) return;
@@ -54,11 +70,16 @@ async function finishMigration(context: ModuleContext, tx: Prisma.TransactionCli
   const { module, version, from, to } = prepared;
   if (reason === "activate") await tx.moduleVersion.update({ where: { id: version.id }, data: { status: "approved", report: json({
     ...version.report as BuildReport, migration: output }) } });
-  await tx.module.update({ where: { id: module.id }, data: { dataSchema: to } });
   const dataHandling = restore
     ? `已恢复 schema ${to} 的快照 ${restore.snapshotAt}；切换前当前数据另存为 before-rollback 快照。`
     : `已将数据迁移 schema ${String(from)} → ${to}；迁移前数据快照保留。`;
-  if (module.status === "paused") await tx.module.update({ where: { id: module.id }, data: { status: "paused" } });
+  // Restore the pre-migration status inside the swap transaction so the reviewed baseline can be compared exactly.
+  if (prepared.target || module.status === "paused") await tx.module.update({ where: { id: module.id }, data: { status: module.status } });
+  if (prepared.target) {
+    const { generationId, baseline, ...options } = prepared.target;
+    return activateGenerationIn(context, tx, generationId, { ...options, trial: prepared.trial,
+      admission: { moduleIds: [module.id], dataHandling } }, baseline);
+  }
   await activateIn(context, tx, { moduleId: module.id, hash: version.hash, reason, dataHandling });
   if (reason === "activate") {
     const receipt = await findCandidateSet({ ...context, db: tx as ModuleContext["db"] }, version);
@@ -75,7 +96,9 @@ export async function migrateData(context: ModuleContext, prepared: PreparedMigr
   try {
     await ensureVersionMaterial(context, prepared.version);
     await withMigrationOwner(context, prepared, reason, async () => undefined);
+    output.stderr = "迁移副本准备失败，请检查数据目录、文件类型和权限";
     await prepareData(context, moduleId, attempt, to, restore);
+    output.stderr = "Data migration failed";
     await withMigrationOwner(context, prepared, reason, async () => {
       attemptState.keepForRecovery = true;
       publishDataBackup(context, moduleId, attempt, { from, to }, restore);
@@ -86,18 +109,22 @@ export async function migrateData(context: ModuleContext, prepared: PreparedMigr
       output = migration.output;
       if (!migration.succeeded) throw new Error("Migration failed");
     }
-    await withMigrationOwner(context, prepared, reason, async tx => {
+    const publication = await withMigrationOwner(context, prepared, reason, async tx => {
       mkdirSync(live, { recursive: true });
       renameSync(live, old);
       attemptState.keepForRecovery = true;
       renameSync(next, live);
-      await finishMigration(context, tx, prepared, reason, { output, restore });
+      const result = await finishMigration(context, tx, prepared, reason, { output, restore });
       await completedIn?.(tx);
+      return result;
     });
     attemptState.keepForRecovery = false;
+    return publication;
   } catch (error) {
     console.error(JSON.stringify({ component: "module-migration", event: "migration_failed", moduleId,
       hash: prepared.version.hash, error: error instanceof Error ? error.message : String(error) }));
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOSPC" || code === "EDQUOT") output.stderr = "数据迁移空间或配额不足，请为备份和转换副本腾出空间";
     // Both callback and commit can fail. Reacquire ownership before changing live data again.
     await withMigrationOwner(context, prepared, reason, async tx => {
       try {
@@ -110,7 +137,7 @@ export async function migrateData(context: ModuleContext, prepared: PreparedMigr
       await migrationFailed(context, tx, prepared, reason, { output, restore });
     });
     attemptState.keepForRecovery = false;
-    if (reason === "rollback" && !restore) throw new StewardError("conflict", "模块回滚未完成：数据迁移失败，旧版本和数据保持不变");
+    if (reason === "rollback" && !restore) throw new StewardError("conflict", "数据迁移失败，旧版本和数据保持不变");
     return;
   } finally {
     if (!attemptState.keepForRecovery) await rm(attempt, { recursive: true, force: true });
@@ -134,7 +161,7 @@ export async function recoverMigrations(context: ModuleContext, now = context.po
   for (const module of await db.module.findMany({ where: { workspaceId, status: "migrating" } })) {
     await assertExternalModule(db, workspaceId, module.id, "activate");
     const started = await db.moduleMigration.findUnique({ where: { moduleId: module.id } });
-    if (!started || started.createdAt.getTime() >= now.getTime() - 15 * 60_000) continue;
+    if (!started || started.createdAt.getTime() >= now.getTime() - recoveryWindowMs) continue;
     const previousStatus = started.previousStatus === "paused" ? "paused" : "active";
     const attempt = migrationDirectory(platform, module.id, started.createdAt);
     const recovered = await db.$transaction(async tx => {

@@ -5,9 +5,10 @@ import { moduleManifestSchema } from "@chrona/contracts/steward";
 import type { Prisma } from "@chrona/db";
 import { createApprovals } from "../approvals";
 import { moduleContext } from "./module-context";
-import { requestRemove, removeApproved } from "./module-remove";
+import { activateGeneration, installedGeneration, reinstallIn } from "./module-generation";
+import { detachModule, requestRemove, removeApproved } from "./module-remove";
 import { moduleSupervisor } from "./module-supervisor";
-import { storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
+import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
 import { testDb } from "../__testing__/test-db";
 import type { StewardPorts } from "../ports";
 
@@ -22,10 +23,7 @@ async function fixture(name = "pi", entry = false) {
   const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: module.name, provides: { api: "1.0.0" }, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], ...(entry ? { uses: ["*"],
       admin: true
 } : {}) });
-  const hash = await storeTestModuleMaterial(join(dataDir, "platform"), manifest);
-  module.activeHash = hash;
-  await db.module.update({ where: { id: module.id }, data: { activeHash: hash } });
-  await db.moduleVersion.create({ data: { moduleId: module.id, hash, manifest, source: "user", status: "approved", intent: {}, report: {} } });
+  module.activeHash = await installTestModuleVersion(ports, module, manifest);
   const context = moduleContext(ports, workspace.id);
   const data = join(context.platform, "data", module.id);
   await mkdir(data, { recursive: true }); await writeFile(join(data, "keep.txt"), "valuable");
@@ -37,14 +35,37 @@ async function fixture(name = "pi", entry = false) {
   return { db, workspace, module, manifest, ports, context, data, approved };
 }
 
+test("[KERNEL-093] removal retains data for complete generation recovery and explicit reinstallation", async () => {
+  const { context, module, db, data, workspace } = await fixture();
+  const current = () => installedGeneration(db, workspace.id);
+  const before = await current();
+  await detachModule(context, module.id);
+  const detached = await current();
+  expect(detached.modules).toEqual([]);
+  expect(await db.approval.count()).toBe(0);
+  await activateGeneration(context, before.generationId!);
+  expect((await current()).modules).toMatchObject([{ id: module.id, activeHash: module.activeHash }]);
+  const reinstall = () => db.$transaction(tx => reinstallIn(context, tx, module.id, module.activeHash!));
+  await expect(reinstall()).rejects.toMatchObject({ code: "conflict" });
+  await activateGeneration(context, detached.generationId!);
+  await reinstall();
+  expect((await current()).modules).toMatchObject([{ id: module.id, activeHash: module.activeHash }]);
+  expect(await readFile(join(data, "keep.txt"), "utf8")).toBe("valuable");
+});
+
+async function addConsumer(f: Awaited<ReturnType<typeof fixture>>) {
+  const other = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "consumer" } });
+  await installTestModuleVersion(f.ports, other, { ...f.manifest, name: other.name, requires: { [f.module.name + ".api"]: "^1" } });
+}
+
 test.each(["dependency", "unknown-call", "unhandled-reply", "unknown-effect"])("removal rejects %s without deleting data or creating an approval", async kind => {
   const f = await fixture();
   if (kind === "dependency") {
-    const other = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "consumer", activeHash: "consumer" } });
-    await f.db.moduleVersion.create({ data: { moduleId: other.id, hash: "consumer", manifest: { ...f.manifest, name: "consumer", requires: { [`${f.module.name}.api`]: "^1" } }, source: "user", status: "approved", intent: {}, report: {} } });
+    await addConsumer(f);
   }
   if (kind === "unknown-call" || kind === "unhandled-reply") await f.db.moduleInvocation.create({ data: { workspaceId: f.workspace.id, caller: `module:${f.module.id}`, callerModuleId: f.module.id, target: "other", tool: "read", args: {}, key: "once", mode: "async", status: kind === "unknown-call" ? "unknown" : "succeeded", reply: kind === "unhandled-reply" } });
   if (kind === "unknown-effect") await f.db.moduleCall.create({ data: { moduleId: f.module.id, hash: f.module.activeHash!, method: "exec", key: "once", status: "failed", error: "unknown" } });
+  await expect(detachModule(f.context, f.module.id)).rejects.toMatchObject({ code: "conflict" });
   await expect(requestRemove(f.context, f.module.id, "remove")).rejects.toMatchObject({ code: "conflict" });
   expect(await f.db.approval.count()).toBe(0);
   expect(await readFile(join(f.data, "keep.txt"), "utf8")).toBe("valuable");
@@ -82,10 +103,7 @@ test("official MCP entry can be removed only after the explicit data deletion ap
 test.each(["unknown", "dependency"])("MCP removal rechecks %s after approval", async kind => {
   const f = await fixture("mcp", true), action = await f.approved();
   if (kind === "unknown") await f.db.moduleInvocation.create({ data: { workspaceId: f.workspace.id, caller: "owner", target: "mcp", tool: "read", args: {}, key: "unknown", mode: "sync", status: "unknown" } });
-  else {
-    const other = await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "consumer", activeHash: "consumer" } });
-    await f.db.moduleVersion.create({ data: { moduleId: other.id, hash: "consumer", manifest: { ...f.manifest, name: "consumer", requires: { "mcp.api": "^1" } }, source: "user", status: "approved", intent: {}, report: {} } });
-  }
+  else await addConsumer(f);
   await expect(removeApproved(f.context, action)).rejects.toMatchObject({ code: "conflict" });
   expect(await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).toMatchObject({ status: "active" });
   expect(await readFile(join(f.data, "keep.txt"), "utf8")).toBe("valuable");

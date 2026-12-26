@@ -4,7 +4,10 @@ import { StewardError } from "../errors";
 import type { ModuleContext, BuildReport } from "./module-context";
 import { assertExternalModule, assertModuleOperation } from "./module-identity";
 import type { ModuleRelease } from "./module-release";
-import { versionSource } from "./module-source";
+import { versionMaterial } from "./module-source";
+import { moduleVersionGit } from "./module-context";
+import { assertPinnedCommit, moduleGit } from "./module-git";
+import { moduleMaterialDigest } from "./module-artifacts";
 
 export class ExactReleaseUpdateError extends StewardError {
   constructor(message: string) { super("conflict", message); }
@@ -20,9 +23,19 @@ export async function readExactReleaseBaselineIn(db: Prisma.TransactionClient, m
 export async function prepareExactReleaseUpdate(context: ModuleContext, moduleId: string, release: ModuleRelease, baseline: ExactReleaseBaseline) {
   await assertExactReleaseUpdateIn(context, context.db, moduleId, { exactReleaseUpdate: baseline });
   const active = await context.db.moduleVersion.findUniqueOrThrow({ where: { id: baseline.versionId } });
-  await versionSource(context, active);
-  const installed = await context.db.moduleInstallation.findFirst({ where: { workspaceId: context.workspaceId, moduleId, hash: { not: null }, status: "installed" }, orderBy: { createdAt: "desc" } });
-  if (installed?.hash && installed.hash !== baseline.activeHash) throw new ExactReleaseUpdateError("Local application changes conflict with the selected release; export them and resolve the update in the application repository");
+  const material = await versionMaterial(context, active);
+  const git = moduleVersionGit(active);
+  if (git) {
+    const repo = await assertPinnedCommit(context, moduleId, git.commit);
+    if ((await moduleGit(repo, ["rev-parse", "--verify", "HEAD"])).toString().trim() !== git.commit ||
+      (await moduleGit(repo, ["status", "--porcelain", "--untracked-files=all"])).length) {
+      throw new ExactReleaseUpdateError("Git workspace differs from the active commit; preserve local changes before updating");
+    }
+  }
+  const digest = moduleMaterialDigest(material.files);
+  const history = { workspaceId: context.workspaceId, moduleId, status: "installed" };
+  const match = await context.db.moduleInstallation.findFirst({ where: { ...history, hash: digest }, select: { id: true } });
+  if (!match && await context.db.moduleInstallation.findFirst({ where: { ...history, hash: { not: null } }, select: { id: true } })) throw new ExactReleaseUpdateError("Local application changes conflict with the selected release; export them and resolve the update in the application repository");
   if (!/^[a-f0-9]{64}$/.test(release.hash)) throw new ExactReleaseUpdateError("Exact release update requires immutable material");
   await assertExactReleaseUpdateIn(context, context.db, moduleId, { exactReleaseUpdate: baseline });
   return { baseline };

@@ -43,9 +43,11 @@ test("independent consumer crosses HTTP and real SDK, then resumes persisted rec
   try {
     const { id: workspaceId } = await db.workspace.create({ data: { name: "Independent consumer" } });
     const installed = [];
-    for (const name of ["consumer-owner", "consumer-ordinary"]) {
-
-      const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, ...(name === "consumer-owner" ? { admin: true } : {}), entry: "index.ts", tests: ["test.ts"], keepAlive: true, listen: "/api/" + name, effects: [], uses: ["*"], tools: [{ name: "echo", description: "Receipt counter fixture", idempotent: false, visibility: ["modules", "owner"], parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"] }, output: { type: "object", properties: { value: { type: "string" }, count: { type: "integer" } }, required: ["value", "count"] } }] });
+    // Only the Web owner entry may apply a reviewed configuration through the SDK.
+    for (const name of ["web", "consumer-ordinary"]) {
+      const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name,
+        ...(name === "web" ? { admin: true } : {}), entry: "index.ts", tests: ["test.ts"], keepAlive: true,
+        listen: name === "web" ? "/api/consumer-owner" : "/api/consumer-ordinary", effects: [], uses: ["*"], tools: [{ name: "echo", description: "Receipt counter fixture", idempotent: false, visibility: ["modules", "owner"], parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"] }, output: { type: "object", properties: { value: { type: "string" }, count: { type: "integer" } }, required: ["value", "count"] } }] });
       const module = await db.module.create({ data: { workspaceId, name, activeHash: null } });
       module.activeHash = await installTestModuleVersion({ db, dataDir }, module, manifest, name, bridge);
       installed.push(module);
@@ -79,7 +81,7 @@ test("independent consumer crosses HTTP and real SDK, then resumes persisted rec
     expect(result.restart).toBe(true);
 
     const target = "modules.remove", key = "remove-fixture";
-    const submission = { target, args: { moduleId, reason: "remove test application" }, options: { key } };
+    const submission = { target, args: { moduleId, deleteData: true, reason: "remove test application" }, options: { key } };
     await loseReply("owner", submission);
     await restart();
     const ownerCall = (target: string, args: Record<string, unknown>) => request("owner", { target, args });

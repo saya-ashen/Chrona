@@ -21,26 +21,27 @@ test.each(["unknown", "confirmed", "rotation"] as const)("restart reconciles per
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp("/tmp/chrona-stop-recovery-");
   cleanups.push(() => rm(dataDir, { recursive: true, force: true }), () => db.$disconnect());
   const workspace = await db.workspace.create({ data: { name: "recovery" } });
-  const application = await db.module.create({ data: { workspaceId: workspace.id, name: "entry", activeHash: "version" } });
-  await db.moduleVersion.create({ data: { moduleId: application.id, hash: "version", status: "approved", source: "user", manifest: { manifestVersion: 1, version: "0.1.0", name: "entry", entry: "index.ts", effects: [], tools: [], tests: ["test.ts"] }, intent: {}, report: {} } });
-  const principal = { workspaceId: workspace.id, ownerId: "owner", caller: { kind: "module" as const, moduleId: application.id, hash: "version" } };
   const calls: string[] = [];
   const peer = testModuleProcess(async event => {
     if (event.trigger.kind !== "tool") return {};
-    const { id, args } = event.trigger; calls.push(id);
+    const { id, args } = event.trigger;
+    if (id === "health") return { result: { name: "receipt-provider", supportsRunModel: true, complete: false, available: true, sandboxed: false, error: null } };
+    calls.push(id);
     return { result: { operationId: String(args.operationId), outcome: confirmed ? { outcome: "finished", sessionId: "continued", error: null } : null, failure: !confirmed } };
   });
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, isolated: false, startModule: peer.startModule } };
   cleanups.push(() => moduleSupervisor(ports).stop());
-  const backend = await db.module.create({ data: { workspaceId: workspace.id, name: "test-provider", activeHash: "backend-version", status: "active" } });
+  const application = await db.module.create({ data: { workspaceId: workspace.id, name: "entry" } });
+  const hash = await installTestModuleVersion(ports, application, { manifestVersion: 1, version: "0.1.0", name: application.name, entry: "index.ts", keepAlive: true, effects: [], uses: ["agent.run"], tests: ["test.ts"] });
+  const principal = { workspaceId: workspace.id, ownerId: "owner", caller: { kind: "module" as const, moduleId: application.id, hash } };
+  const backend = await db.module.create({ data: { workspaceId: workspace.id, name: "test-provider" } });
   backend.activeHash = await installTestModuleVersion(ports, backend, moduleManifestSchema.parse(testProviderManifest));
   const binding = await registerAgentProvider(ports, workspace.id, { kind: "module", module: backend.name, moduleId: backend.id, hash: backend.activeHash! }, {
     id: "receipt-provider", name: "Receipt Provider", protocolVersion: 1,
     capabilities: { conversation: true, completion: false, native: false, images: false, interactions: false, resume: true },
     endpoints: { health: "health", start: "start", status: "status", inject: "inject", abort: "abort", release: "release" },
   });
-  const context = await admitContextPrimitive(ports, principal, "context", { requestKey: "context" }) as { contextId: string };
-  await admitContextPrimitive(ports, principal, "run", { contextId: context.contextId, requestKey: "run", prompt: "offline", lane: "foreground", tools: [], attachments: [] });
+  await admitContextPrimitive(ports, principal, "run", { requestKey: "run", prompt: "offline", lane: "foreground", tools: [], attachments: [] });
   const runs = createRuns(ports, workspace.id), run = (await runs.claimNext("foreground"))!;
   // Admission already froze the selected Provider before this host died.
   expect(await db.agentRunProvider.findUniqueOrThrow({ where: { runId: run.id } })).toMatchObject({ providerId: binding.id, moduleId: backend.id, hash: backend.activeHash });
@@ -60,5 +61,5 @@ test.each(["unknown", "confirmed", "rotation"] as const)("restart reconciles per
   expect(calls).toEqual(["status"]);
   expect(await db.run.count()).toBe(mode === "rotation" ? 11 : 1);
   expect(await db.run.findUniqueOrThrow({ where: { id: run.id } })).toMatchObject({ stopStatus: confirmed ? "confirmed" : "unknown", status: confirmed ? "finished" : "failed" });
-  if (confirmed) expect(await db.agentContext.findUniqueOrThrow({ where: { id: context.contextId } })).toMatchObject({ providerSessionId: "continued" });
+  if (confirmed) expect(await db.agentContext.findUniqueOrThrow({ where: { id: run.sessionId! } })).toMatchObject({ providerSessionId: "continued" });
 });

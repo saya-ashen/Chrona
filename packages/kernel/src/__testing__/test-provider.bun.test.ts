@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { ProviderAdapter, ProviderRunInput } from "@chrona/contracts/steward";
+import { installTestModuleVersion } from "./module-release-test-fixture";
 import { testDb } from "./test-db";
 import { testProviderPorts } from "./test-provider";
 import { callSync, kernelOrigin } from "../modules/module-calls";
@@ -27,9 +28,9 @@ async function fixture(provider?: ProviderAdapter) {
   return { db, ports };
 }
 async function caller(ports: TestProviderPorts, workspaceId: string) {
-  const module = await ports.db.module.create({ data: { workspaceId, name: "entry-app", activeHash: "entry-v1", status: "active" } });
-  await ports.db.moduleVersion.create({ data: { moduleId: module.id, hash: "entry-v1", status: "approved", source: "user", intent: {}, report: {}, manifest: { manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["agent.run", "agent.providers"], keepAlive: true, model: { tier: "any", maxCalls: 2, maxOutputTokens: 20 } } } });
-  return { ...kernelOrigin(workspaceId), run: { eventKey: "execution:fixture" }, caller: { kind: "module" as const, module: module.name, moduleId: module.id, hash: "entry-v1" } };
+  const module = await ports.db.module.create({ data: { workspaceId, name: "entry-app" } });
+  const hash = await installTestModuleVersion(ports, module, { manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["agent.run", "agent.providers"], keepAlive: true, model: { tier: "any", maxCalls: 2, maxOutputTokens: 20 } });
+  return { ...kernelOrigin(workspaceId), run: { eventKey: "execution:fixture" }, caller: { kind: "module" as const, module: module.name, moduleId: module.id, hash } };
 }
 
 test("testDb stays synchronous and leaves nonexecution workspaces unchanged", async () => {
@@ -68,7 +69,7 @@ test("the fake registers per workspace through approved kernel-only module endpo
   expect(await f.db.agentProvider.findMany({ select: { id: true } })).toEqual([{ id: "renamed-fixture" }, { id: "renamed-fixture" }]);
 });
 
-test("fake execution uses the registered binding, wire callbacks, and authenticated launch", async () => {
+test("[KERNEL-248] fake execution uses the registered binding, wire callbacks, and authenticated launch", async () => {
   const completed = Promise.withResolvers<Outcome>();
   const starts: ProviderRunInput[] = [], injected: string[] = [];
   let aborts = 0;
@@ -101,7 +102,7 @@ test("fake execution uses the registered binding, wire callbacks, and authentica
     expect(await handle.done).toEqual({ outcome: "finished", sessionId: "native-session", error: null });
     expect(await f.db.providerLaunch.count({ where: { runId: row.id } })).toBe(1);
     const invocations = await f.db.moduleInvocation.findMany({ where: { target: "test-provider" } });
-    expect(invocations.map(row => row.tool)).toEqual(expect.arrayContaining(["health", "start", "inject", "abort", "release"]));
+    expect(invocations.map(row => row.tool)).toEqual(["start"]);
     expect(JSON.stringify(invocations)).not.toContain("private prompt");
     expect(JSON.stringify(invocations)).not.toContain("private message");
     await expect(callSync(f.ports, origin, "test-provider.start", {})).rejects.toMatchObject({ code: "forbidden" });
@@ -112,7 +113,7 @@ test("fake execution uses the registered binding, wire callbacks, and authentica
   }
 });
 
-test("fake completion forwards admitted options and budgets over the registered endpoint", async () => {
+test("[KERNEL-248] fake completion forwards admitted options and budgets over the registered endpoint", async () => {
   const requests: Parameters<NonNullable<ProviderAdapter["complete"]>>[0][] = [];
   const f = await fixture({ name: "fixture", async health() { return { available: true, sandboxed: false, error: null }; },
     start() { throw new Error("Completion must not start a conversation"); },
@@ -131,5 +132,5 @@ test("fake completion forwards admitted options and budgets over the registered 
   expect(requests[0]).toMatchObject({ prompt: "Complete this", model: "fixture/model", thinking: "low", maxOutputTokens: 10 });
   expect(requests[0]!.timeoutMs).toBeLessThanOrEqual(5000);
   expect(await f.db.moduleCall.findFirstOrThrow({ where: { method: "model", status: "executed" } })).toMatchObject({ inputTokens: 2, outputTokens: 3 });
-  expect(await f.db.moduleInvocation.findFirstOrThrow({ where: { target: "test-provider", tool: "release" } })).toMatchObject({ status: "succeeded" });
+  expect(await f.db.moduleInvocation.count({ where: { target: "test-provider", tool: "release" } })).toBe(0);
 });

@@ -1,17 +1,20 @@
+import { moduleContext, type ModuleContext } from "./module-context";
+import { buildManagedChange, installedGeneration } from "./generation-store";
+import { migrateApprovedData } from "./module-activation";
 import { spyOn } from "bun:test";
 import * as filesystem from "node:fs";
 import * as asyncFilesystem from "node:fs/promises";
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { lifecycleOperationSchema, moduleManifestSchema } from "@chrona/contracts/steward";
+import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { PrismaClient } from "@chrona/db/generated/prisma/client";
 import { ensureSqliteDatabase } from "@chrona/db/sqlite-migrations";
 import { PrismaBunSqlite } from "prisma-adapter-bun-sqlite";
 import { storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
 import { createStewardService } from "../runtime/service";
 import type { StewardPorts } from "../ports";
-import { callSync, kernelOrigin } from "./module-calls";
+
 import { migrationDirectory } from "./module-data";
 
 const initialTime = "2026-11-05T12:00:00.000Z";
@@ -42,6 +45,15 @@ function migrationSandbox(journal: string, interruption?: "script partial"): Non
     if (interruption && exitCode === migrationCrashExit && !stderr) process.exit(migrationCrashExit);
     return { status: exitCode === 0 ? "succeeded" : "failed", output, error: stderr || null, exitCode };
   } };
+}
+
+export async function migrateTestData(context: ModuleContext, moduleId: string, hash: string) {
+  const { db, workspaceId } = context;
+  const { name } = await db.module.findUniqueOrThrow({ where: { id: moduleId } });
+  const { baseline } = await installedGeneration(db, workspaceId);
+  const target = await buildManagedChange(context, db, name, { hash });
+  return migrateApprovedData(context, name, { baseline, generationId: target.id, planId: target.digest,
+    operationId: crypto.randomUUID(), configured: [] });
 }
 
 function migrationPaths(dataDir: string, moduleId: string) {
@@ -84,24 +96,13 @@ export async function migrationFixture(onClose: (close: () => Promise<void>) => 
   await writeFile(journal, "");
 
   const api = () => createStewardService(ports).forWorkspace(workspaceId);
-  const owner = { ...kernelOrigin(workspaceId), caller: { kind: "owner" as const, via: null } };
-  const request = { moduleId, hash: originalHash, reason: "restore original data" };
-  const key = "restore-once";
-  const submitRollback = async () => {
-    const { output } = await callSync(ports, owner, "modules.rollback", request, { key });
-    return lifecycleOperationSchema.parse(output);
-  };
-  const readOperation = async (operationId?: string) => {
-    const selector = operationId ? { operationId } : { action: "rollback", moduleId, key };
-    const { output } = await callSync(ports, owner, "modules.operation", selector);
-    return lifecycleOperationSchema.parse(output);
-  };
+  const restoreSnapshot = () => migrateTestData(moduleContext(ports, workspaceId), moduleId, originalHash);
   const requestUpgrade = (hash = upgradeHash) => api().approvals.create({ moduleId, action: "activate_module", title: "upgrade", detail: "", preview: "",
     payload: { kind: "activate_module", moduleId, hash } });
-  const approve = (id: string) => api().approvals.resolve(id, { decision: "approve" });
+  const approve = (id: string) => api().approvals.resolve(id, { decision: "approve" }, "cli");
   return {
     ...paths, ports, api, now, dataDir, workspaceId, moduleId, originalHash, upgradeHash, originalBytes, addUpgrade, requestUpgrade, approve,
-    submitRollback, readOperation, processRuns: () => readFile(journal, "utf8"),
+    restoreSnapshot, processRuns: () => readFile(journal, "utf8"),
     async reopen() { await ports.db.$disconnect(); ports.db = db = connect(dataDir); },
   };
 }
@@ -130,7 +131,7 @@ if (import.meta.main) {
   try {
     const sandbox = stage === "script partial" ? migrationSandbox(join(dataDir, "migration-processes"), stage) : undefined;
     const service = createStewardService({ db, dataDir, publicUrl: null, now: () => new Date(now), sandbox });
-    await service.forWorkspace(workspaceId).approvals.resolve(approvalId, { decision: "approve" });
+    await service.forWorkspace(workspaceId).approvals.resolve(approvalId, { decision: "approve" }, "cli");
     throw new Error(`Approval finished without reaching the ${stage} crash boundary`);
   } finally { await db.$disconnect(); }
 }

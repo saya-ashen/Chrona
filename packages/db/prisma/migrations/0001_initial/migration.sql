@@ -2,6 +2,8 @@
 CREATE TABLE "Workspace" (
     "id" TEXT NOT NULL PRIMARY KEY,
     "name" TEXT NOT NULL,
+    "publicationId" TEXT,
+    "stableGenerationId" TEXT,
     "settings" JSONB NOT NULL DEFAULT '{}',
     "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" DATETIME NOT NULL
@@ -13,6 +15,7 @@ CREATE TABLE "Module" (
     "workspaceId" TEXT NOT NULL,
     "name" TEXT NOT NULL,
     "activeHash" TEXT,
+    "runtimeHold" TEXT,
     "activationId" TEXT NOT NULL,
     "executionFenceAt" DATETIME,
     "dataSchema" INTEGER,
@@ -82,7 +85,6 @@ CREATE TABLE "ModuleInvocation" (
     "targetBound" BOOLEAN NOT NULL DEFAULT false,
     "targetModuleId" TEXT,
     "targetHash" TEXT,
-    "targetContractHash" TEXT,
     "tool" TEXT NOT NULL,
     "args" JSONB NOT NULL,
     "key" TEXT NOT NULL,
@@ -182,6 +184,39 @@ CREATE TABLE "Audit" (
     "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT "Audit_workspaceId_fkey" FOREIGN KEY ("workspaceId") REFERENCES "Workspace" ("id") ON DELETE CASCADE ON UPDATE CASCADE
 );
+
+-- CreateTable
+-- CreateTable
+CREATE TABLE "Generation" (
+    "id" TEXT NOT NULL,
+    "workspaceId" TEXT NOT NULL,
+    "revision" TEXT NOT NULL,
+    "digest" TEXT NOT NULL,
+    "manifest" JSONB NOT NULL,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY ("workspaceId", "id"),
+    CONSTRAINT "Generation_workspaceId_fkey" FOREIGN KEY ("workspaceId") REFERENCES "Workspace" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE "Publication" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "workspaceId" TEXT NOT NULL,
+    "generationId" TEXT NOT NULL,
+    "previousId" TEXT,
+    "baseline" TEXT NOT NULL,
+    "details" JSONB NOT NULL,
+    "observed" JSONB NOT NULL DEFAULT '{}',
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "Publication_workspaceId_generationId_fkey" FOREIGN KEY ("workspaceId", "generationId") REFERENCES "Generation" ("workspaceId", "id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+
+-- CreateIndex
+CREATE INDEX "Generation_workspaceId_createdAt_idx" ON "Generation"("workspaceId", "createdAt");
+
+-- CreateIndex
+CREATE INDEX "Publication_generationId_createdAt_idx" ON "Publication"("generationId", "createdAt");
+
 
 -- CreateTable
 CREATE TABLE "StewardState" (

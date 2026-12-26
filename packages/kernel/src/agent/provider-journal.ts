@@ -15,7 +15,7 @@ export async function visibleRunInteractions(db: PrismaClient, runId: string) {
   return [...pending, ...recent].slice(0, 12).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
 }
 
-export async function providerReceipt(db: Prisma.TransactionClient, _workspaceId: string, id: string, status: ProviderInteraction["status"], now: Date) {
+export async function providerReceipt(db: Prisma.TransactionClient, id: string, status: ProviderInteraction["status"], now: Date) {
   return db.runInteraction.updateMany({ where: { id, status: "pending" }, data: { status, settledAt: now } });
 }
 export function providerJournal(db: PrismaClient, runId: string, now: () => Date) {
@@ -46,7 +46,7 @@ export function providerJournal(db: PrismaClient, runId: string, now: () => Date
     return writing;
   }
   return {
-    write(kind: "progress" | "usage" | "resources" | "raw" | "output", value: Prisma.InputJsonValue) {
+    write(kind: "session" | "progress" | "usage" | "resources" | "raw" | "output", value: Prisma.InputJsonValue) {
       if (failure) throw failure;
       if (kind === "progress" && ++progress > 300) return;
       if (kind === "raw" && ++raw > 300) {
@@ -69,8 +69,7 @@ function eventValue(row: { payload: unknown }) {
   return details ?? {};
 }
 export async function providerRuns(ctx: RecordContext, { sessionId, ids }: { sessionId?: string; ids?: string[] },
-  connected: (id: string) => boolean, waiting: (id: string) => boolean, liveQuestion: (id: string) => ProviderQuestion |
-  null = () => null): Promise<ProviderRunView[]>  {
+  connected: (id: string) => boolean, liveQuestion: (runId: string, id: string) => ProviderQuestion | null): Promise<ProviderRunView[]>  {
   const { db, workspaceId, now } = ctx;
   const scope = { workspaceId, ...(sessionId ? { sessionId } : {}) };
   const [active, recent] = ids ? [[], await db.run.findMany({ where: { ...scope, id: { in: ids } } })] : await Promise.all([
@@ -84,14 +83,14 @@ export async function providerRuns(ctx: RecordContext, { sessionId, ids }: { ses
       visibleRunInteractions(db, run.id),
     ]);
     const records = latest.filter(row => row !== null);
-    const questions = requested.flatMap(row => { const parsed = providerInteractionSchema.safeParse(row.request);
-      return parsed.success ? [parsed.data] : []; });
     const alive = providerRunActive(run, connected(run.id) && !run.cancelRequestedAt, now());
-    const interactions = questions.map(question => {
-      const receipt = requested.find(row => row.id === question.id);
+    const interactions = requested.flatMap(row => {
+      const parsed = providerInteractionSchema.safeParse(row.request);
+      if (!parsed.success) return [];
+      const question = parsed.data, live = liveQuestion(run.id, question.id);
       const status = providerRequestStatus(question,
-        receipt?.status === "pending" ? undefined : receipt?.status as ProviderInteraction["status"], alive, waiting(question.id), now());
-      return { ...question, status, question: status === "pending" ? liveQuestion(question.id) ?? question.question : question.question };
+        row.status === "pending" ? undefined : row.status as ProviderInteraction["status"], alive, !!live, now());
+      return [{ ...question, status, question: status === "pending" && live ? live : question.question }];
     });
     const last = (type: string) => records.map(eventValue).findLast(value => value.type === type)?.value;
     const progress = providerProgressSchema.safeParse(last("progress")), usage = providerUsageSchema.safeParse(last("usage")),

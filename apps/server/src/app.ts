@@ -18,6 +18,22 @@ function resolveOrigin(origin: string | undefined, allowed: string[]) {
   return allowed.includes(origin) ? origin : null;
 }
 
+function unavailable(request: Request) {
+  const headers = new Headers({ "Cache-Control": "no-store", "Retry-After": "30", Vary: "Accept, Accept-Language" });
+  if (new URL(request.url).pathname !== "/" || !request.headers.get("accept")?.includes("text/html")) {
+    return Response.json({ code: "MODULE_UNAVAILABLE" }, { status: 503, headers });
+  }
+  const zh = /^zh/i.test(request.headers.get("accept-language") ?? "");
+  const heading = zh ? "服务暂时不可用" : "Service temporarily unavailable";
+  headers.set("Content-Type", "text/html; charset=utf-8");
+  headers.set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+  return new Response(`<!doctype html><html lang="${zh ? "zh" : "en"}"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">
+<title>${heading} | Chrona</title></head><body><main><h1>${heading}</h1>
+<p>${zh ? "请稍后重试。如果问题持续，请联系管理员。" : "Try again shortly. If the problem persists, contact your administrator."}</p>
+<a href="/">${zh ? "重试" : "Retry"}</a></main></body></html>`, { status: 503, headers });
+}
+
 /** The listener owner authenticates its browser sessions; the transport token authenticates this proxy. */
 async function proxy(endpoint: { endpoint: string; token: string; publicAccess?: boolean }, request: Request, auth: HostAuth) {
   const url = new URL(request.url), headers = new Headers(request.headers);
@@ -44,7 +60,7 @@ async function proxy(endpoint: { endpoint: string; token: string; publicAccess?:
   } catch (error) {
     if (size > MAX_HTTP_BODY_BYTES) return tooLarge();
     log.error("module proxy failed", { error: String(error) });
-    return Response.json({ code: "MODULE_UNAVAILABLE" }, { status: 503 });
+    return unavailable(request);
   }
 }
 
@@ -117,14 +133,17 @@ export async function createServerApp(options: { steward?: StewardRuntime; env?:
 
   // Paths no kernel route claimed go to the module declaring `listen` for them (v2-4).
   app.all("/api/:name/*", async (c) => {
-    const socket = await steward.listener(`/api/${c.req.param("name")}`);
-    return socket ? proxy(socket, c.req.raw, auth) : c.json({ code: "NOT_FOUND" }, 404);
+    const path = `/api/${c.req.param("name")}`;
+    const socket = await steward.listener(path);
+    if (socket) return proxy(socket, c.req.raw, auth);
+    return await steward.knownListener(path) ? unavailable(c.req.raw) : c.json({ code: "NOT_FOUND" }, 404);
   });
   // Static document requests use the application explicitly declaring the root listener.
   app.on(["GET", "HEAD"], "/*", async (c, next) => {
     if (c.req.path.startsWith("/api/")) return next();
     const socket = await steward.listener("/");
-    return socket ? proxy(socket, c.req.raw, auth) : next();
+    if (socket) return proxy(socket, c.req.raw, auth);
+    return c.req.path === "/" && await steward.knownListener("/") ? unavailable(c.req.raw) : next();
   });
 
   app.notFound((c) => {

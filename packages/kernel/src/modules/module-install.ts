@@ -5,6 +5,7 @@ import { mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { redactSensitiveText } from "@chrona/logging/redaction";
+import { reinstallIn } from "./module-generation";
 import { moduleContext } from "./module-context";
 import { assertInitialInstallRetry, InitialInstallRetryConflict, propose } from "./module-proposal";
 import { moduleMaterialDigest } from "./module-artifacts";
@@ -20,9 +21,15 @@ import { prepareExactReleaseUpdate, readExactReleaseBaselineIn } from "./module-
 import { diagnosticText } from "./module-diagnostics";
 import type { BuildReport } from "./module-context";
 
+function continuityError(check: BuildReport["continuity"]) {
+  if (check?.status === "failed" && check.reason?.trim()) {
+    return `Data schema ${check.fromSchema ?? "?"} → ${check.toSchema}: ${check.reason}`;
+  }
+}
+
 export function rejectionSummary(report: unknown): string {
   const build = report as Partial<BuildReport> | null;
-  const error = build?.errors?.find(error => error.trim());
+  const error = build?.errors?.find(error => error.trim()) ?? continuityError(build?.continuity);
   const failed = failedBuildTest(build);
   const message = error ?? (failed?.stderr.trim() ? failed.stderr : failed?.stdout) ?? "Module checks failed; inspect the version report";
   return diagnosticText(message, 300, !error && !!failed).slice(0, 300);
@@ -233,7 +240,8 @@ async function assertInitialInstallClaim(tx: Prisma.TransactionClient, workspace
     throw new StewardError("conflict", "Installation has not settled; reconcile the original request");
   }
   if (!module) return;
-  if (module.activeHash || module.dataSchema !== null) throw new StewardError("conflict", "Module already installed; explicitly select update");
+  if (module.activeHash) throw new StewardError("conflict", "Module already installed; explicitly select update");
+  if (module.dataSchema !== null) return;
   if (last?.mode !== "install" || last.status !== "failed" || last.moduleId !== module.id) {
     throw new StewardError("conflict", "No failed initial installation to retry");
   }
@@ -261,11 +269,17 @@ async function installRequest(ports: StewardPorts, workspaceId: string, request:
     const pending: ModuleInstallResult = { package: request.package, requestKey: request.requestKey, status: "pending", moduleId,
       hash: null, approvalId: null, error: null };
     const result = pending;
+    if (request.mode === "install" && module && module.dataSchema !== null) {
+      const { hash } = await resolveExternalRelease(ports, request.package, request.expectedReleaseHash);
+      await reinstallIn(moduleContext(ports, workspaceId), tx, module.id, hash);
+      result.status = "installed";
+      result.hash = hash;
+    }
     await tx.moduleInstallation.create({ data: { id, workspaceId, mode: request.mode, ...resultData(result), createdAt: ports.now() } });
-    await recordPreparation(tx, ports.moduleExternalInstaller, id, moduleId, request.expectedReleaseHash);
+    if (result.status === "pending") await recordPreparation(tx, ports.moduleExternalInstaller, id, moduleId, request.expectedReleaseHash);
     await tx.moduleInstallationHead.upsert({ where: { workspaceId_package: { workspaceId, package: request.package } }, create: {
       workspaceId, package: request.package, installationId: id }, update: { installationId: id } });
-    return { result, claimed: true, exactReleaseUpdate };
+    return { result, claimed: result.status === "pending", exactReleaseUpdate };
   });
   if (!claim.claimed) {
     if (["pending", "building", "pending_approval"].includes(claim.result.status)) {

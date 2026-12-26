@@ -7,7 +7,7 @@ import { packSdk } from "./pack-sdk";
 import { exports as sdkExports } from "../../packages/app-sdk/package.json";
 
 const packageName = "@chrona-org/sdk";
-const supportFiles = ["LICENSE", "package.json", "helpers.ts", "helpers.d.ts", "chrona-sdk-loader.ts", "calls.d.ts",
+const supportFiles = ["LICENSE", "package.json", "helpers.ts", "helpers.d.ts", "chrona-sdk-loader.ts", "calls.d.ts", "manifest.d.ts",
   "module-entry.ts", "module-entry.d.ts", "windows-transport.ts", "build-contract.md"];
 
 test("[REL-006] the standalone SDK tarball contains only release files and resolves all public exports and declarations", async () => {

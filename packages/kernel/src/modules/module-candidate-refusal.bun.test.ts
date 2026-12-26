@@ -8,21 +8,22 @@ import { modules } from "../system/modules";
 import { ModuleSnapshot } from "./module-files";
 import { withAgentContextEntry } from "../agent/agent-context-entry";
 import { interruptRunCallsIn } from "../execution/run-events";
+import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
 import { testDb } from "../__testing__/test-db";
 
 registerSystemModule(modules);
 const closes: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close(); });
-const owner: Caller = { kind: "owner", via: null }, hash = "a".repeat(64);
+const owner: Caller = { kind: "owner", via: null };
 const manifest = (name: string, admin = false) => moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], admin, uses: admin ? ["modules.*"] : [] });
 async function fixture() {
   const db = testDb(), dataDir = await mkdtemp("/tmp/chrona-candidate-refusal-");
   closes.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "candidate refusal" } });
-  const author = await db.module.create({ data: { workspaceId: workspace.id, name: "author", activeHash: hash } });
-  await db.moduleVersion.create({ data: { moduleId: author.id, hash, manifest: manifest("author", true), intent: {}, report: {}, source: "user", status: "approved" } });
-  const caller: Caller = { kind: "module", module: "author", moduleId: author.id, hash };
   const ports = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-08T12:00:00Z") };
+  const author = await db.module.create({ data: { workspaceId: workspace.id, name: "author" } });
+  const hash = await installTestModuleVersion(ports, author, manifest("author", true));
+  const caller: Caller = { kind: "module", module: "author", moduleId: author.id, hash };
   const root = join(dataDir, "platform", "content", author.id, "alpha");
   await mkdir(root, { recursive: true });
   await writeFile(join(root, "module.json"), JSON.stringify(manifest("alpha")));
@@ -32,9 +33,8 @@ async function fixture() {
   const submission = { admissionId: admission.admissionId, requestKey: "submit", item: { name: "alpha", dir: "alpha", intent: { changes: ["Fixture"], preserves: [] } } };
   const direct = () => submitCandidates(ports, workspace.id, caller, submission);
   const routed = (key = submission.requestKey, item = submission.item) => callSync(ports, { workspaceId: workspace.id, caller, chain: [], path: [] }, "modules.submit", { admissionId: admission.admissionId, item }, { key });
-  const issuerAdmin = (admin = false) => db.moduleVersion.update({ where: { moduleId_hash: { moduleId: author.id, hash } }, data: { manifest: manifest("author", admin) } });
-  const revokeIssuer = () => issuerAdmin();
-  return { db, ports, workspace, caller, root, submission, direct, routed, revokeIssuer, issuerAdmin };
+  const revokeIssuer = () => installTestModuleVersion(ports, author, manifest("author"));
+  return { db, ports, workspace, caller, root, submission, direct, routed, revokeIssuer };
 }
 async function refusal(operation: Promise<unknown>) {
   const result = await operation.then(value => ({ value, error: null }), (error: unknown) => ({ value: null, error }));
@@ -43,8 +43,8 @@ async function refusal(operation: Promise<unknown>) {
 }
 test.each(["new", "registered", "active"])("scoped fixed submission handles a %s target", async state => {
   const f = await fixture();
-  const expectedActiveHash = state === "active" ? "b".repeat(64) : null;
-  const existing = state === "new" ? null : await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "alpha", activeHash: expectedActiveHash } });
+  const existing = state === "new" ? null : await f.db.module.create({ data: { workspaceId: f.workspace.id, name: "alpha" } });
+  const expectedActiveHash = state === "active" && existing ? await installTestModuleVersion(f.ports, existing, manifest("alpha")) : null;
   const target = { name: "alpha", moduleId: existing?.id ?? null, expectedActiveHash };
   const material = await import("./module-artifacts");
   const materialDigest = material.moduleMaterialDigest(await material.snapshotModuleMaterial(join(f.root, ".."), "alpha"));

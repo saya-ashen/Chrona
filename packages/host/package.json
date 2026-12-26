@@ -5,6 +5,7 @@
   "type": "module",
   "dependencies": {
     "@chrona/contracts": "workspace:*",
+    "@chrona/runtime-config": "workspace:*",
     "@chrona/process": "workspace:*",
     "@chrona/kernel": "workspace:*",
     "@chrona/logging": "workspace:*",

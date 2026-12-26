@@ -6,7 +6,7 @@ import { join } from "node:path";
 import * as filesystem from "node:fs/promises";
 import type { Prisma } from "@chrona/db";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
-import { storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
+import { installTestModuleVersion, seedTestGeneration, storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
 import { testDb } from "../__testing__/test-db";
 import { createStewardService } from "../runtime/service";
 import { moduleContext } from "./module-context";
@@ -37,12 +37,15 @@ async function fixture() {
   const start = (hash = version.hash) => db.$transaction(tx => startMigration(context, tx, module.id, hash, { from: 1, to: 2 }));
   return { db, context, ports, module, version, prepared, start, live, now, workspaceId };
 }
-for (const reason of ["activate", "rollback"] as const) test(`paused cross-schema ${reason} retains the intended status`, async () => {
+for (const reason of ["activate", "rollback"] as const) test(`[KERNEL-245] cross-schema ${reason} preserves declared disablement`, async () => {
   const f = await fixture();
-  await f.db.module.update({ where: { id: f.module.id }, data: { status: "paused" } });
+  const original = { ...f.prepared.manifest, data: { schema: 1 } };
+  f.module.activeHash = await installTestModuleVersion(f.ports, f.module, original);
+  const names = [f.module.name];
+  await seedTestGeneration(f.ports, f.workspaceId, names, names);
   f.prepared.module.status = "paused";
   await f.start(); await f.db.audit.deleteMany(); await migrateData(f.context, f.prepared, reason);
-  expect(await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).toMatchObject({ activeHash: f.version.hash, dataSchema: 2, status: reason === "activate" ? "paused" : "active" });
+  expect(await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).toMatchObject({ activeHash: f.version.hash, dataSchema: 2, status: "paused", runtimeHold: null });
   expect(await readFile(join(f.live, "state"), "utf8")).toBe("migrated");
 });
 for (const offset of [-60_000, 0, 60_000]) test(`migration admission orders same-clock transactions after prior offset ${offset}`, async () => {
@@ -80,13 +83,13 @@ for (const changed of ["candidate", "hash", "status", "identity"] as const) test
 test("another database writer can finish while the migration copies its backup", async () => {
   const f = await fixture(); await f.start();
   const copying = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
-  const write = filesystem.writeFile;
-  const paused = spyOn(filesystem, "writeFile").mockImplementation(async (path, data, options) => {
-    if (String(path).includes("/data-next/") && String(path).endsWith("/backup/state")) {
+  const copy = filesystem.copyFile;
+  const paused = spyOn(filesystem, "copyFile").mockImplementation(async (source, target, flags) => {
+    if (String(target) === join(migrationDirectory(f.context.platform, f.module.id, f.prepared.startedAt), "backup", "state")) {
       copying.resolve();
       await resume.promise;
     }
-    return write(path, data, options);
+    return copy(source, target, flags);
   });
   const migration = migrateData(f.context, f.prepared, "activate");
   try {

@@ -156,6 +156,15 @@ export class ModuleDirectory {
       await this.publish(temporary, name);
     } finally { await rm(path, { recursive: true, force: true }); }
   }
+  async replace(name: string, bytes: Uint8Array) {
+    if (validatePath(name).length !== 1) throw unsafe();
+    const path = ".progress-" + randomUUID();
+    try {
+      await this.write({ path, bytes }, 0o600);
+      await rename(join(this.path, path), join(this.path, name));
+      await syncDirectory(this.path);
+    } finally { await rm(join(this.path, path), { force: true }); }
+  }
   async write(file: ModuleFile, mode = file.executable ? 0o755 : 0o644) {
     if (windows && file.executable) throw new StewardError("invalid", "Windows module materials cannot require POSIX executable bits");
     const parts = validatePath(file.path), name = parts.pop()!;

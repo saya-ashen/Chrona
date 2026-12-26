@@ -37,6 +37,20 @@ export async function finishRunIn(tx: Prisma.TransactionClient, workspaceId: str
   await tx.run.update({ where: { id: runId }, data: { status, stopStatus, error: error?.slice(0, 1000) ?? null, endedAt: now,
     ...(stopStatus === "confirmed" ? { leaseUntil: null } : {}) } });
   await interruptRunCallsIn(tx, runId, now);
+  // Only the live Run can reuse Provider keys. Classify against the exact delivered version, never today's tool.
+  if (stopStatus === "confirmed") await tx.$executeRaw`DELETE FROM "ModuleInvocation" AS i
+    WHERE i."runId" = ${runId} AND i."mode" = 'sync' AND i."status" IN ('succeeded', 'failed')
+      AND i."finishedAt" IS NOT NULL AND i."key" GLOB 'provider:' || i."runId" || ':*'
+      AND i."leaseToken" IS NULL AND i."leaseUntil" IS NULL AND NOT i."reply" AND i."callbackId" IS NULL
+      AND i."operationOutput" IS NULL AND EXISTS (
+        SELECT 1 FROM "AgentRunAdmission" a, json_each(a."targets") b
+        WHERE a."runId" = i."runId" AND json_extract(b.value, '$.target') = i."target" || '.' || i."tool"
+          AND json_extract(b.value, '$.confirmation') IS NULL
+      ) AND EXISTS (
+        SELECT 1 FROM "ModuleVersion" v, json_each(v."manifest", '$.tools') t
+        WHERE v."moduleId" = i."targetModuleId" AND v."hash" = i."targetHash"
+          AND json_extract(t.value, '$.name') = i."tool" AND json_extract(t.value, '$.readOnly') = 1
+      )`;
   if (run.sessionId) await tx.agentContext.update({ where: { id: run.sessionId }, data: { lastActivityAt: now, ...(outcome.sessionId ? {
     providerSessionId: outcome.sessionId } : {}) } });
   await audit(tx, { workspaceId, actor: "chrona", kind: "run_finished", subjectId: runId, details: { status } });

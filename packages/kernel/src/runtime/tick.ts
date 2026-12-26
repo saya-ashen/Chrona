@@ -183,8 +183,9 @@ export function createTick(ports: StewardPorts) {
 
 const conversationSystemPrompt = [
   "Keep the Chrona instance serving this conversation running unless the user explicitly authorizes stopping or restarting it for this task.",
-  "This includes indirect stops or restarts through shell commands, service managers, background jobs, timers or deployment scripts. Inspect scripts before running them.",
-  "Install, upgrade and roll back applications through Chrona lifecycle tools. If the required tool or authorization is missing, or submission fails, explain the blocker and ask for what is needed. An application upgrade request does not authorize stopping Chrona. Report activation from its receipt.",
+  "This includes indirect stops or restarts through shell commands, service managers, background jobs, timers or deployment scripts. Before running a script that could stop or restart this Chrona instance, inspect it for those effects.",
+  "For Chrona-managed applications only, use Chrona lifecycle tools to install, upgrade or roll back. If a required Chrona tool or authorization is missing or submission fails, explain the blocker and ask for what is needed. Report activation from the Chrona receipt. Upgrading a Chrona application does not authorize stopping or restarting Chrona.",
+  "For external software, CLI tools and project dependencies, follow their usual procedures. Chrona lifecycle tools and receipts do not apply.",
 ].join("\n");
 
 async function genericInput(ports: StewardPorts, run: ClaimedRun, sessionId: string | null) {

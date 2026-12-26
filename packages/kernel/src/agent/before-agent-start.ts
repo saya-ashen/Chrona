@@ -1,6 +1,8 @@
 import { agentHookContribution, agentTurnSource, matchesUse, moduleManifestSchema } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
-import { callSync, kernelOrigin } from "../modules/module-calls";
+import { callSync, kernelOrigin, CallError } from "../modules/module-calls";
+import { requireRuntimeMember } from "../modules/module-owner";
+import { runtimeMembers } from "../modules/generation-runtime";
 
 type HookTurn = { workspaceId: string; runId: string; rawSource: unknown; text: string; assertActive: () => Promise<void> };
 function mayContribute(kind: "channel" | "conversation", source: ReturnType<typeof moduleManifestSchema.parse>, target: typeof source) {
@@ -25,10 +27,7 @@ export async function beforeAgentStart(ports: StewardPorts, { workspaceId, runId
   const collect = async () => {
     const admission = await ports.db.agentRunAdmission.findUnique({ where: { runId } });
     if (!admission) return [];
-    const sourceModule = await ports.db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: admission.moduleId, hash: admission.hash } },
-      include: { module: true } });
-    if (sourceModule?.status !== "approved" || sourceModule.module.activeHash !== admission.hash) return [];
-    const sourceManifest = moduleManifestSchema.parse(sourceModule.manifest);
+    const { manifest: sourceManifest } = await requireRuntimeMember(ports.db, workspaceId, admission, true);
     const { admission: consent, ...turn } = source.data;
     const readScope = async () => {
       const { output } = await callSync(ports, origin, { moduleId: admission.moduleId, tool: "agent-hook-scope" },
@@ -37,24 +36,23 @@ export async function beforeAgentStart(ports: StewardPorts, { workspaceId, runId
     };
     const scope = await readScope();
     const channelId = scope.channelModuleId === turn.channelModuleId ? scope.channelModuleId : undefined;
+    const members = await runtimeMembers(ports.db, { workspaceId });
     const contribution = async (moduleId: string | undefined, kind: "channel" | "conversation") => {
       if (!moduleId) return null;
       try {
-        const module = await ports.db.module.findFirst({ where: { id: moduleId, workspaceId, status: "active" } });
-        if (!module?.activeHash) return null;
-        const version = await ports.db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash: module.activeHash } } });
-        if (version?.status !== "approved") return null;
-        const tool = mayContribute(kind, sourceManifest, moduleManifestSchema.parse(version.manifest));
+        const member = members.find(item => item.id === moduleId);
+        if (!member) return null;
+        const tool = mayContribute(kind, sourceManifest, member.manifest);
         if (!tool) return null;
         const { output } = await callSync(ports, origin, { moduleId, tool }, {
           ...turn, runId, sourceModuleId: admission.moduleId,
           ...(kind === "conversation" ? { text, epoch: scope.epoch, scopeRevision: scope.scopeRevision } : {}),
-        }, { expectedHash: module.activeHash, private: true });
-        return agentHookContribution.parse(output);
+        }, { expectedHash: member.hash, private: true });
+        return { moduleId, hash: member.hash, value: agentHookContribution.parse(output) };
       } catch (error) { report("hook_unavailable", error, moduleId); return null; }
     };
     const [channel, context] = await Promise.all([contribution(channelId, "channel"), contribution(scope.contextModuleId, "conversation")]);
-    const current = context?.reference ? await readScope() : scope;
+    const current = context?.value.reference ? await readScope() : scope;
     return acceptedContributions(scope, current, channelId, channel, context);
   };
   return new Promise<Awaited<ReturnType<typeof collect>>>(resolve => {
@@ -67,10 +65,25 @@ export async function beforeAgentStart(ports: StewardPorts, { workspaceId, runId
 
 type Scope = { channelModuleId?: string; contextModuleId?: string; epoch?: string; scopeRevision?: number };
 type Contribution = ReturnType<typeof agentHookContribution.parse>;
-function acceptedContributions(scope: Scope, current: Scope, channelId: string | undefined, channel: Contribution | null, context: Contribution | null) {
-  const results: Contribution[] = [];
-  if (channelId && channelId === current.channelModuleId && channel?.system) results.push({ system: channel.system });
-  if (context?.reference && scope.contextModuleId === current.contextModuleId && scope.epoch === current.epoch &&
-    scope.scopeRevision === current.scopeRevision) results.push({ reference: context.reference });
+type BoundContribution = { moduleId: string; hash: string; value: Contribution };
+function acceptedContributions(scope: Scope, current: Scope, channelId: string | undefined,
+  channel: BoundContribution | null, context: BoundContribution | null) {
+  const results: BoundContribution[] = [];
+  if (channelId && channelId === current.channelModuleId && channel?.value.system) results.push({ ...channel, value: { system: channel.value.system } });
+  if (context?.value.reference && scope.contextModuleId === current.contextModuleId && scope.epoch === current.epoch &&
+    scope.scopeRevision === current.scopeRevision) results.push({ ...context, value: { reference: context.value.reference } });
   return results;
+}
+
+export async function currentContributions(ports: StewardPorts, workspaceId: string, collected: BoundContribution[]) {
+  const result: Contribution[] = [];
+  for (const item of collected) {
+    try { await requireRuntimeMember(ports.db, workspaceId, item); }
+    catch (error) {
+      if (error instanceof CallError && error.code === "forbidden") continue;
+      throw error;
+    }
+    result.push(item.value);
+  }
+  return result;
 }

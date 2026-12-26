@@ -4,9 +4,16 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@chrona/contracts": "workspace:*",
+    "typescript": "^5.9.3",
     "zod": "^4.6.6"
   },
   "exports": {
-    ".": "./src/runtime-config.ts"
+    ".": "./src/runtime-config.ts",
+    "./declarations": "./src/declarations.ts",
+    "./plan": "./src/plan.ts",
+    "./repository": "./src/repository.ts",
+    "./workspace": "./src/workspace.ts",
+    "./history": "./src/history.ts"
   }
 }

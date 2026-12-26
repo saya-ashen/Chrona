@@ -1,8 +1,8 @@
-import { storeTestModuleMaterial } from "./module-release-test-fixture";
+import { installTestModuleVersion, selectTestVersion, storeTestModuleMaterial } from "./module-release-test-fixture";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
-import type { AgentProviderRegistration } from "@chrona/contracts/steward";
+import type { AgentProviderRegistration, ProviderAdapter } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { callSync, kernelOrigin } from "../modules/module-calls";
 import { testProviderManifest, testProviderProcess } from "./test-provider-process";
@@ -17,6 +17,11 @@ type Fixture = { ports?: TestProviderPorts; install(workspaceId: string): Promis
 const fixtures = new WeakMap<StewardPorts["db"], Fixture>();
 const moduleName = "test-provider";
 
+export const admissionProvider: ProviderAdapter = {
+  name: "admission-provider", supportsRunModel: true,
+  async health() { return { available: true, sandboxed: false, error: null }; },
+  start() { throw new Error("Admission tests must not start a Provider operation"); },
+};
 
 /** Prepare fixture state without installing a module or taking over the kernel's agent namespace. */
 export function registerTestProvider(db: StewardPorts["db"]): StewardPorts["db"] {
@@ -62,6 +67,7 @@ export async function testProviderPorts<T extends TestProviderPorts>(ports: T): 
     const module = await ports.db.module.upsert({ where: { workspaceId_name: { workspaceId, name: moduleName } }, create: { workspaceId, name: moduleName, status: "active", activeHash: versionHash }, update: {} });
     if (module.activeHash !== versionHash || module.status !== "active") throw new Error("Test Provider module identity changed");
     await ports.db.moduleVersion.upsert({ where: { moduleId_hash: { moduleId: module.id, hash: versionHash } }, create: { moduleId: module.id, hash: versionHash, manifest: testProviderManifest, status: "approved", source: "user", intent: {}, report: {} }, update: {} });
+    if (!modules.has(module.id)) await selectTestVersion(ports, module.id, versionHash);
     modules.set(module.id, workspaceId);
     const provider = ports.provider;
     const declaration: AgentProviderRegistration = {
@@ -77,17 +83,14 @@ export async function testProviderPorts<T extends TestProviderPorts>(ports: T): 
   return ports;
 }
 
-export async function createTestAgentContext(db: StewardPorts["db"], workspaceId: string) {
+export async function createTestAgentContext(ports: StewardPorts, workspaceId: string) {
+  const { db } = ports;
   const module = await db.module.upsert({
     where: { workspaceId_name: { workspaceId, name: "context-test-owner" } },
-    create: { workspaceId, name: "context-test-owner", activeHash: "context-test-v1" }, update: {},
+    create: { workspaceId, name: "context-test-owner" }, update: {},
   });
-  await db.moduleVersion.upsert({
-    where: { moduleId_hash: { moduleId: module.id, hash: "context-test-v1" } },
-    create: {
-      moduleId: module.id, hash: "context-test-v1", status: "approved", source: "user", intent: {}, report: {},
-      manifest: { manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", keepAlive: true, effects: [], tests: ["test.ts"] },
-    }, update: {},
+  const hash = module.activeHash ?? await installTestModuleVersion(ports, module, {
+    manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", keepAlive: true, effects: [], tests: ["test.ts"],
   });
-  return db.agentContext.create({ data: { workspaceId, ownerId: "owner", moduleId: module.id, hash: "context-test-v1" } });
+  return db.agentContext.create({ data: { workspaceId, ownerId: "owner", moduleId: module.id, hash } });
 }

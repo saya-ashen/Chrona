@@ -30,6 +30,22 @@ export async function assertExternalModule(tx: Prisma.TransactionClient, workspa
   assertModuleOperation(row, operation);
   return row;
 }
+export async function assertNoPendingWork(db: Prisma.TransactionClient, module: { id: string; workspaceId: string; name: string }) {
+  if (await db.run.count({ where: { workspaceId: module.workspaceId, session: { moduleId: module.id },
+    OR: [{ status: { in: ["queued", "running"] } }, { stopStatus: "unknown" }] } })) {
+    throw new StewardError("conflict", "关联会话仍有排队、运行或停止待确认的工作，请先停止并核对结果");
+  }
+  if (await db.moduleInvocation.count({ where: { workspaceId: module.workspaceId, AND: [
+    { OR: [{ callerModuleId: module.id }, { target: module.name }] },
+    { OR: [{ status: { in: ["queued", "running", "waiting", "unknown"] } }, { reply: true, repliedAt: null }] },
+    // Removal settles the app's own pending decisions in the deletion transaction.
+    { NOT: { callerModuleId: module.id, status: 'waiting', targetIdentity: 'system:approvals', tool: 'request' } },
+  ] } })) throw new StewardError("conflict", "应用仍有未结束、结果未知的调用或未处理回调，请先核对调用结果");
+  if (await db.moduleCall.count({ where: { moduleId: module.id, OR: [{ status: { in: ["pending", "queued", "running", "waiting", "unknown"] } },
+    { status: "failed", error: { in: ["unknown", "internal"] } }] } }))
+    throw new StewardError("conflict", "应用仍有未核实的执行记录，请先核对已有结果");
+}
+
 /** New names are checked before any row/candidate is created, including an empty workspace. */
 export async function assertExternalName(tx: Prisma.TransactionClient, workspaceId: string, name: string, operation: ModuleOperation) {
   const row = await tx.module.findUnique({ where: { workspaceId_name: { workspaceId, name } } });

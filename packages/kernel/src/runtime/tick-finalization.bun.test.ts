@@ -1,3 +1,4 @@
+import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
 import { testProviderPorts } from "../__testing__/test-provider";
 import { expect, spyOn, test } from "bun:test";
 import "../modules/module-effects";
@@ -39,9 +40,9 @@ test.each([
   let runId: string | undefined;
   try {
     const workspaceId = (await db.workspace.create({ data: { name: "finalization" } })).id;
-    const module = await db.module.create({ data: { workspaceId, name: "fixture-app", activeHash: "hash", status: "active" } });
-    await db.moduleVersion.create({ data: { moduleId: module.id, hash: "hash", manifest: { manifestVersion: 1, version: "0.1.0", name: "fixture-app", entry: "index.ts", keepAlive: true, effects: [], uses: ["agent.run", "agent.read"], tests: ["test.ts"] }, status: "approved", source: "user", intent: {}, report: {} } });
-    const origin = { ...kernelOrigin(workspaceId), caller: { kind: "module" as const, module: module.name, moduleId: module.id, hash: "hash" } };
+    const module = await db.module.create({ data: { workspaceId, name: "fixture-app" } });
+    const hash = await installTestModuleVersion(ports, module, { manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", keepAlive: true, effects: [], uses: ["agent.run", "agent.read"], tests: ["test.ts"] });
+    const origin = { ...kernelOrigin(workspaceId), caller: { kind: "module" as const, module: module.name, moduleId: module.id, hash } };
     const run = (await callSync(ports, origin, "agent.run", { prompt: "Work once" }, { key: "run" })).output as { runId: string; contextId: string };
     runId = run.runId;
     expect((await tick()).failures).toEqual([]);
@@ -91,4 +92,4 @@ test.each([
     await rm(dataDir, { recursive: true, force: true });
     errors.mockRestore();
   }
-});
+}, 20_000); // Rejected completions wait for the runtime’s 5 s status poll.

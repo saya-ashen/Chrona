@@ -1,4 +1,6 @@
-import { moduleRuntimeParams, RUN_LIMITS } from "@chrona/contracts/steward";
+import type { Prisma } from "@chrona/db";
+import { moduleRuntimeParams, resolveSettings, RUN_LIMITS } from "@chrona/contracts/steward";
+import { publicationVerification, runtimeMembers } from "./generation-runtime";
 import { moduleModelSettings } from "../settings";
 import { CallError } from "./module-call-error";
 import type { ModuleCall, moduleCallReplySchema, ModuleEvent, ModuleManifest, moduleEventReplySchema } from "@chrona/contracts/steward";
@@ -32,8 +34,8 @@ export function isHandlerRejection(error: unknown, event: ModuleEvent) {
 export type Process = ReturnType<NonNullable<NonNullable<StewardPorts["sandbox"]>["startModule"]>>;
 export type Timers = Pick<typeof globalThis, "setTimeout" | "clearTimeout">;
 export type Options = { timers?: Timers; idleMs?: number; backoffMs?: number };
-export type DeliveryOptions = { private?: boolean; /** Observations keep only in-memory delivery identity. */ retainHistory?: boolean;
-  /** false: record the run, not its result. */ retainOutput?: boolean; chain?: string[]; path?: string[]; timeoutMs?: number; deadline?: number;
+export type DeliveryOptions = { private?: boolean; retainHistory?: boolean;
+  chain?: string[]; path?: string[]; timeoutMs?: number; deadline?: number;
   activationId?: string | null; beforeDelivery?: () => Promise<void>; dispatch?: (send: () => void) => Promise<void>;
   validateResult?: (result: unknown) => string | null; callerRunId?: string };
 function withRunDeadline(event: ModuleEvent, deadline: number): ModuleEvent {
@@ -89,7 +91,7 @@ function releaseWait(from: WaitNode, to: WaitNode) {
   else references!.set(to, count - 1);
 }
 export type Instance = {
-  moduleId: string; hash: string; activationId: string | null; manifest: ModuleManifest; scope: CallScope;
+  moduleId: string; hash: string; activationId: string | null; manifest: ModuleManifest; scope: CallScope; observedPublication?: string;
   independentCalls: Set<WaitNode>;
   barrier?: Delivery; deliveries: Map<Promise<Reply>, Delivery>; start?: Promise<void>; httpReady?: ReturnType<typeof moduleHttpReady>;
   process?: Process; channel?: Awaited<ReturnType<typeof createModuleChannel>>;
@@ -200,8 +202,6 @@ export function instanceStatus(instance: Instance | undefined, hash: string | nu
 }
 
 type ModuleEffects = {
-  rollbackFailedStart(context: import("./module-context").ModuleContext, moduleId: string, hash: string, activationId: string): Promise<{
-    rolledBack: boolean }>;
   handleModuleCall(ports: StewardPorts, scope: CallScope, call: ModuleCall): Promise<ReturnType<typeof moduleCallReplySchema.parse>>;
   pauseFailedModule(ports: StewardPorts, execution: { workspaceId: string; moduleId: string; hash: string; activationId: string | null;
     triggerId: string; firedAt: Date }, runId: string): Promise<void>;
@@ -216,9 +216,22 @@ export function moduleEffects() {
 
 /** Kernel ceilings bound requested event timeouts. */
 export async function eventLimits(ports: StewardPorts, manifest: ModuleManifest, workspaceId: string, requested?: number) {
-  const workspace = manifest.model ? await ports.db.workspace.findUniqueOrThrow({ where: { id: workspaceId } }) : null;
-  const ceiling = workspace && manifest.model ? moduleModelSettings(workspace.settings)?.eventTimeoutMs ?? RUN_LIMITS.jobTimeoutMs : RUN_LIMITS.jobTimeoutMs;
-  return { timeoutMs: Math.min(requested ?? ceiling, ceiling), params: moduleRuntimeParams(manifest) };
+  const rows = await ports.db.$queryRaw<{ id: string; settings: string }[]>`
+    SELECT p.id, json_set(coalesce(p.details->'$.applied.manifest.kernel', g.manifest->'kernel'), '$.moduleSettings',
+      coalesce(p.details->'$.applied.manifest.settings', g.manifest->'settings')) AS settings
+      FROM Workspace w JOIN Publication p ON p.workspaceId=w.id AND p.id=w.publicationId
+      JOIN Generation g ON g.workspaceId=w.id AND g.id=p.generationId WHERE w.id=${workspaceId}`;
+  const selected = rows.at(0);
+  if (!selected) throw new Error("No current generation");
+  const settings: unknown = JSON.parse(selected.settings);
+  const ceiling = manifest.model ? moduleModelSettings(settings)?.eventTimeoutMs ?? RUN_LIMITS.jobTimeoutMs : RUN_LIMITS.jobTimeoutMs;
+  return { timeoutMs: Math.min(requested ?? ceiling, ceiling), params: eventParameters(manifest, settings), publicationId: selected.id };
+}
+function eventParameters(manifest: ModuleManifest, settings: unknown) {
+  const saved = (settings as { moduleSettings?: Record<string, Record<string, unknown>> } | undefined)?.moduleSettings;
+  const params = moduleRuntimeParams(manifest);
+  if (manifest.settingsSchema) Object.assign(params, resolveSettings(manifest.settingsSchema, saved?.[manifest.name] ?? {}));
+  return params;
 }
 
 export async function validateTrigger(ports: StewardPorts, instance: Instance, event: ModuleEvent) {
@@ -243,8 +256,37 @@ export async function validateTrigger(ports: StewardPorts, instance: Instance, e
   }
 }
 
+/** Only evidence belonging to the selected publication can promote it. */
+export async function promoteStable(tx: Prisma.TransactionClient, workspaceId: string) {
+  const { publicationId, stableGenerationId } = await tx.workspace.findUniqueOrThrow({ where: { id: workspaceId },
+    select: { publicationId: true, stableGenerationId: true } });
+  if (!publicationId) return;
+  const publication = await tx.publication.findUniqueOrThrow({ where: { id: publicationId, workspaceId }, include: { generation: true } });
+  if (publication.generationId === stableGenerationId) return;
+  const [verification] = await publicationVerification(tx, workspaceId, [publication]);
+  if (verification.status !== "observed") return;
+  // Only approved, active members matching this publication's hash and schema can become stable.
+  const active = await runtimeMembers(tx, { workspaceId });
+  if (active.length !== verification.observations.length) return;
+  await tx.workspace.update({ where: { id: workspaceId, publicationId }, data: { stableGenerationId: publication.generationId } });
+}
+
+async function observePublication(ports: StewardPorts, instance: Instance, event: ModuleEvent, id: string) {
+  if (instance.observedPublication === id || event.trigger.kind !== "tool" ||
+    (instance.manifest.name === "web" && event.trigger.id === "page-set")) return;
+  await ports.db.$transaction(async tx => {
+    const changed = await tx.$executeRaw`UPDATE Publication SET observed=json_set(observed, ${"$." + instance.manifest.name}, ${instance.hash})
+      WHERE id=${id} AND id=(SELECT publicationId FROM Workspace WHERE id=${instance.scope.workspaceId})
+        AND EXISTS (SELECT 1 FROM Module WHERE id=${instance.moduleId} AND activeHash=${instance.hash} AND status='active'
+          AND runtimeHold IS NULL AND activationId=${instance.scope.receiverActivationId})
+        AND (SELECT activationId FROM ModuleActivation WHERE moduleId=${instance.moduleId} AND candidateHash=${instance.hash}
+          ORDER BY createdAt DESC, activationId DESC LIMIT 1) IS ${instance.activationId}`;
+    if (changed) await promoteStable(tx, instance.scope.workspaceId);
+  });
+  instance.observedPublication = id;
+}
 export async function recordEventResult(ports: StewardPorts, input: { instance: Instance; event: ModuleEvent; workspaceId: string; runId: string; reply: Reply;
-  private?: boolean; retainHistory?: boolean; retainOutput?: boolean; validateResult?: DeliveryOptions["validateResult"] }) {
+  publicationId?: string | null; private?: boolean; retainHistory?: boolean; validateResult?: DeliveryOptions["validateResult"] }) {
   const { instance, event, workspaceId, runId, reply, validateResult } = input;
   if ("error" in reply) throw staged(Object.assign(new Error(reply.error), { code: reply.errorCode, reason: reply.errorReason }), "handler");
   const outputError = validateResult?.(reply.result.result ?? null) ?? null;
@@ -253,8 +295,9 @@ export async function recordEventResult(ports: StewardPorts, input: { instance: 
       error: input.private ? "Private operation returned an invalid result" : outputError.slice(0, 1000) } });
     return false;
   }
-  if (input.retainHistory !== false) await ports.db.moduleRun.update({ where: { id: runId }, data: { exitCode: 0,
-    ...(input.retainOutput === false ? {} : { output: input.private ? {} : reply.result }) } });
+  if (input.retainHistory !== false) await ports.db.moduleRun.update({ where: { id: runId }, data: { exitCode: 0 } });
+  if (input.publicationId) await observePublication(ports, instance, event, input.publicationId).catch(() =>
+    console.error(JSON.stringify({ component: "module-supervisor", event: "publication_observation_failed", moduleId: instance.moduleId })));
   await recordModuleRecovery(ports, { workspaceId, moduleId: instance.moduleId, hash: instance.hash,
     activationId: instance.activationId, triggerId: triggerKey(event), runId }).catch(error => console.error(JSON.stringify({
     component: "module-supervisor", event: "recovery_diagnostic.persist_failed", moduleId: instance.moduleId, hash: instance.hash,

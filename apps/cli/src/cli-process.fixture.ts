@@ -21,7 +21,7 @@ export function cliTestEnv(root: string): NodeJS.ProcessEnv {
   };
 }
 
-export function spawnCli(root: string, env: NodeJS.ProcessEnv, entry: "run.ts" | "bun-entry.ts", ...args: string[]) {
+export function spawnCli(root: string, env: NodeJS.ProcessEnv, entry: "run.ts" | "bun-entry.ts" | "manager-entry.ts", ...args: string[]) {
   const child = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, entry), ...args], {
     cwd: root, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 12_000, killSignal: "SIGKILL",
   });

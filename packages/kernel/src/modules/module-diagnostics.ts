@@ -164,7 +164,7 @@ export async function recordModuleFailure(db: Db, input: FailureInput) {
 type RecoveryInput = { workspaceId: string; moduleId: string; hash: string; activationId: string | null; triggerId?: string; runId?: string };
 async function verifyEvolution(tx: Db, input: RecoveryInput, now: Date) {
   const { workspaceId, moduleId, hash, activationId, triggerId } = input;
-  if (!activationId || !triggerId) return;
+  if (!activationId || !triggerId || triggerId === "register" || triggerId === "activated") return;
   try { await updateModuleEvolution(tx, { workspaceId, moduleId, activationId, hash, capability: triggerId, now }); }
   catch (error) { console.error(JSON.stringify({ component: "module-diagnostics", event: "evolution_verification.persist_failed", moduleId,
     hash, error: diagnosticText(String(error), 300) })); }

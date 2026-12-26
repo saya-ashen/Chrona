@@ -1,11 +1,20 @@
 import { compileModuleOutput } from "@chrona/contracts/steward";
 import type { DeliveryStage } from "./module-supervisor-state";
-import type { RoutedTool, Tool } from "./module-call-types";
+import type { RoutedTool, Tool, Invocation as Row } from "./module-call-types";
 import type { SystemTool } from "./module-system-types";
 import type { Target } from "./module-call-target";
 import { parseInput, StewardError } from "../errors";
 import { validateToolArgs } from "./module-tool-contract";
 import { CallError, publicCallError, publicCallReason, type CallErrorCode } from "./module-call-error";
+
+const retainedAgentResults = new Set(["register", "run", "write", "stop"]);
+export function privateResult(row: Pick<Row, "target" | "targetIdentity" | "tool">) {
+  if (row.target === "agent") return !retainedAgentResults.has(row.tool);
+  if (row.target === "secrets") return ["get", "token", "authorize"].includes(row.tool);
+  if (row.target === "activity") return ["facts", "ack", "withdrawals"].includes(row.tool);
+  return row.targetIdentity.startsWith("local:");
+}
+export const hasStoredOutput = (row: Row) => row.output !== null || row.status === "succeeded" && !privateResult(row);
 
 /** A system module's errors as call errors: its own refusals keep their code. */
 export function systemError(error: unknown) {

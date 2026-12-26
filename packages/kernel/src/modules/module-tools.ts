@@ -1,5 +1,6 @@
 import { moduleToolContract } from "./module-tool-contract";
-import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { runtimeMembers } from "./generation-runtime";
+import type { Prisma } from "@chrona/db";
 import type { ModuleTool } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { StewardError } from "../errors";
@@ -20,27 +21,17 @@ function systemEntries(): Entry[] {
       manifest: { description: system.description, tools: visible }, tool, direct: true, system: true as const }));
   });
 }
-type ToolDirectory = Pick<StewardPorts["db"], "module" | "moduleVersion">;
-async function addModuleTools(db: ToolDirectory, modules: Awaited<ReturnType<StewardPorts["db"]["module"]["findMany"]>>,
-  tools: Entry[]) {
-  for (const module of modules) {
-    const version = await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: module.activeHash! } } });
-    if (version?.status !== "approved") continue;
-    const parsed = moduleManifestSchema.safeParse(version.manifest);
-    const visible = parsed.success ? parsed.data.tools.filter(tool => !isKernelOnlyTool(tool)) : [];
-    if (!parsed.success || !visible.length) continue;
+/** Public system tools and the selected runtime contracts, before audience checks. */
+export async function runToolEntries({ db }: { db: Prisma.TransactionClient }, workspaceId: string): Promise<Entry[]> {
+  const tools = systemEntries();
+  for (const { id, name, hash, manifest } of await runtimeMembers(db, { workspaceId })) {
+    const visible = manifest.tools.filter(tool => !isKernelOnlyTool(tool));
+    const module = { id, name, activeHash: hash };
     for (const tool of visible) {
-      const name = `m_${module.name.replaceAll("-", "_")}_${tool.name.replaceAll("-", "_")}`;
-      if (name.length > 64) continue;
-      tools.push({ name, module, manifest: { ...parsed.data, tools: visible }, tool, direct: false });
+      const key = "m_" + name.replaceAll("-", "_") + "_" + tool.name.replaceAll("-", "_");
+      if (key.length <= 64) tools.push({ name: key, module, manifest: { ...manifest, tools: visible }, tool, direct: false });
     }
   }
-}
-/** Public system tools and current approved application tools. Callers apply admission before selecting entries. */
-export async function runToolEntries({ db }: { db: ToolDirectory }, workspaceId: string): Promise<Entry[]> {
-  const modules = await db.module.findMany({ where: { workspaceId, status: "active", activeHash: { not: null } }, orderBy: [{ name: "asc" }, { id: "asc" }] });
-  const tools = systemEntries();
-  await addModuleTools(db, modules, tools);
   return tools;
 }
 async function ownerToolEntries(ports: StewardPorts, { workspaceId }: Scope) {
@@ -101,7 +92,7 @@ export async function callModuleTool(ports: StewardPorts, caller: Scope & { via?
   name: string, raw: unknown) {
   const resolved = (await ownerToolEntries(ports, caller)).find(tool => tool.name === name);
   if (!resolved) throw new StewardError("not_found", "Module tool not found");
-  if (!resolved.system) await audit(ports.db, { workspaceId: caller.workspaceId, actor: "user",
+  if (caller.key && !resolved.system) await audit(ports.db, { workspaceId: caller.workspaceId, actor: "user",
     kind: "module_tool_call", subjectId: resolved.module.id, details: { tool: name, via: caller.via ?? null } });
   return callSystemTool(ports, caller, resolved, raw);
 }

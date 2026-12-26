@@ -75,6 +75,7 @@ function ensureDirs() {
 }
 
 function ensureEnv(resourceDir: string) {
+  if (process.env.CHRONA_MANAGER_KERNEL) return;
   const envPath = join(getChronaConfigDir(), ".env");
   if (!existsSync(envPath)) {
     const examplePath = join(resourceDir, ".env.example");
@@ -124,10 +125,12 @@ export function applyStartOptions(options: ChronaStartOptions) {
   }
 }
 
+export function installationResources(resources: string) { return process.env.CHRONA_OFFLINE_RESOURCES ?? resources; }
+
 function withSetupPins(options: ChronaStartOptions, resources: string, interactive: boolean): ChronaStartOptions {
   if (options.loginLink || !(options.setup || options.implicitSetup && interactive)) return options;
   const setupPins = loadSetupPins(resources);
-  return setupPins ? { ...options, setupPins } : options;
+  return setupPins ? { ...options, setupPins, ...("chat" in setupPins && existsSync(join(resources, "setup/web.bundle")) && { setupRoot: join(resources, "setup") }) } : options;
 }
 
 export async function startChronaServer(bootServer: BootChronaServer, options: ChronaStartOptions = {}) {
@@ -137,7 +140,8 @@ export async function startChronaServer(bootServer: BootChronaServer, options: C
 
   const resourceDir = findResourceDir();
   const migrationsDir = resolveMigrationsDir(resourceDir);
-  const bundled = resolve(resourceDir, "modules");
+  const distribution = installationResources(resourceDir);
+  const bundled = resolve(distribution, "modules");
   if (existsSync(bundled)) process.env.CHRONA_BUNDLED_MODULE_RESOURCES = bundled;
   ensureEnv(resourceDir);
 
@@ -161,8 +165,8 @@ export async function startChronaServer(bootServer: BootChronaServer, options: C
   console.log("");
 
   const confirm = process.stdin.isTTY && process.stdout.isTTY ? confirmSetup : undefined;
-  const launch = withSetupPins(options, resourceDir, Boolean(confirm));
-  const booted = await bootServer(launch, confirm).catch(error => {
+  const launch = withSetupPins(options, distribution, Boolean(confirm));
+  const booted = await bootServer(launch, confirm && launch.setupRoot ? () => confirmSetup(true) : confirm).catch(error => {
     throw startupError(error, port, options.setup ? "chrona setup" : "chrona start");
   });
   if (booted === false) return;
@@ -182,11 +186,11 @@ export function startupError(error: unknown, port: number, command: string) {
   return new Error(`端口 ${port} 已被占用。请运行 ${command} --port ${alternative}，或先释放端口 ${port}。`, { cause: error });
 }
 
-async function confirmSetup() {
+async function confirmSetup(full = false) {
   const terminal = createInterface({ input: process.stdin, output: process.stdout });
   try {
-    console.log("应用会以当前系统用户的权限运行本地代码。应用审批不提供系统级沙箱隔离。请只安装来源可信的应用。");
-    const answer = (await terminal.question("将安装 Web 与应用商店以启动浏览器向导 [Y/n] ")).trim().toLowerCase();
+    console.log("应用会以当前系统用户的权限运行本地代码。应用审批不提供系统级沙箱隔离。请只安装来源可信的应用。确认后逐项检查并批准本次材料，检查通过后启用。");
+    const answer = (await terminal.question(full ? "将从发行包安装 Web、应用商店、Chat、Direct 和 Author（含应用构建和提交权限） [Y/n] " : "将安装 Web 与应用商店以启动浏览器向导 [Y/n] ")).trim().toLowerCase();
     return answer === "" || answer === "y" || answer === "yes";
   } finally { terminal.close(); }
 }
@@ -213,7 +217,7 @@ async function showBrowserEntry(options: ChronaStartOptions, appUrl: string, set
   }
 }
 
-async function waitUntilReady(appUrl: string) {
+export async function waitUntilReady(appUrl: string) {
   let ready = false;
   const deadline = Date.now() + 10_000;
   do {

@@ -2,185 +2,328 @@ import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { Prisma } from "@chrona/db/generated/prisma/client";
-import { listenPaths, moduleManifestSchema } from "@chrona/contracts/steward";
-import { redactSensitiveText } from "@chrona/logging/redaction";
+import { moduleManifestSchema, moduleVersionHashSchema } from "@chrona/contracts/steward";
 import { audit } from "../audit";
 import { withdrawApplicationRequests } from "../approvals";
-import { latestModuleEvolution, recordModuleActivation, updateModuleEvolution } from "./module-evolution";
-import { StewardError } from "../errors";
+import { recordModuleActivation } from "./module-evolution";
+import { moduleVersionGit } from "./module-context";
 import type { ModuleContext } from "./module-context";
 import { assertExternalModule, assertModuleOperation } from "./module-identity";
-import { pauseIn } from "./module-status";
-import { ActivationConflict, assertCompatible, compatibilityError } from "./module-compatibility";
-import { fenceAgentModuleIn, abortDrainedAgentRuns } from "../agent/module-drain";
+import { publishFiles } from "./config-workspace";
+import { currentRelease, recoveryTarget, withConfiguration, closePublication } from "./generation-runtime";
+import { installedGeneration, evaluateTarget, storedConfiguration, commitGeneration, projectTargetSettings, buildManagedChange,
+  readConfiguration, contractDigest, runtimeProjection,
+  type GenerationManifest } from "./generation-store";
+export { installedGeneration } from "./generation-store";
+import { ActivationConflict, assertGenerationCompatibility } from "./module-compatibility";
 import { assertExecutionModuleIdle } from "../execution/execution-module-guard";
+import { trialPages } from "./generation-trial";
+import { assertNoPendingWork } from "./module-identity";
+import { isDeepStrictEqual } from "node:util";
 import { ensureVersionMaterial } from "./module-source";
 import { removeObsoleteTimers } from "../timers/timer-delivery";
 
 export async function activateIn(context: ModuleContext, tx: Prisma.TransactionClient, { moduleId, hash, reason, dataHandling }: {
   moduleId: string; hash: string; reason: "activate" | "rollback"; dataHandling?: string }) {
-  const { activeHash: previousHash } = await switchActiveIn(context, tx, moduleId, hash, { preservePause: reason === "activate", operation: reason });
-  const previousOutcome = reason === "rollback" && previousHash ? await latestModuleEvolution(tx, context.workspaceId, moduleId, previousHash) : null;
-  if (previousOutcome && previousHash) await updateModuleEvolution(tx, { workspaceId: context.workspaceId, moduleId,
-    activationId: previousOutcome.activationId, hash: previousHash, status: "rolled-back", expectedCurrentHash: hash, ...(dataHandling ? {
-    dataHandling } : {}), nextAction: `代码已切回 ${hash.slice(0, 12)}；${dataHandling ?? "本次恢复未恢复旧数据快照。"}`, now: context.ports.now() });
-  const activation = await recordModuleActivation(context, tx, {
-    moduleId, previousHash, hash,
-    dataHandling: dataHandling ?? (reason === "rollback" ? `恢复到已批准版本 ${hash.slice(0, 12)}；本次未恢复旧数据快照。` : undefined),
-    ...(reason === "rollback" ? { rollback: { attempted: false, result: "blocked", reason: "恢复目标不会自动继续回滚，避免版本来回切换。" } } as const : {}),
-  });
-  await audit(tx, { workspaceId: context.workspaceId, actor: "chrona", kind: `module_${reason}`, subjectId: moduleId, details: { hash,
-    previousHash, activationId: activation.activationId } });
+  const { name } = await assertExternalModule(tx, context.workspaceId, moduleId, reason);
+  const target = await buildManagedChange(context, tx, name, { hash });
+  const { outcomes } = await activateGenerationIn(context, tx, target.id, { admission: { moduleIds: [moduleId], dataHandling } });
+  const activation = outcomes.find(item => item.moduleId === moduleId);
+  if (!activation) throw new ActivationConflict("Admission did not select the approved application");
+  await audit(tx, { workspaceId: context.workspaceId, actor: "chrona", kind: `module_${reason}`, subjectId: moduleId,
+    details: { hash, previousHash: activation.previousHash, activationId: activation.activationId } });
   return activation;
 }
-async function assertListenAvailable(tx: Prisma.TransactionClient, moduleId: string, manifest: ReturnType<typeof moduleManifestSchema.parse>) {
-  if (!manifest.listen) return;
-  for (const other of await tx.module.findMany({ where: { id: { not: moduleId }, status: "active", activeHash: { not: null } } })) {
-    const active = await tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: other.id, hash: other.activeHash! } } });
-    const listen = moduleManifestSchema.shape.listen.parse((active?.manifest as { listen?: unknown } | undefined)?.listen);
-    const taken = listenPaths({ listen }).find(path => listenPaths(manifest).includes(path));
-    if (taken) throw new ActivationConflict(`${taken} is served by module ${other.name}`);
+export async function reinstallIn(context: ModuleContext, tx: Prisma.TransactionClient, moduleId: string, hash: string) {
+  const module = await assertExternalModule(tx, context.workspaceId, moduleId, "install");
+  if (module.activeHash || module.dataSchema === null) throw new ActivationConflict("Expected a previously removed application");
+  const target = await buildManagedChange(context, tx, module.name, { hash });
+  await activateGenerationIn(context, tx, target.id, { managed: "user" });
+  return { moduleId, status: "active" as const };
+}
+
+type Manifest = ReturnType<typeof moduleManifestSchema.parse>;
+async function assertResourceContinuity(tx: Prisma.TransactionClient, moduleId: string, hash: string | null, manifest: Manifest) {
+  if (!hash) return;
+  const row = await tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } }, select: { manifest: true } });
+  const previous = moduleManifestSchema.safeParse(row?.manifest).data;
+  if (!previous || previous.data.schema !== manifest.data.schema) return;
+  for (const [name, spec] of Object.entries(previous.storage ?? {})) {
+    const next = manifest.storage?.[name];
+    if (next?.kind !== spec.kind || spec.kind === "tree" && !isDeepStrictEqual(spec, next)) {
+      throw new ActivationConflict(`Resource ${name} requires a data schema transition`);
+    }
   }
 }
-/** Switches an approved version and returns the pre-switch row for activation history. */
-export async function switchActiveIn(context: ModuleContext, tx: Prisma.TransactionClient, moduleId: string, hash: string, {
-  preservePause = true, operation = "activate" }: { preservePause?: boolean; operation?: "activate" | "rollback" } = {}) {
-  const { workspaceId } = context;
-  const module = await assertExternalModule(tx, workspaceId, moduleId, operation);
-  if (module.activeHash !== hash) await assertExecutionModuleIdle(tx, moduleId);
-  const version = await tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } } });
-  if (!version || version.status !== "approved") throw new StewardError("conflict", "Module version is not approved");
-  const manifest = moduleManifestSchema.parse(version.manifest);
-  await assertCompatible(tx, workspaceId, manifest.name, manifest);
-  await assertListenAvailable(tx, moduleId, manifest);
-  await ensureVersionMaterial(context, version, { prepare: false });
+async function writeSelectionIn(context: ModuleContext, tx: Prisma.TransactionClient,
+  { current: module, hash, manifest, paused, runtimeHold }: Awaited<ReturnType<typeof recoveryMember>>) {
+  const { workspaceId } = context, moduleId = module.id;
   if (module.activeHash !== hash) {
     await withdrawApplicationRequests(tx, module, 'Requesting application version changed', context.ports.now());
     await removeObsoleteTimers(tx, workspaceId, moduleId, hash);
+    await tx.agentProvider.deleteMany({ where: { workspaceId, moduleId, hash: { not: hash } } });
   }
-  await tx.module.update({ where: { id: moduleId }, data: { activeHash: hash, status: "active", ...(module.activeHash !== hash ? {
+  await tx.module.update({ where: { id: moduleId }, data: { activeHash: hash, dataSchema: manifest.data.schema,
+    status: paused ? "paused" : "active", runtimeHold,
+    ...(module.activeHash !== hash || (!paused && module.status === "paused") ? {
     activationId: randomUUID(), executionFenceAt: null } : {}) } });
-  if (preservePause && module.status === "paused") await pauseIn(context, tx, moduleId, { source: "chrona", reason: "版本切换保留原停用状态" });
-  return module;
-}
-type AutomaticRollbackInput = { tx: Prisma.TransactionClient; workspaceId: string; moduleId: string; hash: string; previousHash: string;
-  moduleSchema: number; current: NonNullable<Awaited<ReturnType<typeof latestModuleEvolution>>> };
-function automaticRollbackDataError(candidate: ReturnType<typeof moduleManifestSchema.parse>,
-  previous: ReturnType<typeof moduleManifestSchema.parse>, moduleSchema: number, current: AutomaticRollbackInput["current"]) {
-  const migrated = current.checks.continuity && typeof current.checks.continuity === "object" && "migrated" in current.checks.continuity &&
-    current.checks.continuity.migrated === true;
-  return candidate.data.schema !== previous.data.schema || candidate.data.schema !== moduleSchema ||
-    migrated ? "Data schema changed or migration was recorded; automatic code rollback is unsafe." : null;
-}
-async function automaticRollbackVersionError(input: AutomaticRollbackInput) {
-  const { tx, moduleId, hash, previousHash, moduleSchema, current } = input;
-  const [candidateRow, previousRow] = await Promise.all([
-    tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } } }),
-    tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash: previousHash } } }),
-  ]);
-  if (!candidateRow || candidateRow.status !== "approved" || !previousRow ||
-    previousRow.status !== "approved") return "Candidate or rollback target is not an approved version.";
-  const candidate = moduleManifestSchema.safeParse(candidateRow.manifest).data, previous = moduleManifestSchema.safeParse(previousRow.manifest).data;
-  if (!candidate || !previous) return "Candidate or rollback target manifest is invalid.";
-  return automaticRollbackDataError(candidate, previous, moduleSchema, current) ?? compatibilityError(tx, input.workspaceId, previous.name, previous);
-}
-async function automaticRollbackMigrationError(tx: Prisma.TransactionClient, workspaceId: string, moduleId: string, hash: string) {
-  const migration = await tx.moduleMigration.findFirst({ where: { moduleId, module: { workspaceId } }, select: { hash: true } });
-  return migration?.hash === hash ? "This activation used migration or restore." : null;
-}
-async function automaticRollbackEligibility(input: AutomaticRollbackInput) {
-  const { tx, workspaceId, moduleId, hash } = input;
-  const versionError = await automaticRollbackVersionError(input);
-  if (versionError) return versionError;
-  const migrationError = await automaticRollbackMigrationError(tx, workspaceId, moduleId, hash);
-  if (migrationError) return migrationError;
-  return null;
-}
-async function automaticRollbackTarget(tx: Prisma.TransactionClient, context: ModuleContext, moduleId: string, hash: string,
-  current: NonNullable<Awaited<ReturnType<typeof latestModuleEvolution>>>) {
-  if (current.observedCapabilities.length) return { reason: "A successful capability was already verified." };
-  const module = await tx.module.findFirst({ where: { id: moduleId, workspaceId: context.workspaceId } });
-  if (!module || module.status !== "active" || module.activeHash !== hash) return {
-    reason: "Module is paused, migrating, removed, or its active hash changed." };
-  assertModuleOperation(module, "rollback");
-  if (!current.previousHash) return { reason: "No previously approved version exists for a first installation." };
-  return { moduleSchema: module.dataSchema, previousHash: current.previousHash };
-}
-/** Only a process start failure before any event can qualify; all switch checks and the version change share one transaction. */
-export async function rollbackFailedStart(context: ModuleContext, moduleId: string, hash: string, activationId: string) {
-  const { workspaceId, ports } = context, now = ports.now();
-  // Commit the exact eligible activation's fence before attempting a switch that may need to drain.
-  const drained = await ports.db.$transaction(async tx => {
-    await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${workspaceId}`;
-    const current = await latestModuleEvolution(tx, workspaceId, moduleId, hash);
-    if (!current || current.activationId !== activationId || current.status !== "failed" || current.rollback.attempted ||
-      current.rollback.reason?.startsWith("恢复目标不会自动继续回滚")) return;
-    const target = await automaticRollbackTarget(tx, context, moduleId, hash, current);
-    if (target.reason) return;
-    if (await automaticRollbackEligibility({ tx, workspaceId, moduleId, hash, previousHash: target.previousHash!,
-      moduleSchema: target.moduleSchema!, current })) return;
-    return { ...await fenceAgentModuleIn(ports, tx, workspaceId, moduleId), previousHash: target.previousHash! };
-  });
-  try {
-    if (drained) {
-      await abortDrainedAgentRuns(ports, workspaceId, drained.runIds);
-      const previous = await ports.db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash: drained.previousHash } } });
-      if (previous?.status === "approved") await ensureVersionMaterial(context, previous);
-    }
-    return await commitAutomaticRollback(context, moduleId, hash, activationId, now);
-  } catch (error) { return recordAutomaticRollbackFailure(context, moduleId, hash, activationId, error); }
 }
 
-function commitAutomaticRollback(context: ModuleContext, moduleId: string, hash: string, activationId: string, now: Date) {
-  const { workspaceId, ports } = context;
-  return ports.db.$transaction(async tx => {
-    const current = await latestModuleEvolution(tx, workspaceId, moduleId, hash);
-    const deny = async (reason: string) => {
-      if (current?.activationId === activationId) await updateModuleEvolution(tx, { workspaceId, moduleId, activationId, hash, now,
-        rollback: { attempted: false, result: "blocked", reason } });
-      return { rolledBack: false, reason };
-    };
-    if (!current || current.activationId !== activationId) return { rolledBack: false, reason: "Activation changed or no current failure record." };
-    if (current.status !== "failed") return deny("No current unverified start failure permits automatic rollback.");
-    if (current.rollback.attempted) return { rolledBack: false, reason: current.rollback.reason ?? "Rollback was already attempted." };
-    if (current.rollback.reason?.startsWith("恢复目标不会自动继续回滚")) return { rolledBack: false, reason: current.rollback.reason };
-    const target = await automaticRollbackTarget(tx, context, moduleId, hash, current);
-    if (target.reason) return deny(target.reason);
-    const previousHash = target.previousHash!, moduleSchema = target.moduleSchema!;
-    const eligibilityError = await automaticRollbackEligibility({ tx, workspaceId, moduleId, hash, previousHash, moduleSchema, current });
-    if (eligibilityError) return deny(eligibilityError);
-    const attempted = await updateModuleEvolution(tx, { workspaceId, moduleId, activationId, hash, now, rollback: { attempted: true,
-      result: "blocked", reason: "A single automatic rollback attempt is in progress." } });
-    if (!attempted) return { rolledBack: false, reason: "Activation changed before rollback." };
-    await switchActiveIn(context, tx, moduleId, previousHash);
-    await updateModuleEvolution(tx, { workspaceId, moduleId, activationId, hash, status: "rolled-back", expectedCurrentHash: previousHash, now,
-      rollback: { attempted: true, result: "succeeded", reason: `Restored approved code ${previousHash.slice(0,
-        12)}; data and delivery evidence were preserved.` },
-      dataHandling: "仅切换到已批准旧代码；未改动当前数据或投递记录，未重放外部效果。",
-      nextAction: `已恢复旧代码 ${previousHash.slice(0, 12)}。已保留当前数据与投递记录；外部已产生效果不会撤销或重放。` });
-    const restored = await recordModuleActivation(context, tx, { moduleId, previousHash: hash, hash: previousHash,
-      dataHandling: "自动恢复到已批准旧代码；当前数据与投递记录保留，未重放外部效果。",
-      rollback: { attempted: false, result: "blocked", reason: "恢复目标不会自动继续回滚，避免版本来回切换。" } });
-    await audit(tx, { workspaceId, actor: "chrona", kind: "module_rollback", subjectId: moduleId, details: { hash: previousHash,
-      failedHash: hash, activationId, restoredActivationId: restored.activationId, automatic: true } });
-    return { rolledBack: true, reason: "Automatic code rollback succeeded; current data and delivery evidence were preserved." };
-  });
-}
-
-async function recordAutomaticRollbackFailure(context: ModuleContext, moduleId: string, hash: string, activationId: string, error: unknown) {
-  const { workspaceId, ports } = context;
-  const reason = `Rollback attempt failed without changing data: ${redactSensitiveText(String(error), 300)}`;
-  console.error(JSON.stringify({ component: "module-generation", event: "rollback.failed", moduleId, activationId, error: reason }));
-  try {
-    await ports.db.$transaction(tx => updateModuleEvolution(tx, { workspaceId, moduleId, activationId, hash, status: "failed",
-      now: ports.now(), rollback: { attempted: true, result: "blocked", reason }, nextAction: "自动代码切换失败；候选版本仍为当前版本，请人工检查诊断并恢复。" }));
-  } catch (recordError) {
-    console.error(JSON.stringify({ component: "module-generation", event: "rollback.failure_record_failed", moduleId, activationId,
-      error: redactSensitiveText(String(recordError), 300) }));
+type RecoverySelection = { name: string; hash: string; resume: boolean; disable?: boolean; detach?: boolean };
+async function disableSelection(context: ModuleContext, tx: Prisma.TransactionClient, item: RecoverySelection) {
+  const current = await tx.module.findUniqueOrThrow({ where: { workspaceId_name: { workspaceId: context.workspaceId, name: item.name } } });
+  assertModuleOperation(current, "disable");
+  await assertExecutionModuleIdle(tx, current.id);
+  if (current.status === "migrating") throw new ActivationConflict("Module is migrating");
+  if (item.detach) {
+    await assertNoPendingWork(tx, current);
+    await withdrawApplicationRequests(tx, current, "Application left the generation", context.now());
+    await tx.agentProvider.deleteMany({ where: { workspaceId: context.workspaceId, moduleId: current.id } });
   }
-  return { rolledBack: false, reason };
+  await tx.module.update({ where: { id: current.id }, data: { status: "paused", runtimeHold: null, activeHash: item.detach ? null : item.hash,
+    activationId: randomUUID() } });
+  return { name: current.name, previousHash: current.activeHash, previousStatus: current.status, hash: item.detach ? null : item.hash, disabled: true };
+}
+function checkRecovery(current: { name: string; dataSchema: number | null }, manifest: Manifest, previous: Manifest) {
+  if (manifest.name !== current.name || manifest.data.schema !== current.dataSchema)
+    throw new ActivationConflict("Recovery requires the same application and data schema");
+  if (!isDeepStrictEqual(previous.storage, manifest.storage)) throw new ActivationConflict("Recovery requires unchanged resource bindings");
+}
+function checkOnlineTransition(online: boolean, manifest: Manifest, previous: Manifest) {
+  if (online && !(manifest.stateless && previous.stateless)) throw new ActivationConflict("Use a maintenance switch for stateful applications");
+}
+async function recoveryMember(tx: Prisma.TransactionClient, selection: RecoverySelection, options: Transition,
+  { version, manifest, enabled }: Awaited<ReturnType<typeof checkRetained>>[number]) {
+  const current = version.module;
+  assertModuleOperation(current, "rollback");
+  await assertExecutionModuleIdle(tx, current.id);
+  const initial = !current.activeHash && current.dataSchema === null && current.status === "active" && (version.intent as Prisma.JsonObject).prepare;
+  if (initial || options.admission?.moduleIds.includes(current.id)) {
+    await assertResourceContinuity(tx, current.id, current.activeHash, manifest);
+  } else {
+    if (current.status !== (selection.resume ? "paused" : "active")) throw new ActivationConflict("Check activation status and explicit resume");
+    const previous = current.activeHash && current.activeHash !== version.hash ? moduleManifestSchema.parse((await tx.moduleVersion.findFirstOrThrow({
+      where: { moduleId: current.id, hash: current.activeHash, status: "approved" } })).manifest) : manifest;
+    checkOnlineTransition(!!options.onlineActor, manifest, previous);
+    checkRecovery(current, manifest, previous);
+  }
+  return { current, manifest, enabled, hash: version.hash, ...selectedStatus(current, enabled, options) };
 }
 
+/** Stopped-service recovery, or a restricted online transition between independent instances. */
+type Activation = { draft?: string; restart?: string[]; operationId?: string; onlineActor?: string;
+  managedBase?: string; planId?: string; configured?: string[] };
+type Transition = Activation & { trial?: Awaited<ReturnType<typeof trialPages>>;
+  managed?: string; removing?: string; releaseHolds?: boolean; admission?: { moduleIds: string[]; dataHandling?: string } };
+export async function generationTrial(context: ModuleContext, id: string) {
+  const { workspaceId, db } = context;
+  const { manifest } = await recoveryTarget(db, workspaceId, id);
+  const enabled = Object.fromEntries(manifest.selected.filter(item => item.enabled).map(item => [item.name, item.hash]));
+  const trial = manifest.trial ? await trialPages(context, enabled, manifest.settings) : undefined;
+  return { manifest, trial };
+}
+export async function activateGeneration(context: ModuleContext, id: string, expected?: string, options: Activation = {}) {
+  const { workspaceId, db } = context;
+  const baseline = expected ?? (await installedGeneration(db, workspaceId)).baseline;
+  const { trial } = await generationTrial(context, id);
+  const transition = { ...options, trial, releaseHolds: !options.planId };
+  const { outcomes: _, ...result } = await db.$transaction(tx => activateGenerationIn(context, tx, id, transition, baseline), { timeout: 60_000 });
+  return result;
+}
+export async function activateGenerationIn(context: ModuleContext, tx: Prisma.TransactionClient, id: string, options: Transition, expected?: string) {
+  const { workspaceId } = context;
+  const row = await recoveryTarget(tx, workspaceId, id);
+  const { manifest } = row;
+  await readConfiguration(context, row.digest);
+  const state = await installedGeneration(tx, workspaceId), baseline = expected ?? state.baseline;
+  if (baseline !== state.baseline) throw new ActivationConflict("Installed generation changed");
+  const selections = historicalSelections(state.modules, manifest, options);
+  if (manifest.trial && !options.trial) throw new ActivationConflict("Missing isolated trial");
+  const meta = publicationMetadata(id, manifest, options);
+  if (state.publicationId) await closePublication(tx, workspaceId, state.publicationId);
+  const projection = await projectMembers(context, tx, selections, options, { manifest, revision: row.revision });
+  await checkActivation(tx, context, state, options, id);
+  const files = await publishFiles(context, tx, row, { historical: !options.managed && !options.admission && !options.planId, draft: options.draft });
+  const history = row.checksum ? { ...files, applied: { digest: row.digest, manifest, revision: row.revision, checksum: row.checksum } } : files;
+  return finishActivation(context, tx, projection, { ...meta, state, admission: options.admission, history });
+}
+export async function applySettings(context: ModuleContext, snapshot: import("@chrona/runtime-config/declarations").Snapshot,
+  lock: Record<string, string>, expected: string, options: Activation) {
+  const current = await currentRelease(context.db, context.workspaceId);
+  if (!current) throw new ActivationConflict("No active generation");
+  const { kernelLock } = await storedConfiguration(context, current.digest);
+  const target = await evaluateTarget(context, snapshot, lock, context.db, { trial: !!current.manifest.trial, kernelLock });
+  return context.db.$transaction(tx => applySettingsIn(context, tx, target, options, expected), { timeout: 60_000 });
+}
+
+export async function applySettingsIn(context: ModuleContext, tx: Prisma.TransactionClient,
+  target: Awaited<ReturnType<typeof evaluateTarget>>, options: Transition, expected?: string) {
+  const { workspaceId } = context;
+  const state = await installedGeneration(tx, workspaceId);
+  if (expected !== undefined && state.baseline !== expected) throw new ActivationConflict("Installed generation changed");
+  const current = await currentRelease(tx, workspaceId);
+  const { manifest, digest, revision } = target;
+  if (!current || !sameSoftware(current.manifest, manifest)) throw new ActivationConflict("Changing software requires a generation");
+  await checkActivation(tx, context, state, { ...options, planId: undefined }, target.id);
+  const selections = historicalSelections(state.modules, manifest, options);
+  if (selections.length) await projectMembers(context, tx, selections, { ...options, onlineActor: undefined }, target);
+  else await projectTargetSettings(tx, workspaceId, manifest, revision);
+  for (const name of new Set(options.restart)) {
+    const member = state.modules.find(item => item.name === name);
+    if (!member) continue;
+    await assertExecutionModuleIdle(tx, member.id);
+    await tx.module.update({ where: { id: member.id }, data: { activationId: randomUUID() } });
+  }
+  const where = { id: current.publicationId };
+  const publication = await tx.publication.findUniqueOrThrow({ where });
+  const applied = { manifest, digest, revision, checksum: target.id };
+  const details = { ...publication.details as Prisma.InputJsonObject, applied };
+  const { baseline } = await runtimeProjection(tx, workspaceId);
+  await publishFiles(context, tx, target, { settings: true, draft: options.draft });
+  await tx.publication.update({ where, data: { details, baseline } });
+  return { generationId: current.id, baseline, changes: selections, status: selectionStatus(0, selections.filter(item => item.disable).length) };
+}
+function sameSoftware(left: GenerationManifest, right: GenerationManifest) {
+  return left.selected.length === right.selected.length && left.selected.every((item, index) =>
+    item.name === right.selected[index]!.name && item.hash === right.selected[index]!.hash);
+}
+function publicationMetadata(id: string, manifest: GenerationManifest, options: Transition) {
+  const { onlineActor, planId = id, operationId = randomUUID() } = options;
+  const configured = (options.configured ?? Object.keys(manifest.settings)).filter(name =>
+    manifest.selected.some(item => item.name === name && item.enabled));
+  const source = onlineActor ? "online" : options.managed ?? (options.admission && !options.planId ? "managed" : "cli");
+  const { trial } = options;
+  return { id, onlineActor, operationId, configured, source, trial, planId };
+}
+async function projectMembers(context: ModuleContext, tx: Prisma.TransactionClient, selections: RecoverySelection[], options: Transition,
+  { manifest, revision }: { manifest: GenerationManifest; revision: string }) {
+  const { workspaceId } = context;
+  const retained = await checkRetained(context, tx, manifest, selections);
+  await assertGenerationCompatibility(context, tx, retained.filter(item => item.enabled), options.trial);
+  const members = [];
+  for (const item of retained) {
+    const selection = selections.find(change => change.name === item.manifest.name);
+    if (selection && !selection.disable) members.push(await recoveryMember(tx, selection, options, item));
+  }
+
+  // All readers outside the transaction see the old combination until every guard has succeeded.
+  for (const member of members) await writeSelectionIn(context, tx, member);
+  const disabled = [];
+  for (const item of selections.filter(selection => selection.disable)) disabled.push(await disableSelection(context, tx, item));
+  await projectTargetSettings(tx, workspaceId, manifest, revision);
+  return { members, disabled };
+}
+async function finishActivation(context: ModuleContext, tx: Prisma.TransactionClient,
+  { members, disabled }: Awaited<ReturnType<typeof projectMembers>>,
+  { id, onlineActor, operationId, configured, source, trial, planId, state, admission, history }:
+    ReturnType<typeof publicationMetadata> & { state: Awaited<ReturnType<typeof installedGeneration>>; admission?: Transition["admission"]; history: { commit?: string } }) {
+  const outcomes = [];
+  for (const member of members) {
+    const { current, hash } = member;
+    const outcome = await recordModuleActivation(context, tx, { moduleId: current.id, previousHash: current.activeHash, hash,
+      dataHandling: admission?.moduleIds.includes(current.id) ? admission.dataHandling : undefined });
+    outcomes.push(outcome);
+  }
+  const changes = [...disabled, ...members.map(({ current, hash }) => ({ name: current.name, previousHash: current.activeHash,
+    previousStatus: current.status, hash }))];
+  const details = { source, ...history, baseline: state.baseline, changes, planId, configured, ...(trial ? { trial } : {}) };
+  const result = await commitGeneration(tx, context, state, { operationId, actorKey: onlineActor ?? "user", details, generationId: id });
+  return { ...result, outcomes, changes, status: selectionStatus(members.filter(item => item.enabled).length + configured.length, disabled.length) };
+}
+/** A failed recovery must roll back independently of the already committed runtime pause. */
+export async function recoverStable(context: ModuleContext, failed: { moduleId: string; hash: string; publicationId: string }) {
+  const { workspaceId, db } = context;
+  return db.$transaction(async tx => {
+    const state = await installedGeneration(tx, workspaceId), id = state.stableGenerationId;
+    if (!id || id === state.generationId || state.publicationId !== failed.publicationId) return;
+    const current = await tx.publication.findUniqueOrThrow({ where: { id: failed.publicationId, workspaceId }, include: { generation: true } });
+    const { manifest: target } = await recoveryTarget(tx, workspaceId, id);
+    const active = withConfiguration(current.generation, current.details).manifest;
+    if (!safeRecoveryShape(active, target) || state.modules.length !== target.selected.length) return;
+    const member = state.modules.find(item => item.id === failed.moduleId);
+    if (member?.status !== "paused" || member.activeHash !== failed.hash) return;
+    if (!target.selected.some(item => item.name === member.name && item.enabled && item.hash !== failed.hash)) return;
+    await checkRecoveryWork(tx, state.modules, active, target, { moduleId: failed.moduleId, workspaceId });
+    return activateGenerationIn(context, tx, id, { onlineActor: "chrona:stable-recovery", releaseHolds: true }, state.baseline);
+  });
+}
+function safeRecoveryShape(from: GenerationManifest, to: GenerationManifest) {
+  return !to.trial && isDeepStrictEqual(from.kernel, to.kernel) && isDeepStrictEqual(from.settings, to.settings) &&
+    from.selected.length === to.selected.length && from.selected.every((item, index) => {
+      const target = to.selected[index]!;
+      return item.name === target.name && item.enabled === target.enabled && (item.enabled || item.hash === target.hash);
+    });
+}
+async function checkRecoveryWork(tx: Prisma.TransactionClient, modules: Awaited<ReturnType<typeof installedGeneration>>["modules"],
+  active: GenerationManifest, target: GenerationManifest, failed: { moduleId: string; workspaceId: string }) {
+  for (const [index, item] of active.selected.entries()) {
+    const module = modules.find(row => row.name === item.name);
+    if (!module || module.activeHash !== item.hash || module.status !== (item.enabled && module.id !== failed.moduleId ? "active" : "paused")) {
+      throw new ActivationConflict("Runtime diverged during recovery");
+    }
+    if (item.hash !== target.selected[index]!.hash) await assertNoPendingWork(tx, { ...module, workspaceId: failed.workspaceId });
+  }
+}
+function selectionStatus(changed: number, disabled: number) {
+  if (changed) return "awaiting-verification" as const;
+  return disabled ? "disabled" as const : "configured" as const;
+}
+async function checkActivation(tx: Prisma.TransactionClient, context: ModuleContext,
+  before: Awaited<ReturnType<typeof installedGeneration>>, options: Activation, id: string) {
+  if (options.planId && before.generationId === id) throw new ActivationConflict("Revision already selected");
+  if (options.managedBase && before.generationId) {
+    const prior = await currentRelease(tx, context.workspaceId);
+    if (prior?.revision !== options.managedBase) throw new ActivationConflict("Use a managed change or publish the complete source from the host CLI");
+  }
+}
+async function checkRetained(context: ModuleContext, tx: Prisma.TransactionClient, manifest: GenerationManifest,
+  changes: RecoverySelection[]) {
+  const retained = [];
+  for (const target of manifest.selected) {
+    const { name, enabled } = target;
+    const hash = moduleVersionHashSchema.parse(target.hash);
+    const version = await tx.moduleVersion.findFirstOrThrow({ where: { hash, status: "approved",
+      module: { workspaceId: context.workspaceId, name } }, include: { module: true } });
+    const spec = moduleManifestSchema.parse(version.manifest);
+    if (contractDigest(spec) !== target.contract || (moduleVersionGit(version)?.runtimeDigest ?? hash) !== target.artifact) {
+      throw new ActivationConflict("Historical material changed");
+    }
+    if (spec.name !== name || spec.data.schema !== target.schema) throw new ActivationConflict("Historical runtime contract changed");
+    const changed = changes.some(change => change.name === name && !change.disable);
+    if (!changed && version.module.dataSchema !== target.schema) throw new ActivationConflict("Application data schema changed");
+    await ensureVersionMaterial(context, version, { prepare: false });
+    retained.push({ manifest: spec, version, enabled });
+  }
+  return retained;
+}
+function checkDetach(options: Transition, name: string) {
+  if (!options.planId && (options.admission || options.managed) && name !== options.removing) throw new ActivationConflict("Undeclared active application: " + name);
+}
+function selectedStatus(current: { runtimeHold: string | null }, enabled: boolean, options: Transition) {
+  const runtimeHold = enabled && !options.releaseHolds ? current.runtimeHold : null;
+  return { paused: !enabled || !!runtimeHold, runtimeHold };
+}
+function historicalSelections(modules: Awaited<ReturnType<typeof installedGeneration>>["modules"], manifest: GenerationManifest, options: Transition) {
+  const selections: RecoverySelection[] = [];
+  for (const current of modules) if (!manifest.selected.some(target => target.name === current.name)) {
+    checkDetach(options, current.name);
+    selections.push({ name: current.name, hash: current.activeHash!, resume: false, disable: true, detach: true });
+  }
+  for (const target of manifest.selected) {
+    const current = modules.find(item => item.name === target.name);
+    if (!current) {
+      selections.push({ name: target.name, hash: target.hash, resume: true });
+      continue;
+    }
+    const same = current.activeHash === target.hash;
+    const resume = current.status === "paused";
+    if (same && current.dataSchema !== target.schema) throw new ActivationConflict("Application identity or schema changed");
+    const { paused, runtimeHold } = selectedStatus(current, target.enabled, options);
+    if (same && resume === paused && current.runtimeHold === runtimeHold) continue;
+    selections.push({ name: target.name, hash: target.hash, resume, disable: !target.enabled && same });
+  }
+  return selections;
+}
 export async function startMigration(context: ModuleContext, tx: Prisma.TransactionClient, moduleId: string, hash: string, schema: {
   from: number | null; to: number }) {
   const { from, to } = schema;

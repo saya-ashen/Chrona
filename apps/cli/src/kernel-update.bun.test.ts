@@ -33,14 +33,14 @@ test("[REL-016] HTTP accepts only a signed matching target and rejects modified 
 });
 test.skipIf(process.platform === "win32")("[REL-017] waiting reports blockers, cancellation and timeout keep the running kernel", async () => {
   const dir = await mkdtemp(join(tmpdir(), "chrona-wait-")), previous = process.env.CHRONA_UPDATE_DIRECTORY;
-  const name = `chrona-${target}`, release = join(dir, name), now = Date.now;
+  const name = `chrona-${target}-kernel`, release = join(dir, name), now = Date.now;
   let switches = 0;
   const updater = await createKernelUpdater(dir, dir, async () => { switches++; return false; });
   const status = () => updater.request({ action: "status" });
   try {
     process.env.CHRONA_UPDATE_DIRECTORY = dir;
     await mkdir(release);
-    await writeFile(join(release, "chrona"), '#!/bin/sh\nif [ "$1" = update ]; then echo chrona-trial-v1; else echo ' + item.version + '; fi\n', { mode: 0o755 });
+    await writeFile(join(release, "chrona-kernel"), '#!/bin/sh\nif [ "$1" = update ]; then echo chrona-trial-v1; else echo ' + item.version + '; fi\n', { mode: 0o755 });
     await writeReleaseIdentity(release, join(import.meta.dir, "../../.."));
     const identity = await buildIdentity(release);
     const archive = Bun.spawnSync(["tar", "-czf", "-", name], { cwd: dir }).stdout;
@@ -90,7 +90,7 @@ test("[REL-016] local same-version build requires the checked digest and rejects
     process.env.CHRONA_UPDATE_DIRECTORY = dir;
     const preferences = { source: pathToFileURL(dir).href, autoCheck: true, autoDownload: false, autoInstall: false };
     await writeFile(join(dir, `latest-${target}.json`), signed(JSON.stringify(item)));
-    await writeFile(join(dir, `chrona-${target}.tar.gz`), "evil");
+    await writeFile(join(dir, `chrona-${target}-kernel.tar.gz`), "evil");
     await updater.request({ action: "configure", preferences });
     await Bun.sleep(1);
     expect((await updater.request({ action: "check" })).phase).toBe("checking");

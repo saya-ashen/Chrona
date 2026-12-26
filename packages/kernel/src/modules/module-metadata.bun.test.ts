@@ -1,4 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { createModules } from "./modules";
 import { listSystemModules } from "./module-calls";
@@ -6,27 +9,31 @@ import { modulesListOutput } from "../system/system-outputs";
 import { registerSystemModules } from "../system/system-modules";
 import { callSync } from "./module-calls";
 import type { StewardPorts } from "../ports";
+import { selectTestVersion, storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
 import { testDb } from "../__testing__/test-db";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
 async function fixture() {
-  const db = testDb(); cleanups.push(() => db.$disconnect());
+  const db = testDb(), dataDir = await mkdtemp(join(tmpdir(), "chrona-metadata-"));
+  cleanups.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "metadata" } });
-  const ports: StewardPorts = { db, dataDir: "/unused-metadata-observation", publicUrl: null, now: () => new Date("2026-11-09T00:00:00Z") };
-  const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", activeHash: "active", dataSchema: 77 } });
+  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-09T00:00:00Z") };
+  const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example" } });
   const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "example", description: "Active application description", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [],
-    tools: [{ name: "settings", description: "Change this application's preferences", parameters: { type: "object" }, visibility: ["owner"],
+    data: { schema: 77 }, tools: [{ name: "settings", description: "Change this application's preferences", parameters: { type: "object" }, visibility: ["owner"],
         output: {}
     }] });
-  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "active", manifest, source: "user", status: "approved", intent: {}, report: {}, createdAt: new Date(0) } });
-  return { db, ports, workspaceId: workspace.id, module, manifest };
+  const hash = await storeTestModuleMaterial(join(dataDir, "platform"), manifest);
+  await db.moduleVersion.create({ data: { moduleId: module.id, hash, manifest, source: "user", status: "approved", intent: {}, report: {}, createdAt: new Date(0) } });
+  await selectTestVersion(ports, module.id, hash);
+  return { db, ports, workspaceId: workspace.id, module, manifest, hash };
 }
 
 test("app and internal interface metadata use strict manifests without central configuration or host claims", async () => {
   const f = await fixture(); registerSystemModules();
   const app = (await createModules(f.ports, f.workspaceId).list())[0]!;
-  expect(app).toMatchObject({ id: f.module.id, name: "example", description: f.manifest.description, status: "active", activeHash: "active", origin: "external", capabilities: { configure: false } });
+  expect(app).toMatchObject({ id: f.module.id, name: "example", description: f.manifest.description, status: "active", activeHash: f.hash, origin: "external", capabilities: { configure: false } });
   const described = await callSync(f.ports, { workspaceId: f.workspaceId, caller: { kind: "owner", via: null }, chain: [], path: [] }, "modules.tools", { target: { moduleId: f.module.id, tool: "settings" } });
   expect(described.output).toMatchObject({ target: { moduleId: f.module.id, tool: "settings" }, label: "example.settings", admission: { visibility: ["owner"] } });
   const internal = listSystemModules();
@@ -44,7 +51,7 @@ test("modules list bounds history, retains the older active description and proj
     for (let i = 1; i <= 7; i++) {
       await f.db.moduleVersion.create({ data: { moduleId: f.module.id, hash: `candidate-${i}`, manifest: { ...f.manifest, description: "Unactivated description" }, source: "build", status: "rejected",
         intent: { storePaths: ["private-intent-path"] }, report: { errors: Array.from({ length: 9 }, () => "x".repeat(290) + secret + " token=private-candidate " + "x".repeat(1000)), storePaths: ["private-report-path"], tests: [{ stderr: "private-build-stderr" }] }, createdAt: new Date(i * 1000) } });
-      await f.db.moduleRun.create({ data: { moduleId: f.module.id, hash: "active", triggerId: "tool:read", firedAt: new Date(i * 1000), exitCode: 1,
+      await f.db.moduleRun.create({ data: { moduleId: f.module.id, hash: f.hash, triggerId: "tool:read", firedAt: new Date(i * 1000), exitCode: 1,
         error: `${secret} password=private-run ` + "x".repeat(3000), output: { private: "private-run-output" }, createdAt: new Date(i * 1000) } });
     }
     const other = await f.db.workspace.create({ data: { name: "other-metadata" } });
@@ -92,7 +99,7 @@ test.each(["check", "migration"] as const)("modules.list exposes bounded rejecte
 
 test("unversioned and invalid active manifests remain visible without configuration or readiness inference", async () => {
   const f = await fixture();
-  await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: f.module.id, hash: "active" } }, data: { manifest: { ...f.manifest, settings: { secret: "private" } }, report: { errors: [42] } } });
+  await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: f.module.id, hash: f.hash } }, data: { manifest: { ...f.manifest, settings: { secret: "private" } }, report: { errors: [42] } } });
   await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "draft", status: "paused" } });
   const apps = await createModules(f.ports, f.workspaceId).list();
   expect(apps.every(app => app.description === null && app.capabilities.configure === false)).toBe(true);

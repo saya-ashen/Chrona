@@ -2,11 +2,11 @@ import { expect, test } from "bun:test";
 import { buildTargets, currentBuildTarget, parseBuildTarget, type BuildTargetName } from "./manifest";
 
 const platforms = [
-  ["linux", "x64", "linux-x64", "chrona", true, "/lib64/ld-linux-x86-64.so.2"],
-  ["linux", "arm64", "linux-arm64", "chrona", true, "/lib/ld-linux-aarch64.so.1"],
-  ["darwin", "x64", "darwin-x64", "chrona", true, undefined],
-  ["darwin", "arm64", "darwin-arm64", "chrona", true, undefined],
-  ["win32", "x64", "windows-x64", "Chrona.exe", false, undefined],
+  ["linux", "x64", "linux-x64", "chrona-kernel", true, "/lib64/ld-linux-x86-64.so.2"],
+  ["linux", "arm64", "linux-arm64", "chrona-kernel", true, "/lib/ld-linux-aarch64.so.1"],
+  ["darwin", "x64", "darwin-x64", "chrona-kernel", true, undefined],
+  ["darwin", "arm64", "darwin-arm64", "chrona-kernel", true, undefined],
+  ["win32", "x64", "windows-x64", "chrona-kernel.exe", false, undefined],
 ] as const satisfies readonly (readonly [NodeJS.Platform, string, BuildTargetName, string, boolean, string | undefined])[];
 
 for (const [platform, arch, target, binaryName, executable, interpreter] of platforms) {

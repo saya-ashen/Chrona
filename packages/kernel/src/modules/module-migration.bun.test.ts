@@ -8,7 +8,6 @@ import { moduleContext } from "./module-context";
 import { startMigration } from "./module-generation";
 import { migrateData, recoverMigrations } from "./module-migration";
 import { activateApprovedIn } from "./module-activation";
-import { completeApprovedOperationsIn } from "./module-operation-result";
 import { requestStatus } from "./module-status";
 import { migrationCrashExit, migrationFixture, type MigrationCrashStage } from "./module-migration-crash.fixture";
 import type { StewardPorts } from "../ports";
@@ -63,22 +62,22 @@ test.each([false, true])("paused app migration preserves state and data (failure
     return { status: failure ? "failed" : "succeeded", output: "", error: failure ? "synthetic failure" : null, exitCode: failure ? 1 : 0 };
   } } };
   const context = moduleContext(ports, workspace.id);
-  const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", activeHash: "old", dataSchema: 1, status: "paused" } });
+  const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", dataSchema: 1, status: "paused", runtimeHold: "fault" } });
   const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, data: { schema: 2, migrate: "migrate.ts" } });
   const version = await db.moduleVersion.create({ data: { moduleId: module.id, hash: await storeTestModuleMaterial(context.platform, manifest), source: "user", manifest, intent: {}, report: {}, status: "pending_review" } });
-  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "old", manifest: { ...manifest, data: { schema: 1 } },
-    source: "user", intent: {}, report: {}, status: "approved" } });
+  const { installTestModuleVersion } = await import("../__testing__/module-release-test-fixture");
+  module.activeHash = await installTestModuleVersion(ports, module, { ...manifest, data: { schema: 1 } });
   const timer = await db.timer.create({ data: { workspaceId: workspace.id, moduleId: module.id, timerId: "retained legacy timer", rule: { kind: "every", minutes: 60 }, status: "cancelled", nextAt: null } });
   const data = join(context.platform, "data", module.id);
   await mkdir(data, { recursive: true }); await writeFile(join(data, "value.txt"), "original");
   const startedAt = await db.$transaction(tx => startMigration(context, tx, module.id, version.hash, { from: 1, to: 2 }));
   await migrateData(context, { module, version, manifest, from: 1, to: 2, startedAt }, "activate");
-  expect(await db.module.findUniqueOrThrow({ where: { id: module.id } })).toMatchObject({ status: "paused", activeHash: failure ? "old" : version.hash, dataSchema: failure ? 1 : 2 });
+  expect(await db.module.findUniqueOrThrow({ where: { id: module.id } })).toMatchObject({ status: "paused", activeHash: failure ? module.activeHash : version.hash, dataSchema: failure ? 1 : 2 });
   expect(await readFile(join(data, "value.txt"), "utf8")).toBe(failure ? "original" : "migrated");
   expect(await db.moduleVersion.findUniqueOrThrow({ where: { id: version.id } })).toMatchObject({ status: failure ? "rejected" : "approved" });
   expect(await db.timer.findMany({ where: { moduleId: module.id } })).toMatchObject([{ id: timer.id, status: "cancelled", nextAt: null }]);
   await requestStatus(context, module.id, "active", "explicit enable");
-  expect(await db.module.findUniqueOrThrow({ where: { id: module.id } })).toMatchObject({ status: "active", activeHash: failure ? "old" : version.hash, dataSchema: failure ? 1 : 2 });
+  expect(await db.module.findUniqueOrThrow({ where: { id: module.id } })).toMatchObject({ status: "active", activeHash: failure ? module.activeHash : version.hash, dataSchema: failure ? 1 : 2 });
   expect(await db.timer.findMany({ where: { moduleId: module.id } })).toMatchObject([{ id: timer.id, status: "cancelled", nextAt: null }]);
 });
 
@@ -94,38 +93,32 @@ test.each([false, true])("migration completion shares the activation transaction
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", activeHash: "old", dataSchema: 1, status: "active" } });
   const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, data: { schema: 2, migrate: "migrate.ts" } });
   const version = await db.moduleVersion.create({ data: { moduleId: module.id, hash: await storeTestModuleMaterial(context.platform, manifest), source: "user", manifest, intent: {}, report: {}, status: "approved" } });
-  const approval = await db.approval.create({ data: { workspaceId: workspace.id, action: "activate_module", status: "approved", title: "restore", detail: "restore", preview: "restore", payload: {}, resolvedAt: ports.now() } });
-  const receipt = { operationId: "migration-rollback", moduleId: module.id, status: "pending_approval", approvalId: approval.id };
-  const invocation = await db.moduleInvocation.create({ data: { id: receipt.operationId, workspaceId: workspace.id, caller: "owner", target: "modules", targetIdentity: "system:modules", tool: "rollback", args: { moduleId: module.id, hash: version.hash, reason: "restore" }, key: "rollback-once", mode: "sync", status: "succeeded", output: receipt } });
-  const completed = { ...receipt, status: "done", result: { moduleId: module.id, status: "active", activeHash: version.hash } };
   const live = join(context.platform, "data", module.id);
   await mkdir(live, { recursive: true }); await writeFile(join(live, "value.txt"), "original");
   const startedAt = await db.$transaction(tx => startMigration(context, tx, module.id, version.hash, { from: 1, to: 2 }));
   const observations: unknown[] = [];
   const migration = migrateData(context, { module, version, manifest, from: 1, to: 2, startedAt }, "rollback", undefined, async tx => {
-    await completeApprovedOperationsIn(tx, workspace.id, approval.id);
     // Assert these observations outside migrateData, which handles callback exceptions as migration failures.
     observations.push({
       module: await tx.module.findUniqueOrThrow({ where: { id: module.id } }),
-      invocation: await tx.moduleInvocation.findUniqueOrThrow({ where: { id: invocation.id } }),
+      publications: await tx.publication.count(),
       data: await readFile(join(live, "value.txt"), "utf8"),
       activations: await tx.moduleActivation.count({ where: { moduleId: module.id } }),
     });
     if (failure) throw new Error("synthetic completion failure after caching done");
   });
-  if (failure) await expect(migration).rejects.toThrow("模块回滚未完成");
+  if (failure) await expect(migration).rejects.toThrow("数据迁移失败");
   else await migration;
   expect(observations).toHaveLength(1);
   expect(observations[0]).toMatchObject({
     module: { status: "active", activeHash: version.hash, dataSchema: 2 },
-    invocation: { status: "succeeded", output: receipt, operationOutput: completed },
+    publications: 1,
     data: "migrated", activations: 1,
   });
   expect(await db.module.findUniqueOrThrow({ where: { id: module.id } })).toMatchObject({ status: "active", activeHash: failure ? "old" : version.hash, dataSchema: failure ? 1 : 2, activationId: failure ? module.activationId : expect.any(String) });
   expect(await readFile(join(live, "value.txt"), "utf8")).toBe(failure ? "original" : "migrated");
-  const retained = await db.moduleInvocation.findUniqueOrThrow({ where: { id: invocation.id } });
-  expect({ ...retained, operationOutput: null }).toEqual({ ...invocation, operationOutput: null });
-  expect(retained.operationOutput).toEqual(failure ? null : completed);
+  expect(await db.publication.count()).toBe(failure ? 0 : 1);
+  expect(await db.generation.count()).toBe(failure ? 0 : 1);
   expect(await db.moduleActivation.count({ where: { moduleId: module.id } })).toBe(failure ? 0 : 1);
   expect(await db.audit.count({ where: { workspaceId: workspace.id, subjectId: module.id, kind: "module_rollback" } })).toBe(failure ? 0 : 1);
   expect(await db.moduleVersion.findUniqueOrThrow({ where: { id: version.id } })).toMatchObject({ status: "approved" });
@@ -199,10 +192,9 @@ test("reopens and recovers an upgrade interrupted after the migration script cha
 
 test.each(rollbackCrashes)("reopens and recovers a snapshot rollback interrupted at $stage", async interruption => {
   const f = await upgradedApp();
-  const submitted = await f.submitRollback();
-  expect(submitted).toMatchObject({ moduleId: f.moduleId, status: "pending_approval" });
+  const submitted = await f.restoreSnapshot();
+  if (submitted.status !== "pending_approval") throw new Error("Expected snapshot approval");
   expect(typeof submitted.approvalId).toBe("string");
-  expect(await f.readOperation()).toEqual(submitted);
   expect(await f.api().approvals.list("open")).toMatchObject([{ id: submitted.approvalId }]);
   await expectState(f.live, "user write after upgrade");
   const startedAt = new Date(f.now);
@@ -222,8 +214,6 @@ test.each(rollbackCrashes)("reopens and recovers a snapshot rollback interrupted
   if (committed) {
     // A later write distinguishes the committed live directory from the interrupted cleanup's copy.
     await writeFile(join(f.live, "after-commit"), "still current");
-  } else {
-    expect(await f.readOperation(submitted.operationId)).toMatchObject({ status: "running", approvalId: submitted.approvalId });
   }
   const activeHash = committed ? f.originalHash : f.upgradeHash;
   for (const elapsed of [deadline + 1, deadline + 2]) {
@@ -246,32 +236,26 @@ test.each(rollbackCrashes)("reopens and recovers a snapshot rollback interrupted
     // The first read after disabling the app must use the durable completion written before reply loss.
     await f.api().modules.disable(f.moduleId, "cli");
   }
-  const operation = await f.readOperation(submitted.operationId);
-  expect(operation).toMatchObject({ approvalId: submitted.approvalId, operationId: submitted.operationId,
-    status: committed ? "done" : "unknown", ...(committed ? { result: { moduleId: f.moduleId, activeHash: f.originalHash, status: "active" } } : { error: { code: "unknown" } }) });
-  expect(await f.readOperation()).toEqual(operation);
-  expect(await f.submitRollback()).toEqual(submitted);
+  expect(await f.ports.db.approval.count({ where: { id: submitted.approvalId, status: "approved" } })).toBe(1);
   expect(await f.processRuns()).toBe("index.ts\n");
 });
 
 test.each(["missing", "changed after request"] as const)("rejects a %s rollback snapshot without touching the live generation", async fault => {
   const f = await upgradedApp();
   if (fault === "missing") await rm(f.originalSnapshot, { recursive: true });
-  const submitted = await f.submitRollback();
   if (fault === "missing") {
-    expect(submitted).toMatchObject({ status: "failed", error: { code: "conflict" } });
-    expect(await f.readOperation(submitted.operationId)).toEqual(submitted);
+    await expect(f.restoreSnapshot()).rejects.toMatchObject({ code: "conflict" });
   } else {
-    expect(submitted.status).toBe("pending_approval");
+    const submitted = await f.restoreSnapshot();
+    if (submitted.status !== "pending_approval") throw new Error("Expected snapshot approval");
     expect(typeof submitted.approvalId).toBe("string");
     expect(await f.api().approvals.list("open")).toMatchObject([{ id: submitted.approvalId }]);
     const changed = new Date("2026-11-05T00:00:00Z");
     await utimes(f.originalSnapshot, changed, changed);
     await expect(f.approve(submitted.approvalId!)).rejects.toMatchObject({ code: "conflict" });
-    expect(await f.readOperation(submitted.operationId)).toMatchObject({ status: "unknown", error: { code: "unknown" } });
     await expectState(f.originalSnapshot, "original");
   }
-  expect(await f.submitRollback()).toEqual(submitted);
+  expect(await f.ports.db.moduleMigration.count({ where: { hash: f.originalHash } })).toBe(0);
   expect(await f.api().modules.list()).toMatchObject([{ id: f.moduleId, activeHash: f.upgradeHash, status: "active" }]);
   await expectState(f.live, "user write after upgrade");
   expect(await readFile(join(f.live, "nested", "bytes"))).toEqual(f.originalBytes);

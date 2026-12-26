@@ -1,4 +1,3 @@
-import { MODULE_MATERIAL_FILE } from "../../../contracts/src/steward/module-material";
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -16,14 +15,15 @@ import { assertInitialInstallRetry } from "./module-proposal";
 import { currentCallerManifest } from "./module-owner";
 import type { StewardPorts } from "../ports";
 import { parseInput, StewardError } from "../errors";
-import { json, legacyVersionGit, moduleContext, moduleVersionGit, type BuildReport, type ModuleContext } from "./module-context";
-import { publishModuleCheckout } from "./module-files";
-import { assertPinnedCommit, createLocalGitBaseline, existingRepository, gitRef, moduleGit, moduleGitHash,
-  moduleRepository, recordedUpstream, releaseUpstream, retainGitSource, withGitChanges, type GitChanges } from "./module-git";
-import { materialManifest, readGitMaterial, readPinnedGitMaterial } from "./module-git-material";
+import { json, moduleContext, moduleVersionGit, type BuildReport, type ModuleContext } from "./module-context";
+import { openModuleDirectory, publishModuleCheckout } from "./module-files";
+import { moduleGitHash,
+  existingRepository, moduleRepository, recordedUpstream, releaseUpstream, retainGitSource, withGitChanges, type GitChanges } from "./module-git";
+import { repositoryFiles } from "./module-repository";
+import { materialManifest, previewGitMaterial, readGitMaterial, readPinnedGitMaterial } from "./module-git-material";
 import { readVersionMaterial } from "./module-source";
 import { moduleMaterialDigest, snapshotModuleMaterial } from "./module-artifacts";
-import { storeVersionMaterial, restoreModuleArtifacts, readStoredVersionSource, withMaterialPublication } from "./module-artifacts";
+import { storeVersionMaterial, withMaterialPublication } from "./module-artifacts";
 import { assertCandidateAdmissionIn, assertCandidateIssuer, assertCandidateSubmitter, assertCandidateTargetIn, candidateDigest, candidateRequestId,
   readCandidateAdmissionIn, readCandidateSetIn, type CandidateAdmissionRecord, type CandidateDb,
   setCandidateSetStateIn, type CandidateSet } from "./module-candidate-records";
@@ -101,7 +101,12 @@ async function receiptView(context: ModuleContext, db: CandidateDb, set: Candida
   }
   // The stable receipt carries a persistent final result; selected remains a current projection.
   const activationFailed = state !== set.state && await setCandidateSetStateIn(context, db, set, state, set.approvalId);
-  return { ...set, state, member, ...(activationFailed ? { activationFailed: true as const } : {}) };
+  const review = state === 'pending_approval' && set.approvalId ? await db.approval.findFirst({
+    where: { workspaceId: context.workspaceId, moduleId: member.moduleId, id: set.approvalId, action: 'activate_module', status: 'open' },
+    select: { detail: true },
+  }) : null;
+  return { ...set, state, member, ...(review?.detail ? { reviewReason: review.detail.slice(0, 4000) } : {}),
+    ...(activationFailed ? { activationFailed: true as const } : {}) };
 }
 async function replay(context: ModuleContext, db: CandidateDb, caller: Caller, input: CandidateSubmitInput) {
   const receiptId = candidateRequestId("submission", context.workspaceId, caller, input.requestKey);
@@ -131,12 +136,17 @@ async function freezeItem(context: ModuleContext, admission: CandidateAdmissionR
   if ("commit" in item) {
     const sourceCommit = item.commit;
     return retainGitSource(context, { moduleId, name: item.name, commit: sourceCommit, from: { root, dir: item.dir } }, changes, async repo => {
-      const { files, digest } = await readGitMaterial(repo, sourceCommit);
-      return { item, target, moduleId, versionId, sourceCommit, hash: moduleGitHash(moduleId, sourceCommit),
-        materialDigest: digest, manifest: materialManifest(files, item.name), files };
+      if (!item.runtime) throw new StewardError("invalid", "Git submission requires a package built by Author");
+      const runtime = await snapshotModuleMaterial(root, item.runtime.dir, { verifyTree: true });
+      if (moduleMaterialDigest(runtime) !== item.runtime.digest) throw new StewardError("conflict", "Git runtime changed before submission");
+      const runtimeDigest = await storeVersionMaterial(context.platform, runtime);
+      const { files, digest, manifest } = await readGitMaterial(repo, sourceCommit, item.name,
+        { name: item.name, platform: context.platform, digest: runtimeDigest });
+      return { item, target, moduleId, versionId, sourceCommit, hash: moduleGitHash(item.name, sourceCommit),
+        materialDigest: digest, manifest, files, runtimeDigest };
     });
   }
-  const files = await snapshotModuleMaterial(root, item.dir);
+  const files = item.repository ? await repositoryFiles(context, item.name, item.repository) : await snapshotModuleMaterial(root, item.dir);
   const materialDigest = moduleMaterialDigest(files);
   if (item.materialDigest !== undefined && item.materialDigest !== materialDigest) throw new StewardError("invalid", "Candidate material changed before submission");
   return { item, target, manifest: materialManifest(files, item.name), files, moduleId, versionId, materialDigest,
@@ -219,7 +229,7 @@ async function queueCandidate(db: CandidateDb, workspaceId: string, item: Frozen
   if (retry) {
     const version = await rejectedGitCandidate(db, item, retry);
     const runtimeDigest = moduleVersionGit(version)?.runtimeDigest;
-    if (runtimeDigest && report.git) report.git.runtimeDigest = runtimeDigest;
+    if (runtimeDigest && runtimeDigest !== report.git?.runtimeDigest) throw new StewardError("conflict", "Retry changed the fixed runtime");
     await audit(db, { workspaceId, actor: "chrona", kind: item.target.expectedActiveHash === null ? "module_install_retried" : "module_update_retried", subjectId: moduleId,
       details: { receiptId: retry, versionId: version.id, nextVersionId: item.versionId, hash,
         errors: (version.report as BuildReport).errors ?? [] } });
@@ -272,7 +282,7 @@ async function publishCandidate(context: ModuleContext, caller: Caller, input: C
   const commit = frozen.sourceCommit;
   const upstream = commit ? await releaseUpstream(context, frozen.item.name, commit) ??
     (frozen.target.moduleId ? await recordedUpstream(context, frozen.target.moduleId) : undefined) : undefined;
-  const git = commit ? { commit, ...(upstream ? { upstream } : {}) } : undefined;
+  const git = commit ? { commit, runtimeDigest: frozen.runtimeDigest, ...(upstream ? { upstream } : {}) } : undefined;
   const report: BuildReport = { tests: [], ...(git ? { git } : {}) };
   const sourceMetadata = git ? { sourceCommit: git.commit } : {};
   return ports.db.$transaction(async tx => {
@@ -288,7 +298,7 @@ async function publishCandidate(context: ModuleContext, caller: Caller, input: C
     const admission = inline ?? await authorizedAdmission(context, tx, caller, input.admissionId);
     if (admission.receiptId) throw new StewardError("conflict", "Candidate admission was already consumed");
     await assertCandidateAdmissionIn(context, tx, admission, caller);
-    await submissionRefusal(!!invocationId, () => assertCompatible(tx, workspaceId, frozen.manifest.name, frozen.manifest));
+    if (!frozen.item.intent.prepare) await submissionRefusal(!!invocationId, () => assertCompatible(tx, workspaceId, frozen.manifest.name, frozen.manifest));
     if (inline) await createAdmission(context, tx, input.admissionId, inline);
     const receiptId = candidateRequestId("submission", workspaceId, caller, input.requestKey);
     const set: CandidateSet = {
@@ -328,114 +338,45 @@ export async function candidateSource(ports: StewardPorts, workspaceId: string, 
   await confinedMaterial(() => publishModuleCheckout(root, input.to, files, () => ports.db.$transaction(authorize)));
   return { moduleId: input.moduleId, hash: input.hash, materialDigest: moduleMaterialDigest(files) };
 }
+export async function previewGit(context: ModuleContext, caller: Caller, input: { commit: string } & ({ dir: string } | { moduleId: string })) {
+  if (caller.kind !== "module") throw new StewardError("forbidden", "Expected an application caller");
+  let repository: string;
+  if ("dir" in input) {
+    const root = await ownContent(context, caller.moduleId);
+    await openModuleDirectory(root, input.dir);
+    repository = join(root, input.dir);
+  } else {
+    await assertExternalModule(context.db, context.workspaceId, input.moduleId, "propose");
+    const repo = await existingRepository(context, input.moduleId);
+    if (!repo) throw new StewardError("not_found", "Application Git repository is missing");
+    repository = repo;
+  }
+  return confinedMaterial(() => previewGitMaterial(repository, input.commit));
+}
+
 async function openGitSource(context: ModuleContext, caller: Caller, input: Extract<CandidateSourceInput, { format: "git" }>) {
-  const { db, workspaceId, platform } = context, { moduleId, hash, admissionId, seed } = input;
+  const { db, workspaceId, platform } = context, { moduleId, hash, admissionId } = input;
   const authorize = async (tx: CandidateDb) => {
     await assertCandidateIssuer(tx, workspaceId, caller);
-    const module = await assertExternalModule(tx, workspaceId, moduleId, "propose");
+    await assertExternalModule(tx, workspaceId, moduleId, "propose");
     const version = await tx.moduleVersion.findFirst({ where: { moduleId, hash, status: "approved" } });
     if (!version) throw new StewardError("not_found", "Approved application source version not found");
-    if (caller.kind === "owner" && !admissionId && !seed) return { module, version };
+    if (caller.kind === "owner" && !admissionId) return version;
     if (!admissionId) throw new StewardError("forbidden", "A Git workspace import by an application requires an exact admission");
     const admission = await authorizedAdmission(context, tx, caller, admissionId);
     await assertCandidateAdmissionIn(context, tx, admission, caller);
     if (admission.input.target.moduleId !== moduleId || admission.input.target.expectedActiveHash !== hash || admission.receiptId) {
       throw new StewardError("forbidden", "Git workspace is outside this admission's exact target");
     }
-    return { module, version, submitter: admission.input.submitter.moduleId };
+    return version;
   };
-  return withMaterialPublication(platform, () => withGitChanges(async changes => {
-    const { module, version, submitter } = await db.$transaction(authorize);
-    const git = moduleVersionGit(version);
-    const baseline = legacyVersionGit(version);
-    const selected = await confinedMaterial(async () => {
-      if (git) {
-        if (seed) throw new StewardError("invalid", "This version already has a Git source commit");
-        return git;
-      }
-      if (module.activeHash !== hash) throw new StewardError("conflict", "Select the active material version for Git onboarding");
-      if (baseline && (!seed || seed.commit === baseline.commit)) return baseline;
-      if (baseline?.seeded) throw new StewardError("conflict", "Application material already has a verified Git seed");
-      const importSource = seed ? { ...seed, root: await ownContent(context, submitter!) } : undefined;
-      const commit = await onboardLegacySource(context, { ...module, hash }, changes, importSource);
-      const upstream = await releaseUpstream(context, module.name, commit);
-      return { commit, ...(importSource ? { seeded: true } : {}), ...(upstream ? { upstream } : {}) };
-    });
-    const sourceCommit = selected.commit;
-    const repository = moduleRepository(platform, moduleId);
-    const { digest: materialDigest } = await readPinnedGitMaterial(context, moduleId, sourceCommit, { allowMissingArtifacts: !git });
-    const upstream = selected.upstream ?? await recordedUpstream(context, moduleId);
-    await db.$transaction(async tx => {
-      const { module: current, version: latest } = await authorize(tx);
-      if (git || selected === baseline) return;
-      if (current.activeHash !== hash) throw new StewardError("conflict", "Select the active material version for Git onboarding");
-      const report = { ...(latest.report as BuildReport), legacyGit: selected };
-      await tx.moduleVersion.update({ where: { id: latest.id }, data: { report: json(report) } });
-    });
-    return { moduleId, hash, repository, sourceCommit, materialDigest, ...(upstream ? { upstream } : {}) };
-  }));
+  const git = moduleVersionGit(await db.$transaction(authorize));
+  if (!git) throw new StewardError("not_found", "This installed package has no Git source");
+  const repository = moduleRepository(platform, moduleId);
+  const { digest: materialDigest } = await readPinnedGitMaterial(context, moduleId, git.commit, git.runtimeDigest);
+  const upstream = git.upstream ?? await recordedUpstream(context, moduleId);
+  return { moduleId, hash, repository, sourceCommit: git.commit, materialDigest, ...(upstream ? { upstream } : {}) };
 }
-
-async function onboardLegacySource(context: ModuleContext, module: { id: string; name: string; hash: string }, changes: GitChanges,
-  seed?: { root: string; dir: string; commit: string }) {
-  const { id: moduleId, hash, name } = module, ref = `refs/chrona/baselines/${hash}`;
-  const current = await existingRepository(context, moduleId);
-  const baseline = current && await gitRef(current, ref);
-  if (seed && seed.commit !== baseline) {
-    const files = await retainedLegacySource(context.platform, hash, true);
-    return importLegacyGitSeed(context, { moduleId, name, ref: baseline ? undefined : ref }, files, seed, changes);
-  }
-  if (baseline) {
-    await assertPinnedCommit(context, moduleId, baseline);
-    const source = await retainedLegacySource(context.platform, hash, true);
-    const material = await readGitMaterial(current, baseline, { allowMissingArtifacts: true });
-    assertLegacyGitMatch(source, material.sourceFiles);
-    return baseline;
-  }
-  const files = await retainedLegacySource(context.platform, hash, false);
-  return createLocalGitBaseline(context, moduleId, ref, files, changes);
-}
-
-async function retainedLegacySource(platform: string, hash: string, sourceOnly: boolean) {
-  try {
-    const source = await readStoredVersionSource(platform, hash);
-    if (sourceOnly) return source;
-    try {
-      const files = await restoreModuleArtifacts(platform, source);
-      if (moduleMaterialDigest(files) !== hash) throw new StewardError("conflict", "Retained material differs from the active version");
-      return files;
-    }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      console.error(JSON.stringify({ component: "module-candidates", event: "legacy.artifact.missing", hash, error: String(error) }));
-      return source;
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    throw Object.assign(new StewardError("not_found", "Retained source is missing for this active material version"), { cause: error });
-  }
-}
-
-type LegacySource = Awaited<ReturnType<typeof readStoredVersionSource>>;
-function assertLegacyGitMatch(retained: LegacySource, git: LegacySource) {
-  const sourceDigest = (source: LegacySource) => moduleMaterialDigest(source.filter(file => file.path !== MODULE_MATERIAL_FILE));
-  if (sourceDigest(retained) !== sourceDigest(git)) throw new StewardError("conflict", "Git baseline does not match the retained active application source");
-}
-
-async function importLegacyGitSeed(context: ModuleContext, { moduleId, name, ref }: { moduleId: string; name: string; ref?: string },
-  files: LegacySource, seed: { root: string; dir: string; commit: string }, changes: GitChanges) {
-  const current = await existingRepository(context, moduleId);
-  return retainGitSource(context, { moduleId, name, commit: seed.commit, from: seed }, changes, async repo => {
-    const git = await readGitMaterial(repo, seed.commit, { allowMissingArtifacts: true });
-    assertLegacyGitMatch(files, git.sourceFiles);
-    if (ref) {
-      await moduleGit(repo, ["update-ref", ref, seed.commit, "0".repeat(seed.commit.length)]);
-      if (current) changes.push(() => moduleGit(repo, ["update-ref", "-d", ref, seed.commit]));
-    }
-    return seed.commit;
-  });
-}
-
 
 async function assertCandidateReceiptReader(tx: CandidateDb, workspaceId: string, caller: Caller, set: CandidateSet) {
   if (caller.kind === "owner") return;
