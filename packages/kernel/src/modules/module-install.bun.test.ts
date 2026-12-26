@@ -290,9 +290,10 @@ test("receipts reflect actual approval, paused selection, inactive approval and 
 });
 
 test.each([
+  { report: { continuity: { status: "failed", fromSchema: 1, toSchema: 2, reason: "schema 升级需要 migrate" } }, summary: "Data schema 1 → 2: schema 升级需要 migrate" },
   { report: { errors: ["First build error", "Second build error"] }, summary: "First build error" },
   { report: { tests: [{ exitCode: 0, stderr: "harmless" }, { exitCode: 1, stderr: "Test failed token=secret-value" }] }, summary: "Test failed credential=[Redacted]" },
-])("rejection summary uses the first useful error: $summary", ({ report, summary }) => {
+])("[KERNEL-211] rejection summary uses the first useful error: $summary", ({ report, summary }) => {
   expect(rejectionSummary(report)).toBe(summary);
 });
 

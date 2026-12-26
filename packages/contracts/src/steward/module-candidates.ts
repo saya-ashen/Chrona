@@ -51,6 +51,7 @@ export const candidateReceiptSchema = z.object({
   receiptId: id, admissionId: id, requestKey, submitter: candidateSubmitterSchema,
   state: z.enum(["submitted", "pending_approval", "approved", "rejected"]), approvalId: id.nullable(),
   activationFailed: z.literal(true).optional(),
+  reviewReason: z.string().max(4000).optional(),
   member: z.object({ name, moduleId: id, hash: moduleVersionHashSchema, versionId: id,
     expectedActiveHash: moduleVersionHashSchema.nullable(), materialDigest, sourceCommit: moduleSourceCommitSchema.optional(), status: z.enum(["building",
     "testing", "pending_review", "approved", "rejected"]), selected: z.boolean() }).strict(),

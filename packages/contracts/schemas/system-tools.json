@@ -10935,6 +10935,10 @@
           "type": "boolean",
           "const": true
         },
+        "reviewReason": {
+          "type": "string",
+          "maxLength": 4000
+        },
         "member": {
           "type": "object",
           "properties": {
@@ -11147,6 +11151,10 @@
         "activationFailed": {
           "type": "boolean",
           "const": true
+        },
+        "reviewReason": {
+          "type": "string",
+          "maxLength": 4000
         },
         "member": {
           "type": "object",

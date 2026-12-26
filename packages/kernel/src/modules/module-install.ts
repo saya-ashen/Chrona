@@ -21,9 +21,15 @@ import { prepareExactReleaseUpdate, readExactReleaseBaselineIn } from "./module-
 import { diagnosticText } from "./module-diagnostics";
 import type { BuildReport } from "./module-context";
 
+function continuityError(check: BuildReport["continuity"]) {
+  if (check?.status === "failed" && check.reason?.trim()) {
+    return `Data schema ${check.fromSchema ?? "?"} → ${check.toSchema}: ${check.reason}`;
+  }
+}
+
 export function rejectionSummary(report: unknown): string {
   const build = report as Partial<BuildReport> | null;
-  const error = build?.errors?.find(error => error.trim());
+  const error = build?.errors?.find(error => error.trim()) ?? continuityError(build?.continuity);
   const failed = failedBuildTest(build);
   const message = error ?? (failed?.stderr.trim() ? failed.stderr : failed?.stdout) ?? "Module checks failed; inspect the version report";
   return diagnosticText(message, 300, !error && !!failed).slice(0, 300);

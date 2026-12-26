@@ -283,7 +283,7 @@ test("[KERNEL-212] [KERNEL-204] [CLI-009] Git bootstrap keeps its official updat
   expect(await f.repository(installed.member)).toMatchObject({ sourceCommit: next, upstream });
 }, 30_000);
 
-test("[KERNEL-194] [KERNEL-195] [JOURNEY-018] an admitted full commit survives divergent HEAD, local edits and approval", async () => {
+test("[KERNEL-194] [KERNEL-195] [KERNEL-204] [JOURNEY-018] an admitted full commit survives divergent HEAD, local edits and approval", async () => {
   const f = await fixture(), dir = join(f.content, "checkout");
   await writeApp(dir, "common base");
   initRepo(dir);
@@ -317,8 +317,10 @@ test("[KERNEL-194] [KERNEL-195] [JOURNEY-018] an admitted full commit survives d
   expect(await request()).toEqual(submitted);
   await expect(f.submit({ admissionId }, "checkout", "pinned", head)).rejects.toMatchObject({ code: "conflict" });
   expect(beforeApproval.approvalId).toBeString();
+  expect(beforeApproval.reviewReason).toContain('此应用尚未启用');
   await f.resolve(beforeApproval.approvalId!, "approve");
   const installed = await f.receipt("pinned");
+  expect(installed.reviewReason).toBeUndefined();
   expect(installed).toMatchObject({ receiptId: submitted.receiptId, state: "approved",
     member: { sourceCommit: selected, hash: submitted.member.hash, selected: true } });
   expect(await f.state(installed.member)).toEqual({ marker: "selected bytes", saved: "" });

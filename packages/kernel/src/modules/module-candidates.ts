@@ -101,7 +101,12 @@ async function receiptView(context: ModuleContext, db: CandidateDb, set: Candida
   }
   // The stable receipt carries a persistent final result; selected remains a current projection.
   const activationFailed = state !== set.state && await setCandidateSetStateIn(context, db, set, state, set.approvalId);
-  return { ...set, state, member, ...(activationFailed ? { activationFailed: true as const } : {}) };
+  const review = state === 'pending_approval' && set.approvalId ? await db.approval.findFirst({
+    where: { workspaceId: context.workspaceId, moduleId: member.moduleId, id: set.approvalId, action: 'activate_module', status: 'open' },
+    select: { detail: true },
+  }) : null;
+  return { ...set, state, member, ...(review?.detail ? { reviewReason: review.detail.slice(0, 4000) } : {}),
+    ...(activationFailed ? { activationFailed: true as const } : {}) };
 }
 async function replay(context: ModuleContext, db: CandidateDb, caller: Caller, input: CandidateSubmitInput) {
   const receiptId = candidateRequestId("submission", context.workspaceId, caller, input.requestKey);
