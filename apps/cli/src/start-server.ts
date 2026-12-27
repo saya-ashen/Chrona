@@ -67,9 +67,11 @@ export function getChronaConfigDir(): string {
 }
 
 function ensureDirs() {
-  for (const path of [getChronaDataDir(), getChronaConfigDir()]) {
+  for (const path of [getChronaConfigDir(), getChronaDataDir()]) {
     // Existing selected paths are audited, never rewritten. Newly-created
     // Chrona roots receive private POSIX modes or a verified Windows ACL.
+    // Secure configDir before dataDir so a Windows ACL PowerShell probe with
+    // USERPROFILE=configDir cannot pre-create configDir with inherited ACLs.
     ensurePrivateDirectory(path);
   }
 }

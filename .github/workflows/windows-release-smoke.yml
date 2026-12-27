@@ -42,7 +42,27 @@ jobs:
         run: bun test packages/db/src/sqlite-url.bun.test.ts packages/kernel/src/modules/module-files.bun.test.ts
 
       - name: Prepare Windows native compiler
-        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw 'Visual Studio C++ build tools not found' }
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          $existingPath = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($entry in ($env:PATH -split ';')) {
+            if ($entry) { [void]$existingPath.Add($entry.TrimEnd('\')) }
+          }
+          cmd.exe /c "`"$vcvars`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') {
+              $name = $matches[1]
+              $value = $matches[2]
+              if ($name -ieq 'PATH') {
+                $value -split ';' | Where-Object { $_ -and -not $existingPath.Contains($_.TrimEnd('\')) } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              } elseif ($name -in @('INCLUDE', 'LIB', 'LIBPATH', 'VCToolsInstallDir', 'VCToolsVersion', 'WindowsSdkDir', 'WindowsSDKVersion', 'UniversalCRTSdkDir', 'UCRTVersion', 'VisualStudioVersion', 'VCINSTALLDIR')) {
+                "$name=$value" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              }
+            }
+          }
 
       - name: Verify native release helper and staged SDK
         run: bun test scripts/build/build-binaries.bun.test.ts
