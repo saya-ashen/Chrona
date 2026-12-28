@@ -24,6 +24,8 @@ model Workspace {
   audits Audit[]
   stewardState StewardState?
   generations Generation[]
+  configDraft ConfigDraft?
+  configBatches ConfigBatch[]
   publicationId String?
   stableGenerationId String?
   agentCommands AgentCommand[]
@@ -278,6 +280,21 @@ model Generation {
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   publications Publication[]
   @@index([workspaceId, createdAt])
+}
+
+model ConfigDraft {
+  workspaceId String @id
+  revision String
+  contents Json
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+}
+
+model ConfigBatch {
+  workspaceId String
+  planId String
+  phase String
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  @@id([workspaceId, planId])
 }
 
 model Publication {

@@ -44,38 +44,33 @@ async function fixture(handler?: Parameters<typeof testModuleProcess>[0]) {
   return { db, ports, workspace, app, received, advance: (ms: number) => { time += ms; }, owner: { ...kernelOrigin(workspace.id), caller: { kind: "owner" as const, via: null } } };
 }
 
-test("[KERNEL-001] [KERNEL-208] eight public namespaces expose exactly 55 tools; old names are rejected", async () => {
+test("[KERNEL-001] [KERNEL-208] eight public namespaces expose exactly 54 tools; old names are rejected", async () => {
   const f = await fixture();
   expect(listSystemModules().map(row => row.name).sort()).toEqual(["activity", "agent", "approvals", "config", "modules", "secrets", "settings", "timers"]);
-  expect(listSystemModules().flatMap(row => row.tools)).toHaveLength(55);
-  expect(listSystemModules().find(row => row.name === "agent")?.tools.map(tool => tool.name).sort()).toEqual(["inspect", "native", "providers", "prune", "read", "recover", "register", "run", "skill-read", "skill-set", "stop", "write"]);
+  expect(listSystemModules().flatMap(row => row.tools)).toHaveLength(54);
+  expect(listSystemModules().find(row => row.name === "agent")?.tools.map(tool => tool.name).sort()).toEqual(["inspect", "native", "providers", "prune", "read", "recover", "register", "run", "skill-set", "stop", "write"]);
   for (const target of ["modules.switch", "modules.submit", "modules.disable", "modules.enable", "modules.remove",
     "settings.kernel-update", "settings.update-source", "modules.rollback", "modules.reference", "modules.diagnostics", "modules.admit-candidates", "modules.candidate-check"]) await expect(callSync(f.ports, f.owner, target, {})).rejects.toMatchObject({ code: "not_found" });
   const page = await callSync(f.ports, f.owner, "modules.list", { limit: 1 });
   expect(page.output).toMatchObject({ items: [], nextCursor: null });
 });
 
-test("[KERNEL-252] active applications replace only their guides and stale references stop resolving", async () => {
-  const { skillPrompt } = await import("./agent/skills");
+test("[KERNEL-252] active applications register, replace and withdraw guides without a read tool", async () => {
   const f = await fixture();
+  const { providerSkills } = await import("./agent/skills");
   const app = await f.app("manuals");
+  const snapshot = () => providerSkills(f.ports, app.row.workspaceId, true);
   const manifest = moduleManifestSchema.parse({ ...app.manifest, register: true, requires: { "kernel.lifecycle": "^1.1.0" } });
   app.origin.caller.hash = await installTestModuleVersion(f.ports, app.row, manifest);
   const guide = { name: "usage", description: "How to use", content: "Only read on demand" };
   const set = (skills: typeof guide[]) => callSync(f.ports, app.origin, "agent.skill-set", { skills });
-  await set([guide]);
-  await set([guide]);
-  const prompt = await skillPrompt(f.ports, f.workspace.id);
-  expect(prompt).not.toContain(guide.content);
-  expect(prompt.match(/manuals\/usage@/g)).toHaveLength(1);
-  const { ref } = JSON.parse(prompt.split("\n").at(-1)!);
-  const read = () => callSync(f.ports, app.origin, "agent.skill-read", { ref });
-  expect((await read()).output).toMatchObject(guide);
+  expect((await set([guide])).output).toEqual({ count: 1 });
   await expect(set([guide, guide])).rejects.toThrow();
-  await set([{ ...guide, content: "New guide" }]);
-  await expect(read()).rejects.toMatchObject({ code: "not_found" });
-  await set([]);
-  expect(await skillPrompt(f.ports, f.workspace.id)).toBe("");
+  await expect(set([{ ...guide, name: "bad--name" }])).rejects.toThrow();
+  expect((await set([{ ...guide, content: "New guide" }])).output).toEqual({ count: 1 });
+  expect(await snapshot()).toEqual({ moduleSkills: [{ name: "usage", content: '---\nname: usage\ndescription: "How to use"\n---\n\nNew guide' }] });
+  expect((await set([])).output).toEqual({ count: 0 });
+  expect(await snapshot()).toEqual({});
   expect(listSystemModules().find(m => m.name === "agent")?.tools.find(t => t.name === "skill-set")?.agentCallable).toBe(false);
 });
 
@@ -117,9 +112,18 @@ test("[CONFIG-003] a standalone staged kernel binds the reviewed revision and cl
   const apply = (args: object) => callSync(f.ports, web.origin, "config.apply", { ...args, planId: plan.planId }, { key: crypto.randomUUID() });
   await expect(apply({ ...input, pendingRevision })).rejects.toMatchObject({ code: "conflict" });
   await apply(input);
-  await applied(f.ports, plan.planId);
+  for (let i = 0; i < 300 && f.ports.update?.phase === "applying"; i++) await Bun.sleep(10);
+  expect(f.ports.update).toBeUndefined();
   expect(submitted).toBe(1);
-  expect(await pending()).toMatchObject({ running: plan.planId, items: [{ key: "kernel", submitted: true }] });
+  const interrupted = await pending();
+  expect(interrupted).toMatchObject({ unknown: plan.planId, items: [{ key: "kernel", submitted: true }] });
+  expect(await pending()).toEqual(interrupted);
+  await expect(apply(input)).rejects.toMatchObject({ code: "conflict" });
+  const { confirmMaintenance } = await import("./modules/config-batch");
+  await confirmMaintenance(f.db, f.workspace.id, { phase: "done", planId: plan.planId });
+  await confirmMaintenance(f.db, f.workspace.id, { phase: "rolled-back", planId: plan.planId });
+  expect(await pending()).toMatchObject({ items: [] });
+  expect(submitted).toBe(1);
 });
 
 test("[CONFIG-003] joint review runs only the authorized target, pins permissions and refuses changed archives", async () => {
@@ -193,7 +197,8 @@ test("[CONFIG-003] joint review runs only the authorized target, pins permission
   await Bun.write(repo + "/index.json", original);
   await Bun.write(repo + "/probe.tar.gz", bytes);
   await apply();
-  await applied(f.ports, reviewed.plan.planId);
+  for (let i = 0; i < 300 && f.ports.update?.phase === "applying"; i++) await Bun.sleep(10);
+  expect(f.ports.update).toBeUndefined();
   expect(submitted).toBe(1);
 });
 
@@ -240,7 +245,7 @@ test("[CONFIG-003] stage install, update and disable; reload, undo disable and p
     added: { hash: added.hash }, probe: { hash: updated.hash }, keep: lock.modules.keep, web: lock.modules.web } });
   expect((await f.db.module.findUniqueOrThrow({ where: { id: keep.row.id } })).status).toBe("active");
   const switched = await read();
-  expect(switched).toMatchObject({ applied: planId, items: [] });
+  expect(switched.items).toEqual([]);
   expect(switched).not.toHaveProperty("running");
   const later = await stage(switched, { intent: { op: "disable", name: "keep" } });
   expect(later.items).toHaveLength(1);
@@ -250,7 +255,8 @@ test("[CONFIG-003] stage install, update and disable; reload, undo disable and p
   f.db = testDb({ root: f.ports.dataDir });
   f.ports = { ...f.ports, db: f.db, update: undefined };
   cleanup.push(async () => { await moduleSupervisor(f.ports).stop(); await f.db.$disconnect(); });
-  expect(await read()).toMatchObject({ applied: planId });
+  const status = async (id: string) => (await callSync(f.ports, web.origin, "config.status", { planId: id })).output;
+  expect(await status(planId)).toMatchObject({ batch: { planId, phase: "done" } });
   for (const { id } of await f.db.module.findMany({ where: { workspaceId: f.workspace.id } })) {
     await callSync(f.ports, f.owner, { moduleId: id, tool: "observe" }, {});
   }
@@ -265,13 +271,15 @@ test("[CONFIG-003] stage install, update and disable; reload, undo disable and p
   expect(review.plan.packages).toEqual([]);
   await callSync(f.ports, web.origin, "config.apply", { ...toggle, planId: review.plan.planId }, { key: crypto.randomUUID() });
   await applied(f.ports, review.plan.planId);
+  expect(await status(review.plan.planId)).toMatchObject({ batch: { phase: "done" } });
+  expect(await status(planId)).toMatchObject({ batch: { phase: "done" } });
   expect((await f.db.module.findUniqueOrThrow({ where: { id: keep.row.id } })).status).toBe("paused");
   expect(await counts()).toEqual(initial.map(n => n + 1));
   expect(await Bun.file(root + "/chrona.lock").text()).toBe(currentLock);
   expect((await read()).items).toEqual([]);
 });
 
-test("[CONFIG-003] a later publication with unchanged apps releases only the old running targets", async () => {
+test("[CONFIG-003] unrelated publications never settle an interrupted plan or mutate the draft on read", async () => {
   const f = await fixture(), web = await f.app("web", true);
   await f.app("probe"); await f.app("later");
   const { mkdir } = await import("node:fs/promises");
@@ -281,27 +289,31 @@ test("[CONFIG-003] a later publication with unchanged apps releases only the old
     'export default {modules:{web:{},probe:{},later:{}}};' } });
   await publish();
   const read = async () => (await callSync(f.ports, web.origin, "config.read", { pending: true })).output as { items: { name: string }[]; running?: string };
-  const dir = f.ports.dataDir + "/platform/pending/";
-  await mkdir(dir, { recursive: true });
-  const { contractDigest } = await import("./modules/generation-runtime");
-  const path = dir + contractDigest([f.workspace.id]) + ".json";
-  const { generationId } = await f.db.publication.findFirstOrThrow({ where: { workspaceId: f.workspace.id }, orderBy: { createdAt: "desc" } });
+  const { readDraft, saveDraft, claimBatch } = await import("./modules/config-batch");
+  const draft = await readDraft(f.db, f.workspace.id);
+  draft.entries.push({ id: "probe", base: "old", target: { op: "app", name: "probe", selection: "update" } });
+  await saveDraft(f.db, f.workspace.id, draft);
+  const planId = "1".repeat(64);
+  await claimBatch(f.db, f.workspace.id, planId, draft.pendingRevision);
   f.ports.kernelLock = { source: "official", version: "0.1.1", artifact: "1".repeat(64), platform: process.platform + "-" + process.arch };
   await publish();
-  const entries = ["probe", "later"].map(name => ({ id: name, base: "old", target: { op: "app", name, selection: "update" } }));
-  for (const planId of ["unknown", generationId]) {
-    await Bun.write(path, JSON.stringify({ revision: "r", baseline: "b", pendingRevision: "p", entries, running: { planId, ids: ["probe"] } }));
-    const view = await read();
-    expect(view.running).toBe(planId === "unknown" ? planId : undefined);
-    expect(view.items.map(item => item.name)).toEqual(planId === "unknown" ? ["probe", "later"] : ["later"]);
+  const before = await readDraft(f.db, f.workspace.id);
+  for (let i = 0; i < 3; i++) {
+    expect(await read()).toMatchObject({ unknown: planId, items: [{ name: "probe", submitted: true }] });
+    expect((await callSync(f.ports, web.origin, "config.status", { planId })).output).toMatchObject({ batch: { phase: "unknown" } });
   }
+  expect(await readDraft(f.db, f.workspace.id)).toEqual(before);
 });
 
-test("[CONFIG-003] a late rollback restores only the intact batch and never overwrites a replacement", async () => {
+test("[CONFIG-003] handler failures after publication cannot recreate pending changes, with or without polling", async () => {
   const { mkdir } = await import("node:fs/promises");
-  for (const replacement of [false, true]) {
-    const f = await fixture(), web = await f.app("web", true), probe = await f.app("probe");
-    await f.app("later");
+  for (const poll of [false, true]) {
+    let reject = false;
+    const f = await fixture(async event => {
+      if (reject && event.trigger.kind === "tool") throw new Error("Invalid report date");
+      return { result: { ok: true } };
+    }), web = await f.app("web", true), probe = await f.app("probe");
+    const later = await f.app("later");
     const root = f.ports.configDir = f.ports.dataDir + "/config", repo = f.ports.dataDir + "/repo";
     await mkdir(root); await mkdir(repo);
     await publishFixture(f, { sources: { "chrona.config.ts": 'export default {sources:{local:{path:"../repo"}},defaultSource:"local",modules:{web:{},probe:{},later:{}}};' } });
@@ -315,20 +327,60 @@ test("[CONFIG-003] a late rollback restores only the intact batch and never over
     await call("apply", { ...base(staged), planId });
     await applied(f.ports, planId);
     f.ports.update = undefined;
+    const observe = () => callSync(f.ports, f.owner, { moduleId: probe.row.id, tool: "observe" }, {});
+    const before = await f.db.configDraft.findUniqueOrThrow({ where: { workspaceId: f.workspace.id } });
+    expect(before.contents).toMatchObject({ entries: [] });
+    await observe();
+    if (poll) expect((await read()).items).toEqual([]);
+    reject = true;
+    expect(await observe().then(() => "unexpected success", error => String(error))).toContain("Invalid report date");
+    if (poll) {
+      expect((await read()).items).toEqual([]);
+      await callSync(f.ports, f.owner, { moduleId: later.row.id, tool: "observe" }, {}).then(
+        () => { throw new Error("Expected unrelated module failure"); }, error => expect(String(error)).toContain("Invalid report date"));
+      expect((await read()).items).toEqual([]);
+    }
+    // Other applications have not yet supplied verification evidence. A rejected report is not a crash.
+    expect(await call("status", {})).toMatchObject({ last: { status: "awaiting-verification" } });
+    expect(await call("status", { planId })).toMatchObject({ batch: { planId, phase: "done" } });
+    reject = false;
+    const supervisor = moduleSupervisor(f.ports);
+    for (let i = 0; i < 200 && !supervisor.idle(); i++) await Bun.sleep(20);
+    await observe();
+    expect(await f.db.configDraft.findUnique({ where: { workspaceId: f.workspace.id } })).toEqual(before);
     const switched = await read();
-    expect(switched).toMatchObject({ applied: planId, items: [] });
-    const name = replacement ? "probe" : "later";
-    await call("stage", { ...base(switched), intent: { op: "disable", name } });
-    f.ports.update = { planId: "different", phase: "failed" };
-    expect(await read()).toMatchObject({ applied: planId, items: [{ key: "app:" + name, enabled: false }] });
-    f.ports.update = { planId, phase: "failed", error: "rolled-back" };
-    const failed = await read();
-    expect(failed).not.toHaveProperty("applied");
-    expect(failed.failed).toBe(replacement ? undefined : planId);
-    expect(failed.items.filter(item => item.failed).map(item => item.key)).toEqual(replacement ? [] : ["app:probe"]);
-    expect(failed.items.filter(item => !item.failed)).toMatchObject([{ key: "app:" + name, enabled: false }]);
+    expect(switched.items).toEqual([]);
+    await call("stage", { ...base(switched), intent: { op: "disable", name: "probe" } });
+    f.ports.update = { planId, phase: "failed", error: "stale" };
+    expect(await call("status", { planId })).toMatchObject({ batch: { phase: "done" } });
+    expect((await read()).items).toEqual([expect.objectContaining({ key: "app:probe", enabled: false })]);
   }
 }, 15000);
+
+test("[CONFIG-003] publication rollback keeps its claim, commit consumes only the original IDs", async () => {
+  const f = await fixture(), id = f.workspace.id, planId = "d".repeat(64);
+  const { readDraft, saveDraft, claimBatch, settleBatch, batchStatus } = await import("./modules/config-batch");
+  const initial = await readDraft(f.db, id);
+  const item = (name: string) => ({ id: crypto.randomUUID(), base: "base", target: { op: "app" as const, name, selection: "update" as const } });
+  initial.entries = [item("probe"), item("keep")];
+  await saveDraft(f.db, id, initial);
+  await claimBatch(f.db, id, planId, initial.pendingRevision);
+  const changed = await readDraft(f.db, id);
+  const replacement = item("probe"), addition = item("later");
+  changed.entries = [replacement, changed.entries[1]!, addition];
+  await saveDraft(f.db, id, changed);
+  await expect(f.db.$transaction(async tx => {
+    await settleBatch(tx, id, planId, "done");
+    throw new Error("abort transaction");
+  })).rejects.toThrow("abort transaction");
+  expect(await readDraft(f.db, id)).toEqual(changed);
+  expect(await batchStatus(f.ports, id, planId)).toMatchObject({ phase: "unknown" });
+  await f.db.$transaction(tx => settleBatch(tx, id, planId, "done"));
+  await f.db.$transaction(tx => settleBatch(tx, id, planId, "failed"));
+  expect((await readDraft(f.db, id)).entries).toEqual([replacement, addition]);
+  expect(await batchStatus(f.ports, id, planId)).toMatchObject({ phase: "done" });
+  expect(await batchStatus(f.ports, "different", planId)).toBeNull();
+});
 
 test("[CONFIG-003] failed batch retries the original targets, not subsequent edits", async () => {
   const { mkdir, writeFile } = await import("node:fs/promises");
@@ -397,7 +449,9 @@ test("[CONFIG-003] failed batch retries the original targets, not subsequent edi
   expect(member("old")?.activeHash).toBeNull();
   expect(member("later")?.status).toBe("active");
   const retried = await read();
-  expect(retried).toMatchObject({ applied: next, items: [{ key: "app:later" }] });
+  expect(retried).toMatchObject({ items: [{ key: "app:later" }] });
+  expect(await call("status", { planId })).toMatchObject({ batch: { phase: "failed" } });
+  expect(await call("status", { planId: next })).toMatchObject({ batch: { phase: "done" } });
   expect(retried.failed).toBeUndefined();
   expect(await Bun.file(saved).text()).toBe("user data");
   for (const row of rows.filter(row => row.activeHash && row.status === "active")) {

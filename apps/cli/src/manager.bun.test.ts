@@ -16,6 +16,38 @@ async function runtimePackage(root: string, appVersion: string, name = "sample")
     build: { commands: [], toolchain: "fixture", target: `${process.platform}-${process.arch}` } }));
 }
 
+test("[CLI-068] update waits through registration and retains a failed selection until manual rollback", async () => {
+  const { root, command, run } = await managerInstance();
+  const config = join(root, "config"), dir = join(root, "sample");
+  async function publish(release: string, handler: string) {
+    await runtimePackage(dir, release);
+    const path = join(dir, "module.json");
+    await writeFile(path, JSON.stringify({ ...await Bun.file(path).json(), register: true, requires: { "kernel.lifecycle": ">=1.1.0" } }));
+    await writeFile(join(dir, "index.ts"), `import { on, ModelError } from "chrona"; on("tool", async () => ({})); on("register", async () => { ${handler} });`);
+  }
+  try {
+    await mkdir(config);
+    await writeFile(join(config, "chrona.config.ts"), `export default { kernel: { version: "${version}", timezone: "UTC" }, modules: { sample: { source: { package: "../sample" } } } };`);
+    await publish("1.0.0", "");
+    await run("apply", "--yes");
+    await publish("1.1.0", "await Bun.sleep(350)");
+    expect(await run("update", "sample", "--yes")).toContain('"state": "ready"');
+    const lock = () => readFile(join(config, "chrona.lock"), "utf8");
+    const good = await lock();
+    await publish("1.2.0", 'throw new ModelError("invalid", "registration failed")');
+    const failed = await command("update", "sample", "--yes");
+    expect(failed.code).toBe(1);
+    expect(failed.stderr).toMatch(/sample.*registration=failed.*chrona rollback/s);
+    expect(await lock()).not.toBe(good);
+    expect(JSON.parse(await run("status")).modules).toMatchObject([{ version: "1.2.0", registration: { state: "failed" } }]);
+    await run("rollback", "--yes");
+    expect(JSON.parse(await run("status")).modules).toMatchObject([{ version: "1.1.0" }]);
+  } finally {
+    await command("stop");
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
 async function interactiveInstall(root: string, env: NodeJS.ProcessEnv, answer: "y" | "n") {
   const decoder = new TextDecoder();
   let output = "", prompts = 0;

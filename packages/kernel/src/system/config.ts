@@ -1,7 +1,9 @@
 import { deliveredPackage } from "../modules/config-packages";
-import { pendingChanges, pendingStore } from "./pending-changes";
+import { pendingChanges } from "./pending-changes";
+import { batchStatus, claimBatch, settleBatch, handoffMaintenance } from "../modules/config-batch";
 import { reviewedBaseline } from "@chrona/runtime-config/plan";
 import { restartImpact, restartModules } from "../modules/config-restart";
+import { generationProgress } from "../modules/generation-progress";
 import { contractDigest } from "../modules/generation-runtime";
 import { kernelCandidate } from "../modules/kernel-candidate";
 import { pins } from "@chrona/runtime-config/workspace";
@@ -76,20 +78,24 @@ async function authorize({ ports, caller, origin, workspaceId, call }: Context, 
   }
   throw new CallError("forbidden", "Configuration requires an authorized caller");
 }
-async function status({ ports, workspaceId }: Context) {
+async function status({ ports, workspaceId }: Context, planId?: string) {
+  if (planId) {
+    const batch = await batchStatus(ports, workspaceId, planId);
+    if (!batch) return json({ batch: null });
+    const progress = batch.phase === "applying" ? await generationProgress(ports, workspaceId) : null;
+    return json({ batch, update: ports.update?.planId === planId && ports.update.phase === batch.phase ? ports.update : undefined,
+      progress: progress && "planId" in progress && progress.planId === planId ? { ...progress, selected: undefined } : null });
+  }
   const { progress, baseline, last, history, members, origins } = await currentGeneration(ports, workspaceId);
   const detail = progress && { ...progress, selected: undefined };
-  const update = ports.update;
-  const failed = last && last.planId === update?.planId && ["failed", "registration-failed", "rolled-back"].includes(last.status);
-  return json({ baseline, last, history, members, origins,
-    update: failed ? { ...update, phase: "failed", error: last.status } : update, progress: detail ?? null });
+  return json({ baseline, last, history, members, origins, update: ports.update, progress: detail ?? null });
 }
 async function reviewedInput(context: Context, state: State, args: Record<string, unknown>, software: boolean) {
   const { ports, workspaceId } = context;
   const { disk, revision, baseline, active } = state;
   if (revision !== args.revision || baseline !== args.baseline) throw new CallError("conflict", "Configuration changed; read it again");
   if (args.pendingRevision) {
-    return pendingChanges(context, state).review(args);
+    return (await pendingChanges(context, state)).review(args);
   }
   const lock = pins(disk.lock ?? active.lock);
   if (args.intent) {
@@ -120,18 +126,34 @@ async function readSettings({ ports, workspaceId }: Context, id: string) {
   return json({ settings: { ...settings, draft, base: { baseline, revision } } });
 }
 // Return the HTTP response before retiring the Web instance that sent it.
-function enqueue({ ports }: Context, planId: string, apply: () => Promise<void>, claim?: () => void) {
+async function enqueue({ ports, workspaceId }: Context, planId: string, args: Record<string, unknown>, apply: () => Promise<void>) {
   if (ports.update?.phase === "waiting" || ports.update?.phase === "applying") {
     throw new CallError("conflict", "An update is already in progress");
   }
-  claim?.();
+  const previous = ports.update;
+  ports.update = { phase: "waiting", planId };
+  try {
+    if (args.pendingRevision) await claimBatch(ports.db, workspaceId, planId, String(args.pendingRevision), args.retry as string | undefined);
+  } catch (error) { ports.update = previous; throw error; }
   ports.update = { phase: "applying", planId };
   setImmediate(async () => {
+    let failure: string | undefined;
+    try { await apply(); }
+    catch (error) { failure = error instanceof Error ? error.message : String(error); }
+    if (!args.pendingRevision) {
+      ports.update = failure === undefined ? { phase: "done", planId } : { phase: "failed", planId, error: failure };
+      return;
+    }
     try {
-      await apply();
-      ports.update = { phase: "done", planId };
-    } catch (error) {
-      ports.update = { phase: "failed", planId, error: error instanceof Error ? error.message : String(error) };
+      // A post-commit error cannot undo a published batch. Only accepted, pre-handoff work can fail here.
+      if (failure !== undefined) await ports.db.$transaction(tx => settleBatch(tx, workspaceId, planId, "failed"));
+      const batch = await batchStatus(ports, workspaceId, planId);
+      if (batch?.phase === "done") ports.update = { phase: "done", planId };
+      else if (batch?.phase === "failed") ports.update = { phase: "failed", planId, error: failure };
+      else ports.update = undefined;
+    } catch {
+      ports.update = undefined;
+      console.error(JSON.stringify({ component: "config", event: "batch_result_unconfirmed", planId }));
     }
   });
   return json({ accepted: true, planId });
@@ -147,16 +169,13 @@ async function kernelUpdate(context: Context, state: State, args: Record<string,
   const maintenance = context.ports.maintenance;
   if (!kernel || args.planId !== planId || !maintenance) throw new CallError("conflict", "Kernel update unavailable or changed");
   if (disk.revision !== evaluateDeclarations(active.snapshot).revision) throw new CallError("conflict", "Resolve configuration draft first");
-  const store = args.pendingRevision ? pendingStore(context) : undefined;
-  return enqueue(context, planId, async () => {
-    try { await maintenance({ snapshot: active.snapshot, lock: pins(active.lock), baseline, draft: disk.revision, planId, kernel: kernel.lock }); }
-    catch (error) { store?.finish(planId, false); throw error; }
-  }, () => store?.claim(String(args.pendingRevision), planId, args.retry as string | undefined));
+  return enqueue(context, planId, args, () => handoffMaintenance(context.ports, context.workspaceId,
+    { snapshot: active.snapshot, lock: pins(active.lock), baseline, draft: disk.revision, planId, kernel: kernel.lock }));
 }
 async function jointUpdate(context: Context, state: State, args: Record<string, unknown>, apply: boolean) {
   const { ports, workspaceId } = context;
   const { root, active, baseline, revision, disk } = state;
-  const { candidate } = pendingChanges(context, state).review(args);
+  const { candidate } = (await pendingChanges(context, state)).review(args);
   const { sources, inputs, managed, lock, update = [], pendingRevision } = candidate;
   const snapshot = { sources, inputs, managed };
   const kernel = await kernelCandidate(root, snapshot, active.lock.kernel, ports.officialKernel);
@@ -174,13 +193,9 @@ async function jointUpdate(context: Context, state: State, args: Record<string, 
   const maintenance = ports.maintenance;
   if (!maintenance || planId !== args.planId || plan.baseline !== baseline) throw new CallError("conflict", "Joint update unavailable or changed");
   reviewedBaseline(plan, planId, pending.length === pageTrials.length);
-  const store = pendingStore(context);
-  return enqueue(context, planId, async () => {
-    try {
-      await maintenance({ baseline, draft: disk.revision, planId, snapshot, lock: plan.lock!, kernel: kernel.lock,
-        joint: { input, archive: kernel.sha256 } });
-    } catch (error) { store.finish(planId, false); throw error; }
-  }, () => store.claim(pendingRevision, planId, args.retry as string | undefined));
+  return enqueue(context, planId, args, () => handoffMaintenance(ports, workspaceId,
+    { baseline, draft: disk.revision, planId, snapshot, lock: plan.lock!, kernel: kernel.lock,
+      joint: { input, archive: kernel.sha256 } }));
 }
 type Actor = Awaited<ReturnType<typeof authorize>>;
 type Candidate = Awaited<ReturnType<typeof reviewedInput>>["candidate"];
@@ -193,16 +208,11 @@ async function applyReviewed(context: Context, state: State, actor: Actor, args:
   const restartWeb = context.caller.kind === "module" && (args.intent || args.operationId || restartModules(record.plan).includes("web"));
   if (actor.software && (args.pendingRevision || record.maintenance || restartWeb)) {
     reviewedBaseline(record.plan, planId, record.plan.pageTrials.length === record.plan.pending.length);
-    const store = args.pendingRevision ? pendingStore(context) : undefined;
-    if (store && !record.plan.changes.length && record.evaluation.revision === state.disk.revision) throw new CallError("conflict", "No changes to apply");
-    return enqueue(context, planId, async () => {
-      try {
-        const result = await switchSource(ports, workspaceId, candidate, planId, by);
-        if (result.status === "maintenance") return;
-        await moduleSupervisor(ports).reconcile();
-      } catch (error) { store?.finish(planId, false); throw error; }
-      if (store && record.plan.changes.every(item => item.before === item.after)) store.finish(planId, true);
-    }, () => store?.claim(String(args.pendingRevision), planId, args.retry as string | undefined));
+    if (args.pendingRevision && !record.plan.changes.length && record.evaluation.revision === state.disk.revision) throw new CallError("conflict", "No changes to apply");
+    return enqueue(context, planId, args, async () => {
+      const result = await switchSource(ports, workspaceId, candidate, planId, by);
+      if (result.status !== "maintenance") await moduleSupervisor(ports).reconcile();
+    });
   }
   const { status, changes, baseline: next } = await switchSource(ports, workspaceId, candidate, planId, by);
   await moduleSupervisor(ports).reconcile();
@@ -238,9 +248,8 @@ if (name === "stage" && intent?.op === "delivery") {
 }
 
 async function managePending(context: Context, state: State, args: Record<string, unknown>, actor: Actor) {
-  await pendingStore(context).reconcile();
-  const changes = pendingChanges(context, state);
-  return json(args.pending ? changes.view() : changes.stage(args, !actor.software));
+  const changes = await pendingChanges(context, state);
+  return json(args.pending ? changes.view() : await changes.stage(args, !actor.software));
 }
 
 export const config: SystemModule = {
@@ -250,7 +259,7 @@ export const config: SystemModule = {
     const actor = await authorize(context, name);
     const { ports, workspaceId } = context;
     const scope = moduleContext(ports, workspaceId);
-    if (name === "status") return status(context);
+    if (name === "status") return status(context, args.planId as string | undefined);
     if (name === "read" && args.settingsModuleId) {
       return readSettings(context, String(args.settingsModuleId));
     }

@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { ensureSqliteDatabase } from "./sqlite-migrations";
 
 const models = [
-  "Workspace", "Generation", "Publication", "Module", "ModuleVersion",
+  "Workspace", "Generation", "Publication", "ConfigDraft", "ConfigBatch", "Module", "ModuleVersion",
   "ModuleRun", "ModuleCall", "ModuleInvocation", "Timer", "Run",
   "Approval",
   "Audit", "StewardState", "AgentContext",
@@ -53,7 +53,7 @@ describe("clean steward SQLite baseline", () => {
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
       ).all().map((row) => row.name).sort();
       expect(names).toEqual([...models, "_chrona_migrations"].sort());
-      for (const model of ["Generation", "AgentContext", "Module", "ModuleInvocation", "Timer", "Run", "Approval", "Audit", "StewardState"]) {
+      for (const model of ["ConfigDraft", "ConfigBatch", "Generation", "AgentContext", "Module", "ModuleInvocation", "Timer", "Run", "Approval", "Audit", "StewardState"]) {
         const keys = db.query<{ table: string; from: string; on_delete: string }, []>(
           `PRAGMA foreign_key_list("${model}")`,
         ).all();
@@ -78,9 +78,7 @@ describe("clean steward SQLite baseline", () => {
       expect(db.query('PRAGMA table_info("ModuleRun")').all()).not.toContainEqual(expect.objectContaining({ name: "inboundItemId" }));
       const tables = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => row.name);
       expect(tables).not.toContain("Connector"); expect(tables).not.toContain("InboundItem");
-      expect(db.query('SELECT name FROM "_chrona_migrations" ORDER BY name').all()).toEqual([
-        { name: "0001_initial" },
-      ]);
+      expect(db.query('SELECT name FROM "_chrona_migrations" ORDER BY name').all()).toEqual([{ name: "0001_initial" }]);
       expect(db.query('PRAGMA table_info("AgentContext")').all()).toContainEqual(expect.objectContaining({ name: "toolAllowances", notnull: 0 }));
       const retired = ["ExecutionExecutor", "ExecutorPairing", "ExecutorAssignment", "ExecutorSourceReceipt"];
       for (const name of retired) expect(tables).not.toContain(name);

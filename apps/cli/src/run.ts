@@ -9,8 +9,8 @@ function startupState() {
   delete process.env.CHRONA_PREVIOUS_GENERATION;
   delete process.env.CHRONA_UPDATE_RESULT;
   const update: import("@chrona/kernel").StewardPorts["update"] = previousUpdate ? JSON.parse(previousUpdate) : undefined;
-  const recovering = jointBaseline && !fallback && update?.phase === "failed" ? update : undefined;
-  const initialUpdate = jointBaseline && update ? (recovering ?? { planId: update.planId, phase: "applying" as const }) : undefined;
+  const recovering = !fallback && update?.phase === "rolled-back" ? update : undefined;
+  const initialUpdate = update ? { planId: update.planId, phase: "applying" as const } : undefined;
   return { jointBaseline, fallback, update, recovering, initialUpdate };
 }
 
@@ -47,7 +47,7 @@ export async function startChrona(options: ChronaStartOptions = {}, confirm?: ()
       }
       const restored = await runAdmin("activate-generation", jointBaseline ? [fallback, jointBaseline] : [fallback], { quiet: true }) as { baseline?: string };
       if (jointBaseline && !restored.baseline) throw new Error("Missing recovery publication receipt", { cause: error });
-      await restartAfterMaintenance({ phase: "failed", planId, error: `${reason}; previous generation reactivated` },
+      await restartAfterMaintenance({ phase: "rolled-back", planId, error: `${reason}; previous generation reactivated` },
         null, jointBaseline ? restored.baseline : undefined);
     } catch (recoveryError) {
       const failure = `${reason}; recovery not confirmed: ${redactSensitiveText(String(recoveryError))}`;
@@ -69,7 +69,7 @@ export async function startChrona(options: ChronaStartOptions = {}, confirm?: ()
         message: redactSensitiveText(error instanceof Error ? error.message : String(error)) }),
     });
     runtime.steward.ports.configDir = (await import("./config")).configRoot();
-    if (initialUpdate) runtime.steward.ports.update = initialUpdate;
+    runtime.steward.ports.update = initialUpdate;
     let closeControl: (() => void) | undefined;
     let http: { stop(): void; drain(): Promise<void>; idle(): boolean }, setupUrl: string | false | undefined;
     try {
@@ -86,6 +86,7 @@ export async function startChrona(options: ChronaStartOptions = {}, confirm?: ()
       try {
         if (jointBaseline) await (await import("./update-runtime")).verifyJointStartup(runtime, jointBaseline);
         closeControl = await attachControl(runtime, localUrl, () => shutdown("manager"));
+        if (update) await (await import("@chrona/kernel")).confirmMaintenance(runtime.steward.ports.db, "ws_default", update);
       } catch (error) { http.stop(); throw error; }
     }
     catch (error) {

@@ -270,7 +270,8 @@ export async function switchSource(ports: StewardPorts, workspaceId: string, inp
   for (const candidate of record.pending) await admitPackage(context, candidate, actor);
   record.pending.length = 0;
   if (record.maintenance) {
-    await ports.maintenance!({ snapshot: record.snapshot, lock: plan.lock!, baseline, draft: draft!, planId: expected });
+    const { handoffMaintenance } = await import("./config-batch");
+    await handoffMaintenance(ports, workspaceId, { snapshot: record.snapshot, lock: plan.lock!, baseline, draft: draft!, planId: expected });
     return { status: "maintenance", changes: [], baseline };
   }
   return withRestart(ports, workspaceId, restartModules(plan), async () => {

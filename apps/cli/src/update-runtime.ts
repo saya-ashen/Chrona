@@ -81,13 +81,13 @@ function startupState({ name, runtime, registration, reason }: StartupModule, st
   return { connected, detail, failed, ready, level };
 }
 
-export async function waitForJointStartup(probe: () => Promise<StartupProbe>, windowMs: number,
-  clock = { now: () => performance.now(), sleep: (ms: number) => Bun.sleep(ms) }) {
+export async function waitForStartup(probe: () => Promise<StartupProbe>, windowMs: number,
+  clock = { now: () => performance.now(), sleep: (ms: number) => Bun.sleep(ms) }, label = "Joint startup") {
   const start = clock.now(), hardLimit = 3 * windowMs;
   let deadline = windowMs, stage = "supervisor", blockers = "";
   const elapsed = () => clock.now() - start;
   const diagnostic = (event: string, detail: string, cause?: unknown) =>
-    new Error(`Joint startup ${event} after ${Math.floor(elapsed())}ms (${stage}): ${detail}`, { cause });
+    new Error(`${label} ${event} after ${Math.floor(elapsed())}ms (${stage}): ${detail}`, { cause });
   const timeout = () => diagnostic("timeout", blockers || "startup probe not confirmed");
   const progress = new Map<string, number>();
   function checkModules({ started, modules }: StartupProbe) {
@@ -131,7 +131,7 @@ export async function verifyJointStartup(runtime: Runtime, expected: string, tim
   let members: { moduleId: string; name: string; hash: string; keepAlive: boolean; register?: boolean }[] | undefined;
   // Keep-alive processes start serially, followed by asynchronous registration in module order.
   void supervisor.start().then(() => { started = true; }, error => { failure = new Error("Supervisor startup failed: " + String(error)); });
-  await waitForJointStartup(async () => {
+  await waitForStartup(async () => {
     const state = await installedGeneration(ports.db, "ws_default");
     if (state.baseline !== expected) throw new Error("Joint publication changed during startup");
     if (failure) throw failure;

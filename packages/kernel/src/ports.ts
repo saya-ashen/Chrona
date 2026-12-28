@@ -27,7 +27,7 @@ export type StewardPorts = {
     packages: { name: string; source: string | { package: string }; sha256: string }[];
   }>;
   maintenance?(request: MaintenanceRequest): Promise<void>;
-  update?: { planId: string; phase: "waiting" | "applying" | "failed" | "done"; error?: string };
+  update?: { planId: string; phase: "waiting" | "applying" | "failed" | "done" | "rolled-back"; error?: string };
   resources?: {
     list(workspaceId: string): import("./system/resource-contract").ResourceInstance[];
     sample(items: import("./system/resource-contract").ResourceInstance[], includeService: boolean): import("./system/resource-contract").ResourceSnapshot;

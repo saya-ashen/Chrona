@@ -9,6 +9,7 @@ import { recordModuleActivation } from "./module-evolution";
 import { moduleVersionGit } from "./module-context";
 import type { ModuleContext } from "./module-context";
 import { assertExternalModule, assertModuleOperation } from "./module-identity";
+import { settleBatch } from "./config-batch";
 import { publishFiles } from "./config-workspace";
 import { currentRelease, recoveryTarget, withConfiguration, closePublication } from "./generation-runtime";
 import { installedGeneration, evaluateTarget, storedConfiguration, commitGeneration, projectTargetSettings, buildManagedChange,
@@ -184,6 +185,7 @@ export async function applySettingsIn(context: ModuleContext, tx: Prisma.Transac
   const { baseline } = await runtimeProjection(tx, workspaceId);
   await publishFiles(context, tx, target, { settings: true, draft: options.draft });
   await tx.publication.update({ where, data: { details, baseline } });
+  if (options.planId) await settleBatch(tx, workspaceId, options.planId, "done");
   return { generationId: current.id, baseline, changes: selections, status: selectionStatus(0, selections.filter(item => item.disable).length) };
 }
 function sameSoftware(left: GenerationManifest, right: GenerationManifest) {
@@ -231,6 +233,7 @@ async function finishActivation(context: ModuleContext, tx: Prisma.TransactionCl
     previousStatus: current.status, hash }))];
   const details = { source, ...history, baseline: state.baseline, changes, planId, configured, ...(trial ? { trial } : {}) };
   const result = await commitGeneration(tx, context, state, { operationId, actorKey: onlineActor ?? "user", details, generationId: id });
+  await settleBatch(tx, context.workspaceId, planId, "done");
   return { ...result, outcomes, changes, status: selectionStatus(members.filter(item => item.enabled).length + configured.length, disabled.length) };
 }
 /** A failed recovery must roll back independently of the already committed runtime pause. */
@@ -264,7 +267,14 @@ async function checkRecoveryWork(tx: Prisma.TransactionClient, modules: Awaited<
     if (!module || module.activeHash !== item.hash || module.status !== (item.enabled && module.id !== failed.moduleId ? "active" : "paused")) {
       throw new ActivationConflict("Runtime diverged during recovery");
     }
-    if (item.hash !== target.selected[index]!.hash) await assertNoPendingWork(tx, { ...module, workspaceId: failed.workspaceId }, "update");
+    if (item.hash !== target.selected[index]!.hash) {
+      const versions = await tx.moduleVersion.findMany({ where: { moduleId: module.id, status: "approved",
+        hash: { in: [item.hash, target.selected[index]!.hash] } }, select: { manifest: true } });
+      if (versions.length !== 2 || !versions.every(version => moduleManifestSchema.parse(version.manifest).stateless)) {
+        throw new ActivationConflict("Automatic recovery requires independent stateless tools");
+      }
+      await assertNoPendingWork(tx, { ...module, workspaceId: failed.workspaceId }, "update");
+    }
   }
 }
 function selectionStatus(changed: number, disabled: number) {

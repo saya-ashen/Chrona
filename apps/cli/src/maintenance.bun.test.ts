@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
@@ -66,10 +67,19 @@ for (const unhealthy of [false, true]) test.skipIf(process.platform === "win32")
       const response = await fetch("http://localhost/status", { unix: socket });
       const status = await response.json();
       expect(status).toMatchObject({ status: "running", modules: [{ name: "sample", version: unhealthy ? "1.0.0" : "1.1.0" }],
-        update: unhealthy ? { phase: "failed", error: expect.stringMatching(/Joint startup (failed|timeout) after \d+ms .*sample.*previous generation reactivated; recovery startup confirmed/) } : { phase: "done" } });
+        update: unhealthy ? { phase: "rolled-back", error: expect.stringMatching(/Joint startup (failed|timeout) after \d+ms .*sample.*previous generation reactivated; recovery startup confirmed/) } : { phase: "done" } });
       expect((await readdir(join(data, "backups"))).filter(name => name.endsWith(".manifest.json"))).toHaveLength(1);
       if (unhealthy) expect(await lock()).toEqual(before);
       else expect(await lock()).toMatchObject({ kernel: { version }, modules: { sample: { version: "1.1.0" } } });
+      const db = new Database(join(data, "chrona.db"), { readonly: true });
+      try {
+        expect(db.query('SELECT planId, phase FROM ConfigBatch').all()).toEqual([
+          { planId: status.update.planId, phase: unhealthy ? "rolled-back" : "done" },
+        ]);
+        const draft = db.query('SELECT contents FROM ConfigDraft').get() as { contents: string };
+        expect(JSON.parse(draft.contents)).toMatchObject(unhealthy ? { failed: { planId: status.update.planId, phase: "rolled-back" },
+          entries: [{ target: { name: "sample" } }] } : { entries: [] });
+      } finally { db.close(); }
       const history = await command("config", "publications");
       expect(JSON.parse(history.stdout)).toHaveLength(unhealthy ? 3 : 2);
     } finally {

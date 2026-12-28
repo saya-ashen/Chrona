@@ -106,7 +106,8 @@ async function switchOffline(input: Target, selection: Selection, install: Insta
       return false;
     }
     switched = true;
-    return start ? await startKernel() : false;
+    const targets = change ? [] : [...input.refresh].filter(name => Object.hasOwn(input.config.modules, name) && input.config.modules[name]!.enabled);
+    return start ? await startKernel(targets) : false;
   } catch (error) {
     if (inspectSqliteRuntimeLock(chronaDatabaseUrl()).state !== "missing") throw error;
     await restoreKernel(selection, switched ? previous : null);

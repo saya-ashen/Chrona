@@ -12,7 +12,8 @@ import type { ManagedWeb } from "./setup-pins";
 const logPath = () => join(getChronaDataDir(), "kernel.log");
 const socket = () => join(getChronaDataDir(), "kernel-updates/control.sock");
 const ownership = () => inspectSqliteRuntimeLock(chronaDatabaseUrl());
-type KernelStatus = { status: string; pid?: number; tasks?: string[]; web?: ManagedWeb };
+type KernelStatus = { status: string; pid?: number; tasks?: string[]; web?: ManagedWeb;
+  modules?: { name: string; status: string; runtime: { state: string }; registration?: { state: string; reason?: string } }[] };
 async function control(action: "status" | "stop" | "maintenance", includeWeb = false) {
   const result = await fetch(`http://localhost/${action}${includeWeb ? "?web" : ""}`, { method: action === "status" ? "GET" : "POST",
     unix: socket(), signal: AbortSignal.timeout(action === "maintenance" ? 35_000 : 10_000) });
@@ -86,7 +87,29 @@ function startupFailure(child: Pick<ReturnType<typeof spawn>, "signalCode" | "ex
   return child.signalCode ?? (child.exitCode === null ? "timeout" : `exit code ${child.exitCode}`);
 }
 
-export async function startKernel() {
+async function waitForUpdatedApps(initial: KernelStatus, targets: string[]) {
+  if (!targets.length) return initial;
+  const { waitForStartup } = await import("./update-runtime");
+  let status = initial, first = true;
+  try {
+    await waitForStartup(async () => {
+      if (!first) status = await control("status", true);
+      first = false;
+      if (status.pid !== initial.pid) throw new Error("Kernel changed during update");
+      const modules = targets.map(name => {
+        const row = status.modules?.find(item => item.name === name);
+        if (row?.status !== "active") throw new Error(`${name}: ${row?.status ?? "missing"}`);
+        return { name, runtime: row.runtime.state, registration: row.registration?.state, reason: row.registration?.reason };
+      });
+      return { started: true, modules };
+    }, 30_000, undefined, "Application update");
+    return status;
+  } catch (error) {
+    throw new Error(`${error instanceof Error ? error.message : error}. Current selection retained. Check chrona status and chrona logs; use chrona rollback to restore the previous selection.`, { cause: error });
+  }
+}
+
+export async function startKernel(targets: string[] = []) {
   const selected = await launchOptions();
   if (!selected) throw new Error("No published kernel. Run chrona apply first.");
   const { command, env } = selected;
@@ -102,7 +125,7 @@ export async function startKernel() {
       const lock = ownership();
       if (lock.state === "live" && lock.pid === child.pid && existsSync(socket())) {
         const status = await control("status", true);
-        if (status.pid === child.pid) return reportRunningKernel(status);
+        if (status.pid === child.pid) return reportRunningKernel(await waitForUpdatedApps(status, targets));
       }
       await Bun.sleep(100);
     }

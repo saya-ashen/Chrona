@@ -1,14 +1,21 @@
 import { expect, test } from "bun:test";
-import { waitForJointStartup } from "./update-runtime";
+import { waitForStartup } from "./update-runtime";
 
 function replay(snapshot: (ms: number) => { name: string; runtime: string; registration?: string; reason?: string }[]) {
   let ms = 0;
-  return waitForJointStartup(async () => ({ started: true, modules: snapshot(ms) }), 30_000, {
+  return waitForStartup(async () => ({ started: true, modules: snapshot(ms) }), 30_000, {
     now: () => ms, sleep: async delay => { ms += delay; },
   }).then(() => ms);
 }
 
 const app = (name: string, registration: string) => ({ name, runtime: "running", registration });
+
+test("[CLI-068] an application still retrying at the deadline is not a successful update", async () => {
+  let ms = 0;
+  await expect(waitForStartup(async () => ({ started: true, modules: [app("sample", "retrying")] }), 30_000,
+    { now: () => ms, sleep: async delay => { ms += delay; } }, "Application update"))
+    .rejects.toThrow(/Application update timeout after 30000ms.*sample.*registration=retrying/);
+});
 
 test("[CONFIG-003] serial registration progresses beyond the original joint window", async () => {
   const elapsed = await replay(ms => [
@@ -39,17 +46,17 @@ for (const state of ["backoff", "unknown", "unavailable", "failed"]) {
 
 test("[CONFIG-003] keep-alive modules awaiting their turn are not terminal failures", async () => {
   let polls = 0;
-  await waitForJointStartup(async () => ({ started: ++polls > 1,
+  await waitForStartup(async () => ({ started: ++polls > 1,
     modules: [{ name: "web", runtime: polls === 1 ? "unavailable" : "running" }],
   }), 1000);
   expect(polls).toBe(2);
 });
 
 test("[CONFIG-003] a changed publication aborts without granting extra time", async () => {
-  await expect(waitForJointStartup(async () => { throw new Error("Joint publication changed during startup"); }, 30_000))
+  await expect(waitForStartup(async () => { throw new Error("Joint publication changed during startup"); }, 30_000))
     .rejects.toThrow(/failed after \d+ms .*Joint publication changed/);
 });
 
 test("[CONFIG-003] a blocked startup probe cannot bypass the deadline", async () => {
-  await expect(waitForJointStartup(() => new Promise(() => {}), 20)).rejects.toThrow(/timeout.*supervisor/);
+  await expect(waitForStartup(() => new Promise(() => {}), 20)).rejects.toThrow(/timeout.*supervisor/);
 });

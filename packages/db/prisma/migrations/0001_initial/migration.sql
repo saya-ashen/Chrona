@@ -568,3 +568,16 @@ CREATE INDEX "ModuleActivation_moduleId_updatedAt_idx" ON "ModuleActivation"("mo
 
 -- CreateIndex
 CREATE INDEX "ModuleRemoval_workspaceId_name_hash_createdAt_idx" ON "ModuleRemoval"("workspaceId", "name", "hash", "createdAt");
+
+CREATE TABLE "ConfigDraft" (
+    "workspaceId" TEXT NOT NULL PRIMARY KEY REFERENCES "Workspace"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    "revision" TEXT NOT NULL,
+    "contents" JSONB NOT NULL
+);
+
+CREATE TABLE "ConfigBatch" (
+    "workspaceId" TEXT NOT NULL REFERENCES "Workspace"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    "planId" TEXT NOT NULL,
+    "phase" TEXT NOT NULL CHECK ("phase" IN ('accepted', 'maintenance', 'done', 'failed', 'rolled-back')),
+    PRIMARY KEY ("workspaceId", "planId")
+);
