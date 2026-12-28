@@ -13,7 +13,7 @@ import { bindConfig, configRoot } from "./config";
 import { confirmAction } from "./confirm-action";
 import { lockedSelection, withReviewedApplications, type InstallApplications } from "./deploy-applications";
 import { configuredKernel, kernelDirectory, kernelLaunch, kernelSelection, deploymentKernel, verifyKernel, type Kernel } from "./manager-kernel";
-import { publishedLock, reportRunningKernel, startKernel, stopKernel } from "./manager-process";
+import { kernelStatus, publishedLock, reportRunningKernel, startKernel, stopKernel } from "./manager-process";
 import { ensurePortableGit } from "./portable-git";
 import { prepareChronaRuntime } from "./runtime";
 import { findResourceDir, getChronaDataDir, resolveMigrationsDir } from "./start-server";
@@ -124,7 +124,7 @@ export async function deploy(options: Deployment) {
     if (await (await import("./config")).applySettingsOnly(input.root, undefined, options.yes)) return showManagedWeb(await reportRunningKernel());
   }
   await ensurePortableGit(getChronaDataDir());
-  const web = await withReviewedApplications(input, !!options.yes, selection.change ? selection.kernel.version : undefined,
+  const web = await withReviewedApplications({ ...input, kernelStatus }, !!options.yes, selection.change ? selection.kernel.version : undefined,
     install => switchOffline(input, selection, install, options.start));
   if (web !== false && !updating) await showManagedWeb(web);
 }

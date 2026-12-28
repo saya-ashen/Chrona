@@ -165,6 +165,7 @@ function approvedVersion(name: string, hash: string) {
 }
 export async function withReviewedApplications<T>(input: {
   config: Config; root: string; lock?: SystemLock; refresh: Set<string>;
+  kernelStatus: () => Promise<{ status: string; tasks?: string[] }>;
 }, yes: boolean, kernel: string | undefined, use: (install: InstallApplications) => Promise<T>) {
   const { config, lock, refresh } = input;
   const { modules } = config;
@@ -174,7 +175,7 @@ export async function withReviewedApplications<T>(input: {
   const pending: Pending[] = [];
   // Keep temporary downloads and Git checkouts alive until the whole selection has been reviewed.
   async function confirmSelection() {
-    const status = await (await import("./manager-process")).kernelStatus();
+    const status = await input.kernelStatus();
     if (pending.length || kernel || status.status === "running") {
       const preview = pending.map(({ item }) => applicationSummary(item.declaration,
         sourceIdentity(config, modules[item.declaration.manifest.name]!.source), item.digest, item.commit));
