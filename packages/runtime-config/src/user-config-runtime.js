@@ -31,7 +31,7 @@ export default function evaluate(factories, inputs, managed) {
     return { $ref: 'secret', name };
   }
   function managedModules() {
-    return Object.fromEntries(Object.keys(managed).sort().map(key => [key, entry(managed[key], 'moduleConfig')]));
+    return Object.fromEntries(Object.keys(managed).sort().map(key => [key, entry(managed[key])]));
   }
   function load(path) {
     if (cache.has(path)) return cache.get(path);
@@ -53,15 +53,15 @@ export default function evaluate(factories, inputs, managed) {
     cache.set(path, exports);
     return exports;
   }
-  function entry(path, name) {
+  function entry(path) {
     const exports = load(path);
-    const value = Object.hasOwn(exports, 'default') ? exports.default : exports[name];
+    const value = exports.default;
     if (Object.keys(exports).length !== 1 || !value || typeof value !== 'object' || Array.isArray(value)) {
       throw Error(`${path}:1:1 Expected a single configuration object`);
     }
     return value;
   }
-  const result = entry('chrona.config.ts', 'systemConfig');
+  const result = entry('chrona.config.ts');
   if (duplicates.has(result.modules)) throw Error(duplicates.get(result.modules));
   for (const path of Object.keys(factories)) if (!cache.has(path)) throw Error(`Unreferenced source: ${path}`);
   let remaining = 50000;

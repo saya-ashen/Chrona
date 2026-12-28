@@ -79,7 +79,6 @@ export class ModuleActivationAnnouncements {
     private readonly deliver: (moduleId: string, hash: string, event: ModuleEvent, options: DeliveryOptions) => Promise<Reply>,
     private readonly isStopped: () => boolean) {}
   /**
-   * Legacy activated-only modules also receive dependency changes. New modules refresh via register.
    * Successful delivery and unconfirmed dispatch remain distinct across restarts.
    */
   private announced?: Record<string, string | { signature: string; activationId: string; status: "unconfirmed" }>;
@@ -93,17 +92,17 @@ export class ModuleActivationAnnouncements {
   private async announceModule(file: string,
     module: Active, dependencies: Map<string, Active>) {
     const hash = module.activeHash!, manifest = await this.manifestOf(module.id, hash);
-    if ((!manifest?.activated && !manifest?.register) || this.isStopped()) return;
+    if (!manifest?.register || this.isStopped()) return;
+    if (manifest.activated) await this.activate(file, module);
+    if (this.isStopped()) return;
     // Exact tools and module wildcards name a dependency. Global use does not subscribe to every update.
     const uses = [...new Set(manifest.uses.filter(target => target !== "*").map(target => target.split(".")[0]!))]
       .filter(name => name !== module.name && dependencies.has(name)).sort();
     const signature = [hash, ...uses.map(name => {
       const dep = dependencies.get(name)!;
-      const identity = manifest.register ? [dep.id, dep.activationId, this.connections.get(dep.id) ?? 0, dep.activeHash].join(":") : dep.activeHash;
+      const identity = [dep.id, dep.activationId, this.connections.get(dep.id) ?? 0, dep.activeHash].join(":");
       return `${name}@${identity}`;
     })].join(" ");
-    if (manifest.activated) await this.activate(file, module, manifest.register ? hash : signature);
-    if (!manifest.register || this.isStopped()) return;
     const settings = await this.reloadSettings(module, manifest);
     await this.register(module, `${module.activationId} ${this.connections.get(module.id) ?? 0} ${signature} ${settings}`);
   }
@@ -113,10 +112,10 @@ export class ModuleActivationAnnouncements {
     const { params } = await eventLimits(this.ports, manifest, module.workspaceId);
     return JSON.stringify(reload.map(([key]) => params[key]));
   }
-  private async activate(file: string, module: Active, signature: string) {
+  private async activate(file: string, module: Active) {
     const hash = module.activeHash!;
     const previous = this.announced![module.id];
-    if (previous === signature) return;
+    if (previous === hash) return;
     if (typeof previous === "object" && previous.activationId === module.activationId) return;
     let recorded = false;
     const delivered = await this.deliverActivation(module.id, hash, async () => {
@@ -125,10 +124,10 @@ export class ModuleActivationAnnouncements {
       // Admission persists once. Later send and nested call checks may outlive the attempt.
       if (recorded) return;
       recorded = true;
-      this.announced![module.id] = { signature, activationId: module.activationId, status: "unconfirmed" };
+      this.announced![module.id] = { signature: hash, activationId: module.activationId, status: "unconfirmed" };
       await this.saveAnnouncements(file);
     });
-    if (delivered === true) this.announced![module.id] = signature;
+    if (delivered === true) this.announced![module.id] = hash;
     else if (delivered === false) delete this.announced![module.id];
     await this.saveAnnouncements(file);
   }

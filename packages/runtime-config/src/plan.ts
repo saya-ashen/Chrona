@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { declaredSettings, type SettingValue, resolveKernelSettings,
-  updateSettingsSchema, moduleSettingsSchema as settingsSchema, resolveSettings } from "@chrona/contracts/steward";
-export { pageContract } from "./page-contract";
+  updateSettingsSchema, storageSchema, moduleSettingsSchema as settingsSchema, resolveSettings } from "@chrona/contracts/steward";
+export { pageContract, modulePageContract } from "./page-contract";
 export { moduleDeclaration, standardInputs } from "./package-declaration";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -16,7 +16,8 @@ const endpoint = z.url({ protocol: /^https?$/ }).refine(value => {
   const url = new URL(value);
   return !url.username && !url.password && !url.search && !url.hash;
 });
-const repository = z.union([z.strictObject({ path: location }), z.strictObject({ url: endpoint, mirrors: z.array(endpoint).optional() })]);
+const enabled = z.boolean().optional();
+const repository = z.union([z.strictObject({ path: location, enabled }), z.strictObject({ url: endpoint, mirrors: z.array(endpoint).optional(), enabled })]);
 const source = z.union([sourceName, z.strictObject({ package: location }), z.strictObject({ path: location }),
   z.strictObject({ url: z.url(), sha256: hash }),
   z.strictObject({ git: location, branch: location.optional(), tag: location.optional(), commit: z.string().regex(/^[a-f0-9]{40}$/).optional() })
@@ -27,7 +28,8 @@ const platformFields = z.strictObject({ source: source.optional(),
 function flatSettings(value: unknown, reserved: object) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return value;
   const settings = Object.entries(value).filter(([key]) => !Object.hasOwn(reserved, key));
-  if (!settings.length || Object.hasOwn(value, "settings")) return value;
+  if (Object.hasOwn(value, "settings")) return null;
+  if (!settings.length) return value;
   const result = { ...value, settings: Object.fromEntries(settings) };
   for (const [key] of settings) Reflect.deleteProperty(result, key);
   return result;
@@ -38,7 +40,8 @@ const names = z.array(z.string().min(1)).max(4096);
 const release = contractAppSchema.extend({ name, hash, version: releaseVersion, channel: z.string().default("stable"),
   platform: z.string().default("any"), stateless: z.boolean().optional(), sdk: z.record(name, names).default({}), exports: names.optional(),
   unverifiedSdk: z.boolean().optional(), settings: settingsSchema.optional(), features: names.default([]),
-  listen: z.array(z.string()).max(4).default([]), schema: z.int().nonnegative().optional(), permissions: names.default([]) });
+  storage: storageSchema.optional(), listen: z.array(z.string()).max(4).default([]), schema: z.int().nonnegative().optional(),
+  permissions: names.default([]) });
 const kernelSchema = updateSettingsSchema.refine(value => {
   if (!value.timezone) return true;
   try { new Intl.DateTimeFormat("en", { timeZone: value.timezone }); return true; }
@@ -49,6 +52,7 @@ const catalogSchema = z.strictObject({ kernel: kernelSchema.optional(), baseline
   active: z.record(name, reference), lock: z.record(name, hash).default({}) });
 type Release = z.output<typeof release>;
 type Selection = z.output<typeof selection>;
+export type CatalogInput = z.input<typeof catalogSchema>;
 type Catalog = z.output<typeof catalogSchema>;
 type Target = Map<string, Release>;
 
@@ -187,12 +191,15 @@ function checkSdk(enabled: Release[], blockers: string[], pending: string[]) {
   pending.push(...trials);
   return { pageTrials: trials, incompatible };
 }
+function versions(current?: Release, next?: Release) {
+  return { beforeVersion: current?.version, afterVersion: next?.version };
+}
 function describeChange(key: string, current: Release | undefined, next: Release | undefined, enabled: boolean, wasEnabled: boolean) {
   const before = current?.hash ?? null, after = next?.hash ?? null;
   if (before === after && enabled === wasEnabled) return [];
   const addedPermissions = next?.permissions.filter(permission => !current?.permissions.includes(permission)) ?? [];
   const migration = !!current && !!next && current.schema !== next.schema;
-  return [{ name: key, before, after, wasEnabled, enabled, addedPermissions, migration, retainData: true }];
+  return [{ name: key, before, after, ...versions(current, next), wasEnabled, enabled, addedPermissions, migration, retainData: true }];
 }
 function chooseTarget(catalog: Catalog, key: string, spec: Selection | undefined, refresh: boolean, blockers: string[]) {
   if (!spec) return;
@@ -202,6 +209,13 @@ function chooseTarget(catalog: Catalog, key: string, spec: Selection | undefined
     return;
   }
   return choose(catalog, key, spec, refresh ? undefined : lock, blockers);
+}
+export function resourceConflict(previous: Release["storage"], next: Release["storage"]) {
+  for (const [name, spec] of Object.entries(previous ?? {})) {
+    const binding = next?.[name];
+    if (binding?.kind !== spec.kind || spec.kind === "tree" && !isDeepStrictEqual(spec, binding))
+      return `Resource ${name} requires a data schema transition`;
+  }
 }
 function resolve(catalog: Catalog, modules: Record<string, Selection>, refresh: Set<string>, blockers: string[]) {
   const current: Target = new Map(), target: Target = new Map(), active: Release[] = [], enabled: Release[] = [];
@@ -231,7 +245,6 @@ function resolve(catalog: Catalog, modules: Record<string, Selection>, refresh: 
 export function reviewedBaseline(plan: ReturnType<typeof planConfiguration>, expected: string, prepare?: boolean) {
   if (plan.planId !== expected || !plan.baseline) throw new Error("Review a fresh plan for this source and installed catalog");
   if (!plan.lock || (!prepare && plan.pending.length)) throw new Error("Resolve blockers and unverified inputs before switching");
-  if (plan.changes.filter(item => item.migration).length > 1) throw new Error("Migrate one application data directory at a time");
   return plan.baseline;
 }
 
@@ -249,12 +262,40 @@ export const systemSelection = z.strictObject({
       ctx.addIssue({ code: "custom", message: "Unknown source: " + key });
     }
   }).transform(({ kernel, ...system }) => ({ ...system, kernel: kernel?.settings }));
+function checkSelection(requested: string[] | undefined, changes: ReturnType<typeof describeChange>, blockers: string[]) {
+  for (const name of requested ?? []) {
+    if (!changes.some(item => item.name === name && item.after !== item.before)) blockers.push(name + ": no matching version change");
+  }
+}
 export function planConfiguration(system: unknown, snapshot: unknown, revision: string, update: string[] = []) {
+  return planSelection(selectConfiguration(system, snapshot, update), revision, undefined, "update");
+}
+export function selectConfiguration(system: unknown, snapshot: unknown, update: string[]) {
   const { modules, kernel: declared, retainGenerations } = systemSelection.parse(system);
-  const catalog = catalogSchema.parse(snapshot), blockers: string[] = [], pending: string[] = [];
+  const catalog = catalogSchema.parse(snapshot), blockers: string[] = [];
   if (new Set(catalog.releases.map(item => item.hash)).size !== catalog.releases.length) throw new Error("Duplicate material identity");
   for (const key of update) if (!Object.hasOwn(modules, key)) throw new Error(`Unknown update target: ${key}`);
-  const { target, active, enabled, changes, current } = resolve(catalog, modules, new Set(update), blockers);
+  return { modules, declared, retainGenerations, catalog, blockers, ...resolve(catalog, modules, new Set(update), blockers) };
+}
+function checkResources(selection: ReturnType<typeof selectConfiguration>, mode: "update" | "joint" | "recovery") {
+  const { changes, current, target, blockers } = selection;
+  const upgrades = changes.filter(({ before, after }) => before && after && before !== after);
+  for (const { name, migration } of upgrades) {
+    const previous = current.get(name)?.storage, next = target.get(name)?.storage;
+    if (mode === "update") {
+      const conflict = !migration && resourceConflict(previous, next);
+      if (conflict) blockers.push(name + ": " + conflict);
+    } else if (migration || !isDeepStrictEqual(previous, next)) {
+      blockers.push(name + (mode === "joint" ? ": update this application separately; joint recovery requires unchanged data schema and resource bindings"
+        : ": recovery requires unchanged data schema and resource bindings"));
+    }
+  }
+}
+
+export function planSelection(selection: ReturnType<typeof selectConfiguration>, revision: string, requested: string[] | undefined,
+  mode: "update" | "joint" | "recovery") {
+  const { modules, declared, retainGenerations, catalog, blockers, target, active, enabled, changes, current } = selection;
+  const pending: string[] = [];
   const kernel = resolveKernelSettings(declared ?? {}), prior = resolveKernelSettings(catalog.kernel ?? {});
   const kernelChanges = (Object.keys(kernel) as (keyof typeof kernel)[]).filter(key => !isDeepStrictEqual(kernel[key], prior[key]));
   listeners(enabled, blockers);
@@ -274,6 +315,8 @@ export function planConfiguration(system: unknown, snapshot: unknown, revision: 
   const order = buildOrder(target, blockers);
   const changed = enabled.filter(item => current.get(item.name)?.hash !== item.hash || !active.includes(item));
   const sequential = planChanges(active, changed);
+  checkSelection(requested, changes, blockers);
+  checkResources(selection, mode);
   const catalogDigest = createHash("sha256").update(JSON.stringify({ ...catalog, lock: undefined })).digest("hex");
   const lock = blockers.length ? null : Object.fromEntries([...target].map(([key, item]) => [key, item.hash]));
   const sdks = Object.fromEntries([...target].map(([key, item]) => [key, Object.fromEntries(Object.keys(item.sdk).sort()

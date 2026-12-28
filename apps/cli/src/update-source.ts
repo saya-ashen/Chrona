@@ -81,8 +81,7 @@ export async function checkFeed(source: string, signal: AbortSignal, pinned?: st
   return item;
 }
 export function probeKernel(binary: string, expected?: string) {
-  const protocol = Bun.spawnSync([binary, "update", "--protocol"], { timeout: 10_000, stderr: "ignore" });
-  if (protocol.exitCode || protocol.stdout.toString().trim() !== "chrona-trial-v1") throw new Error("Unsupported kernel update protocol");
+
   const probe = Bun.spawnSync([binary, "--version"], { timeout: 10_000, stderr: "ignore" });
   const actual = probe.stdout.toString().trim();
   if (probe.exitCode || !actual || expected && actual !== expected) throw new Error("Kernel version check failed");
@@ -94,18 +93,18 @@ export async function extractKernel(archive: string, stage: string) {
   const proc = Bun.spawn([tar, "-xzpf", archive, "-C", stage, "--no-same-owner"], { timeout: 90_000, stderr: "ignore" });
   if (await proc.exited !== 0) throw new Error("Cannot unpack kernel release");
 }
-export async function fetchRelease(dir: string, source: string, item: UpdateCandidate, cancel: AbortSignal, progress: (size: number) => void) {
+export async function fetchRelease(dir: string, source: string, item: UpdateCandidate, cancel: AbortSignal, probe = true) {
   const signal = AbortSignal.any([cancel, AbortSignal.timeout(300_000)]);
   const stage = await mkdtemp(join(dir, "stage-")), archive = join(stage, "update.tar.gz"), hash = createHash("sha256");
   const name = `chrona-${target}-kernel`, release = join(stage, name);
   try {
     const writer = Bun.file(archive).writer();
-    let received = 0;
+    let received: number;
     try {
-      await read(source, releaseFile(source, `${name}.tar.gz`, item.version), signal, item.size, chunk => {
+      received = await read(source, releaseFile(source, `${name}.tar.gz`, item.version), signal, item.size, chunk => {
         hash.update(chunk);
         writer.write(chunk);
-        progress(received += chunk.byteLength);
+
       });
     } finally { await writer.end(); }
     if (received !== item.size || hash.digest("hex") !== item.archive) throw new Error("Kernel archive changed. Check again.");
@@ -115,7 +114,7 @@ export async function fetchRelease(dir: string, source: string, item: UpdateCand
     if (actual.commit !== item.commit || actual.modified !== item.modified) throw new Error("Release identity changed");
     const binary = join(release, buildTargets[target].binaryName);
     if (!(await stat(binary)).isFile()) throw new Error("Missing kernel executable");
-    probeKernel(binary, item.version);
+    if (probe) probeKernel(binary, item.version);
     signal.throwIfAborted();
     return release;
   } catch (error) {

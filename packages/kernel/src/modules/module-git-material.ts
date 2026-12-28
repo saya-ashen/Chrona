@@ -1,4 +1,4 @@
-import { authoredModule, authoredName, declarationInputs, evaluateDeclarations } from "@chrona/runtime-config/declarations";
+import { authoredName, requireModuleSource } from "@chrona/runtime-config/declarations";
 import { moduleDeclaration, standardInputs } from "@chrona/runtime-config/plan";
 import { moduleMaterialEntryPath, MODULE_MATERIAL_FILE, MODULE_SOURCE_MAX_BYTES,
   MODULE_ARTIFACT_MAX_BYTES, MODULE_ARTIFACT_MAX_FILE_BYTES, isModuleMaterialPath } from "../../../contracts/src/steward/module-material";
@@ -90,39 +90,18 @@ async function builtDeclaration(repo: string, tree: Map<string, Blob>, material?
 }
 async function gitDeclaration(repo: string, tree: Map<string, Blob>, material?: Compile | Prebuilt) {
   if (!tree.has("module.config.ts")) throw new StewardError("invalid", "Missing module.config.ts. Select a Git commit with an application declaration.");
-  for (const file of ["module.json", "meta.json", MODULE_MATERIAL_FILE]) {
+  for (const file of ["module.json", "meta.json", MODULE_MATERIAL_FILE, "build.config.ts", "settings.config.ts", "storage.config.ts"]) {
     if (tree.has(file)) throw new StewardError("invalid", "Conflicting " + file + " and module.config.ts sources");
   }
-  const sources: Record<string, string> = Object.create(null), inputs: Record<string, string> = Object.create(null);
-  const paths = new Set(["module.config.ts", ...["build.config.ts", "storage.config.ts", "settings.config.ts"].filter(path => tree.has(path))]);
-  const texts = new Set<string>(), files: ModuleFile[] = [];
-  let remaining = MODULE_SOURCE_MAX_BYTES;
-  while (paths.size > files.length) {
-    const pending = [...paths].slice(files.length);
-    for (const file of await readBlobs(repo, selectBlobs(tree, pending), remaining)) {
-      files.push(file);
-      remaining -= file.bytes.byteLength;
-      const source = sources[file.path] = decode.decode(file.bytes);
-      if (file.path === "module.config.ts" && authoredModule(source)) return builtDeclaration(repo, tree, material);
-      const edges = declarationInputs(file.path, source);
-      for (const path of edges.imports) paths.add(path);
-      for (const path of edges.texts) texts.add(path);
-    }
-  }
-  for (const file of await readBlobs(repo, selectBlobs(tree, [...texts]), remaining)) {
-    files.push(file);
-    inputs[file.path] = decode.decode(file.bytes);
-  }
-  const declaration = moduleDeclaration(evaluateDeclarations({ sources, inputs }).result, tree.keys());
-
-  return { declaration, files };
+  const [entry] = await readBlobs(repo, selectBlobs(tree, ["module.config.ts"]), MODULE_SOURCE_MAX_BYTES);
+  requireModuleSource(decode.decode(entry!.bytes));
+  return builtDeclaration(repo, tree, material);
 }
 
 export async function previewGitMaterial(repo: string, commit: string) {
   const tree = await gitTree(repo, commit);
   const [entry] = await readBlobs(repo, selectBlobs(tree, ["module.config.ts"]), MODULE_SOURCE_MAX_BYTES);
   const source = decode.decode(entry!.bytes);
-  if (!authoredModule(source)) return readGitMaterial(repo, commit);
   const name = authoredName(source);
   if (!name) throw new StewardError("invalid", "Git preview requires a literal application name or a built package");
   return { requiresBuild: true as const, name };
@@ -131,14 +110,9 @@ export async function previewGitMaterial(repo: string, commit: string) {
 export async function readGitMaterial(repo: string, commit: string, name?: string, material?: Compile | Prebuilt) {
   const tree = await gitTree(repo, commit);
   const { declaration, files } = await gitDeclaration(repo, tree, material);
-  if (typeof material === "object" && declaration.build.length) {
-    const runtime = await prebuiltDeclaration(material, tree);
-    if (runtime.manifest.name !== declaration.manifest.name) throw new StewardError("invalid", "Runtime name differs from Git declaration");
-    declaration.manifest = runtime.manifest;
-  }
   const { manifest, build, assets } = declaration;
   if (name && manifest.name !== name) throw new StewardError("invalid", "Candidate manifest name mismatch");
-  if (!build.length && typeof material !== "object") throw new StewardError("invalid", "Expected build.config.ts with a runtime step");
+  if (!build.length && typeof material !== "object") throw new StewardError("invalid", "Expected a runtime build step");
   const paths = new Set(build.flatMap(step => step.inputs));
   for (const asset of assets) if (!asset.npm) paths.add(asset.path);
   for (const file of files) paths.delete(file.path);

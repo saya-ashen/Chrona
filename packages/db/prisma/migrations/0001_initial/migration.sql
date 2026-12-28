@@ -98,7 +98,7 @@ CREATE TABLE "ModuleInvocation" (
     "leaseToken" TEXT,
     "leaseUntil" DATETIME,
     "output" JSONB,
-    "operationOutput" JSONB,
+    "callbackId" TEXT,
     "error" TEXT,
     "errorCode" TEXT,
     "errorReason" TEXT,
@@ -227,6 +227,7 @@ CREATE TABLE "StewardState" (
 
 -- CreateTable
 CREATE TABLE "AgentContext" (
+    "toolAllowances" JSONB,
     "id" TEXT NOT NULL PRIMARY KEY,
     "workspaceId" TEXT NOT NULL,
     "ownerId" TEXT NOT NULL,
@@ -362,6 +363,7 @@ CREATE TABLE "CandidateAdmission" (
 
 -- CreateTable
 CREATE TABLE "CandidateReceipt" (
+    "activationFailed" BOOLEAN NOT NULL DEFAULT false,
     "id" TEXT NOT NULL PRIMARY KEY,
     "admissionId" TEXT NOT NULL,
     "requestKey" TEXT NOT NULL,
@@ -413,46 +415,18 @@ CREATE TABLE "ModuleActivation" (
 );
 
 -- CreateTable
-CREATE TABLE "ModuleInstallation" (
+CREATE TABLE "ModuleCallback" (
     "id" TEXT NOT NULL PRIMARY KEY,
-    "workspaceId" TEXT NOT NULL,
-    "requestKey" TEXT NOT NULL,
-    "package" TEXT NOT NULL,
-    "mode" TEXT NOT NULL,
-    "status" TEXT NOT NULL,
-    "moduleId" TEXT,
-    "hash" TEXT,
-    "approvalId" TEXT,
-    "errorCode" TEXT,
-    "errorReason" TEXT,
-    "errorMessage" TEXT,
-    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT "ModuleInstallation_workspaceId_fkey" FOREIGN KEY ("workspaceId") REFERENCES "Workspace" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+    "ownerId" TEXT NOT NULL,
+    "ownerHash" TEXT NOT NULL,
+    "recipientId" TEXT NOT NULL,
+    "tool" TEXT NOT NULL,
+    CONSTRAINT "ModuleCallback_ownerId_fkey" FOREIGN KEY ("ownerId") REFERENCES "Module" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "ModuleCallback_recipientId_fkey" FOREIGN KEY ("recipientId") REFERENCES "Module" ("id") ON DELETE CASCADE ON UPDATE CASCADE
 );
 
--- CreateTable
-CREATE TABLE "ModuleInstallationHead" (
-    "workspaceId" TEXT NOT NULL,
-    "package" TEXT NOT NULL,
-    "installationId" TEXT NOT NULL,
-
-    PRIMARY KEY ("workspaceId", "package"),
-    CONSTRAINT "ModuleInstallationHead_workspaceId_fkey" FOREIGN KEY ("workspaceId") REFERENCES "Workspace" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
-    CONSTRAINT "ModuleInstallationHead_installationId_fkey" FOREIGN KEY ("installationId") REFERENCES "ModuleInstallation" ("id") ON DELETE CASCADE ON UPDATE CASCADE
-);
-
--- CreateTable
-CREATE TABLE "ModuleInstallationSubmission" (
-    "id" TEXT NOT NULL PRIMARY KEY,
-    "installationId" TEXT NOT NULL,
-    "hash" TEXT NOT NULL,
-    "moduleId" TEXT,
-    "existingVersionId" TEXT,
-    "marker" TEXT NOT NULL,
-    "phase" TEXT NOT NULL,
-    "error" TEXT,
-    CONSTRAINT "ModuleInstallationSubmission_installationId_fkey" FOREIGN KEY ("installationId") REFERENCES "ModuleInstallation" ("id") ON DELETE CASCADE ON UPDATE CASCADE
-);
+CREATE UNIQUE INDEX "ModuleCallback_ownerId_ownerHash_recipientId_tool_key" ON "ModuleCallback"("ownerId", "ownerHash", "recipientId", "tool");
+CREATE INDEX "ModuleCallback_recipientId_idx" ON "ModuleCallback"("recipientId");
 
 -- CreateTable
 CREATE TABLE "ModuleRemoval" (
@@ -591,12 +565,6 @@ CREATE INDEX "ModuleActivation_moduleId_candidateHash_createdAt_idx" ON "ModuleA
 
 -- CreateIndex
 CREATE INDEX "ModuleActivation_moduleId_updatedAt_idx" ON "ModuleActivation"("moduleId", "updatedAt");
-
--- CreateIndex
-CREATE UNIQUE INDEX "ModuleInstallation_workspaceId_requestKey_key" ON "ModuleInstallation"("workspaceId", "requestKey");
-
--- CreateIndex
-CREATE UNIQUE INDEX "ModuleInstallationSubmission_installationId_key" ON "ModuleInstallationSubmission"("installationId");
 
 -- CreateIndex
 CREATE INDEX "ModuleRemoval_workspaceId_name_hash_createdAt_idx" ON "ModuleRemoval"("workspaceId", "name", "hash", "createdAt");

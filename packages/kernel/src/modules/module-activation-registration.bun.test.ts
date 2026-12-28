@@ -25,7 +25,7 @@ test("[KERNEL-243] [KERNEL-248] [KERNEL-219] [KERNEL-208] registration retries s
     }
     return {};
   });
-  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(clock), sandbox: { available: true, isolated: false, startModule: peer.startModule } };
+  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(clock), sandbox: { available: true, startModule: peer.startModule } };
   const supervisor = moduleSupervisor(ports);
   cleanups.push(async () => { await supervisor.stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", requires: { "kernel.lifecycle": "^1.1.0" }, name: "register-entry", entry: "index.ts", tests: ["test.ts"], activated: true, register: true, uses: ["registry.set"], effects: [] });
@@ -110,10 +110,10 @@ test("[KERNEL-208] a lost activation response does not replay the handler or pau
     if (event.trigger.kind === "activated") { deliveries++; throw new Error("Activation response lost"); }
     return {};
   });
-  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, isolated: false, startModule: peer.startModule } };
+  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, startModule: peer.startModule } };
   const supervisor = moduleSupervisor(ports);
   cleanups.push(async () => { await supervisor.stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
-  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "activation-entry", entry: "index.ts", tests: ["test.ts"], activated: true, keepAlive: true, effects: [] });
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "activation-entry", entry: "index.ts", tests: ["test.ts"], requires: { "kernel.lifecycle": "^1.1.0" }, register: true, activated: true, keepAlive: true, effects: [] });
   const app = await db.module.create({ data: { workspaceId: workspace.id, name: manifest.name, activeHash: "activation-v1" } });
   const hash = await installTestModuleVersion(ports, app, manifest);
   await supervisor.reconcile();

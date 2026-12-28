@@ -7,6 +7,7 @@ import { callSync, kernelOrigin, CallError } from "../modules/module-calls";
 import { registerProviderCallbacks, retainProviderCallbacks } from "../agent/local-provider";
 import { callProviderEndpoint, runProviderBinding, assertProviderBinding, providerDigest } from "../agent/agent-provider";
 import { authenticateRun } from "./run-auth";
+import { moduleCliDirs } from "./module-cli";
 import { startProviderCompletion } from "./local-runtime-completion";
 import { contextRunTools } from "../agent/agent-context-tools";
 import { createTools } from "../tools";
@@ -89,6 +90,9 @@ export async function startLocalProvider(ports: StewardPorts, workspaceId: strin
   const completion = new Promise<import("@chrona/contracts/steward").RuntimeEvent & { kind: "settled" }>(resolve => { settle = resolve; });
   const { __chronaTurnSource, __chronaParentRunId, __chronaLocalDelegationRoot, ...providerOptions } = binding.providerOptions as Record<string, unknown>;
   await assertLocalDelegationDirectory(__chronaLocalDelegationRoot, input.cwd);
+  const allowModuleCli = () => declaration.startToolFields.moduleCliDirs && !declaration.capabilities.remote &&
+    !__chronaParentRunId && input.resources === "configured" && providerOptions.chronaRestrictedDelegation !== true;
+  const cli = allowModuleCli() ? await moduleCliDirs(ports, workspaceId) : [];
   const { tools, grants, targets } = await retainRunTools(ports, workspaceId, input, binding, declaration.startToolFields);
   let contributions: ReturnType<typeof beforeAgentStart> | undefined;
   const assertActive = async () => {
@@ -108,10 +112,13 @@ export async function startLocalProvider(ports: StewardPorts, workspaceId: strin
   const release = () => { callback.release(); for (const grant of grants) grant.release(); };
   const { events: _events, callTool: _callTool, beforeAgentStart: _hook, token: _token, deadline, tools: _tools, ...request } = input;
   const delegated = delegatedStartOptions(providerOptions, __chronaParentRunId, declaration.capabilities.remote);
-  const start = { ...request, ...delegated,
-    ...(tools?.length ? { tools } : {}), ...(declaration.configuration?.revision ? {
-    configurationRevision: declaration.configuration.revision } : {}), operationId, deadline: deadline?.toISOString() ?? null,
-    callbacks: callback.id };
+  const start = startRequest();
+  function startRequest() {
+    return { ...request, ...delegated, ...(cli.length ? { moduleCliDirs: cli } : {}),
+      ...(tools?.length ? { tools } : {}), ...(declaration.configuration?.revision ? {
+      configurationRevision: declaration.configuration.revision } : {}), operationId, deadline: deadline?.toISOString() ?? null,
+      callbacks: callback.id };
+  }
   try { await ports.db.$transaction(async tx => {
     const authenticated = await authenticateRun(tx, input.token, ports.now());
     const current = authenticated.run;

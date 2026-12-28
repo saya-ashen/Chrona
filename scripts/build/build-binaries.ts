@@ -120,7 +120,9 @@ export async function buildManager(target: BuildTargetName, output: string, dige
   const entry = resolve(ROOT, "apps/cli/src/manager-entry.ts");
   const defines = ["--define=CHRONA_OFFICIAL_UPDATE_KEY=" + key, '--define=process.env.NODE_ENV="production"'];
   if (digest) defines.push("--define=CHRONA_BUNDLED_KERNEL=" + JSON.stringify(digest));
-  await $`${process.execPath} compile --trim ${entry} --minify --target=${platform.bunTarget} ${defines} --outfile=${output}`.cwd(ROOT);
+  // Native release runners use trimmed Manager builds. Bun 1.4 development hosts lack that command.
+  const args = Bun.semver.satisfies(Bun.version, ">=1.5.0") ? ["compile", "--trim"] : ["build", "--compile"];
+  await $`${process.execPath} ${args} ${entry} --minify --target=${platform.bunTarget} ${defines} --outfile=${output}`.cwd(ROOT);
   if ("linuxInterpreter" in platform) await normalizeElfInterpreterFile(output, platform.linuxInterpreter);
   if (platform.executable) await chmod(output, 0o755);
 }

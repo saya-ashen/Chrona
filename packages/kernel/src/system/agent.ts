@@ -18,6 +18,7 @@ import { liveRuns } from "../execution/runs";
 import { finishRunFromProviderStatus } from "../agent/agent-provider-finalization";
 import type { StewardPorts } from "../ports";
 import { z } from "zod";
+import { replaceSkills, readSkill } from "../agent/skills";
 
 const providerTranscriptPage = agentTranscriptPageSchema.extend({ gaps: z.array(z.object({ reason: z.string().max(100) })).max(100) });
 
@@ -191,8 +192,10 @@ async function stop(ports: StewardPorts, principal: ModulePrincipal, { runId }: 
 
 export const agent: SystemModule = {
   name: "agent", description: "Registered providers and caller-owned durable Agent Runs.", tools: publicSystemTools.agent,
-  unrecorded: ["register", "prune", "providers", "inspect", "run", "read", "write", "stop", "native", "recover"],
+  unrecorded: ["skill-set", "skill-read", "register", "prune", "providers", "inspect", "run", "read", "write", "stop", "native", "recover"],
   async handle({ ports, workspaceId, caller, call, run: scope }, name, raw) {
+    if (name === "skill-set") return json(await replaceSkills(ports, workspaceId, caller, kernelAgentInputs["skill-set"].parse(raw).skills));
+    if (name === "skill-read") return json(await readSkill(ports, workspaceId, kernelAgentInputs["skill-read"].parse(raw).ref));
     if (name === "prune") return json(await pruneAgentProviders(ports, workspaceId, caller, kernelAgentInputs.prune.parse(raw).keep));
     if (name === "register") return json(await registerAgentProvider(ports, workspaceId, caller, kernelAgentInputs.register.parse(raw)));
     if (name === "providers") return json(await listAgentProviders(ports, workspaceId, kernelAgentInputs.providers.parse(raw)));

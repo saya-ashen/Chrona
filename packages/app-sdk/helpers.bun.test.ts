@@ -52,7 +52,7 @@ test("applicationCall resolves symbolic dependencies, preserves receipt query ke
   });
 
   for (const alias of ["requestKey", "request-key", "commandKey", "command-key"]) {
-    await expect(applicationCall("modules.submit", { [alias]: "conflict" }, { key: "explicit" })).rejects.toMatchObject({ code: "invalid" });
+    await expect(applicationCall("config.apply", { [alias]: "conflict" }, { key: "explicit" })).rejects.toMatchObject({ code: "invalid" });
   }
   await expect(applicationCall("missing.tool", {})).rejects.toBeInstanceOf(ModelError);
   await expect(applicationCall("missing.tool", {})).rejects.toMatchObject({ code: "not_found" });

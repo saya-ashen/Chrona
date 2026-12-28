@@ -94,7 +94,7 @@ test("[KERNEL-185] an upgraded delegated tool requires a new Run in the same con
   const f = await fixture({ name: "fixture", health, start(input) {
     reference = input.tools?.find(tool => tool.name === "m_versioned_tool_read")?.reference;
     return { done: completed.promise, async inject() {}, async abort() {} };
-  } }, { available: true, isolated: true, startModule: peer.startModule }, ["versioned-tool.read"]);
+  } }, { available: true, startModule: peer.startModule }, ["versioned-tool.read"]);
   try {
     const { ports, workspaceId } = f;
     const module = await ports.db.module.create({ data: { workspaceId, name: "versioned-tool" } });

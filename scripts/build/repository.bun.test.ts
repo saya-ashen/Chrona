@@ -26,17 +26,21 @@ async function fixture() {
     await pack();
   }
   await release("3.2.1");
-  return { output, modules, kernel, binary, pack, release, index: join(output, "index.json"), publish: () => buildRepository(output, kernel, modules) };
+  return { output, modules, kernel, binary, pack, release, index: join(output, "index.json"), publish: (preview = false) => buildRepository(output, kernel, modules, preview) };
 }
 
-async function application(directory: string, version: string) {
+const display = { schema: 1, title: "Sample", titleZh: "示例", description: "演示", descriptionEn: "Demo",
+  category: "Productivity", categoryZh: "效率工具", icon: "folder" };
+async function application(directory: string, version: string, withMetadata = false) {
   await mkdir(directory, { recursive: true });
   const manifest = { name: "sample", manifestVersion: 1, version, entry: "index.ts", keepAlive: true, requires: { "kernel.agent": "^1.0.0" },
-    settingsSchema: { mode: { type: "string", scope: "module", description: "Select a mode", default: "off", apply: "reload" } } };
+    settingsSchema: { mode: { title: "Mode", scope: "module", description: "Select a mode", schema: { type: "string", default: "off" }, apply: "reload" } } };
   const script = "throw new Error('must not run')";
   await writeFile(join(directory, "module.json"), JSON.stringify(manifest));
   await writeFile(join(directory, "index.ts"), script, { mode: 0o755 });
-  await writeFile(join(directory, "chrona-material.json"), JSON.stringify({ schema: 1, source: ["module.json"],
+  if (withMetadata) await writeFile(join(directory, "meta.json"), JSON.stringify(display));
+  const source = withMetadata ? ["module.json", "meta.json"] : ["module.json"];
+  await writeFile(join(directory, "chrona-material.json"), JSON.stringify({ schema: 1, source,
     artifacts: [{ path: "index.ts", sha256: hash(script), executable: true }], build: { commands: [], toolchain: "fixture", target: platform } }));
   return manifest;
 }
@@ -49,15 +53,17 @@ test.skipIf(process.platform === "win32")("[REL-019] static repository preserves
   expect(kernel).toEqual({ version: "3.2.1", platform, file: expect.stringMatching(/^[^/]+\.tar\.gz$/), sha256: hash(await readFile(f.kernel)) });
   expect(await readFile(join(f.output, kernel.file))).toEqual(await readFile(f.kernel));
   await f.release("3.2.2");
-  const second = await application(join(f.modules, "second"), "1.1.0");
-  await f.publish();
+  const second = await application(join(f.modules, "second"), "1.1.0", true);
+  await f.publish(true);
   const index = await Bun.file(f.index).json();
   expect(index.kernels).toEqual([kernel, expect.objectContaining({ version: "3.2.2", platform })]);
   expect(index.modules.sample).toHaveLength(2);
   for (const manifest of [first, second]) {
     const entry = index.modules.sample.find((item: { version: string }) => item.version === manifest.version);
     const archive = join(f.output, entry.file);
-    expect(entry).toEqual({ version: manifest.version, platform, file: expect.stringMatching(/^[^/]+\.tar\.gz$/), sha256: hash(await readFile(archive)), manifest });
+    const metadata = { title: "示例", titleEn: "Sample", description: "演示", descriptionEn: "Demo", category: "Productivity", icon: "folder" };
+    expect(entry).toEqual({ version: manifest.version, platform, file: expect.stringMatching(/^[^/]+\.tar\.gz$/), sha256: hash(await readFile(archive)),
+      manifest, ...(manifest === second && { metadata, preview: { hash: expect.stringMatching(/^[a-f0-9]{64}$/) } }) });
     await withModuleSource({ package: archive }, { name: manifest.name, version: manifest.version }, async item => {
       expect(item.sha256).toBe(entry.sha256);
     });

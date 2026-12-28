@@ -1,23 +1,31 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { capture, lockedCatalog } from "@chrona/runtime-config/workspace";
 export { capture, lockedCatalog, readInput, writeLock } from "@chrona/runtime-config/workspace";
-import { prepareBunInputs, buildDeclaration, preparePackage, buildPackage } from "@chrona/host";
+import { prepareBunInputs, buildDeclaration, buildPackage } from "@chrona/host";
+import { isDeepStrictEqual } from "node:util";
 import { join, resolve } from "node:path";
 import { getChronaDataDir } from "./start-server";
-import { standardInputs, moduleDeclaration, planConfiguration, reviewedBaseline, systemSelection } from "@chrona/runtime-config/plan";
-import { authoredModule, evaluateDeclarations, moduleSource } from "@chrona/runtime-config/declarations";
+import { standardInputs, planConfiguration, reviewedBaseline, systemSelection } from "@chrona/runtime-config/plan";
+import { evaluateDeclarations, moduleSource } from "@chrona/runtime-config/declarations";
 
-type Options = { catalog?: string; update?: string[]; module?: boolean; hashes?: Record<string, string>; kernel?: Record<string, unknown> };
+type Options = { snapshot?: import("@chrona/runtime-config/declarations").Snapshot; catalog?: string; update?: string[]; module?: boolean; hashes?: Record<string, string>; kernel?: Record<string, unknown> };
 import { configRoot } from "./config-root";
 export { configRoot, initConfig, bindConfig, rememberConfig } from "./config-root";
 
-export async function applySettingsOnly(root: string, expected?: string) {
-  return resolve(root) === configRoot() && controlConfig({ expected });
+export async function applySettingsOnly(root: string, expected?: string, yes = false) {
+  return resolve(root) === configRoot() && controlConfig({ expected }, yes);
 }
-export async function controlConfig(request: { expected?: string; commit?: string; revision?: string; op?: string; name?: string }) {
+export async function controlConfig(request: {
+   expected?: string; commit?: string; revision?: string; op?: string; name?: string }, yes = false): Promise<boolean> {
   const socket = join(getChronaDataDir(), "kernel-updates/control.sock");
   if (!existsSync(socket)) return false;
   const response = await fetch("http://localhost/config", { unix: socket, method: "POST", body: JSON.stringify(request) });
+  if (response.status === 428 && !request.expected) {
+    const { planId, restart } = await response.json() as { planId: string; restart: { modules: string[]; tasks: string[] } };
+    const { confirmAction } = await import("./confirm-action");
+    await confirmAction("立即重启 " + restart.modules.join(", ") + "，中断关联任务（" + (restart.tasks.join(", ") || "无") + "）并应用？", yes);
+    return controlConfig({ expected: planId });
+  }
   if (response.status === 409 && !request.expected && !request.commit) return false;
   if (!response.ok) throw new Error(await response.text());
   console.log(await response.text());
@@ -26,6 +34,13 @@ export async function controlConfig(request: { expected?: string; commit?: strin
 export async function resolvePlan(root: string, options: Options, catalog: unknown) {
   const snapshot = await capture(root, options);
   const draft = evaluateDeclarations(snapshot);
+  if (options.snapshot) {
+    const evaluation = evaluateDeclarations(options.snapshot);
+    const plan = planConfiguration(evaluation.result.systemConfig, { ...catalog as object, lock: options.hashes }, evaluation.revision);
+    if (plan.blockers.length) throw new Error(plan.blockers.join("\n"));
+    if (!isDeepStrictEqual(plan.lock, options.hashes)) throw new Error("Reviewed application selection changed");
+    return { snapshot: options.snapshot, evaluation, plan, draft: draft.revision };
+  }
   let evaluation = draft;
   const { hashes } = options;
   if (hashes) {
@@ -48,17 +63,12 @@ export async function resolvePlan(root: string, options: Options, catalog: unkno
   return { snapshot, evaluation, plan, draft: draft.revision };
 }
 
-function authored(root: string) {
-  return authoredModule(readFileSync(join(root, "module.config.ts"), "utf8"));
-}
 export async function prepareModule(root: string, cache: string) {
-  if (authored(root)) return prepareBunInputs(root, cache, standardInputs(root), Bun.version);
-  const { build } = moduleDeclaration(evaluateDeclarations(await capture(root, { module: true })).result, root);
-  return preparePackage(root, cache, build);
+  await capture(root, { module: true });
+  return prepareBunInputs(root, cache, standardInputs(root), Bun.version);
 }
 export async function buildModule(root: string, output: string, options: Options & { trustedLocal?: boolean; cache?: string; webSdk?: string }) {
-  const declaration = authored(root) ? (await buildDeclaration(root, options.cache)).declaration
-    : moduleDeclaration(evaluateDeclarations(await capture(root, { module: true })).result, root);
+  const { declaration } = await buildDeclaration(root, options.cache);
   const sdk = join(root, ".chrona/web-ui/build-page.js");
   const webSdk = options.webSdk ?? (existsSync(sdk) ? sdk : undefined);
   return buildPackage(root, output, declaration, { ...options, webSdk });

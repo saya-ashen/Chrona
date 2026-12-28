@@ -62,12 +62,18 @@ class RunService {
     }
     await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${workspaceId}`;
     const context = await this.enqueueContext(tx, input.sessionId);
+    if (ports.restarting?.has("*") || ports.restarting?.has(context.moduleId!)) throw new StewardError("conflict", "Application restarting");
     const cwd = input.cwd ?? join(ports.dataDir, "sessions", context.id);
     const { providerId, providerOptions, ...record } = input;
     const run = await tx.run.create({ data: { ...record, workspaceId, provider: "unconfigured",
       tokenHash: hash(randomBytes(32).toString("hex")), cwd, createdAt: ports.now() } });
     // Public Agent admission writes its explicitly selected binding in this same transaction.
-    if (!context.providerId) await bindQueuedProviderIn(tx, workspaceId, run.id, providerId, providerOptions);
+    if (!context.providerId) {
+      await bindQueuedProviderIn(tx, workspaceId, run.id, providerId, providerOptions);
+      if (ports.restarting && await tx.agentRunProvider.count({ where: { runId: run.id, moduleId: { in: [...ports.restarting] } } })) {
+        throw new StewardError("conflict", "Provider restarting");
+      }
+    }
     return run;
   }
   private async claimQueued(tx: Prisma.TransactionClient, run: RunRow, now: Date, timeoutMinutes: number | null) {

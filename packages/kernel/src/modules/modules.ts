@@ -1,16 +1,12 @@
-import { fenceAgentModule } from "../agent/module-drain";
 import { z } from "zod";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { assertExternalModule, moduleIdentity } from "./module-identity";
-import { installExternal, externalPackageCatalog, refreshInstallationReceipts, rejectionSummary } from "./module-install";
+import { externalPackageCatalog, rejectionSummary } from "./module-install";
 import { moduleSupervisor } from "./module-supervisor";
 import type { StewardPorts } from "../ports";
 import type { ApprovedAction } from "../ports";
 import { checkoutModule } from "./module-files";
 import { StewardError } from "../errors";
-import { requestStatus, setStatusIn } from "./module-status";
-import { reinstallIn } from "./module-generation";
-import { detachModule, requestRemove } from "./module-remove";
 import { moduleContext, moduleVersionGit, requireModule, type ModuleContext, type ModuleSource } from "./module-context";
 import { propose } from "./module-proposal";
 import { buildPending, type BuildProgress } from "./module-build";
@@ -31,8 +27,7 @@ async function currentIncident(db: StewardPorts["db"], workspaceId: string, modu
   let incident: ModuleIncident | undefined;
   for (const row of rows) {
     const parsed = incidentSchema.safeParse(row.details);
-    if (parsed.success && parsed.data.hash === activeHash && parsed.data.activationId === activationId &&
-      parsed.data.attribution !== "legacy-unattributed") { incident = parsed.data; break; }
+    if (parsed.success && parsed.data.hash === activeHash && parsed.data.activationId === activationId) { incident = parsed.data; break; }
   }
   return { incident, truncated: !incident && rows.length === bound };
 }
@@ -61,7 +56,7 @@ function runtimeOf(ports: StewardPorts, row: { id: string; activeHash: string | 
 function incidentSummary(current: ModuleIncident | undefined) {
   const reason = current ? diagnosticText(current.evidence.reason, 300) : "";
   return {
-    incident: current ? { id: current.id, revision: current.revision ?? 1, status: current.status, failures: current.failures,
+    incident: current ? { id: current.id, revision: current.revision, status: current.status, failures: current.failures,
       lastAt: current.lastAt, reason: reason.slice(0, 300), deliveryUnknown: current.deliveryUnknown,
       pendingTriggers: current.pendingTriggers } : null,
     truncated: reason.length > 300,
@@ -165,14 +160,9 @@ export const isModuleApproval = (payload: unknown) => !!payload && typeof payloa
 export function createModules(ports: StewardPorts, workspaceId: string) {
   const context = moduleContext(ports, workspaceId);
   async function reconcile<T>(operation: Promise<T>) {
-    try {
-      const result = await operation;
-      await moduleSupervisor(ports).reconcile();
-      return result;
-    } finally {
-      // Reconcile durable facts after success, denial, migration failure or activation recovery.
-      await refreshInstallationReceipts(ports, workspaceId);
-    }
+    const result = await operation;
+    await moduleSupervisor(ports).reconcile();
+    return result;
   }
   return {
     propose: (input: Parameters<typeof propose>[1], source: ModuleSource) => propose(context, input, source),
@@ -185,25 +175,8 @@ export function createModules(ports: StewardPorts, workspaceId: string) {
       await ensureVersionMaterial({ ...context, buildTarget }, version);
       return { moduleId, hash, status: "prepared" };
     },
-    install: (request: Parameters<typeof installExternal>[2]) => installExternal(ports, workspaceId, request),
     catalog: () => externalPackageCatalog(ports, workspaceId),
     onApproved: (action: ApprovedAction) => reconcile(onApproved(context, action)),
-    disable: (moduleId: string, source: "cli") => reconcile((async () => { await fenceAgentModule(ports, workspaceId, moduleId);
-      return ports.db.$transaction(tx => setStatusIn(context, tx, moduleId, "paused", source)); })()),
-    /** Removing the declaration preserves data unless deletion is explicitly requested and approved. */
-    lifecycle: (name: string, moduleId: string, args: Record<string, unknown>, asUser: boolean) => {
-      if (!["enable", "disable", "remove"].includes(name)) throw new StewardError("not_found", "Unknown lifecycle action");
-      if (name === "remove") return args.deleteData === true ? requestRemove(context, moduleId, String(args.reason ?? ""))
-        : reconcile(detachModule(context, moduleId));
-      if (name === "enable" && asUser && typeof args.installHash === "string") {
-        const hash = args.installHash;
-        return reconcile(ports.db.$transaction(tx => reinstallIn(context, tx, moduleId, hash)));
-      }
-      const status = name === "disable" ? "paused" : "active";
-      return asUser ? reconcile((async () => { if (status === "paused") await fenceAgentModule(ports, workspaceId, moduleId);
-        return ports.db.$transaction(tx => setStatusIn(context, tx, moduleId, status, { source: "owner",
-        reason: String(args.reason ?? "owner") })); })()) : requestStatus(context, moduleId, status, String(args.reason ?? ""));
-    },
     list: (position?: ModuleListPosition) => list(context, position),
     directory: (position: ModuleListPosition) => moduleRows(context, position),
     health: async (input: { open?: boolean; cursor?: string } = {}, targets?: string[]) => {

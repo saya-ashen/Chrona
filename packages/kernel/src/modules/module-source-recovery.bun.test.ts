@@ -105,7 +105,7 @@ test.each([false, true])("[KERNEL-214] ordinary restart leaves missing material 
   await selectTestVersion(f.ports, f.module.id, f.version.hash);
   await rm(f.final, { recursive: true });
   f.calls.length = 0;
-  const supervisor = createModuleSupervisor({ ...f.ports, sandbox: { available: true, isolated: false, startModule } });
+  const supervisor = createModuleSupervisor({ ...f.ports, sandbox: { available: true, startModule } });
   cleanups.push(() => supervisor.stop());
   await supervisor.reconcile();
   expect(launched).toBe(false);
@@ -113,7 +113,7 @@ test.each([false, true])("[KERNEL-214] ordinary restart leaves missing material 
   expect(existsSync(f.final)).toBe(false);
   await supervisor.stop();
   await ensureVersionMaterial(f.context, f.version);
-  const restarted = createModuleSupervisor({ ...f.ports, sandbox: { available: true, isolated: false, startModule } });
+  const restarted = createModuleSupervisor({ ...f.ports, sandbox: { available: true, startModule } });
   cleanups.push(() => restarted.stop());
   await restarted.reconcile();
   expect(launched).toBe(true);

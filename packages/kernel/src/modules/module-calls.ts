@@ -41,11 +41,15 @@ const callerName = (caller: Caller) => caller.kind === "module" || caller.kind =
 export const kernelOrigin = (workspaceId: string): CallOrigin => ({ workspaceId, caller: { kind: "kernel" }, chain: [], path: [] });
 
 export async function previousCall(db: Db, origin: CallOrigin, target: RoutedTarget, key: string) {
-  const identity = typeof target === "string" ? await resolveTarget(db, origin.workspaceId, target) : null;
-  const previous = await db.moduleInvocation.findFirst({ where: { workspaceId: origin.workspaceId, caller: callerKey(origin.caller), key,
-    ...(typeof target === "string" ? { targetIdentity: identity &&
-    !(identity instanceof CallError) ? identity.module.id : splitTarget(target).module, tool: splitTarget(target).tool } : {
-    targetModuleId: target.moduleId, tool: target.tool }) } });
+  const selector = async () => {
+    if (typeof target !== "string") return { targetModuleId: target.moduleId, tool: target.tool };
+    const { module, tool } = splitTarget(target);
+    const resolved = await resolveTarget(db, origin.workspaceId, target);
+    return { targetIdentity: resolved instanceof CallError ? module : resolved.module.id, tool };
+  };
+  const previous = await db.moduleInvocation.findFirst({ where: {
+    workspaceId: origin.workspaceId, caller: callerKey(origin.caller), key, ...await selector(),
+  } });
   if (previous && origin.caller.kind === "module") await requireRuntimeMember(db, origin.workspaceId, origin.caller, true);
   return previous;
 }

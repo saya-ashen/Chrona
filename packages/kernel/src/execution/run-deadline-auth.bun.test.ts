@@ -29,7 +29,7 @@ test.each([
     if (name === "health") return { result: { name: "deadline", available: true, sandboxed: false, error: null } };
     return { result: {} };
   });
-  const now = new Date(), ports: StewardPorts = { db, dataDir, now: () => now, publicUrl: null, sandbox: { available: true, isolated: false, startModule: peer.startModule } };
+  const now = new Date(), ports: StewardPorts = { db, dataDir, now: () => now, publicUrl: null, sandbox: { available: true, startModule: peer.startModule } };
   try {
     const workspaceId = (await db.workspace.create({ data: { name: "deadline auth", settings: { runTimeoutMinutes: minutes } } })).id;
     const declaration: AgentProviderRegistration = { id: "deadline", name: "Deadline fake", protocolVersion: 1,

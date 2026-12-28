@@ -56,7 +56,7 @@ export async function testProviderPorts<T extends TestProviderPorts>(ports: T): 
   const modules = new Map<string, string>();
   const peer = testProviderProcess(ports, modules);
   const sandbox = ports.sandbox;
-  ports.sandbox = { available: sandbox?.available ?? true, isolated: sandbox?.isolated ?? false, ...sandbox, startModule(input) {
+  ports.sandbox = { available: sandbox?.available ?? true, ...sandbox, startModule(input) {
     if (basename(input.codeDir) === versionHash && modules.has(basename(input.dataDir))) return peer.startModule(input);
     if (!sandbox?.startModule) throw new Error("Module sandbox unavailable");
     return sandbox.startModule(input);

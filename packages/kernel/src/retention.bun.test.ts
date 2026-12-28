@@ -110,7 +110,7 @@ test("pending/unknown claims, leases, undelivered replies, keyed receipts and li
   await f.invocation("lease-without-token", { leaseUntil: old });
   await f.invocation("reply", { reply: true, replyAttempts: 3 });
   await f.invocation("keyed-sync", { mode: "sync" });
-  await f.invocation("keyed-async", { mode: "async", operationOutput: { status: "pending_approval" } });
+  await f.invocation("keyed-async", { mode: "async" });
   for (const [id, extra] of [
     ["live", { status: "running", endedAt: null }], ["uncertain", { stopStatus: "unknown" }],
     ["leased", { leaseUntil: old }], ["recent-stop", { endedAt: now }],

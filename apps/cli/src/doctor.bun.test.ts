@@ -208,10 +208,7 @@ it.each(["fresh", "custom", "changed-release", "inactive", "inactive-rejected"])
   const { PrismaClient } = await import("@chrona/db/generated/prisma/client");
   const { PrismaBunSqlite } = await import("prisma-adapter-bun-sqlite");
   const { seedTestModuleRelease } = await import("../../../packages/kernel/src/__testing__/module-release-test-fixture");
-  const { testModuleSandbox } = await import("../../../packages/kernel/src/__testing__/module-test-process");
-  const { createExternalModuleInstaller, installExternal, externalPackageCatalog, refreshInstallationReceipts } = await import("../../../packages/kernel/src/modules/module-install");
-  const { buildPending } = await import("../../../packages/kernel/src/modules/module-build");
-  const { moduleContext } = await import("../../../packages/kernel/src/modules/module-context");
+  const { externalPackageCatalog } = await import("../../../packages/kernel/src/modules/module-install");
   const db = new PrismaClient({ adapter: new PrismaBunSqlite({ url: `file:${databasePath}` }) });
   try {
     const workspaceId = "ws_default";
@@ -223,24 +220,15 @@ it.each(["fresh", "custom", "changed-release", "inactive", "inactive-rejected"])
     writeFileSync(join(code, "index.ts"), "// synthetic fixture\n");
     writeFileSync(join(code, "test.ts"), "// offline fixture\n");
     await seedTestModuleRelease(resources, "web");
-    const ports: import("../../../packages/kernel/src/ports").StewardPorts = { db, dataDir: directory, now: () => new Date(), publicUrl: null, moduleExternalResources: resources, sandbox: testModuleSandbox(async () => ({ status: "succeeded", exitCode: 0, output: "{}", error: null })) };
-    ports.moduleExternalInstaller = createExternalModuleInstaller(ports);
-    const request = { package: "web" as const, mode: "install" as const, requestKey: "doctor-install" };
-    const first = await installExternal(ports, workspaceId, request);
-    expect(first.status).toBe("building");
-    await buildPending(moduleContext(ports, workspaceId));
-    await refreshInstallationReceipts(ports, workspaceId);
-    const installed = await installExternal(ports, workspaceId, request);
-    expect(installed.status).toBe(inactive ? "pending_approval" : "installed");
-    if (inactive) {
-      expect(await db.approval.findUniqueOrThrow({ where: { id: installed.approvalId! } })).toMatchObject({ status: "open", action: "activate_module" });
-    }
+    const ports: import("../../../packages/kernel/src/ports").StewardPorts = { db, dataDir: directory, now: () => new Date(), publicUrl: null, moduleExternalResources: resources };
     const entry = (await externalPackageCatalog(ports, workspaceId)).find(item => item.name === "web")!;
-    const module = await db.module.findUniqueOrThrow({ where: { id: installed.moduleId! } });
+    const installed = { hash: entry.releaseHash! };
+    const module = await db.module.create({ data: { workspaceId, name: "web", activeHash: inactive ? null : installed.hash } });
+    await db.moduleVersion.create({ data: { moduleId: module.id, hash: installed.hash, status: inactive ? "pending_review" : "approved",
+      source: "user", manifest: JSON.parse(readFileSync(join(code, "module.json"), "utf8")), intent: {}, report: {} } });
     expect(entry.releaseHash).toMatch(/^[a-f0-9]{64}$/);
     if (inactive) expect(module.activeHash).toBeNull();
     else expect(entry.releaseHash).toBe(module.activeHash);
-    expect(entry.installation?.hash).toBe(entry.releaseHash);
     if (scenario === "inactive-rejected") {
       await db.moduleVersion.update({ where: { moduleId_hash: { moduleId: module.id, hash: installed.hash! } }, data: { status: "rejected", report: { tests: [], errors: ["Inactive candidate failed checks"] } } });
     }
@@ -287,10 +275,7 @@ it("reports rejected updates and clears the error for the next candidate without
   const { PrismaClient } = await import("@chrona/db/generated/prisma/client");
   const { PrismaBunSqlite } = await import("prisma-adapter-bun-sqlite");
   const { seedTestModuleRelease } = await import("../../../packages/kernel/src/__testing__/module-release-test-fixture");
-  const { testModuleSandbox } = await import("../../../packages/kernel/src/__testing__/module-test-process");
-  const { createExternalModuleInstaller, installExternal, externalPackageCatalog, refreshInstallationReceipts } = await import("../../../packages/kernel/src/modules/module-install");
-  const { buildPending } = await import("../../../packages/kernel/src/modules/module-build");
-  const { moduleContext } = await import("../../../packages/kernel/src/modules/module-context");
+  const { externalPackageCatalog } = await import("../../../packages/kernel/src/modules/module-install");
   const db = new PrismaClient({ adapter: new PrismaBunSqlite({ url: `file:${databasePath}` }) });
   try {
     const workspaceId = "ws_default";
@@ -301,19 +286,13 @@ it("reports rejected updates and clears the error for the next candidate without
     writeFileSync(join(code, "index.ts"), "// synthetic fixture\n");
     writeFileSync(join(code, "test.ts"), "// offline fixture\n");
     await seedTestModuleRelease(resources, "files");
-    const ports: import("../../../packages/kernel/src/ports").StewardPorts = { db, dataDir: directory, now: () => new Date(), publicUrl: null, moduleExternalResources: resources, sandbox: testModuleSandbox(async () => ({ status: "succeeded", exitCode: 0, output: "{}", error: null })) };
-    ports.moduleExternalInstaller = createExternalModuleInstaller(ports);
-    const request = { package: "files" as const, mode: "install" as const, requestKey: "doctor-install" };
-    const first = await installExternal(ports, workspaceId, request);
-    expect(first.status).toBe("building");
-    await buildPending(moduleContext(ports, workspaceId));
-    await refreshInstallationReceipts(ports, workspaceId);
-    const installed = await installExternal(ports, workspaceId, request);
-    expect(installed.status).toBe("installed");
+    const ports: import("../../../packages/kernel/src/ports").StewardPorts = { db, dataDir: directory, now: () => new Date(), publicUrl: null, moduleExternalResources: resources };
     const entry = (await externalPackageCatalog(ports, workspaceId)).find(item => item.name === "files")!;
-    const module = await db.module.findUniqueOrThrow({ where: { id: installed.moduleId! } });
+    const installed = { hash: entry.releaseHash! };
+    const module = await db.module.create({ data: { workspaceId, name: "files", activeHash: installed.hash } });
+    await db.moduleVersion.create({ data: { moduleId: module.id, hash: installed.hash, status: "approved",
+      source: "user", manifest: JSON.parse(readFileSync(join(code, "module.json"), "utf8")), intent: {}, report: {} } });
     expect(entry.releaseHash).toBe(module.activeHash);
-    expect(entry.installation?.hash).toBe(entry.releaseHash);
     process.env.DATABASE_URL = `file:${databasePath}`;
     process.env.CHRONA_DATA_DIR = directory;
     process.env.CHRONA_RESOURCE_DIR = directory;
@@ -330,17 +309,15 @@ it("reports rejected updates and clears the error for the next candidate without
     const outdatedBefore = snapshot();
     const outdated = await inspectExternalApps();
     expect(outdated.status).toBe("warning");
-    expect(outdated.message).toContain("files: bundled material differs from the active version; inspect local application changes before selecting chrona admin install files --update --request-key <new-key>");
+    expect(outdated.message).toContain("files: bundled material differs from the active version; inspect local application changes before selecting chrona update files");
     expect(snapshot()).toEqual(outdatedBefore);
     await db.module.update({ where: { id: module.id }, data: { activeHash: installed.hash } });
     writeFileSync(join(code, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name: "files", description: "Rejected update", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] }));
     await seedTestModuleRelease(resources, "files");
-    const update = await installExternal(ports, workspaceId, { package: "files", mode: "update", requestKey: "doctor-rejected" });
+    const update = { hash: (await externalPackageCatalog(ports, workspaceId)).find(item => item.name === "files")!.releaseHash! };
     const reason = "Type check index.ts:1 TS2322: Type string is not assignable to number";
-    await db.moduleVersion.update({ where: { moduleId_hash: { moduleId: module.id, hash: update.hash! } }, data: { status: "rejected", report: { tests: [], errors: [reason] } } });
-    // Doctor sees the build result without requiring a running server to refresh receipts.
-    expect(update).toMatchObject({ status: "building", moduleId: module.id });
-    expect((await externalPackageCatalog(ports, workspaceId)).find(entry => entry.name === "files")?.installation).toMatchObject({ hash: update.hash, error: { reason: "installation_rejected" } });
+    await db.moduleVersion.create({ data: { moduleId: module.id, hash: update.hash, source: "user", status: "rejected",
+      manifest: JSON.parse(readFileSync(join(code, "module.json"), "utf8")), intent: {}, report: { tests: [], errors: [reason] } } });
     const rejectedBefore = snapshot();
     const rejected = await inspectExternalApps();
     expect(rejected).toMatchObject({ key: "externalApps", status: "error" });
@@ -348,11 +325,8 @@ it("reports rejected updates and clears the error for the next candidate without
     expect(rejected.message).not.toContain("files: bundled release differs");
     expect(await inspectExternalApps()).toEqual(rejected);
     expect(snapshot()).toEqual(rejectedBefore);
-    await refreshInstallationReceipts(ports, workspaceId);
-    expect((await inspectExternalApps()).message).toContain(`files: update ${update.hash!.slice(0, 8)} was rejected: ${reason}`);
     writeFileSync(join(code, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name: "files", description: "Next update", entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [] }));
     await seedTestModuleRelease(resources, "files");
-    await installExternal(ports, workspaceId, { package: "files", mode: "update", requestKey: "doctor-next-update" });
     const next = await inspectExternalApps();
     expect(next.status).toBe("warning");
     expect(next.message).not.toContain("was rejected");

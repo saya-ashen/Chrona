@@ -29,11 +29,10 @@ test("unsupported hosts and missing or unknown explicit targets have actionable 
   }
 });
 
-// Both lookups currently accept inherited names as targets.
-test.todo("a prototype property is not a valid explicit build target", () => {
+test("a prototype property is not a valid explicit build target", () => {
   expect(() => parseBuildTarget(["--target", "toString"])).toThrow("Unknown target: toString");
 });
 
-test.todo("a prototype property is not a supported architecture", () => {
+test("a prototype property is not a supported architecture", () => {
   expect(() => currentBuildTarget("linux", "constructor" as NodeJS.Architecture)).toThrow("Cannot auto-detect target for linux-constructor");
 });

@@ -1,18 +1,20 @@
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { matchesContract, moduleManifestSchema } from "@chrona/contracts/steward";
-import { buildPending, moduleContext, moduleGitHash, moduleSupervisor, moduleVersionGit, proposeInitialGit, rejectionSummary,
-  moduleMaterialDigest, snapshotModuleMaterial } from "@chrona/kernel";
+import { approvePrepared, checkoutModule, readGitMaterial, readPinnedGitMaterial, moduleContext, moduleGitHash, moduleSupervisor, moduleVersionGit,
+  proposeInitialGit, rejectionSummary, moduleMaterialDigest, snapshotModuleMaterial } from "@chrona/kernel";
 import { evaluateDeclarations } from "@chrona/runtime-config/declarations";
-import { readRepository, repositoryAt, selectEntry, sourceIdentity, withEntry } from "@chrona/runtime-config/repository";
+import { type RepositoryIndexes as Indexes, repositoryAt, repositorySelection, sourceIdentity, withEntry } from "@chrona/runtime-config/repository";
 import type { systemSelection } from "@chrona/runtime-config/plan";
 import { capture, type ApplicationLock, type SystemLock } from "@chrona/runtime-config/workspace";
 import { applicationSummary } from "./application-summary";
 import { confirmAction } from "./confirm-action";
-import { withInstalledDatabase, withModuleSource, type ModuleSourceItem } from "./inspect-source";
+import { official, withInstalledDatabase, withModuleSource, type ModuleSourceItem } from "./inspect-source";
 import type { prepareChronaRuntime } from "./runtime";
-import { withSetupRepository } from "./setup-git";
+import { officialUrl, setupProgress, withSetupRepository } from "./setup-git";
+import type { SetupName, SetupOptions } from "./setup-pins";
 
 type Runtime = Awaited<ReturnType<typeof prepareChronaRuntime>>;
 type Context = ReturnType<typeof moduleContext>;
@@ -53,25 +55,8 @@ async function submitPackage(runtime: Runtime, item: ModuleSourceItem, web?: str
   } finally { if (temporary) await rm(temporary, { recursive: true, force: true }); }
 }
 async function approve(runtime: Runtime, version: Awaited<ReturnType<typeof submitPackage>>, item: ModuleSourceItem, pin?: ApplicationLock) {
-  const { ports, service } = runtime.steward;
-  if (version.status === "approved") {
-    if (pin) verifyLock(pin, version);
-    return version;
-  }
-  if (!(version.intent as Record<string, unknown>).prepare) throw new Error("Application already pending activation. Review chrona admin approvals.");
-  await buildPending(moduleContext(ports, workspaceId), undefined, undefined, version.id);
-  const where = { id: version.id };
-  const built = await ports.db.moduleVersion.findUniqueOrThrow({ where });
-  if (built.status === "rejected") throw new Error(rejectionSummary(built.report));
-  if (pin) verifyLock(pin, built);
-  if (!isDeepStrictEqual(moduleManifestSchema.parse(built.manifest), item.declaration.manifest)) {
-    throw new Error("The prepared application differs from the reviewed declaration. Review the installation again.");
-  }
-  const approval = await ports.db.approval.findFirstOrThrow({ where: { workspaceId, moduleId: version.moduleId,
-    action: "activate_module", status: "open", payload: { path: "$.hash", equals: version.hash } } });
-  console.log(`${approval.title} ${version.hash}`);
-  await service.forWorkspace(workspaceId).approvals.resolve(approval.id, { decision: "approve", scope: "once" }, "cli");
-  return ports.db.moduleVersion.findFirstOrThrow({ where: { ...where, status: "approved" } });
+  return approvePrepared(moduleContext(runtime.steward.ports, workspaceId), version, item.declaration.manifest, "cli",
+    built => { if (pin) verifyLock(pin, built); });
 }
 function verifyLock(pin: ApplicationLock, version: Awaited<ReturnType<typeof submitPackage>>) {
   const git = moduleVersionGit(version);
@@ -82,10 +67,16 @@ function verifyLock(pin: ApplicationLock, version: Awaited<ReturnType<typeof sub
 }
 type Pending = { item: ModuleSourceItem; pin?: ApplicationLock; checkout?: string };
 export type InstallApplications = (runtime: Runtime) => Promise<Record<string, string>>;
-async function installReviewed(runtime: Runtime, pending: Pending[], hashes: Record<string, string>) {
+type Resumed = { previous: Awaited<ReturnType<typeof proposeInitialGit>>; declaration: ModuleSourceItem["declaration"] };
+async function installReviewed(runtime: Runtime, pending: (Pending | Resumed)[], hashes: Record<string, string>) {
   await moduleSupervisor(runtime.steward.ports).stop();
   const context = moduleContext(runtime.steward.ports, workspaceId);
   for (const entry of pending) {
+    if ("previous" in entry) {
+      const { previous, declaration } = entry;
+      hashes[declaration.manifest.name] = (await approvePrepared(context, previous, declaration.manifest, "cli")).hash;
+      continue;
+    }
     const { item, pin } = entry;
     if (item.kind === "source" && !item.commit && evaluateDeclarations(await capture(item.root, { module: true })).revision !== item.digest) {
       throw new Error("Application source changed during confirmation");
@@ -95,12 +86,65 @@ async function installReviewed(runtime: Runtime, pending: Pending[], hashes: Rec
   }
   return hashes;
 }
+export async function reviewSetup(runtime: Runtime, names: readonly SetupName[], options: SetupOptions,
+  use: (install: InstallApplications) => Promise<boolean>) {
+  const pending: (Pending | Resumed)[] = [];
+  const { db, dataDir, moduleExternalResources } = runtime.steward.ports;
+  const pins: Partial<Record<SetupName, string>> | undefined = options.setupPins;
+  async function resume(name: SetupName, commit: string) {
+    const previous = await db.moduleVersion.findFirst({ where: { module: { workspaceId, name }, hash: moduleGitHash(name, commit) } });
+    if (previous?.status === "rejected" && !options.retry) throw new Error(`[${name}] 安装已拒绝，请修复后运行 chrona setup --retry。`);
+    if (previous && previous.status !== "rejected") {
+      const git = moduleVersionGit(previous);
+      const { declaration, digest } = await readPinnedGitMaterial(
+        moduleContext(runtime.steward.ports, workspaceId), previous.moduleId, commit, git?.runtimeDigest);
+      if (digest !== git?.initialMaterialDigest) throw new Error(`[${name}] 安装材料与原记录不符。`);
+      console.log(applicationSummary(declaration, officialUrl(name), digest, commit));
+      console.log(`[${name}] 继续已有安装记录。`);
+      pending.push({ previous, declaration });
+      return true;
+    }
+    return false;
+  }
+  async function review(index: number): Promise<boolean> {
+    const name = names.at(index);
+    if (!name) return use(runtime => setupProgress("准备、检查并批准已确认的应用", () => installReviewed(runtime, pending, {})));
+    const commit = pins?.[name];
+    const next = async (item: ModuleSourceItem, checkout?: string) => {
+      console.log(applicationSummary(item.declaration, item.repository ?? item.root, item.digest, item.commit));
+      pending.push({ item, checkout });
+      return review(index + 1);
+    };
+    if (!commit) {
+      const local = moduleExternalResources && join(moduleExternalResources, name);
+      return withModuleSource(local && existsSync(local) ? { package: local } : "official", { name }, next);
+    }
+    if (await resume(name, commit)) return review(index + 1);
+    return withSetupRepository(name, commit, options.setupRoot, async repo => {
+      if (options.setupRoot && official(name).root) {
+        return withModuleSource("official", { name }, item => next(item, repo));
+      }
+      const repository = officialUrl(name);
+      const { declaration, digest, files } = await readGitMaterial(repo, commit, name, async inputs => {
+        await confirmAction(`${repository} @ ${commit} 需要隔离编译以读取应用声明。允许构建？`, options.yes);
+        const { prepareBunInputs, buildDeclaration } = await import("@chrona/host");
+        await checkoutModule(repo, "source", inputs);
+        const root = join(repo, "source"), cache = join(dataDir, "build-cache");
+        await prepareBunInputs(root, cache, inputs.map(file => file.path), Bun.version);
+        return (await buildDeclaration(root, cache)).declaration;
+      });
+      await checkoutModule(repo, "inputs", files);
+      return next({ root: join(repo, "inputs"), kind: "source", source: "official", repository, commit, declaration, digest });
+    });
+  }
+  return review(0);
+}
+
 type Config = ReturnType<typeof systemSelection.parse>;
 export function lockedSelection(config: Config, spec: Config["modules"][string], previous?: ApplicationLock) {
   if (!previous || !isDeepStrictEqual(previous.source, sourceIdentity(config, spec.source))) return;
   if (!spec.version || matchesContract(previous.version, spec.version)) return previous;
 }
-type Indexes = Map<string, Awaited<ReturnType<typeof readRepository>>>;
 async function resolveItem<T>(input: { config: Config; root: string }, indexes: Indexes, name: string, pin: ApplicationLock | undefined,
   use: (item: ModuleSourceItem) => Promise<T>) {
   const { config, root } = input, spec = config.modules[name]!;
@@ -112,9 +156,7 @@ async function resolveItem<T>(input: { config: Config; root: string }, indexes: 
   }
   const repo = repositoryAt(root, config, declared);
   if (!repo) return withModuleSource("official", options, use);
-  const index = indexes.get(declared) ?? await readRepository(repo);
-  indexes.set(declared, index);
-  const entry = selectEntry(index.modules[name] ?? [], options.version);
+  const entry = await repositorySelection(repo, indexes, declared, name, options.version);
   console.log(`${name} ${entry.version} (${declared}, SHA-256 ${entry.sha256})`);
   return withEntry(repo, entry, directory => withModuleSource({ package: directory }, { ...options, version: entry.version }, use));
 }
@@ -123,7 +165,7 @@ function approvedVersion(name: string, hash: string) {
 }
 export async function withReviewedApplications<T>(input: {
   config: Config; root: string; lock?: SystemLock; refresh: Set<string>;
-}, yes: boolean, use: (install: InstallApplications) => Promise<T>) {
+}, yes: boolean, kernel: string | undefined, use: (install: InstallApplications) => Promise<T>) {
   const { config, lock, refresh } = input;
   const { modules } = config;
   const hashes: Record<string, string> = {};
@@ -131,14 +173,20 @@ export async function withReviewedApplications<T>(input: {
   const names = Object.keys(modules).sort((a, b) => Number(b === "web") - Number(a === "web"));
   const pending: Pending[] = [];
   // Keep temporary downloads and Git checkouts alive until the whole selection has been reviewed.
+  async function confirmSelection() {
+    const status = await (await import("./manager-process")).kernelStatus();
+    if (pending.length || kernel || status.status === "running") {
+      const preview = pending.map(({ item }) => applicationSummary(item.declaration,
+        sourceIdentity(config, modules[item.declaration.manifest.name]!.source), item.digest, item.commit));
+      if (kernel) preview.push("Switch to kernel " + kernel);
+      if (status.status === "running") preview.push("立即停止服务并中断任务：" + (status.tasks?.join(", ") || "无"));
+      await confirmAction(preview.join("\n") + "\n应用会以当前系统用户的权限运行。确认停服后准备、检查并批准以上应用，检查通过后应用到当前配置？", yes);
+    }
+  }
   async function review(index: number): Promise<T> {
     const name = names[index];
     if (!name) {
-      if (pending.length) {
-        const preview = pending.map(({ item }) => applicationSummary(item.declaration,
-          sourceIdentity(config, modules[item.declaration.manifest.name]!.source), item.digest, item.commit));
-        await confirmAction(preview.join("\n") + "\n应用会以当前系统用户的权限运行。确认停服后准备、检查并批准以上应用，检查通过后应用到当前配置？", yes);
-      }
+      await confirmSelection();
       return use(runtime => installReviewed(runtime, pending, hashes));
     }
     const spec = modules[name]!;

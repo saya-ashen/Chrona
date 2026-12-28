@@ -19,8 +19,11 @@ function property(node: ts.ObjectLiteralExpression, key: string) {
     if (field.name && ts.isComputedPropertyName(field.name)) return;
   }
 }
-function insertion(node: ts.ObjectLiteralExpression, additions: string[]) {
-  const text = node.getText(), last = node.properties.at(-1);
+function insertion(node: ts.ObjectLiteralExpression, additions: string[], retained?: object) {
+  const text = node.getText(), last = node.properties.findLast(field => {
+    const key = propertyName(field);
+    return !retained || key === undefined || Object.hasOwn(retained, key);
+  });
   const indent = text.match(/^\{([ \t]*\r?\n[ \t]*)/)?.[1] ?? " ";
   const at = last?.end ?? node.getStart() + 1;
   return { start: at, end: at, text: (last ? "," : "") + indent + additions.join("," + indent) };
@@ -37,10 +40,8 @@ function literal(node: ts.Expression): boolean {
 }
 function initializer(file: ts.SourceFile) {
   const assignment = file.statements.find(ts.isExportAssignment);
-  if (assignment) return assignment.expression;
-  const name = file.fileName === "chrona.config.ts" ? "systemConfig" : "moduleConfig";
-  return file.statements.filter(ts.isVariableStatement).flatMap(s => [...s.declarationList.declarations])
-    .find(d => ts.isIdentifier(d.name) && d.name.text === name)!.initializer!;
+  if (!assignment) throw Error("Expected a default configuration export");
+  return assignment.expression;
 }
 function protectedRows(node: ts.Expression, path: string) {
   if (!ts.isObjectLiteralExpression(node)) return;
@@ -140,14 +141,15 @@ export function editSettings(file: ts.SourceFile, root: Dictionary, route: strin
       else additions.push(keyText(key) + ": " + render(item));
     }
     if (complete) for (const key of Object.keys(previous)) if (!Object.hasOwn(next, key)) remove(property(node, key));
-    if (additions.length) edits.push(insertion(node, additions));
+    if (additions.length) edits.push(insertion(node, additions, complete ? next : undefined));
   }
   let target = root;
   for (const key of route) target = (target[key] ?? {}) as Dictionary;
   changes = Object.fromEntries(Object.entries(changes).filter(([key, next]) => !isDeepStrictEqual(structuredClone(target[key]), next)));
   const sources = inspectSettings(file, route, target, Object.keys(changes));
+  // Object literals can mix expressions with editable siblings. update/remove guard each changed field.
   for (const source of Object.values(sources)) {
-    if (source.kind === "expression" || source.kind === "inherited") throw new Error("Derived setting is read-only");
+    if (source.kind === "inherited") throw new Error("Derived setting is read-only");
   }
   if (Object.keys(changes).length) visit(initializer(file), root, route);
 

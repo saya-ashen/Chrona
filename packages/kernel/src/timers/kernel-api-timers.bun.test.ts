@@ -27,7 +27,7 @@ async function fixture(handler?: Parameters<typeof testModuleProcess>[0]) {
   let time = Date.parse("2026-11-10T12:00:00Z");
   const received: ModuleEvent["trigger"][] = [];
   const peer = testModuleProcess(async (event, call, input) => { received.push(event.trigger); return handler ? handler(event, call, input) : { result: { ok: true } }; });
-  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(time), sandbox: { available: true, isolated: true, startModule: peer.startModule } };
+  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(time), sandbox: { available: true, startModule: peer.startModule } };
   cleanup.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   async function app(name: string) {
     const row = await db.module.create({ data: { workspaceId: workspace.id, name, dataSchema: 1, activeHash: `${name}-v1` } });
@@ -172,9 +172,9 @@ test("switching versions removes obsolete schedules before the replacement regis
   const f = await fixture(), app = await f.app("version-clock"), other = await f.app("other-clock");
   const { buildGeneration } = await import("../modules/generation-store");
   const { activateGeneration } = await import("../modules/module-generation");
-  const sources: Record<string, string> = { "chrona.config.ts": "export const systemConfig = {modules:managedModules()};" };
+  const sources: Record<string, string> = { "chrona.config.ts": "export default {modules:managedModules()};" };
   const managed = { "version-clock": "modules/version-clock.ts", "other-clock": "modules/other-clock.ts" };
-  for (const path of Object.values(managed)) sources[path] = "export const moduleConfig = {};";
+  for (const path of Object.values(managed)) sources[path] = "export default {};";
   const ctx = moduleContext(f.ports, f.workspace.id);
   const initial = await buildGeneration(ctx, { sources, managed }, { "version-clock": app.origin.caller.hash, "other-clock": other.origin.caller.hash });
   await activateGeneration(ctx, initial.id);

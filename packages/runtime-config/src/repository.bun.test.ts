@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fetchEntry, readRepository, selectEntry, type Entry } from "./repository";
+import { systemSelection } from "./plan";
+import { fetchEntry, readRepository, repositoryAt, selectEntry, sourceIdentity, type Entry } from "./repository";
 
 const bytes = new Uint8Array([0, 255, 1, 2]);
 const entry: Entry = {
@@ -23,6 +24,14 @@ test("[CLI-070] selects the highest matching release on the requested or current
   expect(selectEntry(entries, "1.2.0")).toEqual(entry);
   expect(() => selectEntry(entries, "1.2.0+other")).toThrow(/No repository entry/);
   expect(() => selectEntry(entries, "^3")).toThrow(/No repository entry/);
+});
+
+test("[CLI-070] disabling a local source keeps its lock identity but prevents reads", async () => {
+  const config = (enabled?: unknown) => systemSelection.parse({ defaultSource: "local", modules: {}, sources: { local: { path: "../repo", enabled } } });
+  const disabled = config(false);
+  expect(sourceIdentity(disabled)).toEqual(sourceIdentity(config()));
+  expect(() => config("false")).toThrow();
+  await expect(readRepository(repositoryAt("/config", disabled)!)).rejects.toThrow(/disabled/);
 });
 
 test("[CLI-070] reads a local catalog and verifies the archive before replacing the destination", async () => {
@@ -76,6 +85,10 @@ test("[CLI-070] reads only the origin index and tries verified HTTP mirrors in o
   const destination = join(root, "download"), base = server.url.origin;
   const repo = { url: `${base}/origin`, mirrors: [`${base}/bad`, `${base}/missing/`, `${base}/good/`] };
   try {
+    const disabled = { ...repo, enabled: false };
+    await expect(readRepository(disabled)).rejects.toThrow(/disabled/);
+    await expect(fetchEntry(disabled, entry, destination)).rejects.toThrow(/disabled/);
+    expect(requests).toEqual([]);
     const index = await readRepository(repo);
     await fetchEntry(repo, selectEntry(index.kernels), destination);
     expect(requests).toEqual(["/origin/index.json", `/bad/${entry.file}`, `/missing/${entry.file}`, `/good/${entry.file}`]);

@@ -2,14 +2,14 @@ import { expect, test } from "bun:test";
 import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { cliTestEnv, spawnCli } from "./cli-process.fixture";
+import { cliTestEnv, managerDiagnostics, spawnCli } from "./cli-process.fixture";
 import { writeReleaseIdentity } from "../../../scripts/build/release-identity";
 import { kernelSelection, prepareKernel, verifyKernel } from "./manager-kernel";
 import { version } from "../package.json";
 
-async function runtimePackage(root: string, appVersion: string) {
+async function runtimePackage(root: string, appVersion: string, name = "sample") {
   await mkdir(root, { recursive: true });
-  const manifest = { manifestVersion: 1, version: appVersion, name: "sample", entry: "index.ts", keepAlive: true, secrets: ["sample_key"] };
+  const manifest = { manifestVersion: 1, version: appVersion, name, entry: "index.ts", keepAlive: true, secrets: [name + "_key"] };
   await writeFile(join(root, "module.json"), JSON.stringify(manifest));
   await writeFile(join(root, "index.ts"), 'import { on } from "chrona"; on("tool", async () => ({}));');
   await writeFile(join(root, "chrona-material.json"), JSON.stringify({ schema: 1, source: ["module.json", "index.ts"], artifacts: [],
@@ -19,7 +19,7 @@ async function runtimePackage(root: string, appVersion: string) {
 async function interactiveInstall(root: string, env: NodeJS.ProcessEnv, answer: "y" | "n") {
   const decoder = new TextDecoder();
   let output = "", prompts = 0;
-  const child = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "bun-entry.ts"), "install", "sample"], {
+  const child = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "bun-entry.ts"), "install", "sample", "second"], {
     cwd: root, env, timeout: 20_000, killSignal: "SIGKILL",
     terminal: { cols: 160, data(terminal, bytes) {
       output += decoder.decode(bytes, { stream: true });
@@ -30,7 +30,8 @@ async function interactiveInstall(root: string, env: NodeJS.ProcessEnv, answer: 
     const code = await child.exited;
     expect(prompts, output).toBe(1);
     expect(output.split("Continue?")[0]).toContain("sample_key");
-    expect(code, output).toBe(answer === "y" ? 0 : 1);
+    expect(output.split("Continue?")[0]).toContain("second_key");
+    expect(code, answer === "y" ? await managerDiagnostics(root, { code, stdout: Bun.stripANSI(output), stderr: "" }) : output).toBe(answer === "y" ? 0 : 1);
   } finally { child.terminal?.close(); }
 }
 
@@ -43,9 +44,7 @@ async function managerInstance() {
   const command = (...args: string[]) => spawnCli(root, env, "bun-entry.ts", ...args).result;
   async function run(...args: string[]) {
     const result = await command(...args);
-    const log = Bun.file(join(root, "data/kernel.log"));
-    const diagnostics = result.code && await log.exists() ? await log.text() : "";
-    expect(result.code, result.stderr + result.stdout + diagnostics).toBe(0);
+    expect(result.code, await managerDiagnostics(root, result)).toBe(0);
     return result.stdout;
   }
   return { root, env, command, run };
@@ -70,7 +69,7 @@ test("[CLI-068] apply starts a separate kernel with only the configured package,
     env.CHRONA_CONFIG_DIR = config;
     await run("apply");
     expect(await readFile(join(config, "chrona.lock"), "utf8")).toBe(lock);
-    expect(JSON.parse(await run("generation", "list"))).toHaveLength(1);
+    expect(JSON.parse(await run("config", "publications"))).toHaveLength(1);
     const running = JSON.parse(await run("status"));
     expect((await command("update", "sample", "--yes")).code).toBe(1);
     expect(JSON.parse(await run("status")).pid).toBe(running.pid);
@@ -99,24 +98,25 @@ test("[CLI-070] [CLI-071] [KERNEL-247] inspect, install, reuse offline, update a
   const config = join(root, "config"), dir = join(root, "sample"), repo = join(root, "repo");
   const lock = () => readFile(join(config, "chrona.lock"), "utf8");
   const publish = async (version: string) => {
-    await runtimePackage(dir, version);
-    const manifest = await Bun.file(join(dir, "module.json")).json();
-    const file = version + ".tar.gz";
-    await Bun.$`tar -czf ${join(repo, file)} -C ${dir} .`;
-    const sha256 = new Bun.CryptoHasher("sha256").update(await readFile(join(repo, file))).digest("hex");
-    const entry = { version, file, sha256, platform: "any", manifest };
-    await writeFile(join(repo, "index.json"), JSON.stringify({ schema: 1, kernels: [], modules: { sample: [entry] } }));
+    async function entry(name: string) {
+      await runtimePackage(dir, version, name);
+      const manifest = await Bun.file(join(dir, "module.json")).json();
+      const file = name + "-" + version + ".tar.gz";
+      await Bun.$`tar -czf ${join(repo, file)} -C ${dir} .`;
+      const sha256 = new Bun.CryptoHasher("sha256").update(await readFile(join(repo, file))).digest("hex");
+      return { version, file, sha256, platform: "any", manifest };
+    }
+    const modules = { sample: [await entry("sample")], second: [await entry("second")] };
+    await writeFile(join(repo, "index.json"), JSON.stringify({ schema: 1, kernels: [], modules }));
   };
   try {
     await mkdir(repo);
     await run("init", "--minimal");
     await run("source", "add", "local", "../repo");
     await run("source", "default", "local");
-    const entry = join(config, "chrona.config.ts");
-    await writeFile(entry, (await readFile(entry, "utf8")).replace("kernel: {", 'kernel: { source: "official",'));
     await publish("1.0.0");
     expect(JSON.parse(await run("inspect", "sample", "--json"))).toMatchObject({ source: "local", manifest: { version: "1.0.0" } });
-    if (process.platform === "win32") await run("install", "sample", "--yes");
+    if (process.platform === "win32") await run("install", "sample", "second", "--yes");
     else {
       const before = await lock();
       await interactiveInstall(root, env, "n");
@@ -124,6 +124,7 @@ test("[CLI-070] [CLI-071] [KERNEL-247] inspect, install, reuse offline, update a
       await interactiveInstall(root, env, "y");
     }
     const first = await lock();
+    expect(JSON.parse(first).modules.second.version).toBe("1.0.0");
     expect(JSON.parse(first).modules.sample.source).toEqual({ repository: "local", origin: { path: "../repo" } });
     await rename(repo, repo + ".offline");
     expect(JSON.parse(await run("inspect", "sample", "--installed", "--json"))).toMatchObject({ source: "local", origin: { path: "../repo" } });
@@ -133,7 +134,7 @@ test("[CLI-070] [CLI-071] [KERNEL-247] inspect, install, reuse offline, update a
     await publish("1.1.0");
     await run("update", "sample", "--yes");
     expect(JSON.parse(await lock()).modules.sample.version).toBe("1.1.0");
-    await run("rollback");
+    await run("rollback", "--yes");
     expect(await lock()).toBe(first);
   } finally {
     await command("stop");
@@ -157,7 +158,7 @@ esac
 test.skipIf(process.platform === "win32")("[CLI-068] [REL-018] recover from a failed start and roll back with a damaged current kernel", async () => {
   const { root, env, command, run } = await managerInstance();
   const config = join(root, "config"), entry = join(config, "chrona.config.ts");
-  const source = "export const systemConfig = { modules: {} };\n";
+  const source = "export default { modules: {} };\n";
   try {
     await mkdir(config);
     await writeFile(entry, source);
@@ -165,7 +166,7 @@ test.skipIf(process.platform === "win32")("[CLI-068] [REL-018] recover from a fa
     const lock = await readFile(join(config, "chrona.lock"), "utf8");
     const release = join(root, "release");
     await failingRelease(release);
-    const draft = 'export const systemConfig = { kernel: { source: { package: "../release" } }, modules: {} };\n';
+    const draft = 'export default { kernel: { source: { package: "../release" } }, modules: {} };\n';
     await writeFile(entry, draft);
     const previous = { status: "running", kernel: JSON.parse(lock).kernel };
     const incomplete = await command("apply", "--yes");
@@ -179,8 +180,9 @@ test.skipIf(process.platform === "win32")("[CLI-068] [REL-018] recover from a fa
     await writeReleaseIdentity(release, resolve("."));
     const failed = await command("apply", "--yes");
     expect(failed.code, failed.stderr + failed.stdout).toBe(1);
-    expect(failed.stderr).toContain("Kernel startup not confirmed");
-    expect(await readFile(join(root, "data/kernel.log"), "utf8")).toContain("candidate failed to start");
+    expect(failed.stderr).toContain("Kernel startup not confirmed (exit code 1)");
+    expect(failed.stderr).not.toContain("candidate failed to start");
+    expect(await managerDiagnostics(root, failed)).toContain("candidate failed to start");
     expect(await readFile(entry, "utf8")).toBe(source);
     expect(await readFile(join(config, "chrona.lock"), "utf8")).toBe(lock);
     expect(JSON.parse(await run("status"))).toMatchObject(previous);
@@ -188,23 +190,23 @@ test.skipIf(process.platform === "win32")("[CLI-068] [REL-018] recover from a fa
 
     await run("stop");
     const manager = (...args: string[]) => spawnCli(root, env, "manager-entry.ts", ...args).result;
-    const [restored, candidate] = JSON.parse(await run("generation", "list"));
-    const detailed = await manager("generation", "list");
-    expect(JSON.parse(detailed.stdout)[0]).toMatchObject({ generationId: restored.generationId, status: restored.status, observations: restored.observations });
-    const stale = await spawnCli(root, { ...env, CHRONA_ROLLBACK_PUBLICATION: candidate.id }, "bun-entry.ts", "rollback", candidate.generationId).result;
+    const [restored, candidate] = JSON.parse(await run("config", "publications"));
+    const detailed = await manager("config", "publications");
+    expect(JSON.parse(detailed.stdout)[0]).toEqual(restored);
+    const stale = await spawnCli(root, { ...env, CHRONA_ROLLBACK_PUBLICATION: candidate.operationId }, "bun-entry.ts", "rollback", candidate.operationId).result;
     expect(stale.stderr).toContain("Installed generation changed");
-    expect((await manager("rollback")).stderr).toContain("No matching previous generation");
-    await run("generation", "activate", candidate.generationId);
+    expect((await manager("rollback")).stderr).toContain("No matching previous publication");
+    await run("rollback", candidate.operationId, "--yes");
     const damaged = JSON.parse(await readFile(join(config, "chrona.lock"), "utf8")).kernel;
     await writeFile(join(root, "data/kernels", damaged.artifact, "chrona-kernel"), "damaged");
     const diagnosis = await manager("doctor");
     expect(diagnosis.code).toBe(1);
-    expect(diagnosis.stderr).toContain("chrona generation list");
-    const list = await manager("generation", "list");
+    expect(diagnosis.stderr).toContain("chrona config publications");
+    const list = await manager("config", "publications");
     expect(list.code, list.stderr).toBe(0);
-    expect(list.stderr).toContain("basic publication history");
-    expect(JSON.parse(list.stdout)[0]).toMatchObject({ generationId: candidate.generationId, active: 1, previousId: restored.generationId });
-    const rollback = await manager("rollback");
+    expect(JSON.parse(list.stdout)[0]).toMatchObject({ active: true, operationId: expect.any(String) });
+    expect(list.stdout).not.toContain("generationId");
+    const rollback = await manager("rollback", "--yes");
     expect(rollback.code, rollback.stderr).toBe(0);
     expect(await readFile(join(config, "chrona.lock"), "utf8")).toBe(lock);
     expect(JSON.parse(await run("status"))).toMatchObject({ status: "stopped", kernel: previous.kernel });

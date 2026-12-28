@@ -17,8 +17,7 @@ export type Caller = {
 } | {
     kind: "kernel";
 };
-/** Private wire shape used to settle retained timer receipts. */
-type WireTrigger = {
+export type Trigger = {
     kind: "timer";
     id: string;
     eventId: string;
@@ -27,12 +26,6 @@ type WireTrigger = {
     scheduledAt: string;
     firedAt: string;
     payload: unknown;
-} | {
-    kind: "schedule";
-    id: string;
-    firedAt: string;
-    scheduleId?: string;
-    payload?: Record<string, unknown>;
 } | {
     kind: "tool";
     id: string;
@@ -70,9 +63,6 @@ type WireTrigger = {
     id: "activated";
     firedAt: string;
 };
-export type Trigger = Exclude<WireTrigger, {
-    kind: "schedule";
-}>;
 type EventResult = {
     result?: unknown;
 };
@@ -87,7 +77,7 @@ type OutputOf<K extends NamedContract> = ChronaCalls[K] extends {
 type SyncOptions = CallOptions & {
     mode?: "sync";
 };
-declare const syncOnlyAgentTargets: readonly ["agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover"];
+declare const syncOnlyAgentTargets: readonly ["agent.skill-set", "agent.skill-read", "agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover"];
 type SyncOnlyAgentTarget = typeof syncOnlyAgentTargets[number];
 type Call = {
     <K extends Contract>(target: K, ...rest: object extends ArgsOf<K> ? [args?: ArgsOf<K>, options?: SyncOptions] : [args: ArgsOf<K>, options?: SyncOptions]): Promise<OutputOf<K>>;
@@ -101,7 +91,10 @@ type Call = {
     <T = unknown, S extends CallTarget = CallTarget>(target: S & (S extends Contract ? never : unknown), args?: Record<string, unknown>, options?: S extends SyncOnlyAgentTarget ? SyncOptions : CallOptions): Promise<T>;
 };
 type Scalar = string | number | boolean | string[];
-export type ModuleParams = Record<string, Scalar | Record<string, Scalar>[]>;
+type SettingObject = {
+    [name: string]: Scalar | SettingObject;
+};
+export type ModuleParams = Record<string, Scalar | Record<string, Scalar>[] | SettingObject>;
 type Schema = {
     readonly _zod: {
         output: unknown;
@@ -140,7 +133,7 @@ type Page = {
     };
     match?: Record<string, string>;
 };
-export type Definition = Pick<Manifest, "name" | "description" | "provides" | "content" | "beforeAgentStart"> & {
+export type Definition = Pick<Manifest, "name" | "description" | "provides" | "content" | "beforeAgentStart" | "skills" | "cli"> & {
     version?: string;
     dependencies?: Record<string, {
         version: string;

@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PrismaClient } from "@chrona/db/generated/prisma/client";
@@ -7,15 +7,12 @@ import { ensureSqliteDatabase } from "@chrona/db/sqlite-migrations";
 import { acquireSqliteRuntimeLock, inspectSqliteRuntimeLock } from "@chrona/db/sqlite-runtime-lock";
 import { PrismaBunSqlite } from "prisma-adapter-bun-sqlite";
 import { evaluateDeclarations } from "@chrona/runtime-config/declarations";
-import { planConfiguration } from "@chrona/runtime-config/plan";
+import { modulePageContract, planConfiguration } from "@chrona/runtime-config/plan";
 import { createStewardService } from "@chrona/kernel";
 import { removeSecret, runAdmin, setSecret } from "./admin";
 import { cliMigrationsDir, cliTestEnv, spawnCli } from "./cli-process.fixture";
 import { createProgram } from "./program";
-import { approveCandidate } from "./setup";
 import { moduleContext } from "../../../packages/kernel/src/modules/module-context";
-import { installationId } from "../../../packages/kernel/src/modules/module-install";
-import { propose } from "../../../packages/kernel/src/modules/module-proposal";
 import { ensureVersionMaterial } from "../../../packages/kernel/src/modules/module-source";
 import { seedTestModuleRelease, storeTestModuleMaterial } from "../../../packages/kernel/src/__testing__/module-release-test-fixture";
 import { storeVersionMaterial } from "../../../packages/kernel/src/modules/module-artifacts";
@@ -23,13 +20,13 @@ import { storeVersionMaterial } from "../../../packages/kernel/src/modules/modul
 
 const dbs: PrismaClient[] = [];
 afterEach(async () => { for (const db of dbs.splice(0)) await db.$disconnect(); });
-async function fixture(name = "entry") {
+async function fixture(name = "entry", storage?: Record<string, Record<string, string>>) {
   const dataDir = mkdtempSync(join(tmpdir(), "chrona-admin-test-")), databaseUrl = `file:${join(dataDir, "chrona.db")}`;
   ensureSqliteDatabase({ databaseUrl, migrationsDir: resolve("packages/db/prisma/migrations") });
   const db = new PrismaClient({ adapter: new PrismaBunSqlite({ url: databaseUrl }) }); dbs.push(db);
   await db.workspace.create({ data: { id: "ws_default", name: "Personal" } });
   let module = await db.module.create({ data: { workspaceId: "ws_default", name, status: "active", dataSchema: 1 } });
-  const manifest = { manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, effects: [], uses: [], tests: [] };
+  const manifest = { manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, effects: [], uses: [], tests: [], ...(storage && { storage, content: true }) };
   const hashes: string[] = [];
   for (const variant of ["a", "b"]) {
     const files = [
@@ -46,19 +43,7 @@ async function fixture(name = "entry") {
   const api = createStewardService(ports).forWorkspace("ws_default");
   return { db, module, api, rollbackHash: hashes[1]!, options: { dataDir, databaseUrl } };
 }
-async function offlineResources(dataDir: string, name: string) {
-  const root = join(dataDir, "resources"), external = join(root, "external"), dir = join(external, name);
-  mkdirSync(dir, { recursive: true });
-  cpSync(resolve("packages/app-sdk"), join(root, "module-sdk"), { recursive: true });
-  writeFileSync(join(dir, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], ...(name === "mcp" ? { uses: ["*"],
-      admin: true
-} : {}) }));
-  writeFileSync(join(dir, "index.ts"), ["mcp", "web", "store"].includes(name) ? 'import { on } from "chrona"; on("tool", async () => ({}));\n'
-    : "// synthetic offline recovery fixture\n");
-  writeFileSync(join(dir, "test.ts"), "// checked on restart\n");
-  await seedTestModuleRelease(external, name);
-  return root;
-}
+
 test("[CLI-020] secret-remove confirms only the named removal and rejects an invalid name", async () => {
   const root = mkdtempSync(join(tmpdir(), "chrona-admin-secret-remove-"));
   const env = cliTestEnv(root);
@@ -76,76 +61,6 @@ test("[CLI-020] secret-remove confirms only the named removal and rejects an inv
     expect(existsSync(join(dataDir, "secrets", "fixture_remove.json"))).toBe(false);
     expect(existsSync(join(dataDir, "secrets", "fixture_keep.json"))).toBe(true);
   } finally { rmSync(root, { recursive: true, force: true }); }
-});
-
-const setupGuardian = process.env.CHRONA_PROCESS_HELPER ?? resolve(`packages/process/bin/${process.platform}-${process.arch}/chrona-process-guardian${process.platform === "win32" ? ".exe" : ""}`);
-test.skipIf(!existsSync(setupGuardian))("[CLI-009] built-in Setup retries an interrupted Web request", async () => {
-  const root = mkdtempSync(join(tmpdir(), "chrona-cli-setup-install-"));
-  const env = cliTestEnv(root);
-  const databaseUrl = `file:${join(env.CHRONA_DATA_DIR!, "chrona.db")}`;
-  const resources = await offlineResources(root, "web");
-  await offlineResources(root, "store");
-  const external = join(resources, "external");
-  const { hash } = await seedTestModuleRelease(external, "web");
-  Object.assign(env, { CHRONA_RESOURCE_DIR: resources, CHRONA_MODULE_RESOURCES: external, CHRONA_PROCESS_HELPER: setupGuardian, DATABASE_URL: databaseUrl });
-  let db: PrismaClient | undefined;
-  const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
-  const port = String(listener.port);
-  listener.stop(true);
-  try {
-    ensureSqliteDatabase({ databaseUrl, migrationsDir: cliMigrationsDir });
-    db = new PrismaClient({ adapter: new PrismaBunSqlite({ url: databaseUrl }) });
-    const workspaceId = "ws_default", requestKey = `setup:web:${hash}`, id = installationId(workspaceId, requestKey);
-    await db.workspace.create({ data: { id: workspaceId, name: "Personal" } });
-    await db.moduleInstallation.create({ data: { id, workspaceId, requestKey, package: "web", mode: "install", status: "pending" } });
-    await db.moduleInstallationHead.create({ data: { workspaceId, package: "web", installationId: id } });
-    await db.moduleInstallationSubmission.create({ data: { id: `${id}:submission`, installationId: id, hash,
-      marker: `Official installation ${id}`, phase: "prepared" } });
-    const setup = (...args: string[]) => spawnCli(root, env, "bun-entry.ts", "setup", "--port", port, "--no-open", ...args);
-    const failed = await setup("--yes").result;
-    expect(failed.code).toBe(1);
-    expect(failed.stderr).toContain("chrona setup --retry");
-    expect(await db.moduleInstallation.findUnique({ where: { id } })).toMatchObject({ status: "failed", errorReason: "submission_not_started" });
-    const resumed = setup("--yes", "--retry");
-    try {
-      for (let attempt = 0; attempt < 100; attempt++) {
-        if (await db.moduleInstallation.count({ where: { status: "installed" } }) === 2) break;
-        if (resumed.child.exitCode !== null) break;
-        await Bun.sleep(50);
-      }
-      if (resumed.child.exitCode !== null) {
-        const result = await resumed.result;
-        const reports = await db.moduleVersion.findMany({ select: { report: true } });
-        expect(result.code, `${result.stderr}\n${JSON.stringify(reports)}`).toBe(0);
-      }
-      expect(await db.moduleInstallation.findMany({ where: { status: "installed" }, orderBy: { package: "asc" } })).toEqual([
-        expect.objectContaining({ package: "store" }), expect.objectContaining({ package: "web", requestKey: expect.stringMatching(/^setup:web:retry:/), hash }),
-      ]);
-    } finally { resumed.child.kill("SIGTERM"); await resumed.result; }
-  } finally {
-    await db?.$disconnect();
-    rmSync(root, { recursive: true, force: true });
-  }
-}, 20_000);
-
-test("[CLI-009] Setup rechecks the activation approval after the owner confirms", async () => {
-  const f = await fixture();
-  try {
-    const approval = await f.api.approvals.create({ action: "activate_module", moduleId: f.module.id,
-      title: "Activate", detail: "Review", preview: "Candidate", payload: { kind: "activate_module", moduleId: f.module.id, hash: f.rollbackHash } });
-    const receipt = { package: f.module.name, requestKey: "setup-approval-race", status: "pending_approval" as const,
-      moduleId: f.module.id, hash: f.rollbackHash, approvalId: approval.id, error: null };
-    await expect(approveCandidate(f.api, receipt, async candidate => {
-      expect(candidate).toEqual({ name: f.module.name, hash: f.rollbackHash, approvalId: approval.id, detail: "Review\nCandidate" });
-      await f.api.approvals.resolve(approval.id, { decision: "deny", scope: "once" }, "cli");
-      return true;
-    })).rejects.toThrow("待批版本已变化，请重新检查");
-    expect(await f.db.approval.findUniqueOrThrow({ where: { id: approval.id } })).toMatchObject({ status: "denied" });
-    expect(await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).toMatchObject({ activeHash: f.module.activeHash });
-  } finally {
-    await f.db.$disconnect();
-    rmSync(f.options.dataDir, { recursive: true, force: true });
-  }
 });
 
 test("[CLI-036] [CLI-035] import produces a pinned offline preview without changing the current selection", async () => {
@@ -175,13 +90,49 @@ async function publish(f: Awaited<ReturnType<typeof fixture>>, hashes: Record<st
   const fixtures = await f.db.module.findMany({ where: { workspaceId: "ws_default", activeHash: { not: null } } });
   const modules = Object.fromEntries(fixtures.map(row => [row.name, { hash: row.activeHash }]));
   for (const [name, hash] of Object.entries(hashes)) modules[name] = { hash };
-  const source = "export const systemConfig = " + JSON.stringify({ modules });
+  const source = "export default " + JSON.stringify({ modules });
   writeFileSync(join(root, "chrona.config.ts"), source);
   const evaluation = evaluateDeclarations({ sources: { "chrona.config.ts": source } });
   const plan = planConfiguration(evaluation.result.systemConfig, catalog, evaluation.revision);
   if (plan.blockers.length) throw new Error(plan.blockers.join("; "));
   return await runAdmin("switch", [], { ...options, config: { root, plan: plan.planId } }) as { generationId: string; baseline: string };
 }
+
+test("[CONFIG-003] maintenance adds Mail bindings without allowing destructive changes or historical recovery", async () => {
+  const storage = { mailbox: { kind: "sqlite" }, attachments: { kind: "tree", area: "content" } };
+  const f = await fixture("mail", storage), options = { ...f.options, quiet: true };
+  const first = await publish(f, {});
+  const candidate = async (resources: Record<string, Record<string, string>>) => {
+    const manifest = { manifestVersion: 1, name: "mail", version: "0.2.0", entry: "index.ts", keepAlive: true, content: true, storage: resources };
+    const hash = await storeTestModuleMaterial(join(options.dataDir, "platform"), manifest);
+    await f.db.moduleVersion.create({ data: { moduleId: f.module.id, hash, manifest, intent: {}, report: {}, source: "user", status: "approved" } });
+    return hash;
+  };
+  const expanded = { ...storage, cli: { kind: "tree", area: "data" }, mailcraft: { kind: "tree", area: "content" } };
+  const next = await candidate(expanded);
+  const { sourcePlan, sourceCatalog, jointPlan } = await import("../../../packages/kernel/src/modules/generation-preview");
+  const ports = { db: f.db, dataDir: options.dataDir, now: () => new Date(), publicUrl: null };
+  const snapshot = { sources: { "chrona.config.ts": 'export default {modules:{mail:{}}};' } };
+  const lock = { mail: next };
+  expect(await sourcePlan(ports, "ws_default", { ...snapshot, lock })).toMatchObject({ maintenance: true, plan: { blockers: [], lock } });
+  const catalog = await sourceCatalog(ports, "ws_default", new Map());
+  const joint = await jointPlan({ active: snapshot, snapshot, lock, update: [], catalog, root: options.dataDir, preflightId: "test" });
+  expect(joint.plan.lock).toBeNull();
+  expect(joint.plan.blockers.join()).toContain("update this application separately");
+  const active = await publish(f, { mail: next });
+  const rollback = await sourcePlan(ports, "ws_default", { generationId: first.generationId, baseline: active.baseline });
+  expect(rollback.plan.lock).toBeNull();
+  expect(rollback.plan.blockers.join()).toContain("recovery requires unchanged");
+  await expect(runAdmin("activate-generation", [first.generationId], options)).rejects.toThrow("unchanged resource bindings");
+  for (const spec of [storage, { ...expanded, mailbox: { kind: "kv" } }, { ...expanded, attachments: { kind: "tree", area: "data" } }]) {
+    const hash = await candidate(spec);
+    const preview = await sourcePlan(ports, "ws_default", { ...snapshot, lock: { mail: hash } });
+    expect(preview.plan.lock).toBeNull();
+    expect(preview.plan.blockers.join()).toContain("requires a data schema transition");
+  }
+  expect((await f.db.module.findFirstOrThrow()).activeHash).toBe(next);
+  expect(await f.db.publication.count()).toBe(2);
+});
 
 test("[CLI-065] [KERNEL-102] prepared data migrates with its reviewed generation and restoring a snapshot requires confirmation", async () => {
   const f = await fixture(), options = { ...f.options, quiet: true }, root = options.dataDir;
@@ -213,11 +164,11 @@ test("[CLI-065] [KERNEL-102] prepared data migrates with its reviewed generation
     return result.approvalId;
   };
   const declined = await restore();
-  await expect(runAdmin("enable", [f.module.name], options)).rejects.toThrow("recovery");
+
   await runAdmin("reject", [declined], options);
   expect((await f.db.module.findFirstOrThrow()).executionFenceAt).toBeNull();
   const stale = await restore();
-  const revision = "export const systemConfig = " + JSON.stringify({ modules: { entry: { hash: pending.hash } }, kernel: { runTimeoutMinutes: 17 } });
+  const revision = "export default " + JSON.stringify({ modules: { entry: { hash: pending.hash } }, kernel: { runTimeoutMinutes: 17 } });
   writeFileSync(join(root, "chrona.config.ts"), revision);
   const { inspectConfig } = await import("./config");
   const reviewed = await inspectConfig("plan", root, {}, await runAdmin("generation", ["catalog"], options));
@@ -248,10 +199,11 @@ test.skipIf(process.platform !== "linux" || !Bun.which("bwrap"))("[KERNEL-238] [
   const f = await fixture("client"), root = f.options.dataDir, options = { ...f.options, quiet: true };
   const context = moduleContext({ db: f.db, dataDir: root, now: () => new Date(), publicUrl: null }, "ws_default");
   const web = await f.db.module.create({ data: { workspaceId: "ws_default", name: "web", status: "active", dataSchema: 1 } });
-  const add = async (moduleId: string, name: string, fields: object, source: string) => {
+  const add = async (moduleId: string, name: string, fields: Record<string, unknown> & { uses?: string[] }, source: string) => {
     const manifest = { manifestVersion: 1, name, version: "0.2.0", entry: "index.ts", keepAlive: true, ...fields };
     const hash = await storeTestModuleMaterial(context.platform, manifest, name, source);
-    await f.db.moduleVersion.create({ data: { moduleId, hash, manifest, status: "approved", source: "user", intent: {}, report: {} } });
+    const page = modulePageContract({ name, uses: fields.uses ?? [] }, [{ path: "index.ts", bytes: Buffer.from(source) }]);
+    await f.db.moduleVersion.create({ data: { moduleId, hash, manifest, status: "approved", source: "user", intent: {}, report: { page } } });
     return hash;
   };
   const webHash = await add(web.id, "web", { tools: [{ name: "page-set", description: "Register", visibility: ["modules"],
@@ -266,7 +218,7 @@ test.skipIf(process.platform !== "linux" || !Bun.which("bwrap"))("[KERNEL-238] [
   const initial = await client("previous");
   await f.db.module.update({ where: { id: f.module.id }, data: { activeHash: initial } });
   const configure = async (hash: string) => {
-    const source = "export const systemConfig = " + JSON.stringify({ modules: { client: { hash }, web: {} } });
+    const source = "export default " + JSON.stringify({ modules: { client: { hash }, web: {} } });
     writeFileSync(join(root, "chrona.config.ts"), source);
     const evaluation = evaluateDeclarations({ sources: { "chrona.config.ts": source } });
     const plan = planConfiguration(evaluation.result.systemConfig, await runAdmin("generation", ["catalog"], options), evaluation.revision);
@@ -405,7 +357,7 @@ test("[CLI-036] [KERNEL-213] offline recovery commits compatible selections toge
     expect(await f.db.audit.count({ where: { kind: "generation_activated" } })).toBe(1);
     const root = f.options.dataDir;
     const catalog = await runAdmin("generation", ["catalog"], f.options);
-    const source = `export const systemConfig = {modules:{web:{hash:"${web}",enabled:false},chat:{hash:"${chat}",enabled:false},unrelated:{hash:"${f.module.activeHash}"}}};`;
+    const source = `export default {modules:{web:{hash:"${web}",enabled:false},chat:{hash:"${chat}",enabled:false},unrelated:{hash:"${f.module.activeHash}"}}};`;
     writeFileSync(join(root, "chrona.config.ts"), source);
     const evaluation = evaluateDeclarations({ sources: { "chrona.config.ts": source } });
     const plan = planConfiguration(evaluation.result.systemConfig, catalog, evaluation.revision);
@@ -419,7 +371,7 @@ test("[KERNEL-230] kernel budgets follow source ownership and concurrent updates
   const f = await fixture(), options = { ...f.options, quiet: true }, root = f.options.dataDir;
   const { createSettings } = await import("../../../packages/kernel/src/settings");
   const service = createSettings({ db: f.db, workspaceId: "ws_default", now: () => new Date() });
-  const source = `export const systemConfig = {modules:{entry:{hash:"${f.module.activeHash}"}},kernel:{timezone:"UTC",runTimeoutMinutes:23}};`;
+  const source = `export default {modules:{entry:{hash:"${f.module.activeHash}"}},kernel:{timezone:"UTC",runTimeoutMinutes:23}};`;
   writeFileSync(join(root, "chrona.config.ts"), source);
   const evaluation = evaluateDeclarations({ sources: { "chrona.config.ts": source } });
   const plan = async () => planConfiguration(evaluation.result.systemConfig, await runAdmin("generation", ["catalog"], options), evaluation.revision);
@@ -442,7 +394,7 @@ test("[KERNEL-230] kernel budgets follow source ownership and concurrent updates
 
 test("[KERNEL-234] [CLI-051] [KERNEL-227] publishing a source-only revision advances the baseline without replacing the process", async () => {
   const f = await fixture(), options = { ...f.options, quiet: true }, root = f.options.dataDir;
-  const source = `// preserve my notes\nexport const systemConfig = {modules:{entry:{hash:"${f.module.activeHash}"}}};`;
+  const source = `// preserve my notes\nexport default {modules:{entry:{hash:"${f.module.activeHash}"}}};`;
   writeFileSync(join(root, "chrona.config.ts"), source);
   const evaluation = evaluateDeclarations({ sources: { "chrona.config.ts": source } });
   const plan = async () => planConfiguration(evaluation.result.systemConfig, await runAdmin("generation", ["catalog"], options), evaluation.revision);
@@ -463,7 +415,7 @@ test("[CLI-052] maintenance changes compare actual defaults and clear explicit v
   const ports = { db: f.db, dataDir: root, publicUrl: null, now: () => new Date() };
   const add = async (count: number) => {
     const manifest = { name: "entry", manifestVersion: 1, version: "1.0.0", entry: "index.ts", keepAlive: true,
-      settingsSchema: { count: { type: "number", description: "Count", scope: "module", apply: "maintenance", default: count } } };
+      settingsSchema: { count: { title: "Count", schema: { type: "number", default: count }, description: "Count", scope: "module", apply: "maintenance" } } };
     const hash = await storeTestModuleMaterial(join(root, "platform"), manifest);
     await f.db.moduleVersion.create({ data: { moduleId: f.module.id, hash, manifest, source: "user", status: "approved", intent: {}, report: {} } });
     return hash;
@@ -473,7 +425,7 @@ test("[CLI-052] maintenance changes compare actual defaults and clear explicit v
   const { seedTestGeneration } = await import("../../../packages/kernel/src/__testing__/module-release-test-fixture");
   await seedTestGeneration(ports, "ws_default", [f.module.name]);
   const review = async (settings?: Record<string, number>) => {
-    const source = "export const systemConfig = " + JSON.stringify({ modules: { entry: { hash, settings } } });
+    const source = "export default " + JSON.stringify({ modules: { entry: { hash, ...settings } } });
     writeFileSync(join(root, "chrona.config.ts"), source);
     const sources = { "chrona.config.ts": source }, evaluation = evaluateDeclarations({ sources });
     const plan = planConfiguration(evaluation.result.systemConfig, await runAdmin("generation", ["catalog"], options), evaluation.revision);
@@ -497,7 +449,7 @@ test("[KERNEL-231] [CLI-049] [KERNEL-220] settings-only activation updates futur
   const f = await fixture(), options = { ...f.options, quiet: true }, root = f.options.dataDir;
   const { eventLimits } = await import("../../../packages/kernel/src/modules/module-supervisor-state");
   const { moduleManifestSchema } = await import("@chrona/contracts/steward");
-  const settings = { count: { type: "number", description: "Count", scope: "module", apply: "next-task", default: 3, min: 1, max: 9 } };
+  const settings = { count: { title: "Count", description: "Count", scope: "module", apply: "next-task", schema: { type: "number", default: 3, minimum: 1, maximum: 9 } } };
   const manifest = moduleManifestSchema.parse({ name: "entry", manifestVersion: 1, version: "1.0.0", entry: "index.ts", keepAlive: true, settingsSchema: settings });
   const hash = await storeTestModuleMaterial(join(root, "platform"), manifest);
   await f.db.moduleVersion.create({ data: { moduleId: f.module.id, hash, manifest, source: "user", status: "approved", intent: {}, report: {} } });
@@ -507,7 +459,7 @@ test("[KERNEL-231] [CLI-049] [KERNEL-220] settings-only activation updates futur
   await seedTestGeneration(ports, "ws_default", [f.module.name]);
   const before = await eventLimits(ports, manifest, "ws_default");
   const catalog = await runAdmin("generation", ["catalog"], options);
-  const source = "export const systemConfig = {modules:{entry:{settings:{count:7}}}};";
+  const source = "export default {modules:{entry:{count:7}}};";
   writeFileSync(join(root, "chrona.config.ts"), source);
   const evaluation = evaluateDeclarations({ sources: { "chrona.config.ts": source } });
   const plan = planConfiguration(evaluation.result.systemConfig, catalog, evaluation.revision);
@@ -517,19 +469,19 @@ test("[KERNEL-231] [CLI-049] [KERNEL-220] settings-only activation updates futur
   expect(before.params.count).toBe(3);
   expect((await eventLimits(ports, manifest, "ws_default")).params.count).toBe(7);
   await expect(apply()).rejects.toThrow("fresh plan");
-  expect(() => planConfiguration({ modules: { entry: { settings: { count: 10 } } } }, catalog, "bad")).toThrow("settings.count");
+  expect(() => planConfiguration({ modules: { entry: { count: 10 } } }, catalog, "bad")).toThrow("settings.count");
   expect(await runAdmin("generation", ["source"], options)).toContain('"count": 7');
   const { buildGeneration } = await import("@chrona/kernel");
   const select = (target: string) => buildGeneration(moduleContext(ports, "ws_default"), {
-    sources: { "chrona.config.ts": "export const systemConfig = {modules:{entry:{settings:{count:7}}}};" },
+    sources: { "chrona.config.ts": "export default {modules:{entry:{count:7}}};" },
   }, { entry: target });
   await expect(select(f.rollbackHash)).rejects.toThrow("settings.count");
-  const narrow = moduleManifestSchema.parse({ ...manifest, settingsSchema: { count: { ...settings.count, max: 5 } } });
+  const narrow = moduleManifestSchema.parse({ ...manifest, settingsSchema: { count: { ...settings.count, schema: { ...settings.count.schema, maximum: 5 } } } });
   const candidate = await storeTestModuleMaterial(join(root, "platform"), narrow);
   await f.db.moduleVersion.create({ data: { moduleId: f.module.id, hash: candidate, manifest: narrow, source: "user", status: "approved", intent: {}, report: {} } });
   await expect(select(candidate)).rejects.toThrow("settings.count");
   expect((await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).activeHash).toBe(hash);
-  const pinned = planConfiguration({ modules: { entry: { settings: { count: 3 } } } }, catalog, "pin");
+  const pinned = planConfiguration({ modules: { entry: { count: 3 } } }, catalog, "pin");
   expect(pinned.impacts).toEqual([]);
   expect(pinned.writes).toEqual({ entry: { count: 3 } });
 });
@@ -540,7 +492,7 @@ test("[CLI-059] activating across a membership change retains data and rebinds t
   const dir = join(root, "platform/data", f.module.id);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "state"), "current");
-  const source = "export const systemConfig = {modules:{}};";
+  const source = "export default {modules:{}};";
   writeFileSync(join(root, "chrona.config.ts"), source);
   const evaluation = evaluateDeclarations({ sources: { "chrona.config.ts": source } });
   const plan = planConfiguration(evaluation.result.systemConfig, await runAdmin("generation", ["catalog"], options), evaluation.revision);
@@ -558,7 +510,7 @@ test("[CLI-060] sealing a complete generation does not activate or change workin
   const { moduleContext } = await import("../../../packages/kernel/src/modules/module-context");
   const context = moduleContext({ db: f.db, dataDir: f.options.dataDir, publicUrl: null, now: () => new Date() }, "ws_default");
   const before = await installedGeneration(f.db, context.workspaceId);
-  const snapshot = { sources: { "chrona.config.ts": 'export const systemConfig = { modules: { entry: {} } };' } };
+  const snapshot = { sources: { "chrona.config.ts": 'export default { modules: { entry: {} } };' } };
   const target = await buildGeneration(context, snapshot, { entry: f.rollbackHash });
   expect(target.manifest.selected).toMatchObject([{ name: "entry", artifact: f.rollbackHash, enabled: true }]);
   expect(await installedGeneration(f.db, context.workspaceId)).toEqual(before);
@@ -576,7 +528,7 @@ test("[CLI-060] sealing a complete generation does not activate or change workin
   expect(JSON.stringify(replica.manifest)).not.toContain(copy.id);
   expect(await f.db.generation.count()).toBe(2);
   const root = f.options.dataDir, options = { ...f.options, quiet: true };
-  writeFileSync(join(root, "chrona.config.ts"), 'export const systemConfig = {modules:{entry:{hash:"' + f.rollbackHash + '"}}};');
+  writeFileSync(join(root, "chrona.config.ts"), 'export default {modules:{entry:{hash:"' + f.rollbackHash + '"}}};');
   const { inspectConfig } = await import("./config");
   const plan = await inspectConfig("plan", root, {}, await runAdmin("generation", ["catalog"], options));
   if (!("planId" in plan)) throw new Error("Missing plan");
@@ -591,7 +543,7 @@ test("[CLI-060] sealing a complete generation does not activate or change workin
 test("[DB-050] [CLI-059] [CLI-047] source disable retains approved material and round-trips explicit intent", async () => {
   const f = await fixture(), options = { ...f.options, quiet: true }, root = f.options.dataDir;
   const catalog = await runAdmin("generation", ["catalog"], options);
-  const source = `export const systemConfig = { modules: { entry: { hash: "${f.module.activeHash}", enabled: false } } };`;
+  const source = `export default { modules: { entry: { hash: "${f.module.activeHash}", enabled: false } } };`;
   writeFileSync(join(root, "chrona.config.ts"), source);
   const evaluation = evaluateDeclarations({ sources: { "chrona.config.ts": source } });
   const plan = planConfiguration(evaluation.result.systemConfig, catalog, evaluation.revision);
@@ -660,7 +612,7 @@ test("[CLI-057] [CLI-046] [CLI-042] [CLI-039] offline switch binds the reviewed 
   const f = await fixture(), options = { ...f.options, quiet: true };
   await runAdmin("prepare", [f.module.name, f.rollbackHash], options);
   const root = f.options.dataDir, path = join(root, "chrona.config.ts");
-  const source = 'export const systemConfig = defineConfig({modules:{entry:{hash:"' + f.rollbackHash + '"}}});';
+  const source = 'export default defineConfig({modules:{entry:{hash:"' + f.rollbackHash + '"}}});';
   const catalog = await runAdmin("generation", ["catalog"], options);
   const evaluated = evaluateDeclarations({ sources: { "chrona.config.ts": source } });
   const plan = planConfiguration(evaluated.result.systemConfig, catalog, evaluated.revision);
@@ -715,7 +667,7 @@ test("[CLI-038] preparation verifies an approved target without switching it", a
 
 test("admin commands are registered", () => {
   const admin = createProgram().commands.find(c => c.name() === "admin")!;
-  expect(admin.commands.map(c => c.name())).toEqual(["generation", "prepare", "recovery", "modules", "catalog", "install", "diagnostics", "approvals", "disable", "enable", "remove", "approve", "reject", "secret-set", "secret-remove"]);
+  expect(admin.commands.map(c => c.name())).toEqual(["prepare", "recovery", "modules", "catalog", "diagnostics", "approvals", "approve", "reject", "secret-set", "secret-remove"]);
 });
 
 
@@ -753,14 +705,14 @@ test("admin CLI allows reads while another process owns SQLite and releases its 
       const list = await admin("modules");
       expect(list.code, list.stderr).toBe(0);
       expect(JSON.parse(list.stdout)).toEqual([]);
-      const blocked = await admin("remove", "missing");
+      const blocked = await admin("prepare", "missing", "a".repeat(64));
       expect(blocked.code).toBe(1);
       expect(blocked.stderr).toContain("database is already in use by another running process");
       expect(inspectSqliteRuntimeLock(databaseUrl)).toMatchObject({ state: "live", pid: process.pid });
     } finally { lock.release(); }
 
     const before = readFileSync(databasePath);
-    const missing = await admin("remove", "missing");
+    const missing = await admin("prepare", "missing", "a".repeat(64));
     expect(missing.code).toBe(1);
     expect(missing.stderr).toContain("Module not found");
     expect(inspectSqliteRuntimeLock(databaseUrl).state).toBe("missing");
@@ -768,118 +720,7 @@ test("admin CLI allows reads while another process owns SQLite and releases its 
   } finally { rmSync(root, { recursive: true, force: true }); }
 }, 40_000);
 
-test("admin remove requires a target in the default workspace and retains the runtime lock", async () => {
-  const f = await fixture();
-  const workspace = await f.db.workspace.create({ data: { name: "Other" } });
-  const other = await f.db.module.create({ data: { workspaceId: workspace.id, name: "other-app" } });
-  for (const args of [[], [""]]) await expect(runAdmin("remove", args, f.options)).rejects.toThrow("Module name or id is required");
-  for (const target of ["missing-app", other.name, other.id]) await expect(runAdmin("remove", [target], f.options)).rejects.toThrow("Module not found");
-  const lock = acquireSqliteRuntimeLock(f.options.databaseUrl);
-  try { await expect(runAdmin("remove", [f.module.name], f.options)).rejects.toThrow("already in use"); }
-  finally { lock.release(); }
-  expect(await f.db.approval.count()).toBe(0);
-  expect(await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).toMatchObject({ status: "active" });
-});
 
-test.each(["web", "notify"])("admin remove requests %s deletion offline and only separate approval removes it with a backup", async name => {
-  const f = await fixture(name), log = spyOn(console, "log").mockImplementation(() => {});
-  const data = join(f.options.dataDir, "platform", "data", f.module.id);
-  const content = join(f.options.dataDir, "platform", "content", f.module.id);
-  for (const dir of [data, content]) { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "keep.txt"), "valuable"); }
-  await f.db.moduleVersion.updateMany({ where: { moduleId: f.module.id }, data: { manifest: { manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], uses: ["*"],
-      admin: true
-} } });
-  try {
-    const request = await runAdmin("remove", [name === "web" ? name : f.module.id, "--delete-data"], f.options) as { status: string; approvalId: string };
-    expect(request.status).toBe("pending_approval");
-    expect(typeof request.approvalId).toBe("string");
-    expect(await f.db.approval.findUniqueOrThrow({ where: { id: request.approvalId } })).toMatchObject({ action: "delete_data", status: "open", resolvedAt: null, payload: { kind: "module_remove", moduleId: f.module.id, name, hash: f.module.activeHash } });
-    expect(await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).toMatchObject({ status: "active", activeHash: f.module.activeHash });
-    expect(await f.db.moduleVersion.count({ where: { moduleId: f.module.id } })).toBe(2);
-    for (const dir of [data, content]) expect(readFileSync(join(dir, "keep.txt"), "utf8")).toBe("valuable");
-    expect(existsSync(join(f.options.dataDir, "platform", "removed"))).toBe(false);
-    expect(await f.db.audit.count({ where: { kind: "module_removed" } })).toBe(0);
-
-    const released = acquireSqliteRuntimeLock(f.options.databaseUrl); released.release();
-
-    await runAdmin("approve", [request.approvalId], f.options);
-    expect(await f.db.module.findUnique({ where: { id: f.module.id } })).toBeNull();
-    expect(await f.db.moduleVersion.count({ where: { moduleId: f.module.id } })).toBe(0);
-    const removal = await f.db.audit.findFirstOrThrow({ where: { kind: "module_removed", subjectId: f.module.id } });
-    const backup = (removal.details as { backup: string }).backup;
-    for (const part of ["data", "content"]) expect(readFileSync(join(backup, part, "keep.txt"), "utf8")).toBe("valuable");
-    for (const dir of [data, content]) expect(existsSync(dir)).toBe(false);
-    expect(await f.db.approval.findUniqueOrThrow({ where: { id: request.approvalId } })).toMatchObject({ status: "approved", action: "delete_data" });
-    expect(await f.db.audit.findFirst({ where: { kind: "approval_resolved", subjectId: request.approvalId } })).toMatchObject({ details: { source: "cli" } });
-    expect(await f.db.stewardState.count()).toBe(0);
-    expect(await f.db.run.count()).toBe(0);
-    expect(await f.db.moduleRun.count()).toBe(0);
-  } finally { log.mockRestore(); }
-});
-
-test("[KERNEL-246] disabling a hand-written selection preserves its pinned hash and generation", async () => {
-  const f = await fixture(), log = spyOn(console, "log").mockImplementation(() => {}), hash = f.rollbackHash;
-  try {
-    await runAdmin("prepare", [f.module.name, hash], f.options);
-    await publish(f, { entry: hash });
-    expect(await f.db.module.findUnique({ where: { id: f.module.id } })).toMatchObject({ activeHash: hash });
-    expect(await f.db.approval.count({ where: { moduleId: f.module.id } })).toBe(0);
-    expect(await f.db.generation.count()).toBe(1);
-    expect(await f.db.stewardState.count()).toBe(0);
-    expect(await f.db.run.count()).toBe(0);
-    expect(await f.db.moduleRun.count()).toBe(0);
-    await runAdmin("disable", [f.module.name], f.options);
-    expect(await f.db.module.findUnique({ where: { id: f.module.id } })).toMatchObject({ status: "paused", activeHash: hash });
-    expect(await f.db.generation.count()).toBe(1);
-  } finally { log.mockRestore(); }
-});
-
-test("[KERNEL-240] a paused listener cannot reclaim an occupied path except in a coordinated handoff", async () => {
-  const f = await fixture(), options = { ...f.options, quiet: true }, root = f.options.dataDir;
-  const other = await f.db.module.create({ data: { workspaceId: "ws_default", name: "other", dataSchema: 1, status: "active" } });
-  for (const app of [f.module, other]) {
-    const manifest = { name: app.name, manifestVersion: 1, version: "1.0.0", entry: "index.ts", keepAlive: true, listen: "/api/landing" };
-    const hash = await storeTestModuleMaterial(join(root, "platform"), manifest);
-    await f.db.moduleVersion.create({ data: { moduleId: app.id, hash, manifest, status: "approved", source: "user", intent: {}, report: {} } });
-    await f.db.module.update({ where: { id: app.id }, data: { activeHash: hash } });
-  }
-  const { seedTestGeneration } = await import("../../../packages/kernel/src/__testing__/module-release-test-fixture");
-  await seedTestGeneration({ db: f.db, dataDir: root, now: () => new Date(), publicUrl: null }, "ws_default", ["entry", "other"], ["entry"]);
-  await expect(runAdmin("enable", [f.module.name], options)).rejects.toThrow("/api/landing");
-  const catalog = await runAdmin("generation", ["catalog"], options);
-  const conflicting = planConfiguration({ modules: { entry: {}, other: {} } }, catalog, "collision");
-  expect(conflicting.blockers.join()).toContain("/api/landing");
-  const text = "export const systemConfig = {modules:{entry:{},other:{enabled:false}}};";
-  writeFileSync(join(root, "chrona.config.ts"), text);
-  const evaluation = evaluateDeclarations({ sources: { "chrona.config.ts": text } });
-  const plan = planConfiguration(evaluation.result.systemConfig, catalog, evaluation.revision);
-  expect(plan.groups).toEqual([{ members: ["entry", "other"], review: [] }]);
-  await runAdmin("switch", [], { ...options, config: { root, plan: plan.planId } });
-  expect((await f.db.module.findMany({ where: { status: "active" } })).map(item => item.name)).toEqual(["entry"]);
-});
-
-test("admin enable respects the runtime lock and resumes with a new activation", async () => {
-  const f = await fixture(), log = spyOn(console, "log").mockImplementation(() => {});
-  try {
-    await runAdmin("prepare", [f.module.name, f.module.activeHash!], { ...f.options, quiet: true });
-    const { seedTestGeneration } = await import("../../../packages/kernel/src/__testing__/module-release-test-fixture");
-    await seedTestGeneration({ db: f.db, dataDir: f.options.dataDir, now: () => new Date(), publicUrl: null }, "ws_default", [f.module.name]);
-    await runAdmin("disable", [f.module.name], f.options);
-    const paused = await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } });
-    expect(paused.status).toBe("paused");
-    const lock = acquireSqliteRuntimeLock(f.options.databaseUrl);
-    try { await expect(runAdmin("enable", [f.module.name], f.options)).rejects.toThrow("already in use"); }
-    finally { lock.release(); }
-    expect(await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).toMatchObject({ status: "paused", activationId: paused.activationId });
-    await runAdmin("enable", [f.module.id], f.options);
-    const resumed = await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } });
-    expect(resumed).toMatchObject({ status: "active", activeHash: paused.activeHash });
-    expect(resumed.activationId).not.toBe(paused.activationId);
-    expect(await f.db.run.count()).toBe(0);
-    expect(await f.db.moduleRun.count()).toBe(0);
-    const released = acquireSqliteRuntimeLock(f.options.databaseUrl); released.release();
-  } finally { log.mockRestore(); }
-});
 
 test("admin prepare rejects malformed hashes and builtin token without changing state", async () => {
   const f = await fixture();
@@ -899,100 +740,7 @@ test("[JOURNEY-008] admin prepare rejects unapproved or absent material hashes",
   expect(await f.db.audit.count({ where: { kind: "admin_rollback" } })).toBe(0);
 });
 
-test("admin install queues trusted official code offline, preserves the lock and deduplicates request keys", async () => {
-  const f = await fixture(), log = spyOn(console, "log").mockImplementation(() => {});
-  const previous = process.env.CHRONA_MODULE_RESOURCES;
-  process.env.CHRONA_MODULE_RESOURCES = join(await offlineResources(f.options.dataDir, "author"), "external");
-  const lock = acquireSqliteRuntimeLock(f.options.databaseUrl);
-  try { await expect(runAdmin("install", ["author", "install", "offline-one"], f.options)).rejects.toThrow("already in use"); }
-  finally { lock.release(); }
-  try {
-    const receipt = await runAdmin("install", ["author", "install", "offline-one"], f.options);
-    expect(receipt).toMatchObject({ package: "author", status: "building", moduleId: expect.any(String), hash: expect.any(String) });
-    expect(await runAdmin("install", ["author", "install", "offline-one"], f.options)).toEqual(receipt);
-    expect(await f.db.moduleVersion.count({ where: { module: { name: "author" } } })).toBe(1);
-    expect(await f.db.stewardState.count()).toBe(0);
-    expect(await f.db.run.count()).toBe(0);
-    expect(await f.db.moduleRun.count()).toBe(0);
-    expect(log.mock.calls.some(call => String(call[0]).includes("Restart Chrona"))).toBe(true);
-    await expect(runAdmin("install", ["../private", "install", "invalid"], f.options)).rejects.toThrow("Invalid");
-    const released = acquireSqliteRuntimeLock(f.options.databaseUrl); released.release();
-  } finally {
-    if (previous === undefined) delete process.env.CHRONA_MODULE_RESOURCES; else process.env.CHRONA_MODULE_RESOURCES = previous;
-    log.mockRestore();
-  }
-});
 
-test("admin update takes the runtime lock and queues only the selected material", async () => {
-  const f = await fixture(), log = spyOn(console, "log").mockImplementation(() => {});
-  const previous = process.env.CHRONA_MODULE_RESOURCES;
-  const root = await offlineResources(f.options.dataDir, "author");
-  process.env.CHRONA_MODULE_RESOURCES = join(root, "external");
-  try {
-    const context = moduleContext({ db: f.db, dataDir: f.options.dataDir, publicUrl: null, now: () => new Date() }, "ws_default");
-    const local = await propose(context, { root: join(root, "external"), dir: "author", intent: { changes: ["Owner source submission"] } }, "user");
-    await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: local.moduleId!, hash: local.hash } }, data: { status: "approved" } });
-    await f.db.module.update({ where: { id: local.moduleId! }, data: { activeHash: local.hash, dataSchema: 1 } });
-    const args = ["author", "update", "exact-cli"];
-    const lock = acquireSqliteRuntimeLock(f.options.databaseUrl);
-    try { await expect(runAdmin("install", args, f.options)).rejects.toThrow("already in use"); } finally { lock.release(); }
-    writeFileSync(join(root, "external/author/index.ts"), "export const updated = true;\n");
-    const { hash } = await seedTestModuleRelease(join(root, "external"), "author");
-    expect(hash).not.toBe(local.hash);
-    const queued = await runAdmin("install", args, f.options);
-    expect(queued).toMatchObject({ status: "building", hash, moduleId: local.moduleId });
-    expect(await runAdmin("install", args, f.options)).toEqual(queued);
-    expect((await f.db.module.findUniqueOrThrow({ where: { id: local.moduleId! } })).activeHash).toBe(local.hash);
-    await expect(runAdmin("install", ["author", "update", "forged", "arbitrary-commit"], f.options)).rejects.toThrow("Invalid install arguments");
-  } finally {
-    if (previous === undefined) delete process.env.CHRONA_MODULE_RESOURCES; else process.env.CHRONA_MODULE_RESOURCES = previous;
-    log.mockRestore();
-  }
-});
-
-test.each(["author", "files", "mcp", "mind"])("stopped-service official %s recovery needs no other entry, Provider or tick", async name => {
-  const f = await fixture(), log = spyOn(console, "log").mockImplementation(() => {});
-  const previous = process.env.CHRONA_MODULE_RESOURCES;
-  process.env.CHRONA_MODULE_RESOURCES = join(await offlineResources(f.options.dataDir, name), "external");
-  try {
-    expect(await f.db.module.count({ where: { name: { in: ["web", "mcp"] } } })).toBe(0);
-    expect(await runAdmin("catalog", [], f.options)).toContainEqual(expect.objectContaining({ name, available: true, moduleId: null }));
-    const lock = acquireSqliteRuntimeLock(f.options.databaseUrl);
-    try { await expect(runAdmin("install", [name, "install", `recover-${name}`], f.options)).rejects.toThrow("already in use"); }
-    finally { lock.release(); }
-    const receipt = await runAdmin("install", [name, "install", `recover-${name}`], f.options);
-    expect(receipt).toMatchObject({ package: name, status: "building", moduleId: expect.any(String), hash: expect.any(String) });
-    expect(await runAdmin("install", [name, "install", `recover-${name}`], f.options)).toEqual(receipt);
-    expect(await f.db.module.findFirstOrThrow({ where: { name } })).toMatchObject({ activeHash: null });
-    expect(await f.db.moduleVersion.count({ where: { module: { name }, status: "building" } })).toBe(1);
-    expect(await f.db.module.count()).toBe(2);
-    expect(await f.db.stewardState.count()).toBe(0);
-    expect(await f.db.run.count()).toBe(0);
-    expect(await f.db.moduleRun.count()).toBe(0);
-    expect(log.mock.calls.some(call => String(call[0]).includes("Restart Chrona"))).toBe(true);
-    const released = acquireSqliteRuntimeLock(f.options.databaseUrl); released.release();
-  } finally {
-    if (previous === undefined) delete process.env.CHRONA_MODULE_RESOURCES; else process.env.CHRONA_MODULE_RESOURCES = previous;
-    log.mockRestore();
-  }
-});
-
-test("automatic install resumes the pending candidate without release files", async () => {
-  const f = await fixture(), log = spyOn(console, "log").mockImplementation(() => {});
-  const previous = process.env.CHRONA_MODULE_RESOURCES;
-  const external = join(await offlineResources(f.options.dataDir, "mcp"), "external");
-  process.env.CHRONA_MODULE_RESOURCES = external;
-  try {
-    const first = await runAdmin("install", ["mcp", "install"], f.options);
-    expect(first).toMatchObject({ status: "pending_approval", approvalId: expect.any(String), requestKey: expect.stringMatching(/^admin:install:/) });
-    process.env.CHRONA_MODULE_RESOURCES = join(f.options.dataDir, "absent");
-    expect(await runAdmin("install", ["mcp", "install"], f.options)).toEqual(first);
-    expect(await f.db.moduleVersion.count({ where: { module: { name: "mcp" } } })).toBe(1);
-  } finally {
-    if (previous === undefined) delete process.env.CHRONA_MODULE_RESOURCES; else process.env.CHRONA_MODULE_RESOURCES = previous;
-    log.mockRestore();
-  }
-});
 
 test("secret-set saves a module credential from stdin as a private file and never prints it", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "chrona-admin-secret-")), log = spyOn(console, "log").mockImplementation(() => {});

@@ -20,7 +20,7 @@ test("lockfile libraries install at build time, never come from the submission, 
   const installing = Promise.withResolvers<string>(), resume = Promise.withResolvers<void>();
   let starts = 0;
   const ports: StewardPorts = { db, dataDir, now: () => new Date("2026-10-23T04:00:00Z"), publicUrl: null,
-    sandbox: { ...sandbox.health, isolated: true, runModule: sandbox.runModule, startModule(input) {
+    sandbox: { ...sandbox.health, runModule: sandbox.runModule, startModule(input) {
       starts++;
       return sandbox.startModule(input);
     } }, packages: { ...packages, async install(input) {

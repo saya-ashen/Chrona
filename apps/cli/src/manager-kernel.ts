@@ -1,8 +1,9 @@
+import { tmpdir } from "node:os";
 import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, rename, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { binding, fetchEntry, readRepository, repositoryAt, selectEntry, type Repository } from "@chrona/runtime-config/repository";
+import { binding, fetchEntry, repositoryEnvelopeAt, repositoryAt, selectEntry, type Repository } from "@chrona/runtime-config/repository";
 import { matchesContract, releaseVersion } from "@chrona/contracts/steward";
 import { z } from "zod";
 import { buildTargets } from "../../../scripts/build/manifest";
@@ -70,7 +71,7 @@ async function fetchOfficial(stage: string, pinned?: string) {
   const signal = new AbortController().signal;
   const item = await checkFeed("official", signal, pinned);
   console.log(`Kernel ${item.version} ${item.digest} (${item.size} bytes)`);
-  return fetchRelease(stage, "official", item, signal, () => undefined);
+  return fetchRelease(stage, "official", item, signal);
 }
 type Declaration = { version?: string; source?: unknown; repo?: Repository };
 export function configuredKernel(root: string, system: unknown): Declaration {
@@ -89,10 +90,11 @@ export function kernelSelection(declaration: Declaration, locked: unknown, updat
   const pinned = install ?? reuse?.version ?? releaseVersion.safeParse(declaration.version).data;
   return { selected, matches, reuse, pinned, update, repo: declaration.repo, range: declaration.version };
 }
-async function stageRepository(temp: string, selection: ReturnType<typeof kernelSelection>, name: string) {
+async function stageRepository(temp: string, selection: ReturnType<typeof kernelSelection>, name: string, archive?: string) {
   const { repo, pinned, range } = selection;
   if (!repo) throw new Error("Missing kernel repository");
-  const entry = selectEntry((await readRepository(repo)).kernels, pinned ?? range, target);
+  const entry = selectEntry((await repositoryEnvelopeAt(repo)).kernels, pinned ?? range, target);
+  if (archive && archive !== entry.sha256) throw new Error("Kernel archive changed during review");
   if (name === "official") {
     const signed = await checkFeed("official", new AbortController().signal, entry.version);
     if (signed.archive !== entry.sha256) throw new Error("Official kernel archive differs from signed feed");
@@ -101,6 +103,39 @@ async function stageRepository(temp: string, selection: ReturnType<typeof kernel
   await fetchEntry(repo, entry, file);
   selection.pinned = entry.version;
   return unpack(file, join(temp, "release"));
+}
+export async function withReviewedKernel<T>(root: string, system: unknown, lock: unknown, archive: string,
+  run: (dir: string, kernel: Kernel) => Promise<T>) {
+  const selection = kernelSelection(configuredKernel(root, system), lock, false);
+  const kernel = selection.reuse;
+  if (!kernel || kernel.development) throw new Error("Kernel selection changed during review");
+  const temp = await mkdtemp(join(tmpdir(), "chrona-preflight-"));
+  try {
+    let dir: string;
+    if (kernel.source === "official") {
+      const signal = new AbortController().signal;
+      const item = await checkFeed("official", signal, kernel.version);
+      if (item.archive !== archive || item.digest !== kernel.artifact) throw new Error("Kernel release changed during review");
+      dir = await fetchRelease(temp, "official", item, signal, false);
+    } else if ("repository" in kernel.source) {
+      dir = await stageRepository(temp, selection, kernel.source.repository, archive);
+    } else throw new Error("Expected a repository kernel");
+    await checkRelease(dir, kernel.artifact);
+    return await run(dir, kernel);
+  } finally { await rm(temp, { recursive: true, force: true }); }
+}
+export async function installReviewedKernel(dir: string, kernel: Kernel) {
+  const destination = kernelDirectory(kernel);
+  if (!existsSync(destination)) {
+    await mkdir(store(), { recursive: true, mode: 0o700 });
+    const stage = await mkdtemp(join(store(), ".reviewed-"));
+    try {
+      await cp(dir, stage, { recursive: true, verbatimSymlinks: true });
+      await checkRelease(stage, kernel.artifact);
+      await rename(stage, destination);
+    } finally { await rm(stage, { recursive: true, force: true }); }
+  }
+  return verifiedKernelBinary(destination, kernel.artifact);
 }
 async function stageRelease(root: string, temp: string, selection: ReturnType<typeof kernelSelection>) {
   const { selected, pinned, matches, update } = selection;
@@ -115,6 +150,18 @@ async function stageRelease(root: string, temp: string, selection: ReturnType<ty
     }
   }
   return fetchOfficial(temp, pinned);
+}
+export async function deploymentKernel(input: { root: string; kernel: Declaration; lock?: { kernel?: unknown } },
+  options: { kernelUpdate?: boolean; kernelInstall?: string }) {
+  const prepared = process.env.CHRONA_PREPARED_KERNEL;
+  delete process.env.CHRONA_PREPARED_KERNEL;
+  if (prepared) {
+    const kernel: Kernel = JSON.parse(prepared);
+    if (!kernelSelection(input.kernel, kernel, false).reuse) throw new Error("Kernel selection changed during preparation");
+    await verifyKernel(kernel);
+    return kernel;
+  }
+  return prepareKernel(input.root, input.kernel, input.lock?.kernel, !!options.kernelUpdate, options.kernelInstall);
 }
 export async function prepareKernel(root: string, declaration: Declaration, locked: unknown, update: boolean, install?: string): Promise<Kernel> {
   const selection = kernelSelection(declaration, locked, update, install);

@@ -57,34 +57,12 @@ Next.js。
   ack、再投递，恢复前核对撤回。
 - 不自动提交、推送、部署、操作真实账号/数据库、发送外部消息、删除或迁移真实数据；这些需要用户对具体任务的授权。
 
-## 最小实现
+## 实现与诊断
 
-- 先删除不必要代码，复用已有应用/组件/依赖，其次使用标准库；不引入预留抽象、第二套队列或无需求的
-  hook 框架。
-- 原始输入和持久数据在信任边界验证一次，同一操作复用解析结果；同一写事务复用已读身份，审批、异步交付等可变边界再检查。
-- helper 应有清楚职责或复用价值，不为绕 lint
-  搬代码；测试替身只实现消费者需要的最小公共合同。
-- 修改共享行为先检查调用方；同步必要测试、生成合同和发行资源，避免无关重构。
-- `packages/contracts/src/steward/index.ts`
-  由协调者负责；委托任务只能提议修改，不能直接编辑。
-
-## 失败与诊断
-
-- 每个 `catch`
-  要么传播，要么写一行带原因的结构化日志（`console.error(JSON.stringify({ component, event, error }))`）；禁止空
-  `catch`、只返回 null/false 的 `catch` 和
-  `.catch(() => {})`。对调用方隐藏细节时，原因仍写日志。
-- 完成标准必须回答：“这里在线上失败时，运维能否只看日志说出原因？”不能则补日志，而不是补兜底。
-- 只读查询、流式回调和可重算的结果不入库；持久化只保存后续机制真正读取的状态，并说明谁读、保留多久。
-- 测试断言边界上的可见行为，不断言内部账本行或诊断记录，除非它本身就是对外合同。
-
-## 检查要有对象
-
-- 每个校验、身份比对、容量上限、fence 或 fallback
-  都写明它挡住的现实失败或威胁。trusted-local 下同一 OS
-  用户的进程互相比对身份不算安全收益；说不出对象就不要加，已有的删掉。
-- 安全不能以“不可诊断”或“升级即失效”为代价；需要人工步骤才能保持可用的检查，要么自动化，要么删除。
-- 审查先问“哪些可以删、diff 能否更小”，再问是否完整；报告每个切片的净增减行数。
+- 输入和持久数据在信任边界解析一次；审批、异步交付等可变边界重新检查。trusted-local 同一 OS 用户的进程互相比对身份不提供安全隔离。
+- 修改共享行为时检查调用方，同步相关测试、生成合同和发行资源。仅协调者编辑 `packages/contracts/src/steward/index.ts`。
+- 异常须传播或记录含组件、事件和原因的结构化日志；禁止空 catch 和静默兜底。
+- 只持久化后续确实会读取的状态。测试断言可见行为，不绑定内部账本或诊断实现。
 
 ## 代码与专题入口
 
@@ -107,23 +85,17 @@ Next.js。
   checksum 与旧库拒绝守卫。
 - 数据库代码在 `packages/db`；停止服务后用 `chrona backup`
   备份完整数据、platform、sessions 和 secrets，不能只复制 SQLite。
-- 定向优先：`bun run verify:slice <paths>` 或
-  `bun test <paths>`；收工前必须运行全量 `bun run verify:slice`（串联
-  `lint:ratchet`、`typecheck`、`check:guardrails`、分层边界与关联测试），必要时补跑
-  `bun run test:bun`、`bun run test:api`。
+- 定向检查用 `bun test <paths>` 或 `bun run verify:slice <paths>`；需要综合验证时用 `bun run verify:slice`。
 - 重型检查串行限内存，例如
   `systemd-run --user --scope --quiet -p MemoryMax=8G -p MemorySwapMax=1G env NODE_OPTIONS=--max-old-space-size=6144 bunx tsc --noEmit`。
 - 状态推导改动用表驱动测试；涉及队列、配额、显式重试或跨事务等待的状态机改动，必须覆盖
   `packages/kernel/src/__testing__/state-machine-invariants.ts`
   的反例契约（终态释放配额、阻塞头不饿死尾、显式重试推进新尝试、交错结算收敛），不得只测
   happy-path。
-- 状态机或跨模块改动收工前，派独立只读 `reviewer` 核对三件事：是否靠压单行/空
-  catch 绕过规则、是否引入无消费者的持久化、配额/游标/幂等 key
-  在异常与并发下是否死锁。
+- 审查状态机与跨模块改动时，关注异常和并发下的配额、游标、幂等与死锁。
 - UI
   验证可见文字、角色和下一步，覆盖空、加载、错误、等待及完成。自动测试不调用真实模型或
   QQ。
-- 只跑验证改动所需的检查；未跑或失败必须说明。不能以测试数量、运行连接或自报健康代替业务就绪。
 
 ## Web
 
@@ -135,8 +107,6 @@ Next.js。
 - 可信可执行组件直接在同页运行，无浏览器安全隔离；保留真实版本、页面与回调合同检查，卸载时清理资源。
 - 使用显式 `Composer.onSubmit` 和应用提供的
   `WorkspaceHeader.statusTone`；详情按需读组合合同。
-- 新增或修改应用页面前，必须先阅读[应用页面开发规范](../chrona-module-author/templates/page/AGENTS.md)、[Web 页面开发说明](../chrona-module-web/UI-DEVELOPMENT.md)与组件声明（`../chrona-module-web/sdk/web-ui.d.ts`），并读取活动 Web 的 `catalog`。在仓库中直接新建模块页面时，同样须遵守页面模板规范（`buildChronaPage` + 共享 `PageShell`/`PageHeader`/`SectionPanel`/`StatusBanner`/`ItemRow`/`SettingsForm` 或 `SplitWorkspace` 等 `@chrona/web-ui` 高阶槽位组件），禁止跳过模板规范手写裸 `page.js` 或用无样式原生 `<fieldset>`/`<input>` 拼凑界面。一级区块使用共享组件，主视图保留当前状态、主要操作和待决定事项。
-- 页面改动生成并查看真实注册页面截图，核对可用宽度、主要操作和控件对齐。
-- 页面改动用真实浏览器验证 `1440×900`、`1024×768`、`390×844`，手机不得横向滚动。
+- 页面开发与多视口验收遵循[工作区页面规范](../AGENTS.md#模块页面硬性要求)。查看实际注册页面，核对可用宽度、控件对齐和手机横向溢出。
 - 主操作和待决定事项明显；文案使用应用、文件、会话、通知，不暴露不必要的
   Run、grant、token 术语。

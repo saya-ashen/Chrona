@@ -34,11 +34,13 @@ test("[SDK-043] uses accepts exact, module-wide and global matches", () => {
   }
 });
 
-test("[HOST-042] an activation handler is a valid entry for a non-resident module with no tools", () => {
+test("[HOST-042] a non-resident module without tools requires registration, not just initialization", () => {
   const manifest = { ...current, keepAlive: false, tools: [] };
-  const activationOnly = { ...manifest, activated: true };
-  expect(moduleManifestSchema.parse(activationOnly)).toMatchObject(activationOnly);
-  expect(committedManifest.safeParse(activationOnly).success).toBe(true);
+  const registered = { ...manifest, requires: { "kernel.lifecycle": "^1.1.0" }, register: true, activated: true };
+  expect(moduleManifestSchema.safeParse(registered).success).toBe(true);
+  const activationOnly = { ...manifest, register: false, activated: true };
+  expect(moduleManifestSchema.safeParse(activationOnly).success).toBe(false);
+  expect(committedManifest.safeParse(registered).success).toBe(true);
   expect(moduleManifestSchema.safeParse(manifest).error?.issues).toContainEqual(expect.objectContaining({ path: ["tools"] }));
 });
 

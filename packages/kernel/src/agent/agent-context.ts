@@ -49,7 +49,7 @@ async function runReceipt(ports: StewardPorts, principal: ModulePrincipal, args:
   const prior = await ports.db.agentCommand.findUnique({ where: { id: agentCommandId(principal, "run", args.requestKey) } });
   if (!prior) return;
   await assertApprovedAgentPrincipal(ports.db, principal);
-  if (prior.hash !== principal.caller.hash || prior.requestDigest !== contextRequestDigest("run", args)) throw new CallError("conflict",
+  if (prior.hash !== principal.caller.hash || prior.requestDigest !== contextRequestDigest(args)) throw new CallError("conflict",
     "Agent request identity changed");
   await assertRunReceiptOwner(ports.db, principal, prior.output);
   return prior;

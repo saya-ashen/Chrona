@@ -36,7 +36,7 @@ async function assertExecutable(path: string) {
   }
 }
 
-function releasePaths(target: BuildTargetName, releaseRoot = resolve(ROOT, "dist", "releases")) {
+export function releasePaths(target: BuildTargetName, releaseRoot = resolve(ROOT, "dist", "releases")) {
   const manifestTarget = buildTargets[target];
   const releaseDir = resolve(releaseRoot, manifestTarget.releaseName + "-kernel");
   return {

@@ -115,22 +115,6 @@ test.each([
   expect(snapshots.map(row => (row.details as { revision: number }).revision)).toEqual(snapshots.map((_, i) => i + 1));
 });
 
-test("legacy hash-only incidents stay unattributed and immutable, never merged or recovered by a current activation", async () => {
-  const f = await fixture();
-  const current = (await f.fail())!;
-  const { activationId: _activationId, revision: _revision, attribution: _attribution, ...old } = current;
-  const legacy = { ...old, id: "legacy-incident" };
-  const row = await f.db.audit.create({ data: { workspaceId: f.workspace.id, subjectId: f.module.id, actorKey: "chrona", kind: "module_runtime_incident", createdAt: new Date("2026-10-26T00:00:00Z"), details: legacy } });
-  const output = await createModules(f.ports, f.workspace.id).diagnostics("example");
-  expect(output[0]!.incidents[0]).toEqual({ ...legacy, attribution: "legacy-unattributed" });
-  expect(output[0]!.incidents[0]).not.toHaveProperty("activationId");
-  expect(output[0]!.incidents[0]).not.toHaveProperty("revision");
-  await f.recovery("tool:fetch");
-  await f.fail();
-  expect((await f.incidents()).find(item => item.id === legacy.id)).toEqual({ ...legacy, attribution: "legacy-unattributed" });
-  expect((await f.db.audit.findUniqueOrThrow({ where: { id: row.id } })).details).toEqual(legacy);
-});
-
 test("duplicate observation of a real failure run changes neither streak nor incident revision", async () => {
   const f = await fixture();
   const first = (await f.fail())!;
@@ -203,7 +187,8 @@ test("health separates same-hash activations and legacy history, counts only att
   await f.db.audit.create({ data: { workspaceId: f.workspace.id, subjectId: f.module.id, actorKey: "chrona", kind: "module_runtime_incident", details: { ...legacy, id: "legacy" } } });
   const [view] = await api.diagnostics("example");
   expect(view).toMatchObject({ activation: { activationId: activation.activationId }, incident: null, consecutiveFailures: 0, contractFailureCount: 0, open: false, truncated: false });
-  expect(view!.incidents).toEqual(expect.arrayContaining([expect.objectContaining({ id: old.id, status: "unresolved" }), expect.objectContaining({ id: "legacy", attribution: "legacy-unattributed" })]));
+  expect(view!.incidents).toContainEqual(expect.objectContaining({ id: old.id, status: "unresolved" }));
+  expect(view!.incidents.some(item => item.id === "legacy")).toBe(false);
   await recordModuleOutputMismatch(f.db, { ...mismatch, callId: "current", activationId: activation.activationId });
   const health = await moduleHealthSummary(f.ports, f.workspace.id, f.module);
   expect(health).toMatchObject({ contractFailureCount: 1, open: true, incident: null });

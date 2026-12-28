@@ -30,7 +30,7 @@ const list = async () => JSON.parse(await run("list"));
 
 test("[CLI-070] offline source edits preserve expressions, comments and the absence of a lock", async () => {
   const custom = `// user configuration\n  modules: { chat: { source: { path: local } } },\n  kernel: { version: version },`;
-  await writeFile(entry, `const local = "./chat", version = "1.0.0";\nexport const systemConfig = defineConfig({\n  ${custom}\n} as const);`);
+  await writeFile(entry, `const local = "./chat", version = "1.0.0";\nexport default defineConfig({\n  ${custom}\n} as const);`);
   expect(await list()).toEqual({ defaultSource: "official", sources: { official: { builtin: true } } });
   const path = '../offline "test"';
   expect(await run("add", "local-repo", path)).toContain("chrona apply");
@@ -44,7 +44,7 @@ test("[CLI-070] offline source edits preserve expressions, comments and the abse
   await run("remove", "local-repo");
   await run("remove", "remote");
   expect((await list()).sources).toEqual({ official: { builtin: true } });
-  expect(await readFile(entry, "utf8")).toContain(custom);
+  expect(await readFile(entry, "utf8")).toContain(custom.replace("version: version", 'version: version, source: "official"'));
   expect(await readdir(root)).toEqual(["chrona.config.ts"]);
 });
 
@@ -53,7 +53,7 @@ test("[CLI-070] retain mirror order, lock and comments on either side of the rem
   const repo = `repo: { url: "http://origin.invalid", mirrors: ${JSON.stringify(mirrors)} }`;
   const lock = join(root, "chrona.lock");
   await writeFile(lock, '{ "modules": {} }\n');
-  await writeFile(entry, `export const systemConfig = { modules: {}, sources: {
+  await writeFile(entry, `export default { modules: {}, sources: {
     // keep
     old: { path: "../old" } /* still here */, ${repo}, end: { path: "../end" } // keep too
   } };`);
@@ -68,10 +68,10 @@ test("[CLI-070] retain mirror order, lock and comments on either side of the rem
 
 test("[CLI-070] reject references from the kernel, imported and managed applications even when disabled", async () => {
   await mkdir(join(root, "modules"));
-  await writeFile(join(root, "modules/chat.ts"), 'export const moduleConfig = { source: "local", enabled: false };');
+  await writeFile(join(root, "modules/chat.ts"), 'export default { source: "local", enabled: false };');
   await writeFile(join(root, "shared.ts"), 'export const selection = { source: "local" };');
   const text = `import { selection } from "./shared.ts";
-    export const systemConfig = { sources: { local: { path: "." } }, kernel: selection,
+    export default { sources: { local: { path: "." } }, kernel: selection,
       modules: { ...managedModules(), files: selection } };`;
   await writeFile(entry, text);
   await expect(run("remove", "local")).rejects.toThrow(/chat.*files.*kernel/);
@@ -80,7 +80,7 @@ test("[CLI-070] reject references from the kernel, imported and managed applicat
 
 test("[CLI-070] refuse unsafe edits and invalid source choices without rewriting the original", async () => {
   const text = `const shared = { repo: { path: "./repo" } }, selected = "official";
-export const systemConfig = { modules: {}, sources: shared, defaultSource: selected };`;
+export default { modules: {}, sources: shared, defaultSource: selected };`;
   await writeFile(entry, text);
   expect((await list()).sources.repo.path).toBe("./repo");
   for (const args of [["add", "other", "."], ["default", "repo"], ["remove", "repo"]]) {
@@ -92,7 +92,7 @@ export const systemConfig = { modules: {}, sources: shared, defaultSource: selec
   await expect(run("remove", "missing")).rejects.toThrow("Unknown source");
   await expect(run("remove", "official")).rejects.toThrow("built-in");
   expect(await readFile(entry, "utf8")).toBe(text);
-  const literal = "export const systemConfig = { modules: {} };";
+  const literal = "export default { modules: {} };";
   await writeFile(entry, literal);
   await expect(run("add", "repo", "ftp://example.invalid")).rejects.toThrow();
   expect(await readFile(entry, "utf8")).toBe(literal);

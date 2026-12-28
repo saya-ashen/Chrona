@@ -126,7 +126,7 @@ async function reviewedSuccessor(db: CandidateDb, workspaceId: string, issuer: C
   if (!await requiresReviewedUpdate(db, issuer, set)) return;
   const successor = { ...issuer, hash: app.activeHash };
   const current = await currentCallerManifest(db, workspaceId, successor);
-  if (current?.admin && ["admit", "submit"].every(tool => matchesUse(current.uses, "modules", tool))) return successor;
+  if (current?.admin && matchesUse(current.uses, "modules", "admit")) return successor;
 }
 async function requiresReviewedUpdate(db: CandidateDb, issuer: Extract<Caller, { kind: "module" }>, set: CandidateSet) {
   if (!set.member.sourceCommit || !set.member.expectedActiveHash) return false;

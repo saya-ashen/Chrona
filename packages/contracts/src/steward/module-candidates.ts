@@ -21,15 +21,6 @@ export const moduleSourceCommitSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0
 const materialDigest = z.string().regex(/^[a-f0-9]{64}$/);
 export const gitPreviewSchema = z.union([z.strictObject({ dir: relativeDir, commit: moduleSourceCommitSchema }),
   z.strictObject({ moduleId: id, commit: moduleSourceCommitSchema })]);
-const candidateItem = z.object({ name, dir: relativeDir, intent: candidateIntentSchema }).strict();
-const materialItem = candidateItem.extend({ materialDigest: materialDigest.optional(),
-  repository: z.strictObject({ source: z.string().min(1), sha256: materialDigest }).optional() });
-const gitItem = candidateItem.extend({ commit: moduleSourceCommitSchema, retryReceiptId: id.optional(),
-  runtime: z.strictObject({ dir: relativeDir, digest: materialDigest }).optional() });
-export const candidateSubmitInputSchema = z.object({ admissionId: id, requestKey,
-  item: z.union([materialItem, gitItem]) }).strict();
-export const fixedCandidateSubmitInputSchema = z.object({ requestKey, target: candidateTargetSchema,
-  item: z.union([materialItem.extend({ materialDigest }), gitItem]) }).strict();
 const exactSourceSchema = z.object({ moduleId: id, hash: moduleVersionHashSchema }).strict();
 const materialSourceInput = exactSourceSchema.extend({ to: relativeDir, admissionId: id });
 export const gitSourceInputSchema = exactSourceSchema.extend({ format: z.literal("git"), admissionId: id.optional() });
@@ -56,14 +47,11 @@ export const candidateReceiptSchema = z.object({
     expectedActiveHash: moduleVersionHashSchema.nullable(), materialDigest, sourceCommit: moduleSourceCommitSchema.optional(), status: z.enum(["building",
     "testing", "pending_review", "approved", "rejected"]), selected: z.boolean() }).strict(),
 }).strict();
-export const candidateSubmitOutputSchema = candidateReceiptSchema;
 export const candidateCheckOutputSchema = candidateReceiptSchema;
 export type CandidateAdmissionInput = z.infer<typeof candidateAdmissionInputSchema>;
-export type CandidateSubmitInput = z.infer<typeof candidateSubmitInputSchema>;
 export type CandidateSourceInput = z.infer<typeof candidateSourceInputSchema>;
 export type CandidateCheckInput = z.infer<typeof candidateCheckInputSchema>;
 export type CandidateReceipt = z.infer<typeof candidateReceiptSchema>;
 export type CandidateAdmissionOutput = z.infer<typeof candidateAdmissionOutputSchema>;
 export type CandidateSourceOutput = z.infer<typeof candidateSourceOutputSchema>;
-export type CandidateSubmitOutput = CandidateReceipt;
 export type CandidateCheckOutput = CandidateReceipt;

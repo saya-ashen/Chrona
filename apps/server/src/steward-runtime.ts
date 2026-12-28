@@ -64,11 +64,11 @@ export function createStewardRuntime(db: PrismaClient, options: RuntimeOptions =
     listener: (path: string) => moduleSupervisor(ports).listener(path),
     knownListener: (path: string) => moduleSupervisor(ports).knownListener(path),
     async health() {
-      let providerHealth = { name: "registered", available: false, sandboxed: false };
+      let providerHealth = { name: "registered", available: false };
       try { providerHealth = await registeredProviderHealth(ports); }
       catch (error) { reportError(error, "provider_health_failed"); }
       const git = await probeGit();
-      return { provider: providerHealth, git, moduleSandbox: ports.sandbox?.isolated ?? false };
+      return { provider: providerHealth, git, executionMode: ports.sandbox?.executionMode ?? null };
     },
     start() {
       if (timer || (!options.timers && (process.env.NODE_ENV === "test" || process.env.BUN_ENV === "test" || process.argv.includes("test")))) return;

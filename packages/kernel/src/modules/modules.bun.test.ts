@@ -1,6 +1,5 @@
 import { migrateTestData } from "./module-migration-crash.fixture";
 import { activateGeneration, installedGeneration } from "./module-generation";
-import { seedTestModuleRelease } from "../__testing__/module-release-test-fixture";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { BunSqliteAdapter } from "prisma-adapter-bun-sqlite";
 import * as fsPromises from "node:fs/promises";
@@ -13,6 +12,8 @@ import { buildPending } from "./module-build";
 import { reviewManifest } from "./module-build-review";
 import { readStoredVersionMaterial, moduleSourceFiles, snapshotModuleMaterial, moduleMaterialDigest } from "./module-artifacts";
 import { snapshotModule } from "./module-files";
+import { requestStatus } from "./module-status";
+import { requestRemove } from "./module-remove";
 import { moduleContext, publicBuildReport, type BuildReport } from "./module-context";
 import { moduleEvolutionOutcomes } from "./module-evolution";
 import { createTick } from "../runtime/tick";
@@ -40,7 +41,7 @@ async function fixture(credentials = true, listener = false) {
   let fail = false;
   const ports: StewardPorts = { db, dataDir, now: () => new Date("2026-10-20T04:00:00Z"), publicUrl: null,
     onApproved: async action => { forwarded.push(action); },
-    sandbox: { available: true, isolated: true, async runModule(input) {
+    sandbox: { available: true, async runModule(input) {
       if (/chrona-module-(probe|smoke)-/.test(input.dataDir)) return { status: "succeeded", exitCode: 0, output: '{"effects":[]}', error: null }; // key probe: module-probe.bun.test.ts
       calls.push(input);
       expect(input.network).toBe(false);
@@ -444,8 +445,8 @@ test.each(["no snapshot", "migrating", "missing snapshot", "changed snapshot", "
       expect(await notice(f.db)).toMatchObject({ kind: "module-migration-failed", fact: { app: "price-watch", restore: true } });
     } else await expect(f.confirm(result.approvalId)).rejects.toThrow();
   }
-  // Lifecycle failure preserves the committed fence and every other module field.
-  expect(await f.db.module.findFirstOrThrow()).toEqual({ ...before, executionFenceAt: fenceAt });
+  // An existing migration rejects the request before a new fence is acquired.
+  expect(await f.db.module.findFirstOrThrow()).toEqual(kind === "migrating" ? before : { ...before, executionFenceAt: fenceAt });
   expect(await f.db.timer.findMany()).toEqual(schedules);
   expect(await moduleEvolutionOutcomes(f.db, f.workspace.id, f.first.moduleId!)).toEqual(activations);
   expect(await readFile(join(f.live, "nested/state"), "utf8")).toBe("schema 2");
@@ -811,7 +812,7 @@ test("queued failures sharing a timestamp retain two failure audits and one life
 
 test("user proposals emit no provider failure audit and rejected hashes can be resubmitted by the provider", async () => {
   const f = await fixture(); f.fail();
-  await seedTestModuleRelease(f.root, "price-watch");
+  await f.material();
   const first = await f.service.modules.propose({ root: f.root, dir: "price-watch", intent }, "user");
   await f.service.modules.buildPending();
   expect(await f.db.run.count()).toBe(0);
@@ -1124,7 +1125,7 @@ test("tick starts builds without waiting for them and reports build errors on th
   }
   expect((await f.db.moduleVersion.findFirstOrThrow({ where: { hash: proposal.hash } })).status).toBe("pending_review");
   expect(f.starts).toHaveLength(1);
-  f.ports.sandbox = { available: true, isolated: true, runModule: async () => { throw new Error("sandbox crashed"); } };
+  f.ports.sandbox = { available: true, runModule: async () => { throw new Error("sandbox crashed"); } };
   const findMany = f.db.moduleVersion.findMany.bind(f.db.moduleVersion);
   f.db.moduleVersion.findMany = (async () => { throw new Error("db down"); }) as unknown as typeof findMany;
   await tick();
@@ -1138,13 +1139,13 @@ test("Chrona pauses and resumes an app while preserving its timer state", async 
   await f.approve(result.approvalId!);
   const moduleId = result.moduleId!;
   const legacy = await f.db.timer.create({ data: { workspaceId: f.workspace.id, moduleId, rule: { kind: "every", minutes: 5 }, timerId: "inert legacy fixture", nextAt: f.ports.now() } });
-  const request = await f.service.modules.lifecycle("disable", moduleId, { reason: "连续三天抓取失败" }, false);
+  const request = await requestStatus(moduleContext(f.ports, f.workspace.id), moduleId, "paused", "连续三天抓取失败");
   expect(request).toMatchObject({ status: "paused" });
   expect(await f.db.approval.count({ where: { status: "open" } })).toBe(0);
   expect((await f.db.module.findUniqueOrThrow({ where: { id: moduleId } })).status).toBe("paused");
   expect(await f.db.timer.findUniqueOrThrow({ where: { id: legacy.id } })).toMatchObject({ status: "active", nextAt: f.ports.now() });
 
-  await f.service.modules.lifecycle("enable", moduleId, {}, true);
+  await requestStatus(moduleContext(f.ports, f.workspace.id), moduleId, "active", "resume");
   expect((await f.db.module.findUniqueOrThrow({ where: { id: moduleId } })).status).toBe("active");
   expect(await f.db.timer.findUniqueOrThrow({ where: { id: legacy.id } })).toMatchObject({ status: "active", nextAt: f.ports.now() });
   expect((await f.db.audit.findMany({ where: { subjectId: moduleId, kind: { in: ["module_disabled", "module_enabled"] } }, orderBy: { createdAt: "asc" } })).map(row => row.kind)).toEqual(["module_disabled", "module_enabled"]);
@@ -1156,7 +1157,7 @@ test("removing an app asks once from any entry and backs up data and code", asyn
   const moduleId = result.moduleId!, data = join(f.dataDir, "platform", "data", moduleId);
   await mkdir(data, { recursive: true });
   await writeFile(join(data, "prices.json"), "[1]");
-  const request = await f.service.modules.lifecycle("remove", moduleId, { deleteData: true, reason: "三个月没用过" }, false);
+  const request = await requestRemove(moduleContext(f.ports, f.workspace.id), moduleId, "三个月没用过");
   const approvalId = "approvalId" in request ? request.approvalId : undefined;
   if (!approvalId) throw new Error("expected an approval");
   expect(await f.db.approval.findUniqueOrThrow({ where: { id: approvalId } })).toMatchObject({ action: "delete_data", moduleId: null });
@@ -1217,7 +1218,7 @@ test("proposals omit local Git metadata from the committed source", async () => 
 test("[KERNEL-208] registered module routes retain fixed materials and reject removed upstream authority", async () => {
   const f = await fixture(false), proposal = await f.propose();
   const system = listSystemModules().find(module => module.name === "modules")!;
-  expect(system.tools.map(tool => tool.name)).toEqual(["switch", "compatibility", "list", "describe", "tools", "health", "admit", "source", "submit", "receipt", "register", "enable", "disable", "remove", "operation"]);
+  expect(system.tools.map(tool => tool.name)).toEqual(["compatibility", "list", "describe", "tools", "health", "admit", "source", "receipt", "register"]);
   const scope = { workspaceId: f.workspace.id, caller: { kind: "owner" as const, via: null }, chain: [], path: [] };
   const compact = (await callSync(f.ports, scope, "modules.list", { name: "price-watch" })).output as { items: object[] };
   expect(compact.items).toHaveLength(1);

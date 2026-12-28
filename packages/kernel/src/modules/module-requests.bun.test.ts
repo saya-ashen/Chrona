@@ -325,7 +325,7 @@ test.each(["mode", "target", "caller", "hash", "workspace"] as const)("an approv
 test("settled approval delivers its fixed call_result and repeated decisions do not reopen delivery", async () => {
   const f = await fixture(), results: ModuleEvent[] = [];
   const peer = testModuleProcess(async event => { if (event.trigger.kind === "call_result") results.push(event); return {}; });
-  f.ports.sandbox = { available: true, isolated: false, startModule: peer.startModule };
+  f.ports.sandbox = { available: true, startModule: peer.startModule };
   cleanups.push(() => moduleSupervisor(f.ports).stop());
   const app = await f.moduleNamed("requester", { uses: ["approvals.request"] });
   const queued = await app.call("approvals.request", { title: "Deliver decision" }, { key: "decision-reply" });

@@ -42,10 +42,12 @@ function providerContracts(manifest: ReturnType<typeof moduleManifestSchema.pars
   return contracts;
 }
 function providerStartToolFields(manifest: ReturnType<typeof moduleManifestSchema.parse>, start: string | undefined) {
-  const tools = manifest.tools.find(tool => tool.name === start)?.parameters.properties.tools;
+  const properties: Partial<Record<string, ModuleToolParameter>> | undefined = manifest.tools.find(tool => tool.name === start)?.parameters.properties;
+  const tools = properties?.tools;
   const item = tools?.type === "array" ? tools.items : undefined;
   const fields: Partial<Record<"direct" | "namespace" | "minimumWaitSeconds", ModuleToolParameter>> = item?.type === "object" ? item.properties : {};
-  return { direct: fields.direct?.type === "boolean", namespace: fields.namespace?.type === "object", minimumWaitSeconds: fields.minimumWaitSeconds?.type === "number" };
+  return { moduleCliDirs: properties?.moduleCliDirs?.type === "array",
+    direct: fields.direct?.type === "boolean", namespace: fields.namespace?.type === "object", minimumWaitSeconds: fields.minimumWaitSeconds?.type === "number" };
 }
 async function providerManifest(tx: Prisma.TransactionClient, workspaceId: string, caller: Pick<ProviderBinding, "moduleId" | "hash">, allowFenced = false) {
   const { manifest } = await requireRuntimeMember(tx, workspaceId, caller, allowFenced);
@@ -60,8 +62,8 @@ async function declaredProvider(tx: Prisma.TransactionClient, workspaceId: strin
     startToolFields: providerStartToolFields(manifest, declaration.endpoints.start), manifest };
 }
 export async function assertProviderBinding(tx: Prisma.TransactionClient, workspaceId: string, binding: ProviderBinding) {
-  const { snapshot, startToolFields } = await checkProviderBinding(tx, workspaceId, binding);
-  return { ...snapshot, startToolFields };
+  const { snapshot, startToolFields, manifest } = await checkProviderBinding(tx, workspaceId, binding);
+  return { ...snapshot, startToolFields, provides: manifest.provides };
 }
 async function checkProviderBinding(tx: Prisma.TransactionClient, workspaceId: string, binding: ProviderBinding, allowFenced = false) {
   const snapshot = providerSnapshot(binding.declaration);

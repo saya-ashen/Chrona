@@ -21,7 +21,8 @@ function contract(schema: unknown, io: "input" | "output") {
   return result;
 }
 
-type Manifest = Pick<Definition, 'page'> & {
+type Manifest = Pick<Definition, 'page' | 'skills'> & {
+  assets?: NonNullable<Definition['build']>['assets'];
   storage?: NonNullable<Definition['data']>['storage']; data?: object; requires?: Record<string,string>; optional?: Record<string,string>;
   optionalFeatures?: Record<string, string>; registrationKeys?: Record<string,string[]>; register?: boolean;
   uses?: string[]; tools?: object[]; secrets?: (string | object)[]; settings?: object;
@@ -40,6 +41,10 @@ function registerPage(manifest: Manifest, dependencies: Dependencies, uses: Set<
 function resolveDependencies(manifest: Manifest, dependencies: Dependencies) {
   const uses = new Set(manifest.uses);
   registerPage(manifest, dependencies, uses);
+  if (manifest.skills) {
+    uses.add('agent.skill-set');
+    manifest.register = true;
+  }
   Object.entries(dependencies).forEach(([key, dep]) => {
     (manifest[dep.optional ? 'optional' : 'requires'] ??= {})[key] = dep.version;
     if (dep.optional && dep.feature) (manifest.optionalFeatures ??= {})[key] = dep.feature;
@@ -51,6 +56,11 @@ function resolveDependencies(manifest: Manifest, dependencies: Dependencies) {
   });
   if (uses.size) manifest.uses = [...uses];
   if (manifest.registrationKeys) manifest.register = true;
+  if (manifest.skills) {
+    const range = manifest.requires?.['kernel.agent'];
+    if (range && range !== '^1.3.0') throw new Error('Skills require kernel.agent ^1.3.0');
+    (manifest.requires ??= {})['kernel.agent'] = '^1.3.0';
+  }
   if (manifest.register) (manifest.requires ??= {})['kernel.lifecycle'] ??= '^1.1.0';
 }
 
@@ -92,5 +102,6 @@ export default function compile(config: Definition) {
     } });
     return [key, { ...spec, scope: 'module', description: spec.description ?? spec.title, schema: shape }];
   }));
+  if (manifest.skills) manifest.assets = [...manifest.assets ?? [], ...manifest.skills.map(item => item.entry)];
   return manifest;
 }

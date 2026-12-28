@@ -1,12 +1,9 @@
-import { isDeepStrictEqual } from "node:util";
-import { lstatSync } from "node:fs";
-import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { createHash } from "node:crypto";
 import { lstat, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { evaluateDeclarations, validInputPath, managedReplacement, type ManagedEdit, type Snapshot } from "@chrona/runtime-config/declarations";
-import { moduleDeclaration, planConfiguration } from "@chrona/runtime-config/plan";
-import { capture, lockedCatalog, readInput, writeLock } from "./config";
+import { planConfiguration } from "@chrona/runtime-config/plan";
+import { capture, lockedCatalog, writeLock } from "./config";
 
 type Proposal = { root: string; output: string; revision: string; baseline: string;
   change: ManagedEdit | ManagedEdit[] | { digest: string } };
@@ -42,30 +39,6 @@ async function saveCandidate(output: string, snapshot: Snapshot, lock?: Record<s
       await writeFile(path, text, { flag: "wx", mode: 0o600 });
     }
   } catch (error) { await rm(output, { recursive: true, force: true }); throw error; }
-}
-export async function migrateModule(root: string, output: string) {
-  const dir = await realpath(root), path = join(dir, "module.json");
-  for (const name of ["module", "build", "settings", "storage"]) {
-    if (lstatSync(join(dir, name + ".config.ts"), { throwIfNoEntry: false })) throw new Error("Existing declaration: " + name);
-  }
-  const stat = await lstat(path);
-  if (!stat.isFile() || stat.size > 4_000_000) throw new Error("Invalid legacy manifest");
-  const raw = JSON.parse(await readInput(path, stat)), manifest = moduleManifestSchema.parse(raw);
-  const { storage, settingsSchema, ...module } = raw;
-  const metaPath = join(dir, "meta.json"), meta = lstatSync(metaPath, { throwIfNoEntry: false });
-  if (meta) {
-    if (!meta.isFile() || meta.size > 256_000) throw new Error("Invalid metadata file");
-    module.metadata = JSON.parse(await readInput(metaPath, meta));
-  }
-  const sources: Record<string, string> = {};
-  for (const [name, value] of Object.entries({ module, settings: settingsSchema, storage })) {
-    if (value !== undefined) sources[name + ".config.ts"] = "export const " + name + "Config = " + JSON.stringify(value, null, 2) + ";\n";
-  }
-  const evaluation = evaluateDeclarations({ sources });
-  if (!isDeepStrictEqual(manifest, moduleDeclaration(evaluation.result).manifest)) throw new Error("Migrated declaration changes the runtime contract");
-  await saveCandidate(output, { sources });
-  return { status: "declaration-candidate", name: manifest.name, revision: evaluation.revision, files: Object.keys(sources),
-    pending: ["Review source files and build.config.ts before replacing the legacy project. No build scripts were copied or executed."] };
 }
 export async function proposeConfiguration(dataDir: string, catalog: unknown, options: Proposal) {
   const { root, output, change } = options;

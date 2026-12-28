@@ -18,7 +18,6 @@ import { smokeRun } from "./checks/module-probe";
 import { moduleToolExampleError } from "./module-tool-contract";
 import { prepareGitRuntime, lockModuleFiles } from "./checks/module-git-build";
 
-import { assertExactReleaseUpdateIn, ExactReleaseUpdateError } from "./module-exact-release";
 import { requestReview, recoverReviews, superseded } from "./module-build-review";
 
 async function stagingFiles(context: ModuleContext, version: ModuleVersion, report: BuildReport, receipt: CandidateSet | null) {
@@ -50,13 +49,17 @@ async function installBuild(context: ModuleContext, staging: string, version: Mo
   const files = await snapshotModuleMaterial(context.platform, moduleRelativePath(context.platform, staging), { verifyTree: true });
   if (runtimeHash && moduleMaterialDigest(files) !== runtimeHash) throw new StewardError("conflict", "Git runtime changed after its startup check");
   await mkdir(context.store, { recursive: true });
-  if (version.source === "git") return publishGitRuntime(context, version, staging, files);
+  if (version.source === "git") {
+    await publishGitRuntime(context, version, staging, files);
+    return files;
+  }
   if (moduleMaterialDigest(files) !== version.hash) throw new StewardError("conflict",
     "Checked material changed before installation; existing files preserved");
   await publishRestoredMaterial(context.store, staging, version.hash);
   if (moduleMaterialDigest(await snapshotModuleMaterial(context.platform, moduleRelativePath(context.platform, join(context.store, version.hash)), {
     verifyTree: true })) !== version.hash) throw new StewardError("conflict",
     "Installed material differs from its SHA256 identity; existing files preserved");
+  return files;
 }
 async function modelManifestError(context: ModuleContext, manifest: ReturnType<typeof moduleManifestSchema.parse>) {
   if (!manifest.model) return null;
@@ -113,14 +116,23 @@ async function checkBuildCandidate({ context, module, version, manifest, staging
   if (passed) report.errors = await smokeRun(context, staging, manifest, { moduleId: module.id, hash: version.hash });
   if (buildHasErrors(report)) passed = false; else delete report.errors;
   // Only engine-owned immutable copies are tested, hashed and installed.
-  if (passed) {
+  async function saveBuild() {
     progress("save");
-    try { await installBuild(context, staging, version, runtimeHash); }
+    try {
+      const files = await installBuild(context, staging, version, runtimeHash);
+      if (manifest.name === "web" || manifest.uses.includes("web.page-set")) {
+        const { modulePageContract } = await import("@chrona/runtime-config/plan");
+        report.page = modulePageContract(manifest, files);
+      }
+    }
     catch (error) {
       if (!(error instanceof StewardError)) throw error;
-      passed = false; report.errors = [error.message];
+      report.errors = [error.message];
+      return false;
     }
+    return true;
   }
+  if (passed) passed = await saveBuild();
   return { passed, needsMigration };
 }
 async function finishBuild(input: { context: ModuleContext; module: Awaited<ReturnType<typeof requireModule>>; version: ModuleVersion;
@@ -140,13 +152,11 @@ async function finishBuild(input: { context: ModuleContext; module: Awaited<Retu
 async function buildVersion(context: ModuleContext, version: ModuleVersion, progress: (stage: BuildStage) => void): Promise<Proposal> {
   const { db, platform } = context, { hash } = version;
   const staging = join(platform, "staging", version.id);
-  const { exactReleaseUpdate } = version.report as BuildReport;
   const git = moduleVersionGit(version);
-  const report: BuildReport = { tests: [], ...(exactReleaseUpdate ? { exactReleaseUpdate } : {}), ...(git ? { git } : {}) };
+  const report: BuildReport = { tests: [], ...(git ? { git } : {}) };
   assertBuildOwnership(context, staging);
   try {
     const module = await assertExternalModule(db, context.workspaceId, version.moduleId, "build");
-    await assertExactReleaseUpdateIn(context, db, module.id, report, module);
     const receipt = await assertCandidateVersionIn(context, db, version);
     const manifest = moduleManifestSchema.parse(version.manifest);
     const source = await stagingFiles(context, version, report, receipt);
@@ -210,7 +220,7 @@ export async function buildPending(context: ModuleContext, now = context.ports.n
     let result: Proposal, identityRejected = false;
     try { result = await buildVersion(context, version, progress.bind(null, version.id)); }
     catch (error) {
-      if (!(error instanceof ModuleIdentityError || error instanceof ExactReleaseUpdateError || error instanceof CandidateIdentityError)) throw error;
+      if (!(error instanceof ModuleIdentityError || error instanceof CandidateIdentityError)) throw error;
       identityRejected = true;
       console.error(JSON.stringify({ component: "module-build", event: "candidate.rejected", versionId: version.id, error: error.message }));
       const report: BuildReport = { ...(version.report as BuildReport), tests: [], errors: [String(error).slice(0, 4000)] };

@@ -23,16 +23,19 @@ async function kernelEntry(stage: string, input: string) {
   return { version, platform: target, file, sha256 };
 }
 
-async function moduleEntry(stage: string, directory: string) {
+async function moduleEntry(stage: string, directory: string, preview: boolean) {
   const archive = join(stage, "module.tar.gz");
   await $`tar -czf ${archive} -C ${directory} .`;
-  return withModuleSource({ package: archive }, {}, async item => {
+  return withModuleSource({ package: archive }, { preview }, async item => {
     const { name, version } = item.declaration.manifest;
+    const display = item.declaration.metadata;
+    const metadata = display && { title: display.titleZh, titleEn: display.title, description: display.description,
+      descriptionEn: display.descriptionEn, icon: display.icon, category: display.category };
     // Keep module.json verbatim in the catalog without schema defaults added by inspection.
     const manifest = await Bun.file(join(item.root, "module.json")).json();
     const sha256 = item.sha256!, file = `${sha256}.tar.gz`;
     await rename(archive, join(stage, file));
-    return { name, value: { version, platform: item.material!.build.target, file, sha256, manifest } };
+    return { name, value: { version, platform: item.material!.build.target, file, sha256, manifest, metadata, preview: item.preview } };
   });
 }
 
@@ -42,7 +45,7 @@ function addVersion<T extends Entry>(entries: T[], value: T) {
   else if (previous.sha256 !== value.sha256) throw new Error(`Conflicting archives for ${value.version} (${value.platform})`);
 }
 
-export async function buildRepository(output: string, kernel: string, modules: string) {
+export async function buildRepository(output: string, kernel: string, modules: string, preview = false) {
   const root = resolve(output), path = join(root, "index.json");
   const index = indexSchema.parse(await Bun.file(path).exists() ? await Bun.file(path).json() : { schema: 1, kernels: [], modules: {} });
   await mkdir(root, { recursive: true });
@@ -53,7 +56,7 @@ export async function buildRepository(output: string, kernel: string, modules: s
       if (!dir.isDirectory()) continue;
       const directory = join(modules, dir.name);
       try {
-        const { name, value } = await moduleEntry(stage, directory);
+        const { name, value } = await moduleEntry(stage, directory, preview);
         if (!Object.hasOwn(index.modules, name)) index.modules[name] = [];
         addVersion(index.modules[name], value);
       } catch (cause) { throw new Error(`Cannot publish ${directory}: ${cause}`, { cause }); }
@@ -68,6 +71,8 @@ export async function buildRepository(output: string, kernel: string, modules: s
 
 if (import.meta.main) {
   const [output, kernel, modules, ...extra] = process.argv.slice(2);
-  if (!output || !kernel || !modules || extra.length) throw new Error("Usage: bun scripts/build/repository.ts <output> <kernel.tar.gz> <modules-directory>");
-  await buildRepository(output, kernel, modules);
+  if (!output || !kernel || !modules || extra.length > 1 || (extra.length && extra[0] !== "--preview")) {
+    throw new Error("Usage: bun scripts/build/repository.ts <output> <kernel.tar.gz> <modules-directory> [--preview]");
+  }
+  await buildRepository(output, kernel, modules, extra[0] === "--preview");
 }

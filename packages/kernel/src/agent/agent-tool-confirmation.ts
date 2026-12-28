@@ -2,20 +2,18 @@ import type { StewardPorts } from "../ports";
 import { CallError } from "../modules/module-call-error";
 import { moduleRequestDigest } from "../modules/module-request-digest";
 import { redactSensitiveValue } from "@chrona/logging/redaction";
-import { fixedCandidateSubmitInputSchema } from "@chrona/contracts/steward";
 import { withToolConfirmation } from "./provider-channel";
 import type { Json } from "../modules/module-call-types";
 
 export type ToolConfirmation = { previewFields: string[]; allowForContext?: true; timeoutSeconds?: number };
 type Request = {
   runId: string; contextId: string; key: string; deadline: number; target: string; targetId: string; targetHash: string; contractHash: string;
-  confirmation: ToolConfirmation; args: Record<string, unknown>; privateInput: boolean; candidateSubmission: boolean;
+  confirmation: ToolConfirmation; args: Record<string, unknown>; privateInput: boolean;
   checkRun(scope?: string): Promise<boolean>; deliver(checkAllowance: () => Promise<void>): Promise<{ result: Json }>;
 };
 
 export function confirmContextTool(ports: StewardPorts, request: Request) {
   const { contextId, target, args, confirmation } = request;
-  const submission = request.candidateSubmission ? fixedCandidateSubmitInputSchema.safeParse(args).data?.target : undefined;
   const fields = request.privateInput ? [] : confirmation.previewFields.filter(field => Object.hasOwn(args, field));
   const preview = Object.fromEntries(fields.map(field => [field, args[field]]));
   const rendered = JSON.stringify(redactSensitiveValue(preview));
@@ -32,10 +30,10 @@ export function confirmContextTool(ports: StewardPorts, request: Request) {
       const timeoutMs = deadline - now;
       if (timeoutMs <= 0) throw new CallError("unavailable", "Tool confirmation deadline ended");
       const answer = await ask({ method: "select",
-        title: submission ? `${submission.moduleId === null ? "Submit new application" : "Submit update"} · ${submission.name}` : target,
-        message: submission ? "Chrona will check this version and may activate it automatically." : fullPreview
+        title: target,
+        message: fullPreview
           ? `Exact arguments: ${rendered}` : `Displayed arguments: ${rendered.slice(0, 1500)}. Some details are hidden.`,
-        options: submission ? ["Submit"] : scope ? ["Allow once", "Allow in this conversation"] : ["Allow once"], timeoutMs }, deadline);
+        options: scope ? ["Allow once", "Allow in this conversation"] : ["Allow once"], timeoutMs }, deadline);
       if (answer.decision === "cancel") throw new CallError("forbidden", "Tool invocation was declined, cancelled or expired");
       return answer;
     };

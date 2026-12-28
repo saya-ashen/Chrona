@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { evaluateDeclarations } from "@chrona/runtime-config/declarations";
 import { planConfiguration } from "@chrona/runtime-config/plan";
-import { migrateModule, proposeConfiguration } from "./config-candidate";
-import { buildModule, inspectConfig, resolvePlan } from "./config";
+import { proposeConfiguration } from "./config-candidate";
+import { inspectConfig, resolvePlan } from "./config";
 
 const web = { name: "web", hash: "a".repeat(64), version: "1.0.0", provides: { pages: "1.1.0" }, exports: ["PageShell"] };
 const upgrade = { ...web, hash: "b".repeat(64), version: "1.1.0", exports: ["PageShell", "FileTypeIcon"] };
@@ -17,7 +17,7 @@ const source = { modules: { chat: {}, web: {}, files: {} } };
 test("[CLI-035] local locks are independent of active selections", async () => {
   const root = await mkdtemp(join(tmpdir(), "chrona-lock-"));
   try {
-    await writeFile(join(root, "chrona.config.ts"), "export const systemConfig = { modules: { web: {} } };");
+    await writeFile(join(root, "chrona.config.ts"), "export default { modules: { web: {} } };");
     const inventory = { ...catalog, lock: {} };
     await expect(resolvePlan(root, { hashes: { chat: chat.hash } }, inventory)).rejects.toThrow("Application selection changed");
     const plan = () => inspectConfig("plan", root, {}, inventory);
@@ -35,7 +35,7 @@ test("[CLI-035] local locks are independent of active selections", async () => {
 test("[CLI-035] same contract, different exports block Chat and Files until Web is included", async () => {
   const dir = await mkdtemp(join(tmpdir(), "chrona-plan-"));
   try {
-    await writeFile(join(dir, "chrona.config.ts"), "export const systemConfig = " + JSON.stringify(source));
+    await writeFile(join(dir, "chrona.config.ts"), "export default " + JSON.stringify(source));
     await writeFile(join(dir, "catalog.json"), JSON.stringify(catalog));
     const inspect = (update: string[]) => inspectConfig("plan", dir, { catalog: "catalog.json", update });
     expect(await inspect(["chat"])).toMatchObject({ lock: null, status: "blocked", blockers: [
@@ -75,19 +75,19 @@ test("[CLI-035] fixed constraints, missing exports, optional contracts, ambiguou
   expect(preview(catalog.releases, { ...source.modules, web: { enabled: false } }).blockers.join()).toContain("web.pages");
 });
 
-const system = (value: string) => evaluateDeclarations({ sources: { "chrona.config.ts": `export const systemConfig = ${value};` } });
+const system = (value: string) => evaluateDeclarations({ sources: { "chrona.config.ts": `export default ${value};` } });
 
 test("[CLI-034] snapshots resolve explicit imports, managed declarations and references deterministically", async () => {
   const dir = await mkdtemp(join(tmpdir(), "chrona-config-"));
   try {
     await writeFile(join(dir, "chrona.config.ts"), `import { stable } from './shared.ts';
       const enabled = false;
-      export const systemConfig = defineConfig({ modules: { ...managedModules(), web: stable,
+      export default defineConfig({ modules: { ...managedModules(), web: stable,
         chat: { ...stable, enabled, features: [...['files'], 'ocr'],
           prompt: text('prompt.txt'), secrets: [secret('personal')] } } } satisfies System);`);
     await writeFile(join(dir, "shared.ts"), "const prefix = 'sta'; export const stable = { channel: `${prefix}ble`, enabled: true } as const;");
     await mkdir(join(dir, "modules"));
-    await writeFile(join(dir, "modules/files.ts"), "export const moduleConfig = { enabled: false };");
+    await writeFile(join(dir, "modules/files.ts"), "export default { enabled: false };");
     await writeFile(join(dir, "prompt.txt"), "fixture");
     const options = {};
     const first = await inspectConfig("eval", dir, options);
@@ -100,7 +100,7 @@ test("[CLI-034] snapshots resolve explicit imports, managed declarations and ref
     expect((await inspectConfig("check", dir, options)).revision).not.toBe(first.revision);
     await symlink(join(dir, "prompt.txt"), join(dir, "linked"));
     for (const path of ["linked", "../outside", "/outside", "a/../prompt.txt"]) {
-      await writeFile(join(dir, "chrona.config.ts"), 'export const systemConfig = {prompt:text(' + JSON.stringify(path) + ')};');
+      await writeFile(join(dir, "chrona.config.ts"), 'export default {prompt:text(' + JSON.stringify(path) + ')};');
       await expect(inspectConfig("eval", dir, options)).rejects.toThrow();
     }
   } finally { await rm(dir, { recursive: true, force: true }); }
@@ -110,7 +110,7 @@ test("[CLI-034] local overrides can read nested dictionary fields without changi
   const { result } = evaluateDeclarations({ sources: {
     "shared.ts": `export const defaults = { settings: { "ui-mode": { dark: true, size: 12 } } };`,
     "chrona.config.ts": `import { defaults } from './shared.ts';
-      export const systemConfig = { modules: { web: defaults, chat: { ...defaults,
+      export default { modules: { web: defaults, chat: { ...defaults,
         settings: { ...defaults["settings"], "ui-mode": { ...defaults["settings"]["ui-mode"], size: 16 } } } } };`,
   } });
   expect(result.systemConfig).toEqual({ modules: {
@@ -119,7 +119,7 @@ test("[CLI-034] local overrides can read nested dictionary fields without changi
 });
 
 test("[CLI-034] system fragments run TypeScript but reject repeated applications", () => {
-  const sources = { "chrona.config.ts": `import { choices } from './shared.ts'; export const systemConfig = { modules: { ...choices } };` };
+  const sources = { "chrona.config.ts": `import { choices } from './shared.ts'; export default { modules: { ...choices } };` };
   const fragment = `function apps(names: string[]) {
     const result: Record<string, object> = {};
     for (const name of names) result[name] = { enabled: name === 'web' ? true : false };
@@ -131,19 +131,12 @@ test("[CLI-034] system fragments run TypeScript but reject repeated applications
   expect(() => evaluateDeclarations({ sources: { ...sources, "shared.ts": "export const choices = { ...{ web: {} }, web: {} };" } }))
     .toThrow(/shared.ts:1:\d+/);
   const managed = { web: "modules/web.ts" };
-  const entry = "export const systemConfig = { modules: { ...managedModules(), web: {} } };";
-  expect(() => evaluateDeclarations({ managed, sources: { "chrona.config.ts": entry, "modules/web.ts": "export const moduleConfig = {};" } }))
+  const entry = "export default { modules: { ...managedModules(), web: {} } };";
+  expect(() => evaluateDeclarations({ managed, sources: { "chrona.config.ts": entry, "modules/web.ts": "export default {};" } }))
     .toThrow(/chrona.config.ts:1:\d+.*web/);
-  expect(evaluateDeclarations({ managed, sources: { "chrona.config.ts": "export const systemConfig = { modules: managedModules() };",
-    "modules/web.ts": "export const moduleConfig = { enabled: true ? true : false };" } }).result.systemConfig)
+  expect(evaluateDeclarations({ managed, sources: { "chrona.config.ts": "export default { modules: managedModules() };",
+    "modules/web.ts": "export default { enabled: true ? true : false };" } }).result.systemConfig)
     .toEqual({ modules: { web: { enabled: true } } });
-});
-
-test("[CLI-034] module material retains conditionals and rejects overrides and dictionary access", () => {
-  const material = (value: string) => evaluateDeclarations({ sources: { "module.config.ts": `export const moduleConfig = ${value};` } });
-  expect(material("{ enabled: false ? true : false }").result.moduleConfig).toEqual({ enabled: false });
-  expect(() => material("{ ...{ x: 1 }, x: 2 }")).toThrow("Duplicate");
-  expect(() => material("{ x: { x: 1 }['x'] }")).toThrow(/module.config.ts:1:\d+/);
 });
 
 test.each(["{x: process.env.HOME}", "{x: Bun.file('input')}", "{x: import('fs')}", "{x: Date.now()}", "{x: Math.random()}",
@@ -153,31 +146,19 @@ test.each(["{x: process.env.HOME}", "{x: Bun.file('input')}", "{x: import('fs')}
   "{x: () => 1}", "{x: 1e999}", "{x: [1,,2]}", "{x: undefined}", "{x:"])(
   "[CLI-034] rejects %s with a source position", value => expect(() => system(value)).toThrow(/chrona.config.ts:1:\d+/));
 
-test("[CLI-056] [CLI-062] convert a legacy manifest without loading code or keeping competing sources", async () => {
-  const root = await mkdtemp(join(tmpdir(), "chrona-convert-")), output = join(root, "declarations");
+test("[CLI-062] reject static module objects without executing source", async () => {
+  const root = await mkdtemp(join(tmpdir(), "chrona-source-"));
   try {
-    const manifest = { manifestVersion: 1, version: "1.0.0", name: "legacy", entry: "index.ts", keepAlive: true,
-      settingsSchema: { count: { type: "number", scope: "module", description: "Count", default: 3, apply: "immediate" } }, storage: { items: { kind: "kv" } } };
-    const metadata = { schema: 1, title: "Mail", titleZh: "邮件", description: "查看邮件", descriptionEn: "Read mail", category: "Apps", categoryZh: "应用" };
-    await writeFile(join(root, "meta.json"), JSON.stringify(metadata));
-    await writeFile(join(root, "module.json"), JSON.stringify(manifest));
-    await writeFile(join(root, "index.ts"), 'throw new Error("must not run")');
-    await expect(inspectConfig("eval", root, { module: true })).rejects.toThrow("Missing, linked or oversized input: module.config.ts");
-    expect(await migrateModule(root, output)).toMatchObject({ status: "declaration-candidate", files: ["module.config.ts", "settings.config.ts", "storage.config.ts"] });
-    expect(await inspectConfig("eval", output, { module: true })).toMatchObject({ declaration: { manifest, metadata, build: [] } });
-    await expect(migrateModule(root, output)).rejects.toThrow("EEXIST");
-    await writeFile(join(root, "module.config.ts"), "export const moduleConfig = {};");
-    await expect(migrateModule(root, output)).rejects.toThrow("Existing declaration");
-    await expect(inspectConfig("eval", root, { module: true })).rejects.toThrow("Conflicting");
-    expect(await Bun.file(join(root, "module.json")).json()).toEqual(manifest);
+    await writeFile(join(root, "module.config.ts"), "export default { name: 'sample' };");
+    await expect(inspectConfig("eval", root, { module: true })).rejects.toThrow("defineModule");
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test("[CLI-055] a proposal updates multiple owned sources together without changing manual selections", async () => {
   const root = await mkdtemp(join(tmpdir(), "chrona-group-"));
   try {
-    const sources = { "chrona.config.ts": "export const systemConfig = {modules:{files:{}, ...managedModules()}};",
-      "modules/web.ts": "export const moduleConfig = {};", "modules/chat.ts": "export const moduleConfig = {};" };
+    const sources = { "chrona.config.ts": "export default {modules:{files:{}, ...managedModules()}};",
+      "modules/web.ts": "export default {};", "modules/chat.ts": "export default {};" };
     await mkdir(join(root, "modules"));
     for (const [path, text] of Object.entries(sources)) await writeFile(join(root, path), text);
     const managed = { web: "modules/web.ts", chat: "modules/chat.ts" }, baseline = "f".repeat(64), output = join(root, "candidate");
@@ -185,7 +166,7 @@ test("[CLI-055] a proposal updates multiple owned sources together without chang
     const change: { name: string; replacement: string }[] = [];
     for (const item of [chat, upgrade]) {
       const replacement = join(root, item.name + "-next.ts");
-      await writeFile(replacement, "export const moduleConfig = " + JSON.stringify({ hash: item.hash }));
+      await writeFile(replacement, "export default " + JSON.stringify({ hash: item.hash }));
       change.push({ name: item.name, replacement });
     }
     const propose = (edits: typeof change) => proposeConfiguration(root, { ...catalog, baseline }, { root, output, revision, baseline,
@@ -203,12 +184,12 @@ test("[CLI-042] an explicit managed replacement preserves shared declarations an
   const root = await mkdtemp(join(tmpdir(), "chrona-proposal-"));
   try {
     const shared = 'export const stable = { channel: "stable" };';
-    const sources = { "chrona.config.ts": 'import { stable } from "./shared.ts"; export const systemConfig = {modules:{web:stable, files:stable, ...managedModules()}};',
-      "shared.ts": shared, "modules/chat.ts": 'export const moduleConfig = {channel:"stable"};' };
+    const sources = { "chrona.config.ts": 'import { stable } from "./shared.ts"; export default {modules:{web:stable, files:stable, ...managedModules()}};',
+      "shared.ts": shared, "modules/chat.ts": 'export default {channel:"stable"};' };
     await mkdir(join(root, "modules"));
     for (const [name, text] of Object.entries(sources)) await writeFile(join(root, name), text);
     const replacement = join(root, "replacement.ts"), output = join(root, "candidate");
-    await writeFile(replacement, 'export const moduleConfig = {channel:"stable", enabled:false};');
+    await writeFile(replacement, 'export default {channel:"stable", enabled:false};');
     const { revision } = evaluateDeclarations({ sources, managed: { chat: "modules/chat.ts" } });
     const baseline = "e".repeat(64), inventory = { ...catalog, baseline };
     const options = { root, output, baseline, revision, change: { name: "chat", replacement } };
@@ -227,51 +208,11 @@ test("[CLI-042] an explicit managed replacement preserves shared declarations an
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("[CLI-045] [CLI-040] fixed module inputs generate a validated manifest, settings and bounded build steps", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "chrona-declaration-"));
-  const declare = (name: string, value: unknown) => writeFile(join(dir, name + ".config.ts"), "export const " + name + "Config = " + JSON.stringify(value));
-  try {
-    const module = { name: "search", manifestVersion: 1, version: "1.0.0", entry: { path: "bin/search" }, keepAlive: true, content: true };
-    const storage = { index: { kind: "sqlite" }, attachments: { kind: "blob" }, journal: { kind: "tree", area: "data" } };
-    const settings = { count: { type: "number", default: 5, min: 1, max: 10, scope: "module", description: "Page size", apply: "reload" } };
-    const step = { type: "rust", inputs: ["Cargo.toml", "Cargo.lock"], outputs: ["bin/search"], target: "linux-x64", toolchain: "1.90.0" };
-    await declare("module", module); await declare("storage", storage); await declare("settings", settings); await declare("build", { steps: [step] });
-    const inspect = () => inspectConfig("eval", dir, { module: true });
-    expect(await inspect()).toMatchObject({ declaration: { manifest: { storage }, settings, build: [step] } });
-    await expect(buildModule(dir, join(dir, "out"), {})).rejects.toThrow();
-    await declare("build", { steps: [{ ...step, commands: ["run"] }] });
-    await expect(inspect()).rejects.toThrow();
-    await declare("build", { steps: [{ ...step, inputs: ["Cargo.toml"] }] });
-    await expect(inspect()).rejects.toThrow("Cargo.lock");
-    const native = { ...step, type: "native", inputs: ["search"], target: process.platform + "-" + process.arch };
-    await declare("build", { steps: [native] });
-    await expect(inspect()).rejects.toThrow("sha256");
-    await writeFile(join(dir, "search"), "wrong binary");
-    await declare("build", { steps: [{ ...native, sha256: "a".repeat(64) }] });
-    await expect(buildModule(dir, join(dir, "out"), {})).rejects.toThrow("digest mismatch");
-    const sha256 = new Bun.CryptoHasher("sha256").update("wrong binary").digest("hex");
-    await declare("build", { steps: [{ ...native, sha256 }] });
-    await expect(buildModule(dir, join(dir, "out"), {})).rejects.toThrow("executable format");
-    await declare("module", { ...module, storage });
-    await expect(inspect()).rejects.toThrow("storage.config.ts");
-    const invalid = { modules: { web: { settings: { count: 11 } } } };
-    expect(() => planConfiguration(invalid, { ...catalog, releases: [{ ...web, settings }] }, "rev")).toThrow("settings.count");
-  } finally { await rm(dir, { recursive: true, force: true }); }
-});
-
-test("[CLI-034] each module entry has exactly one fixed export", () => {
-  const sources = Object.fromEntries(["module", "settings", "build", "storage"].map(name => [`${name}.config.ts`, `export const ${name}Config = {};`]));
-  expect(Object.keys(evaluateDeclarations({ sources }).result)).toEqual(["moduleConfig", "buildConfig", "storageConfig", "settingsConfig"]);
-  expect(evaluateDeclarations({ sources: { "module.config.ts": "export default defineModule({ name: 'probe' });" } }).result.moduleConfig).toEqual({ name: "probe" });
-  for (const code of ["export default {}; export const moduleConfig = {};", "export const other = {};", "export let moduleConfig = {};", "export const moduleConfig = {}, other = {};", "export const moduleConfig = {}; while(true) {}"])
-    expect(() => evaluateDeclarations({ sources: { ...sources, "module.config.ts": code } })).toThrow(/module.config.ts:/);
-});
-
 test("[CLI-034] import cycles, missing fragments and exponential expansion fail before producing a result", () => {
-  const sources = { "chrona.config.ts": "import { a } from './a.ts'; export const systemConfig = a;",
+  const sources = { "chrona.config.ts": "import { a } from './a.ts'; export default a;",
     "a.ts": "import { b } from './b.ts'; export const a = b;" };
   expect(() => evaluateDeclarations({ sources })).toThrow("Missing");
   expect(() => evaluateDeclarations({ sources: { ...sources, "b.ts": "import { a } from './a.ts'; export const b = a;" } })).toThrow("circular");
   const expansion = Array.from({ length: 30 }, (_, i) => `const a${i + 1} = [a${i},a${i}];`).join("\n");
-  expect(() => evaluateDeclarations({ sources: { "chrona.config.ts": `const a0 = [1];${expansion} export const systemConfig = {a30};` } })).toThrow("Expansion limit");
+  expect(() => evaluateDeclarations({ sources: { "chrona.config.ts": `const a0 = [1];${expansion} export default {a30};` } })).toThrow("Expansion limit");
 });

@@ -43,7 +43,7 @@ async function fixture(handlers: { alpha: Handler; beta: Handler }) {
   }
   const peer = testModuleProcess((event, call, input) => (input.codeDir.endsWith(hashes.alpha!) ? handlers.alpha : handlers.beta)(event, call, input));
   let time = Date.parse("2026-10-24T00:00:00Z");
-  const ports: StewardPorts = { db, dataDir, now: () => new Date(time), publicUrl: null, sandbox: { available: true, isolated: true, startModule: peer.startModule } };
+  const ports: StewardPorts = { db, dataDir, now: () => new Date(time), publicUrl: null, sandbox: { available: true, startModule: peer.startModule } };
   cleanups.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   async function publish(manifest: ReturnType<typeof moduleManifestSchema.parse>) {
     const { name } = manifest;
@@ -262,7 +262,7 @@ test("claimed activation conflicts stay unmarked on failure and replay", async (
   const blocked = new Promise<void>(resolve => { release = resolve; }), started = new Promise<void>(resolve => { entered = resolve; });
   const f = await fixture({ alpha: async () => ({}), beta: async () => { calls++; entered(); await blocked; return { result: 42 }; } });
   const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.beta.id, hash: f.hashes.beta! } } });
-  await f.publish({ ...moduleManifestSchema.parse(version.manifest), activated: true });
+  await f.publish({ ...moduleManifestSchema.parse(version.manifest), requires: { "kernel.lifecycle": "^1.1.0" }, register: true, activated: true });
   const origin = kernelOrigin(f.workspace.id), now = f.ports.now().toISOString();
   const first = moduleSupervisor(f.ports).deliver(f.beta.id, f.hashes.beta!, {
     trigger: { kind: "activated", id: "activated", firedAt: now }, now, params: {},
@@ -695,7 +695,7 @@ test("lifecycle barriers reject an actual cross-event wait cycle", async () => {
   });
   for (const module of [f.alpha, f.beta]) {
     const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: module.id, hash: module.id === f.alpha.id ? f.hashes.alpha! : f.hashes.beta! } } });
-    await f.publish({ ...moduleManifestSchema.parse(version.manifest), activated: true });
+    await f.publish({ ...moduleManifestSchema.parse(version.manifest), requires: { "kernel.lifecycle": "^1.1.0" }, register: true, activated: true });
   }
   const supervisor = moduleSupervisor(f.ports), deliver = supervisor.deliver.bind(supervisor);
   const observed = spyOn(supervisor, "deliver").mockImplementation((moduleId, hash, event, options) => {

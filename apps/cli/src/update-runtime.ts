@@ -1,40 +1,26 @@
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { Database } from "bun:sqlite";
-import { backupSqliteDatabase, restoreSqliteDatabase } from "@chrona/db/sqlite-backup";
-import { resumeSqliteRuntimeLock, type SqliteRuntimeLock } from "@chrona/db/sqlite-runtime-lock";
 import { sqlitePathFromFileUrl } from "@chrona/db/sqlite-url";
-import { kernelUpdateInput, moduleManifestSchema, secretNames, updatePreferences, type UpdateRequest, type UpdateStatus } from "@chrona/contracts/steward";
-import { createSecrets, moduleSupervisor } from "@chrona/kernel";
+import { moduleManifestSchema, secretNames } from "@chrona/contracts/steward";
+import { createSecrets, installedGeneration, moduleSupervisor, restartImpact, withRestart } from "@chrona/kernel";
 import { version } from "../package.json";
 import { migrationCheck, summarizeDataState, assertKernelCompatibility } from "../../../scripts/deployment-controls";
-import { createKernelUpdater, readRecord, saveRecord } from "./kernel-update";
-import { checkRelease } from "./update-source";
-import { getChronaDataDir, type ChronaStartOptions } from "./start-server";
+import { getChronaDataDir } from "./start-server";
 import { prepareManagedWeb } from "./setup";
 import type { prepareChronaRuntime } from "./runtime";
 
 type Runtime = Awaited<ReturnType<typeof prepareChronaRuntime>>;
-const exec = (process as NodeJS.Process & { execve?: (path: string, args: string[], env: NodeJS.ProcessEnv) => never }).execve;
-const active = dirname(process.execPath);
-const installed = () => "isStandaloneExecutable" in Bun && Bun.isStandaloneExecutable === true && existsSync(join(active, "release-identity.json"));
-const managed = () => installed() && !!exec && process.platform !== "win32" && !active.startsWith("/nix/store/") && process.env.CHRONA_UPDATE_MANAGED !== "external";
 const location = () => resolve(getChronaDataDir(), "kernel-updates");
-const resultPath = () => join(location(), "result.json");
-const trialPath = () => join(location(), "trial.json");
-export function inheritedLock(url: string) {
-  const stamp = process.env.CHRONA_TRIAL_LOCK;
-  delete process.env.CHRONA_TRIAL_LOCK;
-  return stamp ? resumeSqliteRuntimeLock(url, stamp) : undefined;
+function checkUpdateTarget(db: Database, release: string, joint: boolean) {
+  // The target checks the reviewed combination, not old applications against a new kernel.
+  if (joint && db.query("SELECT 1 FROM Module WHERE workspaceId != 'ws_default' AND status='active'").get()) {
+    throw new Error("Joint update requires review of all active workspaces");
+  }
+  if (!joint) assertKernelCompatibility(db, release);
+  if (migrationCheck(db, release, joint).status !== "ok") throw new Error("Incompatible migration history");
 }
-function launch(dir: string, held?: SqliteRuntimeLock): never {
-  const binary = join(dir, "chrona-kernel"), resources = join(dir, "resources");
-  const env = { ...process.env, ...(held && { CHRONA_TRIAL_LOCK: held.createdAt }),
-    CHRONA_RESOURCE_DIR: resources, CHRONA_MIGRATIONS_DIR: join(resources, "prisma/migrations") };
-  exec!(binary, [binary, "start", "--no-open"], env);
-  throw new Error("Cannot execute selected kernel");
-}
-export function idleDatabase(url: string, release?: string, stopped = false) {
+export function idleDatabase(url: string, release?: string, stopped = false, joint = false) {
   const path = sqlitePathFromFileUrl(url);
   if (!path || path === ":memory:") throw new Error("Updates require persistent SQLite storage");
   const db = new Database(path, { readonly: true });
@@ -42,124 +28,25 @@ export function idleDatabase(url: string, release?: string, stopped = false) {
     const uptime = process.platform === "linux" ? /^btime (\d+)$/m.exec(readFileSync("/proc/stat", "utf8"))?.[1] : null;
     const state = summarizeDataState(db, uptime ? Number(uptime) : null, stopped ? "stopped" : "online");
     if (state.unknownStops) throw new Error("Resolve unconfirmed process stops before updating");
-    if (release) assertKernelCompatibility(db, release);
-    if (release && migrationCheck(db, release).status !== "ok") throw new Error("Incompatible migration history");
+    if (release) checkUpdateTarget(db, release, joint);
     return state.unsettledRuns + state.unsettledCalls + state.unsettledInvocations + state.unsettledCommands + state.pendingCallbacks === 0;
   } finally { db.close(); }
 }
-function recordFailure(release: string, failedDigest: string, error: string) {
-  const last = readRecord(resultPath());
-  saveRecord(resultPath(), { ...(last?.release === release && last), release, failedDigest, error });
-}
-function stagedDirectory(path: string) {
-  return dirname(path) === location() && /^stage-[a-z0-9]+$/i.test(basename(path));
-}
-function retireOldRelease(last: { release: string; previous?: string; backup?: string } | undefined, previous: string) {
-  if (!last || last.release !== previous) return;
-  const old = last.previous && dirname(last.previous);
-  try {
-    if (old && stagedDirectory(old) && old !== dirname(active) && old !== dirname(previous)) {
-      rmSync(old, { recursive: true, force: true });
-    }
-    if (last.backup && last.backup === join(dirname(previous), "backup.db") && stagedDirectory(dirname(previous))) {
-      rmSync(last.backup, { force: true });
-      rmSync(last.backup + ".tar", { force: true });
-    }
-  } catch (error) { console.error("Unable to retire old kernel files", error); }
-}
-function rollback(url: string, held: SqliteRuntimeLock, trial: { previous: string; backup: string; digest: string }) {
-  restoreSqliteDatabase(url, trial.backup, { dataDir: getChronaDataDir(), force: true, preserveSecrets: true }, held);
-  recordFailure(trial.previous, trial.digest, "Startup failed. Previous kernel restored.");
-  rmSync(trialPath());
-  launch(trial.previous, held);
-}
-/** Called before migrations. A successful trial commits only after binding HTTP, before serving traffic. */
-export async function selectKernel(url: string, held?: SqliteRuntimeLock) {
-  if (!managed()) return;
-  const trial = readRecord(trialPath());
-  if (trial) {
-    if (!held || trial.release !== active || trial.pid !== process.pid) throw new Error("Interrupted kernel switch. Inspect trial.json and the backup before recovery.");
-    try { await checkRelease(active, trial.digest ?? ""); }
-    catch (error) {
-      console.error("Candidate verification failed", error);
-      rollback(url, held, trial);
-    }
-    return {
-      commit() {
-        const prior = readRecord(resultPath());
-        saveRecord(resultPath(), { release: active, digest: trial.digest, previous: trial.previous, backup: trial.backup });
-        rmSync(trialPath());
-        retireOldRelease(prior, trial.previous);
-      },
-      rollback: () => rollback(url, held, trial),
-    };
-  }
-  const last = readRecord(resultPath());
-  if (last?.release && last.release !== active) {
-    if (last.digest) await checkRelease(last.release, last.digest);
-    launch(last.release, held);
-  }
-}
-function stopFailed(digest: string, error: unknown): never {
-  console.error("Cannot confirm kernel shutdown", error);
-  recordFailure(active, digest, "Shutdown unconfirmed. Inspect the service log before retrying.");
-  process.exit(1);
-}
-async function switchRelease(runtime: Runtime, http: { stop(): Promise<void>; idle(): boolean }, url: string,
-  release: string, status: UpdateStatus): Promise<false> {
-  const digest = status.candidate!.digest;
-  await checkRelease(release, digest);
-  if (!idleDatabase(url, release) || !http.idle() || !runtime.steward.tryQuiesce()) return false;
-  const deadline = setTimeout(() => stopFailed(digest, "Shutdown timed out"), 30_000);
-  try {
-    await http.stop();
-    await runtime.stop(true);
-  } catch (error) { stopFailed(digest, error); }
-  finally { clearTimeout(deadline); }
-  try {
-    if (!idleDatabase(url, release, true)) throw new Error("New work arrived during shutdown");
-    const backup = join(dirname(release), "backup.db");
-    backupSqliteDatabase(url, backup, getChronaDataDir(), runtime.databaseLock, { preserveSecrets: true });
-    saveRecord(trialPath(), { pid: process.pid, release, digest, backup, previous: active });
-    launch(release, runtime.databaseLock);
-  } catch (error) {
-    console.error("Kernel switch failed", error);
-    rmSync(trialPath(), { force: true });
-    recordFailure(active, digest, "Kernel switch failed before launch");
-    launch(active, runtime.databaseLock);
-  }
-}
-function parseCommand(raw: unknown): UpdateRequest {
-  if (raw && typeof raw === "object" && "action" in raw && raw.action === "configure" && "preferences" in raw) {
-    return { action: "configure", preferences: updatePreferences.parse(raw.preferences) };
-  }
-  return kernelUpdateInput.parse(raw);
-}
-async function applyLocalConfiguration(runtime: Runtime, input: { expected?: string; commit?: string; revision?: string; op?: string; name?: string }) {
+async function applyLocalConfiguration(runtime: Runtime, input: { expected?: string; commit?: string; revision?: string }) {
   const { ports } = runtime.steward;
-  const { generationPreview, moduleContext, applySettings, restoreVersion } = await import("@chrona/kernel");
-  const workspaceId = "ws_default", context = moduleContext(ports, workspaceId);
-  const { op, name } = input;
-  if (name && (op === "enable" || op === "disable" || op === "remove")) {
-    const api = runtime.steward.service.forWorkspace(workspaceId);
-    const result = await (await import("./admin")).changeModule(ports.db, api, op, [name]);
-    return Response.json(result);
-  }
-  if (input.commit && input.revision) {
-    const result = await restoreVersion(context, input.commit, input.revision);
-    return Response.json(result);
-  }
-  const root = ports.configDir!;
-  const { resolvePlan, reviewSwitch } = await import("./config");
-  const record = await resolvePlan(root, {}, await generationPreview(ports, workspaceId, "catalog"));
-  const { plan } = record;
-  if (plan.changes.some(item => item.before !== item.after)) {
+  const { callSync } = await import("@chrona/kernel");
+  const owner = { workspaceId: "ws_default", caller: { kind: "owner" as const, via: null }, chain: [], path: [] };
+  const invoke = async (name: string, args: object) => (await callSync(ports, owner, "config." + name, args)).output;
+  if (input.commit && input.revision) return Response.json(await invoke("rollback", { commit: input.commit, revision: input.revision }));
+  const { revision, baseline } = await invoke("read", {}) as { revision: string; baseline: string };
+  const { plan } = await invoke("preview", { revision, baseline }) as {
+    plan: { planId: string; restart: { modules: string[]; tasks: string[] }; maintenance: boolean; changes: { before?: string; after?: string }[] };
+  };
+  if (plan.maintenance || plan.changes.some(item => item.before !== item.after)) {
     return new Response("Software changes require chrona apply", { status: 409 });
   }
-  const { baseline } = reviewSwitch(record, input.expected ?? plan.planId);
-  const result = await applySettings(context, record.snapshot, plan.lock!, baseline, { planId: plan.planId, draft: record.draft,
-    restart: plan.impacts.filter(item => item.apply === "restart").map(item => item.module) });
-  return Response.json(result);
+  if (!input.expected && plan.restart.modules.length) return Response.json({ planId: plan.planId, restart: plan.restart }, { status: 428 });
+  return Response.json(await invoke("apply", { revision, baseline, planId: input.expected ?? plan.planId }));
 }
 async function kernelStatus(runtime: Runtime) {
   const { service, ports } = runtime.steward;
@@ -173,25 +60,106 @@ async function kernelStatus(runtime: Runtime) {
     return { name: row.name, version: manifest.version, status: row.status, runtime, registration, activation, incident,
       missingCredentials: secretNames(manifest).filter(name => !available.has(name)) };
   }));
-  return { status: "running", pid: process.pid, version, modules };
+  return { status: "running", pid: process.pid, version, modules, update: ports.update, tasks: (await restartImpact(ports, "ws_default", null)).tasks };
 }
-export async function attachUpdater(runtime: Runtime, { databaseUrl: url, localUrl }: { databaseUrl: string; localUrl: string },
-  stopHttp: () => Promise<void>, httpIdle: () => boolean, shutdown: () => Promise<void>) {
+type StartupModule = { name: string; runtime: string; registration?: string; reason?: string };
+type StartupProbe = { started: boolean; modules: StartupModule[] };
+
+function startupLevel(runtime: string, registration: string | undefined, connected: boolean, ready: boolean) {
+  if (ready) return 4;
+  if (registration === "running" || registration === "retrying") return 3;
+  if (connected) return 2;
+  return runtime === "starting" ? 1 : 0;
+}
+function startupState({ name, runtime, registration, reason }: StartupModule, started: boolean) {
+  const connected = runtime === "idle" || runtime === "running";
+  const detail = `${name} (runtime=${runtime}${registration ? ", registration=" + registration : ""}${reason ? ", reason=" + reason : ""})`;
+  // Before initial reconciliation, a keep-alive module may simply not have had its turn yet.
+  const failed = registration === "failed" || ["backoff", "unknown"].includes(runtime) || started && runtime === "unavailable";
+  const ready = connected && (!registration || registration === "ready");
+  const level = startupLevel(runtime, registration, connected, ready);
+  return { connected, detail, failed, ready, level };
+}
+
+export async function waitForJointStartup(probe: () => Promise<StartupProbe>, windowMs: number,
+  clock = { now: () => performance.now(), sleep: (ms: number) => Bun.sleep(ms) }) {
+  const start = clock.now(), hardLimit = 3 * windowMs;
+  let deadline = windowMs, stage = "supervisor", blockers = "";
+  const elapsed = () => clock.now() - start;
+  const diagnostic = (event: string, detail: string, cause?: unknown) =>
+    new Error(`Joint startup ${event} after ${Math.floor(elapsed())}ms (${stage}): ${detail}`, { cause });
+  const timeout = () => diagnostic("timeout", blockers || "startup probe not confirmed");
+  const progress = new Map<string, number>();
+  function checkModules({ started, modules }: StartupProbe) {
+    const waiting = [];
+    for (const module of modules) {
+      const { name, registration } = module;
+      const { connected, detail, failed, ready, level } = startupState(module, started);
+      if (failed) {
+        stage = registration === "failed" ? "registration" : "runtime";
+        throw diagnostic("failed", detail);
+      }
+      // Only a new high-water mark counts. Repeated retries and reconnects buy no extra time.
+      const prior = progress.get(name);
+      if (prior === undefined || level > prior) {
+        if (prior !== undefined && registration !== "retrying") deadline = Math.min(hardLimit, elapsed() + windowMs);
+        progress.set(name, level);
+      }
+      if (!ready) waiting.push({ connected, detail });
+    }
+    return waiting;
+  }
+  for (;;) {
+    if (elapsed() >= deadline) throw timeout();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const sample = probe().catch(error => { throw diagnostic("failed", String(error), error); });
+    const { started, modules } = await Promise.race([sample, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(timeout()), Math.ceil(deadline - elapsed()));
+    })]).finally(() => clearTimeout(timer));
+    if (elapsed() >= deadline) throw timeout();
+    const waiting = checkModules({ started, modules });
+    if (started && !waiting.length) return;
+    stage = !started ? "supervisor" : waiting.some(item => !item.connected) ? "runtime" : "registration";
+    blockers = waiting.map(item => item.detail).join(", ");
+    await clock.sleep(Math.min(150, deadline - elapsed()));
+  }
+}
+
+export async function verifyJointStartup(runtime: Runtime, expected: string, timeout = 30_000) {
+  const { ports } = runtime.steward, supervisor = moduleSupervisor(ports);
+  let started = false, failure: Error | undefined;
+  let members: { moduleId: string; name: string; hash: string; keepAlive: boolean; register?: boolean }[] | undefined;
+  // Keep-alive processes start serially, followed by asynchronous registration in module order.
+  void supervisor.start().then(() => { started = true; }, error => { failure = new Error("Supervisor startup failed: " + String(error)); });
+  await waitForJointStartup(async () => {
+    const state = await installedGeneration(ports.db, "ws_default");
+    if (state.baseline !== expected) throw new Error("Joint publication changed during startup");
+    if (failure) throw failure;
+    members ??= await Promise.all(state.modules.filter(row => row.status === "active").map(async row => {
+      const hash = row.activeHash!, moduleId = row.id;
+      const version = await ports.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId, hash } }, select: { manifest: true } });
+      const { keepAlive, register } = moduleManifestSchema.parse(version.manifest);
+      return { moduleId, name: row.name, hash, keepAlive, register };
+    }));
+    const modules = members.map(({ moduleId, name, hash, keepAlive, register }) => {
+      const runtime = supervisor.status(moduleId, hash, keepAlive);
+      const registration: { state: string; reason?: string } | undefined = register ? supervisor.registration(moduleId, hash) : undefined;
+      return { name, runtime: runtime.state, registration: registration?.state,
+        reason: registration?.reason ?? (runtime.state === "unknown" ? runtime.error : undefined) };
+    });
+    return { started, modules };
+  }, timeout);
+}
+export async function attachControl(runtime: Runtime, localUrl: string, shutdown: () => Promise<void>) {
   const dir = location();
-  const update = (release: string, state: UpdateStatus) => switchRelease(runtime, { stop: stopHttp, idle: httpIdle }, url, release, state);
-  const updater = await createKernelUpdater(dir, active, managed() ? update : undefined);
-  runtime.steward.ports.kernelUpdate = updater.request;
-  if (!managed() && !process.env.CHRONA_MANAGER_KERNEL) return () => updater.stop();
   mkdirSync(dir, { mode: 0o700, recursive: true });
   const socket = join(dir, "control.sock");
   rmSync(socket, { force: true });
-  const idle = () => httpIdle() && idleDatabase(url) && runtime.steward.tryQuiesce();
   let web = await prepareManagedWeb(runtime, localUrl);
   async function configure(request: Request) {
     const response = await applyLocalConfiguration(runtime, await request.json());
     if (response.ok) {
       web = await prepareManagedWeb(runtime, localUrl);
-      await moduleSupervisor(runtime.steward.ports).reconcile();
     }
     return response;
   }
@@ -206,29 +174,19 @@ export async function attachUpdater(runtime: Runtime, { databaseUrl: url, localU
       try { return await configure(request); }
       catch (error) { return new Response(String(error), { status: 400 }); }
     }
-    if (path === "/stop" || path === "/maintenance") {
-      if (path === "/maintenance" && !idle()) {
-        return new Response("Kernel still has active work. Retry after it drains.", { status: 409 });
-      }
-      setImmediate(() => void shutdown());
+    if (["/stop", "/maintenance"].includes(path)) {
+      if (path === "/maintenance") {
+        try {
+          await withRestart(runtime.steward.ports, "ws_default", null, async () => {
+            setImmediate(() => void shutdown());
+          });
+          // Keep admission closed between the control response and process exit.
+          runtime.steward.ports.restarting = new Set(["*"]);
+        } catch (error) { return new Response(String(error), { status: 409 }); }
+      } else setImmediate(() => void shutdown());
       return Response.json({ status: "stopping" });
     }
-    try { return Response.json(await updater.request(parseCommand(await request.json()))); }
-    catch (error) { return new Response(String(error), { status: 400 }); }
+    return new Response(null, { status: 404 });
   } });
-  const timer = setInterval(() => void updater.tick(() => !httpIdle() ? "http" : !runtime.steward.idle() ? "tasks" : idleDatabase(url) || "database"), 3000);
-  return () => { clearInterval(timer); updater.stop(); server.stop(true); };
-}
-export async function updateCommand(options: ChronaStartOptions & { source?: string; apply?: string; cancel?: boolean; status?: boolean }) {
-  const socket = join(resolve(options.dataDir ?? getChronaDataDir()), "kernel-updates/control.sock");
-  async function call(command: UpdateRequest): Promise<UpdateStatus> {
-    const response = await fetch("http://localhost/", { unix: socket, method: "POST", body: JSON.stringify(command) });
-    if (!response.ok) throw new Error(await response.text());
-    return response.json() as Promise<UpdateStatus>;
-  }
-  if (options.source) await call({ action: "configure", preferences: { source: options.source, autoCheck: true, autoDownload: false, autoInstall: false } });
-  let result = await call(options.apply ? { action: "apply", digest: options.apply } : { action: options.cancel ? "cancel" : options.status ? "status" : "check" });
-  while (result.phase === "checking") { await Bun.sleep(150); result = await call({ action: "status" }); }
-  console.log(JSON.stringify(result, null, 2));
-  if (result.phase === "failed") process.exitCode = 1;
+  return () => server.stop(true);
 }

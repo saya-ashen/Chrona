@@ -87,6 +87,12 @@ async function fixture() {
     await server?.result;
   });
   const request = (path: string, options?: RequestInit) => fetch(new URL(path, base), { signal: AbortSignal.timeout(3_000), ...options });
+  const activate = async (id: string) => {
+    const script = 'import {runAdmin} from ' + JSON.stringify(join(import.meta.dir, 'admin.ts')) + ';await runAdmin("activate-generation", [process.argv[1]])';
+    const child = Bun.spawn([process.execPath, "--no-env-file", "-e", script, id], { cwd: root, env, stdout: "pipe", stderr: "pipe" });
+    const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    return { code, stdout, stderr };
+  };
   const cli = (...args: string[]) => spawnCli(root, env, "bun-entry.ts", ...args).result;
   async function start() {
     server = spawnCli(root, env, "bun-entry.ts", "start", "--no-open");
@@ -115,7 +121,7 @@ async function fixture() {
   }
   const read = (run: Run) => call<RunRead>("agent.read", { runId: run.runId, view: "native" });
   const run = (prompt: string, contextId?: string) => call<Run>("agent.run", { providerId: scenarioProviderId, prompt, contextId }, { key: prompt });
-  return { start, stop, cli, call, read, run, request, original, failed, broken, originalId, brokenId, absentId, activation, databaseUrl, entry,
+  return { activate, start, stop, cli, call, read, run, request, original, failed, broken, originalId, brokenId, absentId, activation, databaseUrl, entry,
     wakeLog: () => Bun.file(join(dataDir, "platform/data", control.id, "wake.log")),
     selection: () => db.module.findUniqueOrThrow({ where: { id: entry.id } }),
     appState: () => readFile(join(folder, "state"), "utf8"),
@@ -152,7 +158,7 @@ async function populate(f: Rescue) {
 }
 
 async function restoreEntry(f: Rescue) {
-  const activate = (id: string) => f.cli("generation", "activate", id);
+  const activate = (id: string) => f.activate(id);
   expect(await activate(f.brokenId)).toMatchObject({ code: 0 });
   await f.start();
   expect((await f.request("/")).status).toBe(503);

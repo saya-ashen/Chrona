@@ -1,4 +1,4 @@
-import { publications, rollbackTarget, type Publication } from "./manager-publications";
+import { publicationStatus, publications, rollbackTarget, type Publication } from "./manager-publications";
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { Command } from "commander";
@@ -46,27 +46,14 @@ function commandRoot(args: string[]) {
   return args[0] === "apply" && options.args[1] && !options.args[1].startsWith("-") ? resolve(options.args[1]) : configRoot();
 }
 
-async function listGenerations(rows: Publication[], current: Publication | undefined, args: string[]) {
-  if (!current) return console.log(JSON.stringify(rows));
-  try {
-    const kernel = await publishedKernel(current);
-    if (!kernel) throw new Error("Missing kernel");
-    await verifyKernel(kernel);
-    return execute(kernel, args, false);
-  } catch (error) {
-    console.error("Showing basic publication history only:", String(error));
-    return console.log(JSON.stringify(rows, null, 2));
-  }
-}
-
 async function rollback(rows: Publication[], current: Publication | undefined, args: string[]) {
-  if (!current) throw new Error("No matching previous generation");
-  const target = rollbackTarget(rows, args[1]);
+  if (!current) throw new Error("No matching previous publication");
+  const target = rollbackTarget(rows, args.slice(1).find(arg => !arg.startsWith("-")));
   const kernel = await publishedKernel(target);
   if (!kernel) throw new Error("No kernel in the selected generation");
   await verifyKernel(kernel);
   process.env.CHRONA_ROLLBACK_PUBLICATION = current.id;
-  return execute(kernel, ["rollback", target.generationId, ...args.slice(2)], false);
+  return execute(kernel, ["rollback", target.id, ...args.slice(args[1]?.startsWith("-") ? 1 : 2)], false);
 }
 
 async function run(args: string[]) {
@@ -74,7 +61,7 @@ async function run(args: string[]) {
   const rows = publications();
   const current = rows.find(item => item.active);
   if (args[0] === "rollback") return rollback(rows, current, args);
-  if (args[0] === "generation" && args[1] === "list") return listGenerations(rows, current, args);
+  if (args[0] === "config" && args[1] === "publications") return console.log(JSON.stringify(publicationStatus(rows), null, 2));
   let kernel = current && await publishedKernel(current);
   const prepared = !kernel;
   if (!kernel && args[0] === "inspect" && typeof CHRONA_BUNDLED_KERNEL === "string") {
@@ -133,7 +120,7 @@ async function main(args: string[]) {
   }
   if (args[0] === "--version" || args[0] === "-V") return console.log(version);
   if (args[0] === "--help" || args[0] === "-h") {
-    console.log("Chrona Manager\nUsage: chrona <command> [options]\n  init [directory] [--minimal]  Configure Web, Store, Chat, Direct and Author or only the kernel\n  apply [directory]             Deploy the selected kernel and applications\n  source  inspect  config  install  update  remove  enable  disable  generation  rollback\n  setup  start  stop  restart  status  logs  kernel  doctor  backup  restore  service  package  admin");
+    console.log("Chrona Manager\nUsage: chrona <command> [options]\n  init [directory] [--minimal]  Configure Web, Chat, Direct and Author or only the kernel\n  apply [directory]             Deploy the selected kernel and applications\n  source  inspect  config  install  update  rollback\n  setup  start  stop  restart  status  logs  kernel  doctor  backup  restore  service  package  admin");
     return;
   }
   await run(args);
@@ -142,6 +129,6 @@ async function main(args: string[]) {
 if (typeof CHRONA_BUNDLED_KERNEL === "string") process.env.CHRONA_OFFLINE_RESOURCES = join(dirname(process.execPath), "resources");
 main(process.argv.slice(2)).catch(error => {
   console.error(error.message);
-  if (process.argv[2] === "doctor") console.error("Use chrona generation list to inspect local history and chrona rollback <id> to recover.");
+  if (process.argv[2] === "doctor") console.error("Use chrona config publications to inspect local history and chrona rollback <id> to recover.");
   process.exitCode = 1;
 });

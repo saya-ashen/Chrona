@@ -5,45 +5,37 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Database } from "bun:sqlite";
 import { createBunSqliteAdapter } from "prisma-adapter-bun-sqlite";
-import { z } from "zod";
-import { moduleMaterialEntryPath, moduleMetadataSchema } from "@chrona/contracts/module-material";
-import { contractAppSchema, matchesContract, moduleManifestSchema, moduleSourceCommitSchema } from "@chrona/contracts/steward";
+import { contractAppSchema, matchesContract, moduleSourceCommitSchema } from "@chrona/contracts/steward";
 import { PrismaClient } from "@chrona/db/generated/prisma/client";
 import { sqlitePathFromFileUrl } from "@chrona/db/sqlite-url";
-import { checkoutModule, currentRelease, moduleGit, moduleMaterialDigest, moduleMaterialRecord, moduleVersionGit,
+import { checkoutModule, currentRelease, moduleGit, inspectMaterial as inspectPackage, moduleVersionGit,
   readGitMaterial, snapshotModuleMaterial, storedConfiguration } from "@chrona/kernel";
 import { evaluateDeclarations } from "@chrona/runtime-config/declarations";
 import { binding } from "@chrona/runtime-config/repository";
-import { moduleDeclaration, systemSelection } from "@chrona/runtime-config/plan";
+import { modulePageContract, systemSelection } from "@chrona/runtime-config/plan";
 import { capture } from "./config";
 import { findResourceDir, getChronaDataDir, installationResources } from "./start-server";
+import { officialUrl } from "./setup-git";
 import { loadSetupPins } from "./setup-pins";
 import { render, sourceFor, type GitSource, type InspectOptions, type ModuleSource, type ModuleSourceItem } from "./inspect";
 
 export async function inspectMaterial(input: string, options: InspectOptions) {
   if (options.installed) return console.log(render(await installedSource(input), options));
-  const source = sourceFor(input), name = source === "official" ? input : undefined;
-  console.log(await withModuleSource(source, { name, build: options.build, cache: options.cache }, async item => render(item, options)));
+  const source = options.selection?.source ?? sourceFor(input);
+  const name = options.selection || source === "official" ? input : undefined;
+  console.log(await withModuleSource(source, { ...options.selection, name, build: options.build, cache: options.cache }, async item => render(item, options)));
 }
 
 export type { ModuleSource, ModuleSourceItem } from "./inspect";
-type Options = { build?: boolean; cache?: string; name?: string; version?: string; dataDir?: string; root?: string };
+type Options = { preview?: boolean; build?: boolean; cache?: string; name?: string; version?: string; root?: string };
 
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const platform = process.platform + "-" + process.arch;
-const decode = new TextDecoder("utf-8", { fatal: true });
-
-export async function readPackage(root: string, source: ModuleSource): Promise<ModuleSourceItem> {
+export async function readPackage(root: string, source: ModuleSource, preview = false): Promise<ModuleSourceItem> {
   const files = await snapshotModuleMaterial(root, "", { verifyTree: true });
-  const material = moduleMaterialRecord(files)!;
-  const file = (path: string) => files.find(item => item.path === path)?.bytes;
-  const manifest = moduleManifestSchema.parse(JSON.parse(decode.decode(file("module.json"))));
-  if (!file(moduleMaterialEntryPath(manifest.entry)) || (manifest.data.migrate && !file(manifest.data.migrate))) {
-    throw new Error("Missing declared package entry or migration");
-  }
-  const meta = file("meta.json"), metadata = meta && moduleMetadataSchema.parse(JSON.parse(decode.decode(meta)));
-  const declaration = { manifest, metadata, settings: manifest.settingsSchema ?? {}, build: [], assets: [] };
-  return { root, kind: "package", source, declaration, material, digest: moduleMaterialDigest(files) };
+  const item = inspectPackage(files);
+  return { root, kind: "package", source, ...item,
+    ...(preview && { preview: { hash: item.digest, ...modulePageContract(item.declaration.manifest, files) } }) };
 }
 
 async function installedOrigin(directory: string, digest: string, name: string) {
@@ -88,36 +80,19 @@ export async function installedSource(name: string, dataDir?: string): Promise<M
 }
 
 declare const CHRONA_RELEASE_DIGESTS: Record<string, string> | null;
-const catalog = z.object({ schema: z.literal(1), applications: z.record(z.string(), z.unknown()) });
-const officialEntry = z.object({ repository: z.url({ protocol: /^https$/ }), commit: moduleSourceCommitSchema });
-function bundledSource(resources: string, name: string) {
+
+export function official(name: string) {
+  contractAppSchema.shape.name.parse(name);
+  const resources = installationResources(findResourceDir());
   const pins = loadSetupPins(resources);
   const commit = Object.entries(pins ?? {}).find(([key]) => key === name)?.[1];
   const root = join(resources, "setup", name);
-  if (commit && existsSync(root)) {
-    const digest = typeof CHRONA_RELEASE_DIGESTS === "undefined" ? undefined : CHRONA_RELEASE_DIGESTS?.[name];
-    return { root, commit, digest };
-  }
+  const digest = typeof CHRONA_RELEASE_DIGESTS === "undefined" ? undefined : CHRONA_RELEASE_DIGESTS?.[name];
+  if (commit && (digest || existsSync(root))) return { root, commit, digest };
   if (commit) return { commit };
   const optional = join(resources, "modules", name);
   if (existsSync(join(optional, "chrona-material.json"))) return { root: optional };
-}
-async function official(name: string, dataDir?: string): Promise<{ repository: string; commit?: string; root?: string; digest?: string }> {
-  contractAppSchema.shape.name.parse(name);
-  const resources = installationResources(findResourceDir()), external = process.env.CHRONA_MODULE_RESOURCES ?? join(resources, "external");
-  const bundled = [join(resources, "setup/store/catalog.json"), join(external, "store/catalog.json")].find(file => existsSync(file));
-  const packaged = bundledSource(resources, name);
-  const fallback = { repository: "https://github.com/chrona-core/chrona-module-" + name, ...packaged };
-  if (packaged && !bundled) return fallback;
-  const path = bundled ?? join((await installedSource("store", dataDir)).root, "catalog.json");
-  const { applications } = catalog.parse(await Bun.file(path).json());
-  if (packaged && !Object.hasOwn(applications, name)) return fallback;
-  if (!Object.hasOwn(applications, name)) throw new Error(`No official catalog entry for ${name}`);
-  const { repository, commit } = officialEntry.parse(applications[name]);
-  if (packaged) return { repository, ...packaged };
-  const local = await installed(name, dataDir);
-  if (local?.commit === commit) return { repository, commit, root: local.root, digest: local.digest };
-  return { repository, commit };
+  throw new Error(`No official binding for ${name}. Configure a source with chrona source add or specify a package or Git URL.`);
 }
 
 function checkUrl(value: string, git: boolean) {
@@ -154,26 +129,28 @@ async function download(url: string) {
   return response.bytes();
 }
 
-async function archive(directory: string, source: { url: string; sha256?: string } | { package: string }, root: string) {
+async function archive(directory: string, source: { url: string; sha256?: string } | { package: string }, root: string, preview?: boolean) {
   const bytes = "url" in source ? await download(source.url) : await readFile(resolve(root, source.package));
   const digest = sha256(bytes);
   if ("url" in source && source.sha256 !== undefined && source.sha256 !== digest) throw new Error("Package SHA-256 mismatch");
   await new Bun.Archive(bytes).extract(directory);
   const entries = await readdir(directory, { withFileTypes: true });
   const path = entries.length === 1 && entries[0]!.isDirectory() ? join(directory, entries[0]!.name) : directory;
-  return { ...await readPackage(path, source), sha256: digest };
+  return { ...await readPackage(path, source, preview), sha256: digest };
 }
 
 async function fetchSource(directory: string, source: Exclude<ModuleSource, { path: string }>, options: Options) {
   if (source === "official") {
     if (!options.name) throw new Error("An official source requires an application name");
-    const { repository, commit, root, digest } = await official(options.name, options.dataDir);
+    const { commit, root, digest } = official(options.name);
+    if (root && !commit) return readPackage(root, source);
+    const repository = officialUrl(options.name);
     const item = root ? await readPackage(root, source) : await readGit(directory, { git: repository, commit: commit! }, options.name);
     if (digest && digest !== item.digest) throw new Error("Official application material mismatch");
     return { ...item, source, repository, commit };
   }
   if ("git" in source) return readGit(directory, source, options.name, options);
-  return archive(directory, source, options.root ?? ".");
+  return archive(directory, source, options.root ?? ".", options.preview);
 }
 
 /** Git inputs and extracted packages exist only for the duration of the consumer callback. */
@@ -192,12 +169,12 @@ export async function withModuleSource<T>(source: ModuleSource, options: Options
       const { declaration, revision } = await buildDeclaration(root, options.cache);
       return consume({ root, source, kind: "source", declaration, digest: revision });
     }
-    const { revision, result } = evaluateDeclarations(await capture(root, { module: true }));
-    return consume({ root, source, kind: "source", declaration: moduleDeclaration(result, root), digest: revision });
+    await capture(root, { module: true });
+    throw new Error("This source requires an authorized build. Inspect with --build and a prepared --cache, or inspect a built package.");
   }
   if (source !== "official" && "package" in source) {
     const root = resolve(options.root ?? ".", source.package);
-    if ((await lstat(root)).isDirectory()) return consume(await readPackage(root, source));
+    if ((await lstat(root)).isDirectory()) return consume(await readPackage(root, source, options.preview));
   }
   const directory = await mkdtemp(join(tmpdir(), "chrona-source-"));
   try { return await consume(await fetchSource(directory, source, options)); }

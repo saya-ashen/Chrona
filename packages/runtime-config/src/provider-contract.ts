@@ -39,7 +39,8 @@ function project(schema: z.ZodType, input: boolean) {
 }
 export function providerContract(tool: unknown) {
   if (!tool || typeof tool !== "object" || !("contract" in tool) || tool.contract !== "provider" || !("name" in tool)) return tool;
-  const name = tool.name;
+  // Namespaced endpoints keep operation-only calls bound to their driver.
+  const name = typeof tool.name === "string" ? tool.name.split("-").at(-1) : tool.name;
   if (typeof name !== "string" || !Object.hasOwn(protocol, name)) return tool;
   const [input, output] = protocol[name as keyof typeof protocol];
   return { parameters: project(input, true), output: project(output, false), ...tool };

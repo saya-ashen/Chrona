@@ -18,6 +18,31 @@ async function webPackage(root: string) {
     build: { commands: [], toolchain: "fixture", target: `${process.platform}-${process.arch}` } }));
 }
 
+test.skipIf(process.platform === "win32")("[CLI-009] setup with just Web publishes only the reviewed application", async () => {
+  const root = await mkdtemp(join(tmpdir(), "chrona-web-only-"));
+  const resources = join(root, "resources");
+  const env = { ...cliTestEnv(root), CHRONA_OFFLINE_RESOURCES: resources };
+  const port = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const address = port.url.href;
+  await port.stop(true);
+  try {
+    await mkdir(join(resources, "modules"), { recursive: true });
+    await webPackage(join(resources, "modules"));
+    const cli = spawnCli(root, env, "bun-entry.ts", "setup", "--yes", "--no-open", "--host", "127.0.0.1", "--port", new URL(address).port);
+    try {
+      while (cli.child.exitCode === null) {
+        const response = await fetch(new URL("/api/web/auth/status", address)).catch(() => undefined);
+        if (response?.ok) break;
+        await Bun.sleep(100);
+      }
+      if (cli.child.exitCode !== null) throw new Error((await cli.result).stderr);
+      const lock = await Bun.file(join(root, "config/chrona.lock")).json();
+      expect(Object.keys(lock.modules)).toEqual(["web"]);
+      expect(await readdir(join(root, "config/modules"))).toEqual(["web.ts"]);
+    } finally { cli.child.kill("SIGTERM"); await cli.result; }
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 15_000);
+
 async function interactiveApply(root: string, env: NodeJS.ProcessEnv) {
   let output = "";
   const decoder = new TextDecoder();
@@ -48,7 +73,7 @@ test.skipIf(process.platform === "win32")("[CLI-071] apply reports the running W
   try {
     await mkdir(join(root, "config"));
     const entry = join(root, "config/chrona.config.ts");
-    const source = 'export const systemConfig = { modules: { web: { source: { package: "../web" } } } };\n';
+    const source = 'export default { modules: { web: { source: { package: "../web" } } } };\n';
     await writeFile(entry, source);
     await webPackage(root);
     const first = await run("apply", "--yes");
@@ -79,7 +104,7 @@ test.skipIf(process.platform === "win32")("[CLI-071] apply reports the running W
     expect(JSON.parse(await run("status"))).toMatchObject({ status: "running" });
     await run("logs");
     await writeFile(entry, source.replace("web: {", "web: { enabled: false,"));
-    const disabled = await run("apply");
+    const disabled = await run("apply", "--yes");
     expect(disabled).toContain("Web 未启用");
     expect(disabled).not.toContain("Web: https://chrona.example");
   } finally {

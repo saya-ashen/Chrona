@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { inspectSqliteRuntimeLock } from "@chrona/db/sqlite-runtime-lock";
-import { seedTestModuleRelease } from "../../../packages/kernel/src/__testing__/module-release-test-fixture";
 import { cliMigrationsDir, cliTestEnv, spawnCli } from "./cli-process.fixture";
 import { bundledNames, loadSetupPins } from "./setup-pins";
 import { chronaLocalUrl, findResourceDir, getChronaDataDir, resolveMigrationsDir, startChronaServer } from "./start-server";
@@ -25,17 +24,18 @@ it.skipIf(process.platform === "win32")("[CLI-004] bare Chrona offers Setup in a
   mkdirSync(join(resources, "prisma"), { recursive: true });
   symlinkSync(cliMigrationsDir, join(resources, "prisma", "migrations"), "dir");
   symlinkSync(resolve(import.meta.dir, "../../../packages/app-sdk"), join(resources, "module-sdk"), "dir");
-  for (const name of ["web", "store"]) {
+  {
+    const name = "web";
     const dir = join(resources, "modules", name);
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, secrets: [name + "_key"] }));
     writeFileSync(join(dir, "index.ts"), "export {};\n");
-    await seedTestModuleRelease(join(resources, "modules"), name);
+    writeFileSync(join(dir, "chrona-material.json"), JSON.stringify({ schema: 1, source: ["module.json", "index.ts"], artifacts: [],
+      build: { commands: [], toolchain: "bun", target: "any" } }));
   }
   try {
-    const preview = await declineSetup(root, resources, "将安装 Web 与应用商店以启动浏览器向导 [Y/n]");
+    const preview = await declineSetup(root, resources, "将安装 Web 以启动浏览器向导 [Y/n]");
     expect(preview).toContain("web_key");
-    expect(preview).toContain("store_key");
   }
   finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -49,13 +49,20 @@ it.skipIf(process.platform === "win32")("[CLI-009] show each bundled application
     symlinkSync(cliMigrationsDir, join(resources, "prisma", "migrations"), "dir");
     symlinkSync(resolve(import.meta.dir, "../../../packages/app-sdk"), join(resources, "module-sdk"), "dir");
     await Bun.$`git init -q -b setup ${repo}`;
-    const pins: Record<string, string> = {};
-    const step = { type: "bun", inputs: ["index.ts", "package.json", "bun.lock"], outputs: ["index.ts"], toolchain: "1.4.5", target: `${process.platform}-${process.arch}` };
-    writeFileSync(join(repo, "build.config.ts"), `export const buildConfig = { steps: [${JSON.stringify(step)}] };`);
+    const { moduleContext, proposeInitialGit, moduleMaterialDigest, snapshotModuleMaterial } = await import("@chrona/kernel");
+    const pins: Record<string, string> = {}, digests: Record<string, string> = {};
     for (const file of ["package.json", "bun.lock", "index.ts"]) writeFileSync(join(repo, file), "{}");
     for (const name of bundledNames) {
-      const manifest = { name, version: "1.0.0", manifestVersion: 1, entry: "index.ts", keepAlive: true, admin: true, uses: ["notify.send"], secrets: [`${name}_key`] };
-      writeFileSync(join(repo, "module.config.ts"), `export const moduleConfig = ${JSON.stringify(manifest)};`);
+      const manifest = { name, version: "1.0.0", runtime: { keepAlive: true }, permissions: { admin: true, uses: ["notify.send"] }, secrets: { [name + "_key"]: {} } };
+      writeFileSync(join(repo, "module.config.ts"), `import { defineModule } from "chrona"; export default defineModule(${JSON.stringify(manifest)});`);
+      const dir = join(setup, name);
+      mkdirSync(dir);
+      writeFileSync(join(dir, "module.json"), JSON.stringify({ manifestVersion: 1, name, version: manifest.version, entry: "index.ts",
+        ...manifest.runtime, ...manifest.permissions, secrets: Object.keys(manifest.secrets) }));
+      writeFileSync(join(dir, "index.ts"), "export {};\n");
+      writeFileSync(join(dir, "chrona-material.json"), JSON.stringify({ schema: 1, source: ["module.json", "index.ts"], artifacts: [],
+        build: { commands: [], toolchain: "bun " + Bun.version, target: `${process.platform}-${process.arch}` } }));
+      digests[name] = moduleMaterialDigest(await snapshotModuleMaterial(setup, name, { verifyTree: true }));
       await Bun.$`git -C ${repo} add .`;
       await Bun.$`git -C ${repo} -c user.name=test -c user.email=test@example.invalid commit -qm ${name}`;
       pins[name] = (await Bun.$`git -C ${repo} rev-parse HEAD`.text()).trim();
@@ -65,25 +72,28 @@ it.skipIf(process.platform === "win32")("[CLI-009] show each bundled application
     const unattended = await spawnCli(root, { ...cliTestEnv(root), CHRONA_RESOURCE_DIR: resources }, "bun-entry.ts", "setup").result;
     expect(unattended.stderr).toContain("chrona setup --yes");
     expect(unattended.stdout).not.toContain("读取随包");
-    const preview = await declineSetup(root, resources, "将从发行包安装 Web、应用商店、Chat、Direct 和 Author（含应用构建和提交权限） [Y/n]");
+    const preview = await declineSetup(root, resources, "将从发行包安装 Web、Chat、Direct 和 Author（含应用构建和提交权限） [Y/n]");
     for (const name of bundledNames) {
       expect(preview).toContain(`${name} 1.0.0`);
       expect(preview).toContain(pins[name]!);
+      expect(preview).toContain(`材料 ${digests[name]}  数据格式 1  构建 无`);
       expect(preview).toContain(`管理员 是  凭据 ${name}_key`);
     }
     expect(preview).toContain("调用 notify.send");
-    expect(preview).toContain("构建 bun 1.4.5");
+    expect(preview).not.toContain("允许构建？");
     const { PrismaClient } = await import("@chrona/db/generated/prisma/client");
     const { PrismaBunSqlite } = await import("prisma-adapter-bun-sqlite");
-    const { moduleContext, proposeInitialGit } = await import("@chrona/kernel");
     const dataDir = join(root, "data"), url = "file:" + join(dataDir, "chrona.db");
     const db = new PrismaClient({ adapter: new PrismaBunSqlite({ url }) });
     try {
       const context = moduleContext({ db, dataDir, now: () => new Date(), publicUrl: null }, "ws_default");
-      await proposeInitialGit(context, { name: "web", commit: pins.web!, root, dir: "fixture", retry: false });
+      await proposeInitialGit(context, { name: "web", commit: pins.web!, root, dir: "fixture", retry: false, runtime: { root: setup, digest: digests.web! }, prepare: {} });
     } finally { await db.$disconnect(); }
-    const resumed = await declineSetup(root, resources, "将从发行包安装 Web、应用商店、Chat、Direct 和 Author（含应用构建和提交权限） [Y/n]");
-    expect(resumed.split("[web] 继续已有安装记录。")[0]).toContain("构建 bun 1.4.5");
+    rmSync(join(setup, "web.bundle"));
+    const resumed = await declineSetup(root, resources, "将从发行包安装 Web、Chat、Direct 和 Author（含应用构建和提交权限） [Y/n]");
+    const [review] = resumed.split("[web] 继续已有安装记录。");
+    expect(review).toContain(`@ ${pins.web}`);
+    expect(review).toContain("数据格式 1  构建 无");
     expect(resumed).toContain("[web] 继续已有安装记录。");
     expect(existsSync(join(root, "config/chrona.lock"))).toBe(false);
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -114,11 +124,11 @@ async function declineSetup(root: string, resources: string, prompt: string) {
 
 it("[CLI-009] a full release rejects substituted or missing setup pins", () => {
   const dir = mkdtempSync(join(tmpdir(), "chrona-release-pins-"));
-  const expected = { web: "1".repeat(40), store: "2".repeat(40), chat: "3".repeat(40), direct: "4".repeat(40), author: "5".repeat(40) };
+  const expected = { web: "1".repeat(40), chat: "3".repeat(40), direct: "4".repeat(40), author: "5".repeat(40) };
   try {
     expect(() => loadSetupPins(dir, expected)).toThrow("提交与当前发行包不符");
     const path = join(dir, "setup-pins.json");
-    writeFileSync(path, JSON.stringify({ ...expected, store: "5".repeat(40) }));
+    writeFileSync(path, JSON.stringify({ ...expected, web: "5".repeat(40) }));
     expect(() => loadSetupPins(dir, expected)).toThrow("提交与当前发行包不符");
     writeFileSync(path, JSON.stringify(expected));
     expect(loadSetupPins(dir, expected)).toEqual(expected);

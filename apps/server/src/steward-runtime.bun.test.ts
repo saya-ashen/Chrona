@@ -100,7 +100,7 @@ test("runtime logs tick failures without onError and keeps health diagnostics pr
     await runtime.tickOnce();
     tick.mockResolvedValueOnce({ failures: [{ workspaceId: "w", stage: "modules", error }] });
     await runtime.tickOnce();
-    expect((await runtime.health()).provider).toEqual({ name: "registered", available: false, sandboxed: false });
+    expect((await runtime.health()).provider).toEqual({ name: "registered", available: false });
     const messages = log.mock.calls.map(([value]) => String(value));
     expect(messages.filter(value => value.includes('"event":"tick_failed"'))).toHaveLength(2);
     expect(messages.some(value => value.includes('"event":"provider_health_failed"') && value.includes("runtime storage failed"))).toBe(true);
@@ -150,7 +150,7 @@ test("runtime ticks every 30 seconds, wakes immediately and stops cleanly", asyn
     expect(interval).toBe(30000);
     expect((await db.stewardState.findUniqueOrThrow({ where: { workspaceId: "w" } })).lastTickAt).not.toBeNull();
     expect((await runtime.health()).provider.available).toBe(false);
-    expect((await runtime.health()).moduleSandbox).toBe(false);
+    expect((await runtime.health()).executionMode).toBe("trusted-local");
     await runtime.stop(); expect(cleared).toBe(true);
   } finally { await runtime.stop(); await db.$disconnect(); rmSync(dataDir, { recursive: true, force: true }); }
 }, 30_000);

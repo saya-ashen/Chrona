@@ -13,12 +13,13 @@ export type ContinuityReport = { status: "passed" | "failed" | "skipped"; reason
 const gitSourceSchema = z.object({ commit: moduleSourceCommitSchema, upstream: gitUpstreamSchema.optional() }).strict();
 const gitVersionSchema = gitSourceSchema.extend({ runtimeDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   initialMaterialDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() });
-export type BuildReport = { git?: z.infer<typeof gitVersionSchema>; exactReleaseUpdate?: import("./module-install-types").ExactReleaseBaseline; tests: TestReport;
+export type BuildReport = { git?: z.infer<typeof gitVersionSchema>; tests: TestReport;
   continuity?: ContinuityReport; migration?: TestReport[number]; errors?: string[];
+  page?: ReturnType<typeof import("@chrona/runtime-config/plan").pageContract>;
   checkedActivation?: { activeHash: string | null; activationId: string | null };
   /** v2-6: what Chrona installed (lockfile libraries; system programs → store or host paths). */
   dependencies?: { npm: boolean; python: boolean; packages: Record<string, string[]> } };
-export function publicBuildReport({ checkedActivation: _checked, git: _git, ...report }: BuildReport) {
+export function publicBuildReport({ page: _page, checkedActivation: _checked, git: _git, ...report }: BuildReport) {
   return report;
 }
 export type Proposal = { moduleId: string | null; hash: string; status: "building" | "testing" | "rejected" | "pending_review" | "approved";

@@ -15,15 +15,14 @@ const evidenceSchema = z.object({
 });
 const attemptSchema = z.object({ at: z.string(), action: z.enum(["failure", "connected", "verified"]), detail: z.string() });
 export const incidentSchema = z.object({
-  id: z.string(), hash: z.string(), activationId: z.string().nullable().optional(), revision: z.number().int().positive().optional(),
-  attribution: z.enum(["activation", "unattributed", "legacy-unattributed"]).default("legacy-unattributed"),
+  id: z.string(), hash: z.string(), activationId: z.string().nullable(), revision: z.number().int().positive(),
+  attribution: z.enum(["activation", "unattributed"]),
   firstAt: z.string(), lastAt: z.string(), failures: z.number(),
   status: z.enum(["retrying", "unresolved", "verifying", "recovered"]),
   deliveryUnknown: z.boolean(), pendingTriggers: z.array(z.string()).max(50), firstEvidence: evidenceSchema, evidence: evidenceSchema,
     attempts: z.array(attemptSchema),
 });
-// activationId absent: written before step 3 (hash-only); never counted toward the current activation.
-export const moduleOutputContractFailureSchema = z.object({ hash: z.string(), activationId: z.string().nullable().optional(),
+export const moduleOutputContractFailureSchema = z.object({ hash: z.string(), activationId: z.string().nullable(),
   tool: z.string(), callId: z.string(), at: z.string(), issues: z.array(z.string()).max(5) }).strict();
 /** One light, stderr-free projection of a module's health: modules.list (`health`), modules.health summaries and details use it. */
 export const moduleHealthSummarySchema = z.object({
@@ -39,12 +38,12 @@ export const moduleHealthSummarySchema = z.object({
     z.object({ state: z.literal("unknown"), pid: z.number().nullable(), error: z.string().max(1000).optional() }),
     z.object({ state: z.enum(["unobserved", "backoff", "unavailable", "idle", "paused"]), pid: z.null() }),
   ]),
-  /** Latest evolution record of the active hash; null when none is recorded (legacy or never activated). */
+  /** Latest evolution record of the active hash; null when none is recorded. */
   activation: z.object({ activationId: z.string(), hash: z.string(), status: moduleEvolutionOutcomeSchema.shape.status,
     activatedAt: z.string(), observedCapabilities: z.array(z.string()).max(100) }).nullable(),
   /** The pause policy's streak for the current activation (0 without one); not the incident total. */
   consecutiveFailures: z.number().int().nonnegative(),
-  /** Latest snapshot of the current activation's incident, recovered or not; legacy hash-only incidents never appear here. */
+  /** Latest snapshot of the current activation's incident, recovered or not. */
   incident: z.object({ id: z.string(), revision: z.number().int().positive(), status: incidentSchema.shape.status, failures: z.number(), lastAt: z.string(),
     reason: z.string().max(300), deliveryUnknown: z.boolean(), pendingTriggers: z.array(z.string()).max(50) }).nullable(),
   /** Output-schema mismatches attributed to the current activation. */
@@ -57,7 +56,7 @@ export const moduleHealthSummarySchema = z.object({
 });
 export const moduleHealthOutputSchema = z.object({ items: z.array(moduleHealthSummarySchema).max(50), nextCursor: z.string().nullable() });
 export const moduleDiagnosticsOutputSchema = z.array(moduleHealthSummarySchema.extend({
-  /** History, newest first: current and earlier activations, including legacy-unattributed snapshots. */
+  /** History, newest first: current and earlier activations. */
   incidents: z.array(incidentSchema).max(5),
   contractFailures: z.array(moduleOutputContractFailureSchema).max(5).default([]),
   evolution: z.array(moduleEvolutionOutcomeSchema.extend({ updatedAt: z.string() })).max(5).default([]),
@@ -96,7 +95,7 @@ async function save(db: Db, workspaceId: string, moduleId: string, incident: Mod
 }
 export async function recordModuleOutputMismatch(db: StewardPorts["db"], input: { workspaceId: string; moduleId: string;
   activationId?: string | null; hash: string; tool: string; callId: string; issues: string[]; now: Date }) {
-  const item = moduleOutputContractFailureSchema.parse({ hash: input.hash, activationId: input.activationId,
+  const item = moduleOutputContractFailureSchema.parse({ hash: input.hash, activationId: input.activationId ?? null,
     tool: diagnosticText(input.tool, 100), callId: input.callId.slice(0, 100), at: input.now.toISOString(), issues: input.issues.slice(0,
     5).map(issue => diagnosticText(issue, 160)) });
   try {
@@ -121,8 +120,8 @@ async function beginFailure(db: Db, input: FailureInput) {
   if (input.activationId && (await currentModuleEvolution(db, workspaceId, moduleId, hash))?.activationId !== input.activationId) return null;
   const activationId = input.activationId ?? null;
   const previous = (await moduleIncidents(db, workspaceId, moduleId)).find(item => item.hash === hash &&
-    item.activationId === activationId && item.attribution !== "legacy-unattributed");
-  // All deliveries lost on one channel share a policy result, even if their transactions finish out of order.
+    item.activationId === activationId);
+    // All deliveries lost on one channel share a policy result, even if their transactions finish out of order.
   const resultId = input.failureRunId ?? evidence.runId;
   const execution = resultId ? await recordModuleExecution(db, { workspaceId, moduleId, hash, activationId, resultId,
     outcome: "failure", now }) : null;
@@ -143,7 +142,7 @@ export async function recordModuleFailure(db: Db, input: FailureInput) {
     pendingTriggers: [], firstEvidence: safeEvidence, attempts: [],
   };
   const incident: ModuleIncident = {
-    id: old.id, hash, activationId, revision: (old.revision ?? 0) + 1, attribution: activationId ? "activation" : "unattributed",
+    id: old.id, hash, activationId, revision: old.revision + 1, attribution: activationId ? "activation" : "unattributed",
     firstAt: old.firstAt, lastAt: at, failures: old.failures + (execution?.duplicate ? 0 : 1),
     status: failureStatus(input.retry, execution),
     deliveryUnknown: old.deliveryUnknown || evidence.delivery === "lost",
@@ -177,7 +176,7 @@ async function updateIncidentRecovery(tx: Db, input: RecoveryInput, previous: Mo
   const verified = triggerId !== undefined && pendingTriggers.length === 0;
   if (!verified && (triggerId === undefined ? previous.status === "verifying" : pendingTriggers.length === previous.pendingTriggers.length)) return;
   const at = now.toISOString();
-  await save(tx, workspaceId, moduleId, { ...previous, revision: (previous.revision ?? 0) + 1, pendingTriggers, lastAt: at,
+  await save(tx, workspaceId, moduleId, { ...previous, revision: previous.revision + 1, pendingTriggers, lastAt: at,
     status: verified ? "recovered" : "verifying",
     attempts: [...previous.attempts, { at, action: triggerId !== undefined ? "verified" as const : "connected" as const,
       detail: triggerId !== undefined ? `实际调用成功：${triggerId}；${verified ? "对应能力已验证" : "其他故障能力仍待验证"}；未重放失败调用` : "模块连接已建立，尚未验证原有功能" }].slice(-10),
@@ -194,7 +193,7 @@ export async function recordModuleRecovery(ports: Pick<StewardPorts, "db" | "now
     }
     await verifyEvolution(tx, input, now);
     const previous = (await moduleIncidents(tx, workspaceId, moduleId)).find(item => item.hash === hash &&
-      item.activationId === activationId && item.attribution !== "legacy-unattributed");
+      item.activationId === activationId);
     if (previous) await updateIncidentRecovery(tx, input, previous, now);
   });
 }

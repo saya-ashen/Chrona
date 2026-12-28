@@ -7,15 +7,15 @@ import { chronaDatabaseUrl } from "@chrona/runtime-config";
 import { activeLock, runAdmin } from "./admin";
 import { kernelLaunch, verifyKernel, type Kernel } from "./manager-kernel";
 import { getChronaDataDir } from "./start-server";
-import type { ManagedWeb } from "./setup";
+import type { ManagedWeb } from "./setup-pins";
 
 const logPath = () => join(getChronaDataDir(), "kernel.log");
 const socket = () => join(getChronaDataDir(), "kernel-updates/control.sock");
 const ownership = () => inspectSqliteRuntimeLock(chronaDatabaseUrl());
-type KernelStatus = { status: string; pid?: number; web?: ManagedWeb };
+type KernelStatus = { status: string; pid?: number; tasks?: string[]; web?: ManagedWeb };
 async function control(action: "status" | "stop" | "maintenance", includeWeb = false) {
   const result = await fetch(`http://localhost/${action}${includeWeb ? "?web" : ""}`, { method: action === "status" ? "GET" : "POST",
-    unix: socket(), signal: AbortSignal.timeout(10_000) });
+    unix: socket(), signal: AbortSignal.timeout(action === "maintenance" ? 35_000 : 10_000) });
   if (!result.ok) throw new Error(await result.text());
   return result.json() as Promise<KernelStatus>;
 }
@@ -51,7 +51,7 @@ async function launchOptions() {
   if (!kernel) return;
   await verifyKernel(kernel);
   const { command, env } = kernelLaunch(kernel);
-  return { command, env: { ...process.env, ...env, CHRONA_MANAGER_KERNEL: String(kernel.artifact), CHRONA_UPDATE_MANAGED: "external" } };
+  return { command, env: { ...process.env, ...env, CHRONA_MANAGER_KERNEL: String(kernel.artifact) } };
 }
 /** A direct start by the service or owner must select the published kernel even with an edited working tree. */
 export async function selectManagedKernel(options: { setup?: boolean; implicitSetup?: boolean }) {
@@ -66,11 +66,26 @@ export async function selectManagedKernel(options: { setup?: boolean; implicitSe
   const child = Bun.spawn(args, { env, stdio: ["inherit", "inherit", "inherit"] });
   process.exit(await child.exited);
 }
+export async function restartAfterMaintenance(result: NonNullable<import("@chrona/kernel").StewardPorts["update"]>, previous?: string | null, jointBaseline?: string) {
+  const launch = await launchOptions();
+  if (!launch) throw new Error("Missing active kernel");
+  const argv = [...launch.command, "start", "--no-open"];
+  const env = { ...launch.env, CHRONA_UPDATE_RESULT: JSON.stringify(result),
+    ...(jointBaseline ? { CHRONA_JOINT_BASELINE: jointBaseline } : {}),
+    ...(previous ? { CHRONA_PREVIOUS_GENERATION: previous } : {}) };
+  if (process.platform !== "win32" && "execve" in process && typeof process.execve === "function") process.execve(argv[0]!, argv, env);
+  const child = Bun.spawn(argv, { env, stdio: ["inherit", "inherit", "inherit"] });
+  process.exit(await child.exited);
+}
 export async function reportRunningKernel(confirmed?: KernelStatus) {
   const { web, ...status } = confirmed ?? await control("status", true);
   console.log(JSON.stringify(status, null, 2));
   return web;
 }
+function startupFailure(child: Pick<ReturnType<typeof spawn>, "signalCode" | "exitCode">) {
+  return child.signalCode ?? (child.exitCode === null ? "timeout" : `exit code ${child.exitCode}`);
+}
+
 export async function startKernel() {
   const selected = await launchOptions();
   if (!selected) throw new Error("No published kernel. Run chrona apply first.");
@@ -91,7 +106,8 @@ export async function startKernel() {
       }
       await Bun.sleep(100);
     }
-    throw new Error(`Kernel startup not confirmed. Check ${logPath()}`);
+    if (failure) throw failure;
+    throw new Error(`Kernel startup not confirmed (${startupFailure(child)}). Check ${logPath()}`);
   } finally { closeSync(log); }
 }
 export async function showLogs(name?: string) {

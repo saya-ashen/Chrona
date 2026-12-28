@@ -136,6 +136,9 @@ export const moduleManifestSchema = z.object({
   keepAlive: z.boolean().default(false),
   /** Receive activation once per active version and when a declared dependency changes version. */
   activated: z.boolean().default(false),
+  cli: z.array(z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/)).min(1).max(32).optional(),
+  skills: z.array(z.strictObject({ name: slug, description: z.string().trim().min(1).max(240).regex(/^[^\r\n]+$/),
+    entry: relativePathSchema })).min(1).max(20).optional(),
   registrationKeys: z.record(interfaceRefSchema, z.array(slug).min(1).max(20)).optional(),
   register: z.boolean().optional().describe("Repeat idempotent registration after startup or dependency changes."),
   /** A private file directory at `chrona.paths.content`, kept with the module's data (v2-8: no longer shown to the user or the Provider; expose files through tools). */
@@ -200,6 +203,7 @@ export const moduleManifestSchema = z.object({
   }
   if (manifest.name === "kernel") issue(["name"], "Reserved contract namespace");
   for (const key of Object.keys(manifest.optional ?? {})) if (manifest.requires?.[key]) issue(["optional", key], "Already required");
+  if (manifest.activated && !manifest.register) issue(["activated"], "Initialization requires registration");
   if (manifest.register && !registrationCompatible(manifest.requires?.["kernel.lifecycle"])) {
     issue(["requires", "kernel.lifecycle"], "Registration requires kernel.lifecycle >=1.1.0");
   }
@@ -209,8 +213,15 @@ export const moduleManifestSchema = z.object({
   for (const [key, param] of Object.entries(manifest.params)) {
     if (typeof param.value !== param.type) ctx.addIssue({ code: "custom", path: ["params", key, "value"], message: "Value must match parameter type" });
   }
-  if (![manifest.tools.length, manifest.keepAlive, manifest.activated, manifest.register].some(Boolean)) {
-    ctx.addIssue({ code: "custom", path: ["tools"], message: "A module needs a tool, keepAlive, or an activation or registration handler" });
+  if (![manifest.tools.length, manifest.cli?.length, manifest.keepAlive, manifest.register].some(Boolean)) {
+    ctx.addIssue({ code: "custom", path: ["tools"], message: "A module needs a tool, CLI, keepAlive, or registration handler" });
+  }
+  if (manifest.cli && new Set(manifest.cli).size !== manifest.cli.length) {
+    ctx.addIssue({ code: "custom", path: ["cli"], message: "CLI names must be unique" });
+  }
+  if (manifest.skills && (!manifest.register || !manifest.uses.includes("agent.skill-set") ||
+    new Set(manifest.skills.map(item => item.name)).size !== manifest.skills.length)) {
+    ctx.addIssue({ code: "custom", path: ["skills"], message: "Skills require unique names, register and agent.skill-set" });
   }
   if (Object.keys(manifest.registrationKeys ?? {}).some(target => !manifest.register || !manifest.uses.includes(target))) {
     ctx.addIssue({ code: "custom", path: ["registrationKeys"], message: "Registration keys require register and explicit tool dependencies" });
@@ -278,7 +289,7 @@ export const moduleEventSchema = z.object({
     z.object({ kind: z.literal("call_result"), id: z.literal("call"), firedAt: iso, callId: z.string().max(128), target: routedTargetSchema, key: z.string().max(500),
       status: z.enum(["succeeded", "failed", "unknown"]), output: z.json().optional(), error: z.string().max(2000).optional() }).strict(),
     z.object({ kind: z.literal("register"), id: z.literal("register"), firedAt: iso }).strict(),
-    /** Legacy activated-only apps also receive dependency changes. */
+    /** Initialize the active version. Dependency changes refresh register only. */
     z.object({ kind: z.literal("activated"), id: z.literal("activated"), firedAt: iso }).strict(),
   ]),
   now: iso,
@@ -368,9 +379,8 @@ export function resolveKernelSettings(input: unknown) {
   return settingsSchema.parse({ timezone: "Asia/Shanghai", moduleModel: null, ...updateSettingsSchema.parse(input) });
 }
 export const healthSchema = z.object({
-  provider: z.object({ name: short, available: z.boolean(), sandboxed: z.boolean(), lastError: z.string().max(500).nullable() }).strict(),
-  /** Modules and the Provider run inside bubblewrap; false means they run unisolated as the Chrona user. */
-  moduleSandbox: z.boolean(),
+  provider: z.object({ name: short, available: z.boolean(), lastError: z.string().max(500).nullable() }).strict(),
+  executionMode: z.literal("trusted-local").nullable(),
   queuedRuns: z.number().int().min(0), runningRuns: z.number().int().min(0), failedRunsToday: z.number().int().min(0),
   lastTickAt: iso.nullable(),
 }).strict();
@@ -400,7 +410,7 @@ export type ProviderRunInput = {
   prompt: string; images?: { mime: string; base64: string }[]; deadline: Date | null;
   /** Trusted platform instructions; module/user task text belongs in prompt, never here. */
   systemPrompt: string;
-  /** Legacy resource hint; user-selected Provider resources remain available. */
+  /** Resource policy for configured and restricted runs. */
   resources: "configured" | "minimal";
   /** Backend-specific options; cannot change kernel-bound Run identity or authority. */
   providerOptions?: Record<string, unknown>;

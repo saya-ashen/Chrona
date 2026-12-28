@@ -29,7 +29,7 @@ async function fixture() {
     if (event.trigger.id.endsWith("health")) await state.healthWait;
     return { result: event.trigger.id.endsWith("transcript") ? state.transcript : state.health };
   });
-  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-11T00:00:00Z"), sandbox: { available: true, isolated: false, startModule: peer.startModule } };
+  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-11T00:00:00Z"), sandbox: { available: true, startModule: peer.startModule } };
   cleanups.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); await rm(dirname(databases.find(row => row.name === "main")!.file), { recursive: true, force: true }); });
   async function register(id = "offline", options: { transcript?: boolean; conversation?: boolean } = {}) {
     const module = await db.module.create({ data: { workspaceId, name: `backend-${id}`, status: "active", activeHash: `${id}-v1` } });

@@ -1,6 +1,5 @@
 import type { Prisma, PrismaClient } from "@chrona/db";
 import type { ModuleEntry } from "@chrona/contracts/steward";
-import type { ExternalModuleInstaller } from "./modules/module-install-types";
 
 /** Only trusted owner routes may resolve. The caller executes the returned payload,
  * rechecking policy and atomically consuming a once grant with its action claim. */
@@ -9,8 +8,26 @@ export type ApprovedAction = { workspaceId: string; approvalId: string; payload:
  * and record delivery outcomes. A resolved approval alone never means sent. */
 export type OnApproved = (action: ApprovedAction) => Promise<void>;
 
+type Snapshot = import("@chrona/runtime-config/declarations").Snapshot;
+export type JointInput = {
+  root: string; active: Snapshot; snapshot: Snapshot; update: string[]; lock: Record<string, string>;
+  catalog: import("@chrona/runtime-config/plan").CatalogInput; preflightId: string;
+};
+export type MaintenanceRequest = {
+  snapshot: Snapshot;
+  lock: Record<string, string>; baseline: string; draft: string; planId: string;
+  kernel?: Record<string, unknown>;
+  joint?: { input: JointInput; archive: string };
+};
 export type StewardPorts = {
-  kernelUpdate?(request: import("@chrona/contracts/steward").UpdateRequest): Promise<import("@chrona/contracts/steward").UpdateStatus>;
+  restarting?: Set<string>;
+  officialKernel?(pinned?: string): Promise<{ version: string; digest: string; archive: string; commit: string | null; target: string }>;
+  preflight?(input: JointInput, lock: Record<string, unknown>, archive: string): Promise<{
+    plan: ReturnType<typeof import("@chrona/runtime-config/plan").planSelection>;
+    packages: { name: string; source: string | { package: string }; sha256: string }[];
+  }>;
+  maintenance?(request: MaintenanceRequest): Promise<void>;
+  update?: { planId: string; phase: "waiting" | "applying" | "failed" | "done"; error?: string };
   resources?: {
     list(workspaceId: string): import("./system/resource-contract").ResourceInstance[];
     sample(items: import("./system/resource-contract").ResourceInstance[], includeService: boolean): import("./system/resource-contract").ResourceSnapshot;
@@ -40,7 +57,6 @@ export type StewardPorts = {
   moduleExternalResources?: string;
   moduleBundledResources?: string;
   /** B's bounded adapter to the existing proposal/build/activation queue. Must not run checks inline. */
-  moduleExternalInstaller?: ExternalModuleInstaller;
   onQueued?: () => Promise<unknown>;
   onRunFinished?: (workspaceId: string, runId: string) => Promise<void>;
   onApproved?: OnApproved;
@@ -49,8 +65,6 @@ export type StewardPorts = {
     executionMode?: "trusted-local";
     /** Host runtime is configured; entry-specific interpreter availability is checked at launch. */
     available: boolean;
-    /** Legacy health projection; trusted local execution uses OS permissions. */
-    isolated: boolean;
     isolatedTrial?: boolean;
     startModule?(input: { trial?: boolean; stateless?: boolean; workspaceId?: string; codeDir: string; dataDir: string; contentDir?: string; env?: Record<string, string>; entry: ModuleEntry; ipcEndpoint: string; ipcToken: string; identity: import("@chrona/contracts/steward").ModuleIdentity; network?: boolean }): { pid: number; exited: Promise<{ code: number | null; signal: string | null }>; stderr(): string; kill(): void };
     runModule?(input: { resources?: import("@chrona/contracts/steward").ModuleManifest["storage"]; codeDir: string; dataDir: string; contentDir?: string; entry: string; input: unknown; network?: boolean; timeoutMs?: number; maxOutputBytes?: number }): Promise<{ status: "succeeded" | "failed" | "timed_out" | "unavailable"; output: string; error: string | null; exitCode?: number }>;

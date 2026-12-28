@@ -20,10 +20,9 @@ export function agentCommandId(principal: ModulePrincipal, operation: string, re
   return `agent-command:${createHash("sha256").update(JSON.stringify(identity)).digest("hex")}`;
 }
 /** Delivery-local accounting scope is charged only on first admission, not part of the caller's durable request. */
-export function contextRequestDigest(name: string, args: Record<string, unknown>) {
-  const { callScope: _callScope, attachments, ...request } = args;
-  // Preserve the original Run receipt format after removing the registration switch and renaming content.
-  return moduleRequestDigest(name === "run" ? { ...request, providerRegistration: true, content: attachments } : request);
+export function contextRequestDigest(args: Record<string, unknown>) {
+  const { callScope: _callScope, ...request } = args;
+  return moduleRequestDigest(request);
 }
 export function modulePrincipal(principal: AgentPrincipal): ModulePrincipal {
   if (principal.caller.kind !== "module") throw new CallError("forbidden", "Agent context requires a module caller");
@@ -44,8 +43,7 @@ export async function continuationContext(tx: Prisma.TransactionClient, principa
 export async function ownedRun(tx: Prisma.TransactionClient, principal: ModulePrincipal, runId: string) {
   const row = await tx.run.findFirst({ where: { id: runId, workspaceId: principal.workspaceId,
     session: { ownerId: principal.ownerId, moduleId: principal.caller.moduleId, workspaceId: principal.workspaceId },
-    OR: [{ agentAdmission: { moduleId: principal.caller.moduleId, hash: principal.caller.hash } },
-      { agentAdmission: null, session: { hash: principal.caller.hash } }] } });
+    agentAdmission: { moduleId: principal.caller.moduleId, hash: principal.caller.hash } } });
   if (!row?.sessionId) throw new CallError("not_found", "Agent run not found");
   return row;
 }

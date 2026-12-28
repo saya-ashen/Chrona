@@ -19,7 +19,7 @@ const pythonPrograms = process.platform === "win32" ? pythonRuntime.programs.win
 const hasPython = pythonPrograms.some(program => Bun.which(program) !== null);
 const intent = { changes: ["Install a Python greeting tool"], preserves: ["Keep module data private"] };
 const manifest = { manifestVersion: 1, version: "0.1.0",
-  name: "python-acceptance", entry: "main.py", keepAlive: true, activated: true,
+  name: "python-acceptance", entry: "main.py", keepAlive: true, requires: { "kernel.lifecycle": "^1.1.0" }, register: true, activated: true,
   tools: [{ name: "greet", description: "Return a local Python greeting", visibility: ["owner"],
     parameters: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
     output: { type: "object", properties: { message: { type: "string" }, calls: { type: "integer" }, pid: { type: "integer" } }, required: ["message", "calls", "pid"], additionalProperties: false } }],
@@ -61,6 +61,8 @@ def main():
                         marker = {"pid": os.getpid(), "codeDir": str(Path.cwd()),
                                   "moduleDir": os.environ["CHRONA_MODULE"], "dataDir": os.environ["CHRONA_DATA"]}
                         Path(os.environ["CHRONA_DATA"], "activated.json").write_text(json.dumps(marker), encoding="utf-8")
+                    elif trigger["kind"] == "register":
+                        pass
                     elif trigger["kind"] == "tool" and trigger["id"] == "greet":
                         calls += 1
                         reply["result"] = {"result": greeting(event, calls)}

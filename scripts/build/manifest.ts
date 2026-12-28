@@ -82,14 +82,14 @@ const PLATFORM_TARGETS: Partial<Record<NodeJS.Platform, Partial<Record<string, B
 
 export function currentBuildTarget(platform = process.platform, arch = process.arch): BuildTargetName {
   const target = PLATFORM_TARGETS[platform]?.[arch];
-  if (target) return target;
+  if (typeof target === "string") return target;
   throw new Error(`Cannot auto-detect target for ${platform}-${arch}. Pass --target <target>`);
 }
 
 export function parseBuildTarget(args: string[], platform = process.platform, arch = process.arch): BuildTargetName {
   const targetIdx = args.indexOf("--target");
   const target = targetIdx === -1 ? currentBuildTarget(platform, arch) : args[targetIdx + 1];
-  if (!target || !(target in buildTargets)) {
+  if (!target || !Object.hasOwn(buildTargets, target)) {
     throw new Error(`Unknown target: ${target}. Supported: ${Object.keys(buildTargets).join(", ")}`);
   }
   return target as BuildTargetName;

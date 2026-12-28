@@ -36,7 +36,7 @@ test("missing native backend reports unavailable instead of silently launching u
   try {
     writeFileSync(join(f.codeDir, "test.ts"), "console.log('must not run')");
     const sandbox = createScriptSandbox({ processHelper: "/no/such/native/guardian" });
-    expect(sandbox.health).toEqual({ available: false, isolated: false });
+    expect(sandbox.health).toEqual({ available: false });
     expect(await sandbox.runModule({ ...f, entry: "test.ts", input: {} })).toMatchObject({ status: "unavailable", output: "" });
   } finally { cleanup(f.root, f.dataDir); }
 });

@@ -1,7 +1,7 @@
 import { lstatSync, type Stats } from "node:fs";
 import { mkdir, open, realpath, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { authoredModule, declarationInputs, type Snapshot, validInputPath } from "./declarations";
+import { requireModuleSource, declarationInputs, type Snapshot, validInputPath } from "./declarations";
 type Options = { module?: boolean };
 export async function readInput(path: string, stat: Stats) {
   const file = await open(path, "r");
@@ -21,7 +21,7 @@ async function managedFiles(root: string) {
   return (await readdir(path)).filter(name => /^[a-z][a-z0-9-]{1,40}\.ts$/.test(name)).sort();
 }
 function rejectGeneratedManifests(directory: string) {
-  for (const file of ["module.json", "meta.json", "chrona-material.json"]) {
+  for (const file of ["module.json", "meta.json", "chrona-material.json", "settings.config.ts", "storage.config.ts", "build.config.ts"]) {
     if (lstatSync(join(directory, file), { throwIfNoEntry: false })) throw new Error("Conflicting " + file + " and module.config.ts sources");
   }
 }
@@ -47,13 +47,13 @@ export async function capture(root: string, options: Options) {
   if (options.module) {
     await include("module.config.ts");
     rejectGeneratedManifests(directory);
-    if (authoredModule(sources["module.config.ts"]!)) return { sources, inputs, managed };
-    for (const path of ["settings.config.ts", "storage.config.ts", "build.config.ts"]) await include(path, true);
+    requireModuleSource(sources["module.config.ts"]!);
+    return { sources, inputs, managed };
   } else await include("chrona.config.ts");
   const queue = new Set(Object.keys(sources));
   for (const name of queue) {
     const edges = declarationInputs(name, sources[name]!);
-    if (edges.managed && !options.module) for (const file of await managedFiles(directory)) {
+    if (edges.managed) for (const file of await managedFiles(directory)) {
       const path = "modules/" + file;
       managed[file.slice(0, -3)] = path;
       edges.imports.add(path);
@@ -104,7 +104,7 @@ async function validateChanges(dir: string, changes: string[], old: Record<strin
     }
   }
 }
-export async function writeWorkspace(root: string, before: Snapshot | undefined, snapshot: Snapshot, lock: SystemLock) {
+export async function writeWorkspace(root: string, before: Snapshot | undefined, snapshot: Snapshot, lock?: SystemLock) {
   const dir = await realpath(root);
   const old = { ...before?.sources, ...before?.inputs }, files = { ...snapshot.sources, ...snapshot.inputs };
   const changes = [...new Set([...Object.keys(old), ...Object.keys(files)])].filter(name => old[name] !== files[name]);
@@ -117,7 +117,7 @@ export async function writeWorkspace(root: string, before: Snapshot | undefined,
       else await rm(join(dir, name));
       written.push(name);
     }
-    if (JSON.stringify(existing) !== JSON.stringify(lock)) await writeLock(dir, lock);
+    if (lock && JSON.stringify(existing) !== JSON.stringify(lock)) await writeLock(dir, lock);
   } catch (error) {
     for (const name of written.reverse()) {
       if (Object.hasOwn(old, name)) await replaceFile(join(dir, name), old[name]!);

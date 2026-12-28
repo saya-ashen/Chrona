@@ -19,6 +19,7 @@ import { ActivationConflict, assertGenerationCompatibility } from "./module-comp
 import { assertExecutionModuleIdle } from "../execution/execution-module-guard";
 import { trialPages } from "./generation-trial";
 import { assertNoPendingWork } from "./module-identity";
+import { resourceConflict } from "@chrona/runtime-config/plan";
 import { isDeepStrictEqual } from "node:util";
 import { ensureVersionMaterial } from "./module-source";
 import { removeObsoleteTimers } from "../timers/timer-delivery";
@@ -48,12 +49,11 @@ async function assertResourceContinuity(tx: Prisma.TransactionClient, moduleId: 
   const row = await tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } }, select: { manifest: true } });
   const previous = moduleManifestSchema.safeParse(row?.manifest).data;
   if (!previous || previous.data.schema !== manifest.data.schema) return;
-  for (const [name, spec] of Object.entries(previous.storage ?? {})) {
-    const next = manifest.storage?.[name];
-    if (next?.kind !== spec.kind || spec.kind === "tree" && !isDeepStrictEqual(spec, next)) {
-      throw new ActivationConflict(`Resource ${name} requires a data schema transition`);
-    }
-  }
+  assertBindings(previous, manifest);
+}
+function assertBindings(previous: Manifest, manifest: Manifest) {
+  const conflict = resourceConflict(previous.storage, manifest.storage);
+  if (conflict) throw new ActivationConflict(conflict);
 }
 async function writeSelectionIn(context: ModuleContext, tx: Prisma.TransactionClient,
   { current: module, hash, manifest, paused, runtimeHold }: Awaited<ReturnType<typeof recoveryMember>>) {
@@ -76,7 +76,7 @@ async function disableSelection(context: ModuleContext, tx: Prisma.TransactionCl
   await assertExecutionModuleIdle(tx, current.id);
   if (current.status === "migrating") throw new ActivationConflict("Module is migrating");
   if (item.detach) {
-    await assertNoPendingWork(tx, current);
+    await assertNoPendingWork(tx, current, "detach");
     await withdrawApplicationRequests(tx, current, "Application left the generation", context.now());
     await tx.agentProvider.deleteMany({ where: { workspaceId: context.workspaceId, moduleId: current.id } });
   }
@@ -84,34 +84,44 @@ async function disableSelection(context: ModuleContext, tx: Prisma.TransactionCl
     activationId: randomUUID() } });
   return { name: current.name, previousHash: current.activeHash, previousStatus: current.status, hash: item.detach ? null : item.hash, disabled: true };
 }
-function checkRecovery(current: { name: string; dataSchema: number | null }, manifest: Manifest, previous: Manifest) {
+function checkTransition(current: { name: string; dataSchema: number | null }, manifest: Manifest, previous: Manifest, forward = false) {
   if (manifest.name !== current.name || manifest.data.schema !== current.dataSchema)
     throw new ActivationConflict("Recovery requires the same application and data schema");
+  if (forward) return assertBindings(previous, manifest);
   if (!isDeepStrictEqual(previous.storage, manifest.storage)) throw new ActivationConflict("Recovery requires unchanged resource bindings");
 }
-function checkOnlineTransition(online: boolean, manifest: Manifest, previous: Manifest) {
-  if (online && !(manifest.stateless && previous.stateless)) throw new ActivationConflict("Use a maintenance switch for stateful applications");
+export function onlineUpdate(previous: Manifest, next: Manifest) {
+  return previous.data.schema === next.data.schema && isDeepStrictEqual(previous.storage, next.storage);
+}
+function initialActivation(version: Awaited<ReturnType<typeof checkRetained>>[number]["version"], options: Transition) {
+  const current = version.module;
+  if (options.admission?.moduleIds.includes(current.id)) return true;
+  return !current.activeHash && current.dataSchema === null && current.status === "active" && (version.intent as Prisma.JsonObject).prepare;
 }
 async function recoveryMember(tx: Prisma.TransactionClient, selection: RecoverySelection, options: Transition,
   { version, manifest, enabled }: Awaited<ReturnType<typeof checkRetained>>[number]) {
   const current = version.module;
   assertModuleOperation(current, "rollback");
   await assertExecutionModuleIdle(tx, current.id);
-  const initial = !current.activeHash && current.dataSchema === null && current.status === "active" && (version.intent as Prisma.JsonObject).prepare;
-  if (initial || options.admission?.moduleIds.includes(current.id)) {
+  if (initialActivation(version, options)) {
     await assertResourceContinuity(tx, current.id, current.activeHash, manifest);
   } else {
     if (current.status !== (selection.resume ? "paused" : "active")) throw new ActivationConflict("Check activation status and explicit resume");
-    const previous = current.activeHash && current.activeHash !== version.hash ? moduleManifestSchema.parse((await tx.moduleVersion.findFirstOrThrow({
-      where: { moduleId: current.id, hash: current.activeHash, status: "approved" } })).manifest) : manifest;
-    checkOnlineTransition(!!options.onlineActor, manifest, previous);
-    checkRecovery(current, manifest, previous);
+    let previous = manifest;
+    if (current.activeHash && current.activeHash !== version.hash) {
+      previous = moduleManifestSchema.parse((await tx.moduleVersion.findFirstOrThrow({
+        where: { moduleId: current.id, hash: current.activeHash, status: "approved" } })).manifest);
+      if (options.onlineActor && options.planId && !(previous.stateless && manifest.stateless)) {
+        await assertNoPendingWork(tx, current, "update");
+      }
+    }
+    const forward = options.updates?.some(item => item.name === current.name && item.before === current.activeHash && item.after === version.hash);
+    checkTransition(current, manifest, previous, forward);
   }
   return { current, manifest, enabled, hash: version.hash, ...selectedStatus(current, enabled, options) };
 }
 
-/** Stopped-service recovery, or a restricted online transition between independent instances. */
-type Activation = { draft?: string; restart?: string[]; operationId?: string; onlineActor?: string;
+type Activation = { updates?: { name: string; before: string; after: string }[]; draft?: string; restart?: string[]; operationId?: string; onlineActor?: string;
   managedBase?: string; planId?: string; configured?: string[] };
 type Transition = Activation & { trial?: Awaited<ReturnType<typeof trialPages>>;
   managed?: string; removing?: string; releaseHolds?: boolean; admission?: { moduleIds: string[]; dataHandling?: string } };
@@ -176,7 +186,7 @@ export async function applySettingsIn(context: ModuleContext, tx: Prisma.Transac
   }
   const where = { id: current.publicationId };
   const publication = await tx.publication.findUniqueOrThrow({ where });
-  const applied = { manifest, digest, revision, checksum: target.id };
+  const applied = { manifest, digest, revision, checksum: target.id, ...(options.planId && { planId: options.planId }) };
   const details = { ...publication.details as Prisma.InputJsonObject, applied };
   const { baseline } = await runtimeProjection(tx, workspaceId);
   await publishFiles(context, tx, target, { settings: true, draft: options.draft });
@@ -261,7 +271,7 @@ async function checkRecoveryWork(tx: Prisma.TransactionClient, modules: Awaited<
     if (!module || module.activeHash !== item.hash || module.status !== (item.enabled && module.id !== failed.moduleId ? "active" : "paused")) {
       throw new ActivationConflict("Runtime diverged during recovery");
     }
-    if (item.hash !== target.selected[index]!.hash) await assertNoPendingWork(tx, { ...module, workspaceId: failed.workspaceId });
+    if (item.hash !== target.selected[index]!.hash) await assertNoPendingWork(tx, { ...module, workspaceId: failed.workspaceId }, "update");
   }
 }
 function selectionStatus(changed: number, disabled: number) {

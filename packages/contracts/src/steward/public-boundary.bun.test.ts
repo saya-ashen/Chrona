@@ -9,8 +9,8 @@ test("shared modules inputs expose only schemas used by the public router", () =
   expect(contracts.modulesToolInputSchemas.tools.safeParse({ target: { moduleId: "author-id", tool: "submit" }, dir: "checkout" }).success).toBe(false);
 });
 
-test("public kernel namespace vocabulary matches the seven registered services", () => {
-  const expected: Array<(typeof contracts.KERNEL_MODULE_NAMES)[number]> = ["activity", "agent", "approvals", "modules", "secrets", "settings", "timers"];
+test("public kernel namespace vocabulary matches the eight registered services", () => {
+  const expected: Array<(typeof contracts.KERNEL_MODULE_NAMES)[number]> = ["activity", "agent", "approvals", "config", "modules", "secrets", "settings", "timers"];
   expect([...contracts.KERNEL_MODULE_NAMES].sort()).toEqual(expected);
   expect([...contracts.SYSTEM_MODULES].sort()).toEqual(expected);
 });
@@ -31,6 +31,5 @@ test("retired request contracts are absent from the package exports", () => {
   ]) expect(Object.hasOwn(contracts, name)).toBe(false);
   expect(contracts.candidateAdmissionInputSchema).toBeDefined();
   expect(contracts.candidateSourceInputSchema).toBeDefined();
-  expect(contracts.candidateSubmitInputSchema).toBeDefined();
   expect(contracts.candidateCheckInputSchema).toBeDefined();
 });

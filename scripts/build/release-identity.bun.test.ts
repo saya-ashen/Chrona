@@ -13,7 +13,9 @@ test("release combination rejects changed payload bytes, modes and file sets", a
     await mkdir(resources, { recursive: true });
     await writeFile(join(root, "bun.lock"), "fixture lock");
     await writeFile(join(resources, "schema.prisma"), "fixture schema");
-    await writeFile(join(payload, "chrona"), "fixture executable", { mode: 0o755 });
+    await writeFile(join(payload, "chrona"), "fixture executable");
+    // Creation modes are filtered by umask; match the restored fixture exactly.
+    if (process.platform !== "win32") await chmod(join(payload, "chrona"), 0o755);
     const errors = spyOn(console, "error");
     let record: Awaited<ReturnType<typeof writeReleaseIdentity>>;
     try {
@@ -30,10 +32,14 @@ test("release combination rejects changed payload bytes, modes and file sets", a
     await verifyReleaseIdentity(payload);
     for (const mutation of ["bytes", "mode", "extra", "missing"] as const) {
       if (mutation === "bytes") await writeFile(join(payload, "chrona"), "changed");
-      if (mutation === "mode") await chmod(join(payload, "chrona"), 0o644);
+      if (mutation === "mode") {
+        // Windows chmod only toggles the read-only attribute.
+        await chmod(join(payload, "chrona"), process.platform === "win32" ? 0o444 : 0o644);
+      }
       if (mutation === "extra") await writeFile(join(payload, "unexpected"), "extra");
       if (mutation === "missing") await rm(join(payload, "chrona"));
       await expect(verifyReleaseIdentity(payload)).rejects.toThrow();
+      if (mutation === "mode") await chmod(join(payload, "chrona"), 0o755);
       await writeFile(join(payload, "chrona"), "fixture executable");
       await chmod(join(payload, "chrona"), 0o755);
       await rm(join(payload, "unexpected"), { force: true });

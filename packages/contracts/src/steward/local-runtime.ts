@@ -51,6 +51,7 @@ export const runtimeStartSchema = z.object({
   deadline: z.string().datetime({ offset: true }).nullable(), model: z.string().max(500).optional(),
   images: z.array(runtimeImageSchema).max(10).optional(), extraTools: z.array(z.string().max(200)).max(2000).optional(),
   searchTools: z.boolean().optional(), tools: z.array(runtimeToolSchema).optional(),
+  moduleCliDirs: z.array(z.string().min(1).max(8192)).max(128).optional(),
   hostPaths: z.array(z.string().max(8192)).max(1000).optional(),
   providerOptions: z.record(z.string(), z.json()).optional(),
   configurationRevision: z.string().min(1).max(128).optional(),

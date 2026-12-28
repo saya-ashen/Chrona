@@ -57,7 +57,7 @@ async function deleteBatch(db: StewardPorts["db"], table: Prisma.Sql, predicate:
 async function expirePayloads(db: StewardPorts["db"], cutoff: Date) {
   for (let batch = 0; batch < MAX_BATCHES; batch++) {
     const changed = await db.$executeRaw(Prisma.sql`UPDATE "ModuleInvocation" SET
-      "args" = '{}', "chain" = '[]', "output" = NULL, "operationOutput" = NULL,
+      "args" = '{}', "chain" = '[]', "output" = NULL,
       "status" = 'failed', "errorCode" = 'conflict', "errorReason" = NULL, "error" = ${EXPIRED_RECEIPT}
       WHERE rowid IN (SELECT rowid FROM "ModuleInvocation" i WHERE
         i."status" IN ('succeeded', 'failed') AND i."requestDigest" IS NOT NULL

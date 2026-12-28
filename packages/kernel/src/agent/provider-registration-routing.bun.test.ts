@@ -40,7 +40,7 @@ async function fixture() {
     const available = providerId !== "remote-offline";
     return { result: privateReply ?? { name: "offline", supportsRunModel: true, complete: false, available, sandboxed: false, error: available ? null : "offline" } };
   });
-  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, isolated: false, startModule: peer.startModule } };
+  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, startModule: peer.startModule } };
   cleanups.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); await rm(dirname(databases.find(row => row.name === "main")!.file), { recursive: true, force: true }); });
   async function install(name: string, visibility: "kernel" | "modules" = "kernel", routed = false) {
     const module = await db.module.create({ data: { workspaceId, name } });
@@ -82,7 +82,9 @@ test("[KERNEL-027] pruning removes only obsolete registrations of the current ap
   const prune = async (keep: string[]) => (await callSync(f.ports, { ...kernelOrigin(f.workspaceId), caller: remote.caller },
     "agent.prune", { keep }, { key: crypto.randomUUID() })).output;
   expect(await prune(["remote-node-pi"])).toEqual({ removed: 1 });
-  expect(await prune(["remote-node-pi"])).toEqual({ removed: 0 });
+  const full = ["remote-node-pi", ...Array.from({ length: 152 }, (_, i) => `node-${i}`)];
+  expect(await prune(full)).toEqual({ removed: 0 });
+  await expect(prune([...full, "overflow"])).rejects.toMatchObject({ code: "invalid" });
   expect((await listAgentProviders(f.ports, f.workspaceId, {})).items.map(item => item.id)).toEqual(["other", "remote-node-pi"]);
   expect(await prune([])).toEqual({ removed: 1 });
   expect((await listAgentProviders(f.ports, f.workspaceId, {})).items.map(item => item.id)).toEqual(["other"]);
@@ -142,12 +144,14 @@ test("[KERNEL-030] new context pins its provider, request replay keeps the same 
   await expect(admitContextPrimitive(f.ports, principal, "run", request)).rejects.toMatchObject({ code: "unavailable" });
   await registerAgentProvider(f.ports, f.workspaceId, backend.caller, declaration());
   const result = await admitContextPrimitive(f.ports, principal, "run", request) as { contextId: string; runId: string };
-  // Replay a receipt written with the former registration marker and attachment field.
+  expect(await admitContextPrimitive(f.ports, principal, "run", request)).toEqual(result);
+  await expect(admitContextPrimitive(f.ports, principal, "run", { ...request, attachments: ["changed"] })).rejects.toMatchObject({ code: "conflict" });
+  // A receipt with the retired request format is not the same request.
   const { attachments, ...args } = request;
   await f.db.agentCommand.updateMany({ where: { operation: "run" }, data: {
     requestDigest: moduleRequestDigest({ ...args, providerRegistration: true, content: attachments }),
   } });
-  expect(await admitContextPrimitive(f.ports, principal, "run", request)).toEqual(result);
+  await expect(admitContextPrimitive(f.ports, principal, "run", request)).rejects.toMatchObject({ code: "conflict" });
   expect(f.requests.map(item => item.name)).toEqual(["health"]);
   const pinned = await f.db.agentRunProvider.findUniqueOrThrow({ where: { runId: result.runId } });
   const context = await f.db.agentContext.findUniqueOrThrow({ where: { id: result.contextId } });

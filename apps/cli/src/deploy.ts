@@ -12,7 +12,7 @@ import { applyManaged, runAdmin } from "./admin";
 import { bindConfig, configRoot } from "./config";
 import { confirmAction } from "./confirm-action";
 import { lockedSelection, withReviewedApplications, type InstallApplications } from "./deploy-applications";
-import { configuredKernel, kernelDirectory, kernelLaunch, kernelSelection, prepareKernel, verifyKernel, type Kernel } from "./manager-kernel";
+import { configuredKernel, kernelDirectory, kernelLaunch, kernelSelection, deploymentKernel, verifyKernel, type Kernel } from "./manager-kernel";
 import { publishedLock, reportRunningKernel, startKernel, stopKernel } from "./manager-process";
 import { ensurePortableGit } from "./portable-git";
 import { prepareChronaRuntime } from "./runtime";
@@ -20,7 +20,7 @@ import { findResourceDir, getChronaDataDir, resolveMigrationsDir } from "./start
 import { showManagedWeb } from "./setup";
 import { idleDatabase } from "./update-runtime";
 
-export type Deployment = { root?: string; yes?: boolean; install?: string; update?: string[]; all?: boolean;
+export type Deployment = { root?: string; yes?: boolean; install?: string[]; update?: string[]; all?: boolean;
   start?: boolean; kernelUpdate?: boolean; kernelInstall?: string };
 async function target(options: Deployment) {
   const root = resolve(options.root ?? configRoot());
@@ -29,8 +29,8 @@ async function target(options: Deployment) {
   const config = systemSelection.parse(system);
   const { modules } = config;
   const kernel = configuredKernel(root, system);
-  if (options.install) {
-    const name = contractAppSchema.shape.name.parse(options.install);
+  for (const item of options.install ?? []) {
+    const name = contractAppSchema.shape.name.parse(item);
     if (!Object.hasOwn(modules, name)) modules[name] = { enabled: true, channel: "stable", features: [] };
   }
   const refresh = new Set(options.all ? Object.keys(modules) : options.update);
@@ -38,7 +38,7 @@ async function target(options: Deployment) {
   const lock = await readLock(root);
   return { root, config, refresh, kernel, lock, revision: evaluation.revision };
 }
-async function prepare(kernel: Kernel, install: InstallApplications) {
+export async function prepare(kernel: Kernel, install: InstallApplications) {
   const databaseUrl = chronaDatabaseUrl();
   process.env.DATABASE_URL = databaseUrl;
   Object.assign(process.env, kernelLaunch(kernel).env);
@@ -48,9 +48,9 @@ async function prepare(kernel: Kernel, install: InstallApplications) {
     return await install(runtime);
   } finally { await runtime.stop(); }
 }
-async function beforeKernelChange(kernel: Kernel) {
+export async function beforeKernelChange(kernel: Kernel, joint = false) {
   const url = chronaDatabaseUrl();
-  if (!idleDatabase(url, kernel.development ? undefined : kernelDirectory(kernel), true)) throw new Error("Wait for pending work before switching kernels");
+  if (!idleDatabase(url, kernel.development ? undefined : kernelDirectory(kernel), true, joint)) throw new Error("Wait for pending work before switching kernels");
   const { generationId } = await runAdmin("generation", [], { quiet: true }) as { generationId: string | null };
   const data = getChronaDataDir(), backup = join(data, "backups", `kernel-${crypto.randomUUID()}.db`);
   backupSqliteDatabase(url, backup, data, undefined, { preserveSecrets: true, manifest: true, configDir: configRoot() });
@@ -58,17 +58,6 @@ async function beforeKernelChange(kernel: Kernel) {
   return generationId;
 }
 type Target = Awaited<ReturnType<typeof target>>;
-async function deploymentKernel(input: Target, options: Deployment) {
-  const prepared = process.env.CHRONA_PREPARED_KERNEL;
-  delete process.env.CHRONA_PREPARED_KERNEL;
-  if (prepared) {
-    const kernel: Kernel = JSON.parse(prepared);
-    if (!kernelSelection(input.kernel, kernel, false).reuse) throw new Error("Kernel selection changed during preparation");
-    await verifyKernel(kernel);
-    return kernel;
-  }
-  return prepareKernel(input.root, input.kernel, input.lock?.kernel, !!options.kernelUpdate, options.kernelInstall);
-}
 async function selectKernel(input: Target, options: Deployment) {
   const { root } = input;
   const { selected: source } = kernelSelection(input.kernel, undefined, false);
@@ -82,7 +71,6 @@ async function selectKernel(input: Target, options: Deployment) {
   const kernel = await deploymentKernel(input, options);
   console.log(`Kernel ${kernel.version} ${kernel.artifact}\nConfiguration: ${root}\nApplications: ${Object.keys(input.config.modules).join(", ") || "none"}`);
   const change = !!active && (active.kernel?.artifact !== kernel.artifact || !isDeepStrictEqual(active.kernel.source, kernel.source));
-  if (change) await confirmAction(`Switch to kernel ${kernel.version} ${kernel.artifact} during maintenance?`, options.yes);
   return { kernel, change, active, baseline, resources: { CHRONA_RESOURCE_DIR, CHRONA_MIGRATIONS_DIR } };
 }
 async function checkTarget({ root, lock, revision }: Target) {
@@ -91,7 +79,7 @@ async function checkTarget({ root, lock, revision }: Target) {
   }
 }
 type Selection = Awaited<ReturnType<typeof selectKernel>>;
-async function restoreKernel({ active, resources }: Selection, previous: string | null) {
+export async function restoreKernel({ active, resources }: Pick<Selection, "active" | "resources">, previous: string | null) {
   for (const [key, value] of Object.entries(resources)) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -132,9 +120,10 @@ export async function deploy(options: Deployment) {
   const updating = input.refresh.size || options.kernelUpdate || options.kernelInstall;
   if (selection.active && !selection.change && !options.install && !updating &&
     Object.entries(input.config.modules).every(([name, spec]) => lockedSelection(input.config, spec, selection.active!.modules[name]))) {
-    if (await (await import("./config")).applySettingsOnly(input.root)) return showManagedWeb(await reportRunningKernel());
+    if (await (await import("./config")).applySettingsOnly(input.root, undefined, options.yes)) return showManagedWeb(await reportRunningKernel());
   }
   await ensurePortableGit(getChronaDataDir());
-  const web = await withReviewedApplications(input, !!options.yes, install => switchOffline(input, selection, install, options.start));
+  const web = await withReviewedApplications(input, !!options.yes, selection.change ? selection.kernel.version : undefined,
+    install => switchOffline(input, selection, install, options.start));
   if (web !== false && !updating) await showManagedWeb(web);
 }

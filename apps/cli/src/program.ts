@@ -82,10 +82,8 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     });
     if (op === "plan") command.option("--catalog <path>", "Relative offline catalog JSON").option("--update <names...>", "Refresh selected locks");
   }
-  config.command("migrate-module <root> <output>").description("Convert a legacy module.json to a new declaration candidate without executing code")
-    .action(async (root, output) => { console.log(JSON.stringify(await (await import("./config-candidate")).migrateModule(root, output))); });
   for (const op of ["propose", "restore-source"] as const) {
-    const action = config.command(op + " <root> <output>").description("Create a new source candidate against the installed generation")
+    const action = config.command(op + " <root> <output>").description("Create a new source candidate against the active configuration")
       .requiredOption("--revision <revision>").requiredOption("--baseline <baseline>");
     if (op === "propose") action.requiredOption("--name <name>").requiredOption("--replacement <file>")
       .option("--also <bindings...>", "Additional managed replacements: name=file");
@@ -101,7 +99,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     });
   }
   const packages = program.command("package");
-  packages.command("submit <directory>").description("Check a runtime package for approval without changing the active generation")
+  packages.command("submit <directory>").description("Prepare a package for review without activation")
     .action(async directory => { await (await import("./admin")).runAdmin("submit", [directory]); });
   packages.command("prepare <root>").description("Prepare locked Bun inputs in a private cache with network access")
     .requiredOption("--cache <directory>", "Private package build cache")
@@ -112,7 +110,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .option("--trusted-local", "Allow build scripts to run with host account access")
     .action(async (root, output, opts) => { console.log(JSON.stringify(await (await import("./config")).buildModule(root, output, opts))); });
   for (const op of ["build", "prepare", "trial", "switch"] as const) config.command(op + " [root]")
-    .description({ build: "Build a complete generation without activating it", prepare: "Prepare a reviewed combination without activation", trial: "Check page registrations in isolated processes",
+    .description({ build: "Build a complete configuration without activating it", prepare: "Prepare a reviewed combination without activation", trial: "Check page registrations in isolated processes",
       switch: "Select an approved combination offline using a reviewed plan ID" }[op])
     .option("--plan <digest>", "Reviewed plan identifier; switch can also confirm interactively")
     .option("--update <names...>")
@@ -129,7 +127,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
         const { createInterface } = await import("node:readline/promises");
         const prompt = createInterface({ input: process.stdin, output: process.stdout });
         try {
-          if (await prompt.question(op === "build" ? "Build generation? [y/N] " : "Prepare and activate this generation? [y/N] ") !== "y") return;
+          if (await prompt.question(op === "build" ? "Build configuration? [y/N] " : "Prepare and apply this configuration? [y/N] ") !== "y") return;
         } finally { prompt.close(); }
         opts.plan = plan.planId;
       }
@@ -137,43 +135,16 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       await runAdmin(op === "prepare" ? "prepare-plan" : op, [], { config: { root, ...opts } });
     });
   const admin = program.command("admin").description("Local recovery administration");
-  admin.command("generation").description("Inspect selected and approved versions and the recovery baseline")
-    .option("--source", "Print a pinned TypeScript source preview")
-    .option("--catalog", "Print the approved offline catalog")
-    .option("--progress", "Inspect the last offline generation operation")
-    .action(async opts => {
-      if ([opts.source, opts.catalog, opts.progress].filter(Boolean).length > 1) throw new Error("Choose one output format");
-      await (await import("./admin")).runAdmin("generation", opts.source ? ["source"] : opts.catalog ? ["catalog"] : opts.progress ? ["progress"] : []);
-    });
-  const generation = program.command("generation").description("Manage complete system generations");
-  generation.command("diff").action(async () => {
-    const rows = await (await import("./admin")).runAdmin("history", [], { quiet: true }) as { generationId: string; details: { changes: unknown } }[];
-    console.log(JSON.stringify(rows[0]?.details.changes ?? [], null, 2));
-  });
-  generation.command("list").action(async () => { await (await import("./admin")).runAdmin("history"); });
-  generation.command("activate <id>").description("Activate a complete historical generation while stopped")
-    .action(async (id: string) => { await (await import("./admin")).runAdmin("activate-generation", [id]); });
+  config.command("status").description("Inspect configuration application progress")
+    .action(async () => { await (await import("./admin")).runAdmin("generation", ["progress"]); });
   admin.command("prepare <module> <hash>").description("Prepare approved material and dependencies offline without activation")
     .action(async (name: string, hash: string) => { await (await import("./admin")).runAdmin("prepare", [name, hash]); });
   admin.command("recovery").description("Open a temporary loopback recovery console with a separate password from stdin")
     .action(async () => { await (await import("./recovery")).startRecovery(); });
   admin.command("modules").description("List modules and versions").action(async () => { await (await import("./admin")).runAdmin("modules"); });
-  admin.command("catalog").description("List official external packages and saved installation receipts").action(async () => { await (await import("./admin")).runAdmin("catalog"); });
-  admin.command("install <package>").description("Explicitly install an official external package while the service is stopped")
-    .option("--update", "Explicitly update an already installed package", false)
-    .option("--request-key <key>", "Explicit key for a separate attempt")
-    .action(async (name: string, input: { update: boolean; requestKey?: string }) => {
-      await (await import("./admin")).runAdmin("install", [name, input.update ? "update" : "install", ...(input.requestKey ? [input.requestKey] : [])]);
-    });
+  admin.command("catalog").description("List official external packages").action(async () => { await (await import("./admin")).runAdmin("catalog"); });
   admin.command("diagnostics [module]").description("Read saved module faults and recovery attempts without starting Chrona").action(async (module?: string) => { await (await import("./admin")).runAdmin("diagnostics", module ? [module] : []); });
   admin.command("approvals").description("List pending approvals, including recovery decisions").action(async () => { await (await import("./admin")).runAdmin("approvals"); });
-  admin.command("disable <module>").description("Pause a module").action(async (module: string) => { await (await import("./admin")).runAdmin("disable", [module]); });
-  admin.command("enable <module>").description("Resume a paused module").action(async (module: string) => { await (await import("./admin")).runAdmin("enable", [module]); });
-  admin.command("remove <module>").description("Remove an app from the generation and keep its data")
-    .option("--delete-data", "Request deletion of the application and its data with separate approval")
-    .action(async (module: string, options: { deleteData?: boolean }) => {
-      await (await import("./admin")).runAdmin("remove", options.deleteData ? [module, "--delete-data"] : [module]);
-    });
   for (const command of ["approve", "reject"] as const) admin.command(`${command} <approvalId>`).description(`${command} a pending approval`).action(async (id: string) => { await (await import("./admin")).runAdmin(command, [id]); });
   admin.command("secret-set <name>").description("Save a module credential from a JSON object on stdin (never echoed)").action(async (name: string) => { await (await import("./admin")).setSecret(name, await Bun.stdin.text()); });
   admin.command("secret-remove <name>").description("Delete a saved module credential").action(async (name: string) => { await (await import("./admin")).removeSecret(name); });

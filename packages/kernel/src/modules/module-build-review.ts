@@ -1,5 +1,3 @@
-import { assertExactReleaseUpdateIn, ExactReleaseUpdateError } from "./module-exact-release";
-import { storeReviewReason } from "./module-release-trust";
 import { onApproved } from "./module-activation";
 import { ExecutionModuleBusyError } from "../execution/execution-module-guard";
 import { isKernelOnlyTool } from "./module-call-admission";
@@ -92,13 +90,12 @@ async function assertCheckedActivation(tx: Prisma.TransactionClient, version: Mo
 }
 
 /** Checks passed and nothing needs the owner: activate now and tell them afterwards. */
-async function activateChecked(context: ModuleContext, { version, module, report }: Review, update: boolean) {
+async function activateChecked(context: ModuleContext, { version, module }: Review, update: boolean) {
   const { hash } = version;
   await ensureVersionMaterial(context, version);
   await context.db.$transaction(async tx => {
     const receipt = await assertCandidateVersionIn(context, tx, version);
     const current = await assertExternalModule(tx, context.workspaceId, module.id, "activate");
-    await assertExactReleaseUpdateIn(context, tx, module.id, report, current);
     await assertCheckedActivation(tx, version, current);
     if (!sameActivation(current, module)) throw new StaleActivationError();
     if (current.status === "migrating") throw new StewardError("conflict", "Module is migrating");
@@ -116,8 +113,6 @@ async function reviewReasons(context: ModuleContext, review: Review, active: Mod
   receipt: Awaited<ReturnType<typeof assertCandidateVersionIn>>) {
   const { version, report } = review;
   const reasons = activationApprovalReasons(review, active, !!receipt);
-  const reason = receipt && await storeReviewReason(context, receipt.submitter);
-  if (reason) reasons.push(reason);
   const intent = intentSchema.parse(version.intent);
   if (intent.prepare) reasons.push("只批准运行材料，等待完整代际切换");
   else if ((receipt || report.git?.initialMaterialDigest) && intent.requireApproval) reasons.push("提交者要求审批此版本");
@@ -126,7 +121,6 @@ async function reviewReasons(context: ModuleContext, review: Review, active: Mod
 
 export async function requestReview(context: ModuleContext, review: Review): Promise<Proposal> {
   const { db } = context, { version, module, report } = review, { hash } = version;
-  await assertExactReleaseUpdateIn(context, db, module.id, report);
   const receipt = await assertCandidateVersionIn(context, db, version);
   const active = module.activeHash ? await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: module.activeHash } } }) : null;
   await assertExternalModule(db, context.workspaceId, module.id, "activate");
@@ -169,7 +163,6 @@ async function createActivationReview(context: ModuleContext, review: Review, ac
   await supersedeCandidates(context, module.id, hash);
   const approval = await context.db.$transaction(async tx => {
     const receipt = await assertCandidateVersionIn(context, tx, version);
-    await assertExactReleaseUpdateIn(context, tx, module.id, report);
     const candidate = await tx.moduleVersion.findUnique({ where: { id: version.id } });
     if (candidate?.status !== "pending_review") throw new StewardError("conflict", "Module candidate is no longer pending review");
     const current = await assertExternalModule(tx, context.workspaceId, module.id, "activate");
@@ -203,7 +196,6 @@ async function recoverReview(context: ModuleContext, version: ModuleVersion) {
   const module = await assertExternalModule(db, workspaceId, version.moduleId, "activate");
   if (module.status === "migrating") return;
   const report = version.report as BuildReport;
-  await assertExactReleaseUpdateIn(context, db, module.id, report, module);
   if (report.checkedActivation && !sameActivation(report.checkedActivation, module)) {
     await rejectStaleActivation(context, version, report);
     return;
@@ -230,7 +222,7 @@ async function recoveredReviewMaterial(context: ModuleContext, version: ModuleVe
   return { version, module, report, files, needsMigration };
 }
 function terminalReviewError(error: unknown): error is StewardError {
-  return error instanceof ModuleIdentityError || error instanceof ExactReleaseUpdateError ||
+  return error instanceof ModuleIdentityError ||
     error instanceof CandidateIdentityError || error instanceof ActivationConflict;
 }
 const recoveringReviews = new WeakMap<ModuleContext["db"], Set<string>>();

@@ -37,14 +37,14 @@ async function fixture({ activated, settingsSchema, stateless, shared = false, k
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp("/tmp/cms-test-");
   const workspace = await db.workspace.create({ data: { name: "supervisor" } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "example", activeHash: "v1" } });
-  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "example", entry: "index.ts", tests: ["test.ts"], keepAlive, listen, effects: [], activated, settingsSchema, stateless, uses: stateless ? [] : uses, tools: [{ readOnly: stateless, name: "daily", description: "Ordinary application operation", visibility: ["owner"], parameters: { type: "object", properties: {} },
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "example", entry: "index.ts", tests: ["test.ts"], keepAlive, listen, effects: [], register: activated, ...(activated ? { requires: { "kernel.lifecycle": "^1.1.0" } } : {}), activated, settingsSchema, stateless, uses: stateless ? [] : uses, tools: [{ readOnly: stateless, name: "daily", description: "Ordinary application operation", visibility: ["owner"], parameters: { type: "object", properties: {} },
       output: {}
 }] });
   const hash = await installTestModuleVersion({ db, dataDir }, module, manifest);
   module.activeHash = hash;
   const peer = testModuleProcess(handler), fakeClock = clock();
   let now = 0;
-  const ports: StewardPorts = { db, dataDir, now: () => new Date(Date.UTC(2026, 9, 21) + now++), publicUrl: null, sandbox: { available: true, isolated: true, startModule: peer.startModule } };
+  const ports: StewardPorts = { db, dataDir, now: () => new Date(Date.UTC(2026, 9, 21) + now++), publicUrl: null, sandbox: { available: true, startModule: peer.startModule } };
   const activation = await db.$transaction(tx => recordModuleActivation(moduleContext(ports, workspace.id), tx, { moduleId: module.id, previousHash: null, hash }));
   const supervisor = shared ? moduleSupervisor(ports) : createModuleSupervisor(ports, { timers: fakeClock.timers, idleMs });
   let stopErrors: Error[] | undefined;
@@ -218,7 +218,7 @@ test.each([false, true] as const)("start failure cannot rewrite a member selecti
 
   const ports: StewardPorts = { db, dataDir,
     now: () => new Date("2026-10-30T12:00:00Z"), publicUrl: null,
-    sandbox: { available: true, isolated: true, startModule: (() => {
+    sandbox: { available: true, startModule: (() => {
       const peer = testModuleProcess(async () => ({}));
       return input => input.codeDir.endsWith("/" + hash) || oldFails ? (() => { throw new Error("synthetic start failure"); })() : peer.startModule(input);
     })() } };
@@ -243,7 +243,7 @@ test.each(["handler", "lost"] as const)("post-delivery %s failures never trigger
 }], effects: [] });
 
   const ports: StewardPorts = { db, dataDir, now: () => new Date("2026-10-30T12:00:00Z"), publicUrl: null,
-    sandbox: { available: true, isolated: true, startModule: (() => {
+    sandbox: { available: true, startModule: (() => {
       const peer = testModuleProcess(async () => {
         if (stage === "handler") throw new Error("handler failed");
         peer.processes[0]!.kill(); return {};
@@ -463,8 +463,9 @@ test("one real exit seen by both the socket and process observers counts once", 
   expect(await moduleFailurePolicy(f.db, { workspaceId: f.module.workspaceId, moduleId: f.module.id, hash: f.hash, activationId: f.activation.activationId })).toMatchObject({ consecutiveFailures: 1 });
 });
 
-test("[KERNEL-239] repeated failure selects the complete stable generation, not an unverified predecessor", async () => {
-  const f = await fixture({ stateless: true, handler: async () => ({ result: "ok" }) });
+test.each([{ stateless: true as const }, { keepAlive: true, listen: "/api/example" }])(
+  "[KERNEL-239] repeated failure selects the complete stable generation, not an unverified predecessor (%j)", async options => {
+  const f = await fixture({ ...options, handler: async () => ({ result: "ok" }) });
   const { storeTestModuleMaterial } = await import("../__testing__/module-release-test-fixture");
   const { activateIn, installedGeneration } = await import("./module-generation");
   const { recordModuleExecution } = await import("./module-failure-policy");
@@ -560,13 +561,41 @@ test("[KERNEL-243] [KERNEL-232] history and stability wait for unchanged members
   expect(await current()).toMatchObject({ stableGenerationId: pending.generationId, last: { status: "observed" } });
 });
 
+test("[CONFIG-005] preview and apply deliver native nested settings to the next event", async () => {
+  registerSystemModules();
+  const { selectedConfig } = await import("./config-workspace");
+  const { writeWorkspace } = await import("@chrona/runtime-config/workspace");
+  const schema = { type: "object", additionalProperties: false, default: {}, properties: {
+    "example.card": { type: "object", additionalProperties: false, properties: {
+      order: { type: "array", items: { type: "string" } }, disabled: { type: "array", items: { type: "string" } },
+    }, "x-chrona-disjoint-lists": ["order", "disabled"] },
+  } };
+  const f = await fixture({ settingsSchema: { display: { title: "Display", description: "Display", scope: "module", apply: "next-task", schema } },
+    handler: async ({ params }) => ({ result: params.display }) });
+  const { workspaceId } = f.module;
+  await f.db.module.update({ where: { id: f.module.id }, data: { dataSchema: f.manifest.data.schema } });
+  f.ports.configDir = f.ports.dataDir;
+  const active = (await selectedConfig(moduleContext(f.ports, workspaceId)))!;
+  await writeWorkspace(f.ports.configDir, undefined, active.snapshot, active.lock);
+  const owner = { ...kernelOrigin(workspaceId), caller: { kind: "owner", via: null } as const };
+  const { revision, baseline } = (await callSync(f.ports, owner, "config.read", {})).output as Record<string, string>;
+  const input = (disabled: string[]) => ({ revision, baseline, change: { name: "example",
+    settings: { display: { "example.card": { order: ["b", "a"], disabled } } } } });
+  await expect(callSync(f.ports, owner, "config.preview", input(["a"]))).rejects.toThrow("settings.display.example.card.disabled[0]");
+  const { output } = await callSync(f.ports, owner, "config.preview", input([]));
+  const { plan } = output as { plan: { planId: string; impacts: object[] } };
+  expect(plan.impacts).toContainEqual({ module: "example", field: "display", apply: "next-task" });
+  await callSync(f.ports, owner, "config.apply", { ...input([]), planId: plan.planId }, { key: "nested" });
+  expect(await f.deliver()).toMatchObject({ result: { result: input([]).change.settings.display } });
+});
+
 test("[KERNEL-243] [KERNEL-241] only a successful business event sent with new settings verifies that revision", async () => {
   const { activateGeneration } = await import("./module-generation");
   const { buildGeneration } = await import("./generation-store");
   const { generationHistory } = await import("./generation-preview");
   let entered = false, finish!: () => void;
   const gate = new Promise<void>(resolve => { finish = resolve; });
-  const f = await fixture({ settingsSchema: { count: { type: "number", scope: "module", apply: "next-task", default: 3, description: "Count" } },
+  const f = await fixture({ settingsSchema: { count: { title: "Count", scope: "module", apply: "next-task", schema: { type: "number", default: 3 }, description: "Count" } },
     handler: async ({ params }) => { if (params.count === 3) { entered = true; await gate; } return { result: params.count }; } });
   const { workspaceId } = f.module, context = moduleContext(f.ports, workspaceId);
   const history = async () => (await generationHistory(f.db, workspaceId)).slice(0, 1);
@@ -574,7 +603,7 @@ test("[KERNEL-243] [KERNEL-241] only a successful business event sent with new s
   try {
     await until(() => entered);
     await f.db.module.update({ where: { id: f.module.id }, data: { dataSchema: f.manifest.data.schema } });
-    const source = "export const systemConfig = {modules:{example:{settings:{count:7}}}};";
+    const source = "export default {modules:{example:{count:7}}};";
     const target = await buildGeneration(context, { sources: { "chrona.config.ts": source } }, { example: f.hash });
     await activateGeneration(context, target.id);
   } finally { finish(); }
@@ -590,7 +619,7 @@ test("[KERNEL-243] [KERNEL-241] only a successful business event sent with new s
   const stable = await f.db.publication.findFirstOrThrow({ where: { id: (await state()).publicationId! } });
   expect(stable.observed).toEqual({ example: f.hash });
   expect((await state()).stableGenerationId).toBe(stable.generationId);
-  const sources = { "chrona.config.ts": "export const systemConfig = {modules:{example:{settings:{count:9}}}};" };
+  const sources = { "chrona.config.ts": "export default {modules:{example:{count:9}}};" };
   const next = await buildGeneration(context, { sources }, { example: f.hash });
   await activateGeneration(context, next.id);
   expect((await state()).stableGenerationId).toBe(stable.generationId);
@@ -887,7 +916,7 @@ test("normal lazy idle stop and administrative stop do not produce faults", asyn
   await f.supervisor.stop();
   expect(await moduleIncidents(f.db, f.module.workspaceId, f.module.id)).toEqual([]);
 });
-test("activated reaches opted-in modules once per version and again when a module they use changes version", async () => {
+test("register reaches opted-in modules once per version and again when a module they use changes version", async () => {
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp("/tmp/cms-activated-");
   const workspace = await db.workspace.create({ data: { name: "activated" } });
   const create = async (name: string, label: string, extra: Record<string, unknown>) => {
@@ -896,27 +925,24 @@ test("activated reaches opted-in modules once per version and again when a modul
     const hash = await installTestModuleVersion({ db, dataDir }, module, manifest, label);
     return { ...module, activeHash: hash };
   };
-  const web = await create("web", "w1", {}), app = await create("app", "a1", { activated: true, uses: ["web.*"] });
-  const wildcard = await create("wildcard", "all1", { activated: true, uses: ["*"] });
+  const web = await create("web", "w1", {}), app = await create("app", "a1", { requires: { "kernel.lifecycle": "^1.1.0" }, register: true, uses: ["web.*"] });
+  const wildcard = await create("wildcard", "all1", { requires: { "kernel.lifecycle": "^1.1.0" }, register: true, uses: ["*"] });
   await create("quiet", "q1", { uses: ["web.page-set"] });
   const seen: string[] = [];
-  const peer = testModuleProcess(async (event, _call, input) => { if (event.trigger.kind === "activated") seen.push(input.codeDir.split("/").at(-1)!); return {}; });
-  const ports: StewardPorts = { db, dataDir, now: () => new Date("2026-11-02T12:00:00Z"), publicUrl: null, sandbox: { available: true, isolated: true, startModule: peer.startModule } };
+  const peer = testModuleProcess(async (event, _call, input) => { if (event.trigger.kind === "register") seen.push(input.codeDir.split("/").at(-1)!); return {}; });
+  const ports: StewardPorts = { db, dataDir, now: () => new Date("2026-11-02T12:00:00Z"), publicUrl: null, sandbox: { available: true, startModule: peer.startModule } };
   const supervisor = createModuleSupervisor(ports);
   cleanups.push(async () => { await supervisor.stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   await supervisor.reconcile(); await until(() => seen.length === 2);
   await supervisor.reconcile(); await Bun.sleep(50);
   expect(seen).toEqual([app.activeHash, wildcard.activeHash]);
   // web changes version: the app that uses it hears again; the module that did not opt in never does.
-  const webV2 = await installTestModuleVersion({ db, dataDir }, web, moduleManifestSchema.parse((await db.moduleVersion.findFirstOrThrow({ where: { moduleId: web.id } })).manifest), "w2");
+  await installTestModuleVersion({ db, dataDir }, web, moduleManifestSchema.parse((await db.moduleVersion.findFirstOrThrow({ where: { moduleId: web.id } })).manifest), "w2");
   await supervisor.reconcile(); await until(() => seen.length === 3);
   expect(seen).toEqual([app.activeHash, wildcard.activeHash, app.activeHash]);
-  const recorded = async () => JSON.parse(await Bun.file(join(dataDir, "platform/activated.json")).text().catch(() => "{}"));
-  await until(async () => (await recorded())[app.id] === `${app.activeHash} web@${webV2}`);
-  expect(await recorded()).toEqual({ [app.id]: `${app.activeHash} web@${webV2}`, [wildcard.id]: wildcard.activeHash });
 });
 
-test("[KERNEL-205] dependency registration waits for the old process to stop before delivering activated", async () => {
+test("[KERNEL-205] dependency registration waits for the old process to stop before delivering register", async () => {
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp("/tmp/cms-activation-switch-");
   const workspace = await db.workspace.create({ data: { name: "activation-switch" } });
   const create = async (name: string, label: string, extra: Record<string, unknown>) => {
@@ -929,13 +955,13 @@ test("[KERNEL-205] dependency registration waits for the old process to stop bef
     { name: "page-set", description: "Register a page", parameters: { type: "object", properties: {} }, output: {} },
     { name: "hold", description: "Hold an in-flight request", parameters: { type: "object", properties: {} }, output: {} },
   ] });
-  const app = await create("app", "a1", { activated: true, uses: ["web.page-set"] });
+  await create("app", "a1", { requires: { "kernel.lifecycle": "^1.1.0" }, register: true, uses: ["web.page-set"] });
   let pageSets = 0, activations = 0, release!: () => void, markHold!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; }), holdEntered = new Promise<void>(resolve => { markHold = resolve; });
   const peer = testModuleProcess(async (event, call, input) => {
     if (input.identity.name === "web" && event.trigger.kind === "tool" && event.trigger.id === "page-set") { pageSets++; return {}; }
     if (input.identity.name === "web" && event.trigger.kind === "tool" && event.trigger.id === "hold") { markHold(); await gate; return {}; }
-    if (input.identity.name === "app" && event.trigger.kind === "activated") {
+    if (input.identity.name === "app" && event.trigger.kind === "register") {
       activations++;
       const response = await call("call", { target: "web.page-set", args: {}, mode: "sync", reply: false });
       if (response && typeof response === "object" && "error" in response) throw new Error("web.page-set failed");
@@ -943,13 +969,12 @@ test("[KERNEL-205] dependency registration waits for the old process to stop bef
     return {};
   }, undefined, { deferExit: true });
   const ports: StewardPorts = { db, dataDir, now: () => new Date("2026-12-13T12:00:00Z"), publicUrl: null,
-    sandbox: { available: true, isolated: true, startModule: peer.startModule } };
+    sandbox: { available: true, startModule: peer.startModule } };
   const supervisor = moduleSupervisor(ports);
   cleanups.push(async () => { release(); await supervisor.stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   try {
     await supervisor.reconcile();
-    const file = Bun.file(join(dataDir, "platform/activated.json"));
-    await until(async () => pageSets === 1 && (await file.exists()) && JSON.parse(await file.text())[app.id] === `${app.activeHash} web@${web.activeHash}`);
+    await until(() => pageSets === 1);
 
     const held = supervisor.deliver(web.id, web.activeHash!, { ...event, trigger: { kind: "tool", id: "hold", args: {}, caller: { kind: "owner", via: null }, firedAt: ports.now().toISOString() } });
     await holdEntered;
@@ -972,7 +997,7 @@ test("[KERNEL-205] dependency registration waits for the old process to stop bef
     expect(pageSets).toBe(1);
     expect(peer.processes.filter(process => process.input.identity.name === "web")).toHaveLength(1);
     oldWeb.resolveExit();
-    await until(async () => pageSets === 2 && (await file.exists()) && JSON.parse(await file.text())[app.id] === `${app.activeHash} web@${webV2}`);
+    await until(() => pageSets === 2);
     expect(oldWeb.socket.destroyed).toBe(true);
     expect(activations).toBe(2);
     expect(peer.processes.some(process => process.input.identity.name === "web" && process.input.codeDir.endsWith(webV2))).toBe(true);
@@ -1188,7 +1213,7 @@ test("[KERNEL-016] retirement waiting rejects a cycle back through the app activ
     { name: "page-set", description: "Register a page", parameters: { type: "object", properties: {} }, output: {} },
     { name: "hold", description: "Hold an in-flight request", parameters: { type: "object", properties: {} }, output: {} },
   ] });
-  const app = await create("app", "a1", { activated: true, uses: ["web.page-set"], tools: [
+  const app = await create("app", "a1", { requires: { "kernel.lifecycle": "^1.1.0" }, register: true, uses: ["web.page-set"], tools: [
     { name: "go", description: "go", visibility: ["modules", "owner"], parameters: { type: "object", properties: {} }, output: {} },
   ] });
   let pageSets = 0, activations = 0, cycleCode: string | undefined, pageSetCode: string | undefined, release!: () => void, markHold!: () => void, markCallApp!: () => void;
@@ -1206,7 +1231,7 @@ test("[KERNEL-016] retirement waiting rejects a cycle back through the app activ
         return {};
       }
     }
-    if (input.identity.name === "app" && event.trigger.kind === "activated") {
+    if (input.identity.name === "app" && event.trigger.kind === "register") {
       activations++;
       const response = await call("call", { target: "web.page-set", args: {}, mode: "sync", reply: false });
       if (response && typeof response === "object" && "error" in response) {
@@ -1218,18 +1243,17 @@ test("[KERNEL-016] retirement waiting rejects a cycle back through the app activ
     return {};
   });
   const ports: StewardPorts = { db, dataDir, now: () => new Date("2026-12-13T12:00:00Z"), publicUrl: null,
-    sandbox: { available: true, isolated: true, startModule: peer.startModule } };
+    sandbox: { available: true, startModule: peer.startModule } };
   const supervisor = moduleSupervisor(ports);
   cleanups.push(async () => { release(); await supervisor.stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   try {
     await supervisor.reconcile();
-    const file = Bun.file(join(dataDir, "platform/activated.json"));
-    await until(async () => pageSets === 1 && (await file.exists()) && JSON.parse(await file.text())[app.id] === `${app.activeHash} web@${web.activeHash}`);
+    await until(() => pageSets === 1);
     const held = supervisor.deliver(web.id, web.activeHash!, { ...event, trigger: { kind: "tool", id: "hold", args: {},
       caller: { kind: "owner", via: null }, firedAt: ports.now().toISOString() } });
     await holdEntered;
     const oldWeb = peer.processes.find(process => process.input.identity.name === "web")!;
-    const appV2 = await installTestModuleVersion({ db, dataDir }, app, app.manifest, "a2");
+    await installTestModuleVersion({ db, dataDir }, app, app.manifest, "a2");
     const currentWeb = await db.module.findUniqueOrThrow({ where: { id: web.id } });
     await db.module.update({ where: { id: web.id }, data: { activationId: `${currentWeb.activationId}-next` } });
     await supervisor.reconcile();
@@ -1242,10 +1266,8 @@ test("[KERNEL-016] retirement waiting rejects a cycle back through the app activ
     await until(() => pageSetCode === "cycle" || !!cycleCode?.startsWith("cycle:"));
     if (pageSetCode === "cycle") {
       expect(pageSets).toBe(1);
-      expect(JSON.parse(await file.text())[app.id]).toMatchObject({ status: "unconfirmed", signature: `${appV2} web@${web.activeHash}` });
     } else {
-      await until(async () => pageSets === 2 && (await file.exists()) && JSON.parse(await file.text())[app.id] === `${appV2} web@${web.activeHash}`);
-      expect(JSON.parse(await file.text())[app.id]).toBe(`${appV2} web@${web.activeHash}`);
+      await until(() => pageSets === 2);
     }
     expect(activations).toBe(2);
     await supervisor.stop();
@@ -1268,7 +1290,7 @@ test.each(["handler", "lost", "lost-without-diagnostics"] as const)("unconfirmed
     }
     return {};
   });
-  f.ports.sandbox = { available: true, isolated: true, startModule: peer.startModule };
+  f.ports.sandbox = { available: true, startModule: peer.startModule };
   const logs = spyOn(console, "error").mockImplementation(() => {});
   try {
     await f.supervisor.reconcile();
@@ -1290,7 +1312,10 @@ test.each(["handler", "lost", "lost-without-diagnostics"] as const)("unconfirmed
 
 test("[KERNEL-205] late activation check after an unsent timeout cannot suppress the next announcement", async () => {
   let handled = 0;
-  const f = await fixture({ activated: true, handler: async () => { handled++; return {}; } });
+  const f = await fixture({ activated: true, handler: async event => {
+    if (event.trigger.kind === "activated") handled++;
+    return {};
+  } });
   const modules = await f.db.module.findMany();
   const announcements = new ModuleActivationAnnouncements(f.ports, f.supervisor.deliver.bind(f.supervisor), () => false);
   const lookup = f.db.module.findUniqueOrThrow.bind(f.db.module);
@@ -1315,19 +1340,30 @@ test("[KERNEL-205] late activation check after an unsent timeout cannot suppress
 });
 
 test("activation failures proven unsent remain retryable without recording success", async () => {
-  const f = await fixture({ activated: true });
-  f.ports.sandbox = { available: false, isolated: true };
-  const logs = spyOn(console, "error").mockImplementation(() => {});
-  const failures = () => logs.mock.calls.filter(([line]) => String(line).includes('"event":"activation.failed"')).length;
-  try {
-    for (let pass = 1; pass <= 3; pass++) {
-      f.advance(120_000);
-      await f.supervisor.reconcile(); await until(() => failures() >= pass); await Bun.sleep(20);
-    }
-    const file = Bun.file(join(f.ports.dataDir, "platform", "activated.json"));
-    expect(await file.exists() ? JSON.parse(await file.text())[f.module.id] : undefined).toBeUndefined();
-    expect(failures()).toBe(3);
-  } finally { logs.mockRestore(); }
+  let activations = 0;
+  const f = await fixture({ activated: true, handler: async event => {
+    if (event.trigger.kind === "activated") activations++;
+    return {};
+  } });
+  const sandbox = f.ports.sandbox;
+  f.ports.sandbox = { available: false };
+  const file = Bun.file(join(f.ports.dataDir, "platform", "activated.json"));
+  await f.supervisor.reconcile();
+  await until(() => f.supervisor.idle());
+  expect(f.supervisor.registration(f.module.id, f.hash)).toMatchObject({ state: "retrying" });
+  expect(activations).toBe(0);
+  expect(JSON.parse(await file.text())[f.module.id]).toBeUndefined();
+
+  // Both initialization and registration failed. Restore service before the third failure pauses the module.
+  f.ports.sandbox = sandbox;
+  f.advance(120_000);
+  await f.supervisor.reconcile();
+  await until(() => f.supervisor.idle());
+  expect(activations).toBe(1);
+  expect(JSON.parse(await file.text())[f.module.id]).toBe(f.hash);
+  await f.supervisor.reconcile();
+  await until(() => f.supervisor.idle());
+  expect(activations).toBe(1);
 });
 
 

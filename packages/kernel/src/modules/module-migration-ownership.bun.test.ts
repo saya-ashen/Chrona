@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import * as syncFilesystem from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import * as filesystem from "node:fs/promises";
 import type { Prisma } from "@chrona/db";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
@@ -23,7 +23,7 @@ async function fixture() {
   closes.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspaceId = (await db.workspace.create({ data: { name: "migration" } })).id;
   const now = new Date("2026-11-05T12:00:00Z");
-  const ports: StewardPorts = { db, dataDir, now: () => now, publicUrl: null, sandbox: { available: true, isolated: false, runModule: async input => {
+  const ports: StewardPorts = { db, dataDir, now: () => now, publicUrl: null, sandbox: { available: true, runModule: async input => {
     await writeFile(join(input.dataDir, "state"), "migrated");
     return { status: "succeeded", exitCode: 0, output: "", error: null };
   } } };
@@ -160,7 +160,7 @@ test("failed in-lock data restoration retains old data for crash recovery and re
   f.db.$transaction = ((work: (tx: Prisma.TransactionClient) => Promise<unknown>) => transaction(tx => work(beforeActivation(tx, f.version.hash, async () => { throw new Error("synthetic activation failure"); })))) as typeof f.db.$transaction;
   const rename = syncFilesystem.renameSync;
   const broken = spyOn(syncFilesystem, "renameSync").mockImplementation((from, to) => {
-    if (String(from).endsWith("/old")) throw new Error("synthetic recovery failure");
+    if (basename(String(from)) === "old") throw new Error("synthetic recovery failure");
     return rename(from, to);
   });
   try {
@@ -172,7 +172,7 @@ test("failed in-lock data restoration retains old data for crash recovery and re
   expect(await readFile(join(f.live, "state"), "utf8")).toBe("original");
   expect(await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).toMatchObject({ status: "active", activeHash: "old" });
 });
-test.each(["immediate compensation", "failed restore", "failed transaction"] as const)("interrupted backup publication preserves the snapshot: %s", async recovery => {
+test.each(["immediate compensation", "failed restore", "failed transaction"] as const)("[KERNEL-101] interrupted backup publication preserves the snapshot: %s", async recovery => {
   const f = await fixture();
   const snapshot = join(f.context.platform, "snapshots", f.module.id, "schema-1");
   await mkdir(snapshot, { recursive: true });
@@ -180,7 +180,7 @@ test.each(["immediate compensation", "failed restore", "failed transaction"] as 
   await f.start();
   const rename = syncFilesystem.renameSync;
   const broken = spyOn(syncFilesystem, "renameSync").mockImplementation((from, to) => {
-    if (to === snapshot && (String(from).endsWith("/backup") || recovery === "failed restore")) throw new Error("interrupted snapshot publication");
+    if (to === snapshot && (basename(String(from)) === "backup" || recovery === "failed restore")) throw new Error("interrupted snapshot publication");
     return rename(from, to);
   });
   const transaction = f.db.$transaction.bind(f.db);
@@ -192,7 +192,10 @@ test.each(["immediate compensation", "failed restore", "failed transaction"] as 
   try {
     const migration = migrateData(f.context, f.prepared, "activate");
     if (recovery === "failed restore") await expect(migration).rejects.toBeInstanceOf(AggregateError);
-    else if (recovery === "failed transaction") await expect(migration).rejects.toThrow("cannot start compensation");
+    else if (recovery === "failed transaction") await expect(migration).rejects.toMatchObject({
+      name: "AggregateError", cause: { message: "cannot start compensation" },
+      errors: [{ message: "interrupted snapshot publication" }, { message: "cannot start compensation" }],
+    });
     else await migration;
   } finally { broken.mockRestore(); }
   if (recovery !== "immediate compensation") await recoverMigrations(f.context, new Date(f.now.getTime() + 16 * 60_000));

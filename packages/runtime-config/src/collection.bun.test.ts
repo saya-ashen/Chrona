@@ -1,14 +1,45 @@
 import { expect, test } from "bun:test";
-import { declaredSettings, moduleSettingsSchema, resolveSettings } from "@chrona/contracts/steward";
+import { z } from "zod";
+import { declaredSettings, moduleSettingsSchema, resolveSettings, settingValue } from "@chrona/contracts/steward";
 import { evaluateDeclarations, managedReplacement, moduleSource, settingSources } from "./declarations";
 import { planConfiguration } from "./plan";
 
 const schema = moduleSettingsSchema.parse({ nodes: {
-  type: "collection", scope: "module", description: "Nodes", apply: "reload", default: [], max: 2, itemKey: "id",
-  fields: { id: { type: "string", format: "slug" }, url: { type: "string", format: "http-url" },
-    enabled: { type: "boolean" }, policy: { type: "string", optional: true, choices: ["manual", "idle"] } },
+  title: "Nodes", scope: "module", description: "Nodes", apply: "reload", itemKey: "id",
+  schema: { type: "array", default: [], maxItems: 2, items: { type: "object", additionalProperties: false,
+    required: ["id", "url", "enabled"], properties: { id: { type: "string", pattern: "^[a-z][a-z0-9-]*$" },
+      url: { type: "string", pattern: "^https?://[^?#]+$" }, enabled: { type: "boolean" }, policy: { type: "string", enum: ["manual", "idle"] } } } },
 } });
 const row = { id: "one", url: "https://example.org", enabled: true };
+
+test("[CONFIG-005] fixed objects preserve dotted keys and validate disjoint lists during planning", () => {
+  const group = z.strictObject({ order: z.array(z.string().min(1)).optional(), disabled: z.array(z.string()).optional() })
+    .meta({ "x-chrona-disjoint-lists": ["order", "disabled"] });
+  const shape = z.strictObject({ slots: z.strictObject({ "example.card": group.optional() }).optional(), visible: z.boolean().optional() }).default({});
+  const settings = moduleSettingsSchema.parse({ display: { title: "Display", description: "Display", scope: "module", apply: "reload",
+    schema: JSON.parse(JSON.stringify(z.toJSONSchema(shape, { io: "input" }))) } });
+  const hash = "a".repeat(64);
+  const catalog = { platform: "linux-x64", lock: { demo: hash }, releases: [{ name: "demo", hash, version: "1.0.0", settings }], active: {} };
+  const plan = (card: object) => planConfiguration({ modules: { demo: { display: { slots: { "example.card": card } } } } }, catalog, hash);
+  expect(resolveSettings(settings, {})).toEqual({ display: {} });
+  expect(plan({ order: [] }).settings.demo).toEqual({ display: { slots: { "example.card": { order: [] } } } });
+  expect(plan({ order: ["b", "a"], disabled: ["c"] }).settings.demo).toEqual({ display: { slots: { "example.card": { order: ["b", "a"], disabled: ["c"] } } } });
+  for (const [card, suffix] of [[{ order: ["a", "a"] }, "order[1]"], [{ disabled: ["a", "a"] }, "disabled[1]"],
+    [{ order: ["a"], disabled: ["a"] }, "disabled[0]"], [{ order: [1] }, "order[0]"], [{ order: [""] }, "order[0]"]] as const) {
+    expect(() => plan(card)).toThrow(`settings.display.slots.example.card.${suffix}`);
+  }
+  expect(() => plan({ extra: [] })).toThrow(/settings.display.slots.example.card.*extra/);
+  expect(() => resolveSettings(settings, { display: { slots: { example: {} } } })).toThrow(/slots.*example/);
+  const snapshot = { sources: { "chrona.config.ts": 'const visible = true; export default {modules:{demo:{display:{visible, slots:{"example.card":{order:["a"]}}}}}}' } };
+  const { revision } = evaluateDeclarations(snapshot);
+  const write = (visible: boolean) => managedReplacement(snapshot, revision, { name: "demo",
+    settings: { display: { visible, slots: { "example.card": { disabled: [] } } } } });
+  expect(() => write(false)).toThrow(/read-only/);
+  expect(write(true).sources["chrona.config.ts"]).toContain("display:{visible,");
+  for (const invalid of [null, [1], { a: null }, { a: [1] }, { a: { constructor: true } }, { a: { ["__proto__"]: true } }, [{ id: "x", data: {} }]]) {
+    expect(settingValue.safeParse(invalid).success).toBe(false);
+  }
+});
 
 test("[KERNEL-250] JSON Schema applies defaults to matching rows without changing explicit source values", () => {
   const settings = moduleSettingsSchema.parse({ nodes: { title: "Nodes", description: "Nodes", scope: "module", apply: "reload", itemKey: "id",
@@ -38,10 +69,9 @@ test("[KERNEL-250] flat dictionary write keeps a derived sibling and forbids rem
   expect(planConfiguration(evaluateDeclarations(snapshot).result.systemConfig, catalog, revision).settings.demo).toEqual({ nodes: [row] });
 });
 
-test("[KERNEL-250] old business enabled cannot replace platform enabled; escaped keys retain their origin", () => {
+test("[KERNEL-250] escaped keys retain their origin", () => {
   const path = "modules/demo.ts", entry = "export default { modules: managedModules() }";
-  const snapshot = { managed: { demo: path }, sources: { [path]: moduleSource({ enabled: true, settings: { enabled: false } }), "chrona.config.ts": entry } };
-  expect(evaluateDeclarations(snapshot).result.systemConfig).toMatchObject({ modules: { demo: { enabled: true, settings: { enabled: false } } } });
+  const snapshot = { managed: { demo: path }, sources: { [path]: moduleSource({ enabled: true }), "chrona.config.ts": entry } };
   snapshot.sources[path] = 'const url = "https://example.org"; export default { nodes: { "o\\u006ee": { url, enabled: true } } }';
   expect(settingSources(snapshot, ["nodes"], "demo").nodes).toMatchObject({ rows: { one: { url: { kind: "expression" } } } });
 });
@@ -56,7 +86,7 @@ test("[KERNEL-249] collection rows reject ambiguous identities, undeclared field
 
 test("[KERNEL-249] structured writeback preserves other declarations and equivalent rows do not reload", () => {
   const entry = "chrona.config.ts";
-  const snapshot = { sources: { [entry]: "export const systemConfig = {modules: {demo: { /* keep */ enabled: true }}};" } };
+  const snapshot = { sources: { [entry]: "export default {modules: {demo: { /* keep */ enabled: true }}};" } };
   const { revision } = evaluateDeclarations(snapshot);
   const edited = managedReplacement(snapshot, revision, { name: "demo", settings: { nodes: [row] } });
   expect(edited.sources[entry]).toContain("/* keep */");

@@ -183,7 +183,7 @@ localTest("trusted local SDK exchanges calls and cancellation ends its process g
   const dataDir = join(root, "data"), codeDir = join(root, "platform", "store", "v1");
   await mkdir(dataDir); await mkdir(codeDir, { recursive: true });
   const plain = createScriptSandbox({ dataDir: root });
-  expect(plain.health).toEqual({ available: true, isolated: false });
+  expect(plain.health).toEqual({ available: true });
   const channel = await createModuleChannel({ onCall: async call => ({ id: call.id, result: { callId: "c1", status: "queued" } }) });
   let handle: ReturnType<typeof plain.startModule> | undefined;
   try {

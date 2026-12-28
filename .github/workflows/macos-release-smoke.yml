@@ -44,7 +44,6 @@ jobs:
       - name: Build native macOS binary
         env:
           CHRONA_SETUP_WEB_COMMIT: ${{ vars.CHRONA_SETUP_WEB_COMMIT }}
-          CHRONA_SETUP_STORE_COMMIT: ${{ vars.CHRONA_SETUP_STORE_COMMIT }}
           CHRONA_SETUP_CHAT_COMMIT: ${{ vars.CHRONA_SETUP_CHAT_COMMIT }}
           CHRONA_SETUP_DIRECT_COMMIT: ${{ vars.CHRONA_SETUP_DIRECT_COMMIT }}
           CHRONA_SETUP_AUTHOR_COMMIT: ${{ vars.CHRONA_SETUP_AUTHOR_COMMIT }}

@@ -1,6 +1,6 @@
 import { evaluateDeclarations } from "@chrona/runtime-config/declarations";
 import { systemSelection } from "@chrona/runtime-config/plan";
-import { readRepository, repositoryAt, matchingEntry, withEntry } from "@chrona/runtime-config/repository";
+import { repositoryEnvelopeAt, repositoryEntries, repositoryAt, matchingEntry, withEntry } from "@chrona/runtime-config/repository";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { currentRelease, storedConfiguration } from "./generation-store";
 import { snapshotModuleMaterial } from "./module-artifacts";
@@ -10,16 +10,20 @@ type Config = ReturnType<typeof systemSelection.parse>;
 async function sourceItems(config: Config, root: string, source: string, requested?: string) {
   const repo = repositoryAt(root, config, source);
   if (!repo) return [];
-  const index = await readRepository(repo), items = [];
+  const index = await repositoryEnvelopeAt(repo), items = [];
   const defaultName = config.defaultSource ?? "official";
-  for (const [name, entries] of Object.entries(index.modules)) {
+  for (const [name, raw] of Object.entries(index.modules)) {
     const spec: Partial<Config["modules"][string]> = Object.hasOwn(config.modules, name) ? config.modules[name]! : {};
     if ((requested && requested !== name) || (spec.source ?? defaultName) !== source) continue;
-    const entry = matchingEntry(entries, spec.version);
-    if (!entry) continue;
-    const manifest = moduleManifestSchema.parse(entry.manifest);
-    if (manifest.name !== name || manifest.version !== entry.version) throw new Error("Repository declaration mismatch for " + name);
-    items.push({ name, source, repo, entry });
+    try {
+      const entry = matchingEntry(repositoryEntries(name, raw), spec.version);
+      if (!entry) continue;
+      moduleManifestSchema.parse(entry.manifest);
+      items.push({ name, source, repo, entry });
+    } catch (error) {
+      if (requested) throw error;
+      console.error(JSON.stringify({ component: "module-repository", event: "invalid_application", source, name, reason: String(error) }));
+    }
   }
   return items;
 }

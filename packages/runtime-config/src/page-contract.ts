@@ -25,6 +25,12 @@ function imports(file: File, scanner: Bun.Transpiler) {
   if (statements.length !== references.length) throw new Error("Cannot account for every runtime import");
   return statements.flatMap(names);
 }
+export function modulePageContract(manifest: { name: string; uses: string[] }, files: File[]) {
+  const web = manifest.name === "web";
+  if (!web && !manifest.uses.includes("web.page-set")) return {};
+  try { return pageContract(web, files); }
+  catch { return web ? {} : { sdk: { web: [] }, unverifiedSdk: true }; }
+}
 export function pageContract(provider: boolean, files: File[]) {
   const scanner = new Bun.Transpiler({ loader: "js" });
   if (provider) {

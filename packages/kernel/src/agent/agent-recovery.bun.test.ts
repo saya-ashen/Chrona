@@ -29,7 +29,7 @@ test.each(["unknown", "confirmed", "rotation"] as const)("restart reconciles per
     calls.push(id);
     return { result: { operationId: String(args.operationId), outcome: confirmed ? { outcome: "finished", sessionId: "continued", error: null } : null, failure: !confirmed } };
   });
-  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, isolated: false, startModule: peer.startModule } };
+  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, startModule: peer.startModule } };
   cleanups.push(() => moduleSupervisor(ports).stop());
   const application = await db.module.create({ data: { workspaceId: workspace.id, name: "entry" } });
   const hash = await installTestModuleVersion(ports, application, { manifestVersion: 1, version: "0.1.0", name: application.name, entry: "index.ts", keepAlive: true, effects: [], uses: ["agent.run"], tests: ["test.ts"] });

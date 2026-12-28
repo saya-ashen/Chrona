@@ -20,11 +20,14 @@ export function publications(): Publication[] {
   } finally { db.close(); }
 }
 
+export function publicationStatus(rows = publications()) {
+  return rows.map(({ id, createdAt, active }) => ({ operationId: id, createdAt, active: !!active }));
+}
 export function rollbackTarget(rows: Publication[], id?: string) {
   const current = rows.find(row => row.active);
   // Reactivation leaves the predecessor of the first publication unchanged.
-  const target = id ?? rows.findLast(row => row.generationId === current?.generationId)?.previousId;
-  const row = rows.find(item => item.generationId === target);
-  if (!row) throw new Error("No matching previous generation");
+  const target = rows.findLast(row => row.generationId === current?.generationId)?.previousId;
+  const row = rows.find(item => id ? item.id === id : item.generationId === target);
+  if (!row) throw new Error("No matching previous publication");
   return row;
 }

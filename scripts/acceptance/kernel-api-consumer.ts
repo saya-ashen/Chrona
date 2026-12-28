@@ -24,16 +24,39 @@ type Call = (caller: "owner" | "ordinary", target: unknown, args?: object, optio
 async function verifyManagedSettings(call: Call) {
   assert.equal((await call("ordinary", "settings.update", { timezone: "UTC" })).error?.code, "forbidden");
   assert.equal((await call("owner", "settings.update", { timezone: "UTC" })).error?.code, "conflict");
-  const current = record(object(await call("owner", "modules.compatibility", { currentGeneration: true })).generation);
-  const generation = { baseline: current.baseline, revision: record(current.last).revision, kernel: { timezone: "UTC" } };
-  const plan = record(object(await call("owner", "modules.compatibility", { generation })).generation);
-  ok(await call("owner", "modules.switch", { generation, planId: plan.planId }, { key: "timezone" }));
+  const { revision, baseline } = object(await call("owner", "config.read"));
+  const patch = { baseline, revision, kernel: { timezone: "UTC" } };
+  const plan = record(object(await call("owner", "config.preview", patch)).plan);
+  ok(await call("owner", "config.apply", { ...patch, planId: plan.planId }, { key: "timezone" }));
   assert.equal(object(await call("owner", "settings.get")).timezone, "UTC");
   assert.equal((await call("owner", "settings.update", { settings: "{}" })).error?.code, "invalid");
 }
 
+async function verifyPause(harness: ConsumerHarness, call: Call) {
+  const moduleId = harness.target.moduleId;
+  assert.equal((await call("owner", "modules.disable", { moduleId })).error?.code, "not_found");
+  const { revision, baseline } = object(await call("owner", "config.read"));
+  const { name } = object(await call("owner", "modules.describe", { moduleId }));
+  const change = { name, replacement: "export default { enabled: false };" };
+  const draft = { revision, baseline, change };
+  const { planId } = record(object(await call("owner", "config.preview", draft)).plan);
+  const target = "config.apply", key = "pause-fixture", args = { ...draft, planId };
+  await harness.loseReply("owner", { target, args, options: { key } });
+  const receiptForPause = async () => object(await harness.request("owner", { status: { target, key } }));
+  const paused = await receiptForPause();
+  assert.equal(paused.status, "succeeded");
+  assert.equal(record(paused.output).planId, planId);
+  assert.equal((await call("owner", target, { ...args, planId: "0".repeat(64) }, { key })).error?.code, "conflict");
+  await harness.restart();
+  assert.deepEqual(await receiptForPause(), paused);
+  assert.equal(object(await call("owner", "modules.describe", { moduleId })).status, "paused");
+}
+
 export async function verifyKernelConsumer(harness: ConsumerHarness) {
-  const call: Call = (caller, target, args = {}, options = {}) => harness.request(caller, { target, args, options });
+  const call: Call = async (caller, target, args = {}, options = {}) => {
+    const reply = await harness.request(caller, { target, args, options });
+    return reply.error ? { ...reply, target } : reply;
+  };
   const list = page(await call("owner", "modules.list", { limit: 1 }));
   assert.equal(list.items.length, 1); assert.equal(typeof list.nextCursor, "string");
   const next = page(await call("owner", "modules.list", { limit: 1, cursor: list.nextCursor }));
@@ -68,13 +91,6 @@ export async function verifyKernelConsumer(harness: ConsumerHarness) {
   assert.equal(page(await call("ordinary", "timers.list")).items[0]!.id, "review");
   ok(await call("ordinary", "timers.cancel", { id: "review" }, { key: "timer-stop" }));
   assert.equal(page(await call("ordinary", "timers.list")).items[0]!.status, "cancelled");
-  const pause = { moduleId: harness.target.moduleId, reason: "consumer explicitly pauses fixture" };
-  assert.equal((await call("owner", "modules.disable", pause)).error?.code, "invalid");
-  const operation = object(await call("owner", "modules.disable", pause, { key: "pause-fixture" }));
-  assert.equal(operation.status, "done");
-  assert.deepEqual(ok(await call("owner", "modules.operation", { moduleId: pause.moduleId, action: "disable", key: "pause-fixture" })), operation);
-  assert.equal((await call("owner", "modules.disable", { ...pause, reason: "different" }, { key: "pause-fixture" })).error?.code, "conflict");
-  await harness.restart();
-  assert.deepEqual(ok(await call("owner", "modules.operation", { moduleId: pause.moduleId, action: "disable", key: "pause-fixture" })), operation);
+  await verifyPause(harness, call);
   return { pagination: true, authority: true, durableReceipts: true, timerOwnership: true, restart: true, secrets: true, lifecycle: true };
 }

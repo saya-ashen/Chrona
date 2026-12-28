@@ -192,7 +192,7 @@ export function createScriptSandbox({ executionMode = "trusted-local", dataDir, 
   }
   const supervision = processCapability({ helperPath: processHelper });
   return {
-    health: { available: supervision.available, isolated: false },
+    health: { available: supervision.available },
     isolatedTrial: process.platform === "linux" && !!Bun.which("bwrap"),
     supervision,
     startModule({ trial, stateless, codeDir, dataDir: moduleData, contentDir, env, entry, ipcEndpoint, ipcToken, identity, workspaceId }: {

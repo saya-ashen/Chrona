@@ -1,6 +1,7 @@
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { readFile, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { requireModuleSource } from "@chrona/runtime-config/declarations";
 import { standardInputs, moduleDeclaration } from "@chrona/runtime-config/plan";
 import { buildProcess, copyInputs } from "./build-process";
 import { preparedBunInputs } from "./bun-dependencies";
@@ -19,7 +20,8 @@ export async function buildDeclaration(root: string, cache?: string) {
   try {
     const project = join(home, "project"), inputs = standardInputs(root);
     const revision = await copyInputs(await realpath(root), project, inputs);
-    for (const file of ["storage.config.ts", "settings.config.ts", "build.config.ts"]) {
+    requireModuleSource(await readFile(join(project, "module.config.ts"), "utf8"));
+    for (const file of ["module.json", "meta.json", "chrona-material.json", "storage.config.ts", "settings.config.ts", "build.config.ts"]) {
       if (inputs.includes(file)) throw new Error("Conflicting " + file + " and module.config.ts sources");
     }
     await writeFile(join(project, ".chrona-compile.ts"), String(compiler), { flag: "wx" });
@@ -28,6 +30,6 @@ export async function buildDeclaration(root: string, cache?: string) {
     if (!deps) throw new Error("Declare zod in package.json and prepare the locked dependencies");
     await builder.dependencies(deps.path);
     const json = await builder.run("bun", ["--no-install", "-e", emit], 2 ** 20);
-    return { declaration: moduleDeclaration({ moduleConfig: JSON.parse(json) }, inputs), revision };
+    return { declaration: moduleDeclaration(JSON.parse(json), inputs), revision };
   } finally { await rm(home, { recursive: true, force: true }); }
 }

@@ -10,7 +10,7 @@ test("Chrona retains its local commands and explicit start options", async () =>
   const starts: StartCommandOptions[] = [];
   const program = createProgram({ startServer: async options => { starts.push(options); } });
   expect(program.commands.map(command => command.name())).toEqual(["start", "inspect", "source", "apply", "install", "update", "kernel", "status", "logs", "stop", "restart",
-    "setup", "service", "backup", "restore", "doctor", "config", "init", "remove", "enable", "disable", "rollback", "package", "admin", "generation"]);
+    "setup", "service", "backup", "restore", "doctor", "config", "init", "rollback", "package", "admin"]);
   await program.parseAsync(["start", "--host", "0.0.0.0", "--port", "4310", "--no-open"], { from: "user" });
   expect(starts).toEqual([{ host: "0.0.0.0", port: "4310", open: false }]);
 });

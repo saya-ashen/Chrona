@@ -10,19 +10,17 @@ export function isKernelOnlyTool(tool: RoutedTool) {
   return tool.visibility.includes("kernel") && !tool.visibility.some(audience => audience !== "kernel");
 }
 
-function canAccessStore(target: string, caller: string) { return target !== "store" || caller === "web"; }
-
 /** Reuse the active caller's manifest within one discovery operation. */
 export async function discoveryAdmission(db: StewardPorts["db"] | Prisma.TransactionClient, caller: Caller, workspaceId: string) {
   if (caller.kind === "kernel") return (tool: RoutedTool) => tool.visibility.includes("kernel");
-  if (caller.kind === "system") return (tool: RoutedTool, target: Target) => target.name !== "store" && !tool.adminOnly && tool.visibility.includes("modules");
+  if (caller.kind === "system") return (tool: RoutedTool) => !tool.adminOnly && tool.visibility.includes("modules");
   if (caller.kind === "owner") return (tool: RoutedTool) => tool.visibility.includes("owner");
   return moduleAdmission(await currentCallerManifest(db, workspaceId, caller));
 }
 
 export function moduleAdmission(manifest: ModuleManifest | null) {
   return (tool: RoutedTool, target: Target) => {
-    if (!manifest || !canAccessStore(target.name, manifest.name) || isKernelOnlyTool(tool) || (tool.adminOnly && !manifest.admin)) return false;
+    if (!manifest || isKernelOnlyTool(tool) || (tool.adminOnly && !manifest.admin)) return false;
     // This SDK operation binds the caller to a live grant in its handler.
     if (isDelegation(target.id, tool.name)) return true;
     if (tool.contract) {

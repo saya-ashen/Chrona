@@ -35,7 +35,7 @@ ${interruption ? `await writeFile(path, "partial");\nprocess.exit(${migrationCra
 }
 
 function migrationSandbox(journal: string, interruption?: "script partial"): NonNullable<StewardPorts["sandbox"]> {
-  return { available: true, isolated: false, async runModule(input) {
+  return { available: true, async runModule(input) {
     await appendFile(journal, `${input.entry}\n`);
     const child = Bun.spawn([process.execPath, "--no-install", join(input.codeDir, input.entry), JSON.stringify(input.input)], {
       cwd: input.dataDir, stdin: "ignore", stdout: "pipe", stderr: "pipe",

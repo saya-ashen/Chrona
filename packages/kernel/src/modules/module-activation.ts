@@ -13,14 +13,11 @@ import { activateGenerationIn, activateIn, generationTrial, installedGeneration,
 import { buildManagedChanges } from "./generation-store";
 import { withMaterialPublication } from "./module-artifacts";
 import { ensureVersionMaterial } from "./module-source";
-import { migrateData, shareActivation, type MigrationTarget } from "./module-migration";
+import { migrateData, shareActivation, type MigrationTarget, type PreparedMigration } from "./module-migration";
 import { assertCandidateVersionIn, setCandidateSetStateIn } from "./module-candidate-records";
 import { removeApproved } from "./module-remove";
 import { moduleRemovePayloadSchema } from "./module-remove-payload";
 import { assertExternalModule } from "./module-identity";
-import { assertExactReleaseUpdateIn } from "./module-exact-release";
-import type { BuildReport } from "./module-context";
-import { completeApprovedOperations, completeApprovedOperationsIn } from "./module-operation-result";
 
 /** Setup approves each checked input before using its SDK. Nothing runs until the complete target is published. */
 export async function approveInitialGit(context: ModuleContext, version: ModuleVersion) {
@@ -70,7 +67,7 @@ async function prepareApproved(context: ModuleContext, tx: Prisma.TransactionCli
   await checkApproval(context, tx, action, module.id);
   if (module.activeHash === hash) return null;
   const version = await approvedVersion(tx, moduleId, hash);
-  const receipt = await approvedCandidate(context, tx, action, { module, version });
+  const receipt = await approvedCandidate(context, tx, action, version);
   await assertDynamicModuleActivation(tx, context.workspaceId, moduleId);
   const staged = (version.intent as Prisma.JsonObject).prepare;
   const manifest = moduleManifestSchema.parse(version.manifest), from = module.dataSchema, to = manifest.data.schema;
@@ -94,14 +91,10 @@ export async function activateApprovedIn(context: ModuleContext, tx: Prisma.Tran
 export async function onApproved(context: ModuleContext, action: ApprovedAction) {
   const payload = action.payload as Prisma.JsonObject | null;
   if (typeof payload?.moduleId !== "string" || (payload.kind !== "activate_module" && payload.kind !== "module_remove")) {
-    return finishApproval(context, action);
+    return applyApproved(context, action);
   }
   const key = JSON.stringify([action.workspaceId, action.approvalId, action.payload]);
-  return shareActivation(context, payload.moduleId, key, () => finishApproval(context, action));
-}
-async function finishApproval(context: ModuleContext, action: ApprovedAction) {
-  await applyApproved(context, action);
-  await completeApprovedOperations(context.ports, context.workspaceId, action.approvalId);
+  return shareActivation(context, payload.moduleId, key, () => applyApproved(context, action));
 }
 async function applyApproved(context: ModuleContext, action: ApprovedAction) {
   const approval = await context.db.approval.findFirst({ where: { id: action.approvalId, workspaceId: context.workspaceId, status: "approved" } });
@@ -119,13 +112,12 @@ async function applyApproved(context: ModuleContext, action: ApprovedAction) {
       return;
     }
     const version = await approvedVersion(context.db, module.id, target.hash);
-    await approvedCandidate(context, context.db, action, { module, version });
+    await approvedCandidate(context, context.db, action, version);
     await ensureVersionMaterial(context, version);
   }
   const prepared = await context.db.$transaction(tx => activateApprovedIn(context, tx, action));
   if (!prepared) return;
-  await migrateData(context, prepared, "activate", undefined, tx => completeApprovedOperationsIn(tx,
-    context.workspaceId, action.approvalId));
+  await migrateData(context, prepared, "activate");
 }
 async function requestRestore(context: ModuleContext, module: { id: string; name: string }, hash: string, schema: number, target: MigrationTarget) {
   const moduleId = module.id, snapshot = snapshotAt(context, moduleId, schema);
@@ -139,62 +131,68 @@ async function requestRestore(context: ModuleContext, module: { id: string; name
 }
 
 /** Only a reviewed offline switch can change a data schema. Plain historical activation never enters here. */
-export async function migrateApprovedData(context: ModuleContext, name: string, target: MigrationTarget, restore?: Restore & { hash: string }) {
+export async function migrateApprovedData(context: ModuleContext, name: string | string[], target: MigrationTarget, restore?: Restore & { hash: string }) {
+  const names = typeof name === "string" ? [name] : name;
+  if (!names.length || (restore && names.length !== 1)) throw new StewardError("conflict", "Restore one application at a time");
   const { manifest: generation, trial } = await generationTrial(context, target.generationId);
-  const member = generation.selected.find(item => item.name === name);
-  if (!member) throw new StewardError("conflict", "Expected a selected application for migration");
-  const prepared = await withMaterialPublication(context.platform, () => prepareDataChange(context, name, member.hash, target, { restore, trial }));
-  if ("status" in prepared) return prepared;
-  const publication = await migrateData(context, { ...prepared, target, trial }, "rollback", restore);
+  const batch = await withMaterialPublication(context.platform, async () => {
+    const changes = [];
+    for (const name of names) {
+      const member = generation.selected.find(item => item.name === name);
+      if (!member) throw new StewardError("conflict", "Expected a selected application for migration");
+      changes.push(await prepareDataChange(context, name, member.hash, restore));
+    }
+    const pending = changes.filter(change => !change.empty);
+    const downgrade = pending.find(change => change.to < change.from);
+    if (downgrade && names.length !== 1) throw new StewardError("conflict", "Restore one application at a time with data loss approval");
+    const now = context.now();
+    const migrations = await context.db.$transaction(async tx => {
+      const state = await installedGeneration(tx, context.workspaceId);
+      if (state.baseline !== target.baseline) throw new StewardError("conflict", "Installed generation changed");
+      const prepared: PreparedMigration[] = [];
+      for (const change of pending) {
+        const { module, version, from, to } = change;
+        if (!restore) {
+          await assertExecutionModuleIdle(tx, module.id);
+          await tx.module.update({ where: { id: module.id }, data: { executionFenceAt: now } });
+          if (downgrade) break;
+        }
+        const startedAt = await startMigration(context, tx, module.id, version.hash, { from, to });
+        prepared.push({ ...change, startedAt });
+      }
+      return prepared;
+    });
+    if (downgrade && !restore) return requestRestore({ ...context, now: () => now }, downgrade.module, downgrade.version.hash, downgrade.to, target);
+    return { migrations, target, trial, moduleIds: changes.map(change => change.module.id) };
+  });
+  if ("status" in batch) return batch;
+  const publication = await migrateData(context, batch, "rollback", restore);
   if (!publication) throw new StewardError("conflict", "Data restore failed. Previous data and generation preserved");
   const { outcomes: _, ...result } = publication;
   return result;
-}
-async function fenceDataChange(context: ModuleContext, moduleId: string, target: MigrationTarget, now: Date) {
-  await context.db.$transaction(async tx => {
-    const state = await installedGeneration(tx, context.workspaceId);
-    if (state.baseline !== target.baseline) throw new StewardError("conflict", "Installed generation changed");
-    await assertExecutionModuleIdle(tx, moduleId);
-    await tx.module.update({ where: { id: moduleId }, data: { executionFenceAt: now } });
-  });
 }
 function checkRestore(context: ModuleContext, version: ModuleVersion, restore: Restore & { hash: string }, from: number, to: number) {
   if (restore.hash !== version.hash || restore.schema !== to || to >= from || snapshotAt(context, version.moduleId, to) !== restore.snapshotAt) {
     throw new StewardError("conflict", "Module restore snapshot is missing or changed");
   }
 }
-async function prepareDataChange(context: ModuleContext, name: string, hash: string, target: MigrationTarget,
-  { restore, trial }: { restore?: Restore & { hash: string }; trial: Awaited<ReturnType<typeof generationTrial>>["trial"] }) {
+async function prepareDataChange(context: ModuleContext, name: string, hash: string, restore?: Restore & { hash: string }) {
   const { workspaceId, db } = context;
   const version = await db.moduleVersion.findFirstOrThrow({ where: { module: { workspaceId, name }, hash, status: "approved" }, include: { module: true } });
   const { module, moduleId } = version;
   const manifest = moduleManifestSchema.parse(version.manifest), from = module.dataSchema, to = manifest.data.schema;
   if (from === null || from === to) throw new StewardError("conflict", "No data migration required; select a generation instead");
   await ensureVersionMaterial(context, version);
-  if (!restore && await dataEmpty(join(context.platform, "data", moduleId))) {
-    const { generationId, baseline, ...options } = target;
-    const { outcomes: _, ...result } = await db.$transaction(tx => activateGenerationIn(context, tx, generationId,
-      { ...options, trial, admission: { moduleIds: [moduleId] } }, baseline));
-    return result;
-  }
-  if (restore) {
-    checkRestore(context, version, restore, from, to);
-    if ((await installedGeneration(db, workspaceId)).baseline !== target.baseline) throw new StewardError("conflict", "Installed generation changed");
-  } else {
-    const now = context.now();
-    await fenceDataChange(context, moduleId, target, now);
-    if (to < from && module.status !== "migrating") return requestRestore({ ...context, now: () => now }, module, hash, to, target);
-  }
   if (module.status === "migrating") throw new StewardError("conflict", "Module is migrating");
-  const startedAt = await db.$transaction(tx => startMigration(context, tx, moduleId, hash, { from, to }));
-  return { module, version, manifest, from, to, startedAt };
+  if (restore) checkRestore(context, version, restore, from, to);
+  const empty = !restore && await dataEmpty(join(context.platform, "data", moduleId));
+  return { module, version, manifest, from, to, empty };
 }
 
 async function approvedCandidate(context: ModuleContext, tx: Prisma.TransactionClient, action: ApprovedAction,
-  { module, version }: { module: Awaited<ReturnType<typeof requireModule>>; version: Awaited<ReturnType<typeof approvedVersion>> }) {
+  version: Awaited<ReturnType<typeof approvedVersion>>) {
   const receipt = await assertCandidateVersionIn(context, tx, version);
   if (receipt && (receipt.state !== "pending_approval" || receipt.approvalId !== action.approvalId)) throw new StewardError("conflict",
     "Approval does not bind this fixed receipt");
-  await assertExactReleaseUpdateIn(context, tx, module.id, version.report as BuildReport, module);
   return receipt;
 }

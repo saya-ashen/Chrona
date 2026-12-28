@@ -21,7 +21,7 @@ async function fixture() {
   const db = testDb(), dataDir = await mkdtemp(join(tmpdir(), "chrona-reference-"));
   cleanups.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(),
-    sandbox: { available: true, isolated: false, startModule() { throw new Error("Reference must not start a module"); } } };
+    sandbox: { available: true, startModule() { throw new Error("Reference must not start a module"); } } };
   const workspace = await db.workspace.create({ data: { name: "reference" } });
   const owner: Caller = { kind: "owner", via: null };
   const call = async (target: string, raw: Record<string, unknown> = {}, caller: Caller = owner) => {
@@ -68,13 +68,13 @@ test("references expose the current public contracts without runtime execution",
   expect(detailed).toMatchObject({ items: [{ target: "modules.health", inputSchema: expect.any(Object) }] });
   for (const reference of index) expect(reference).not.toHaveProperty("contractHash");
   expect(listSystemModules().find(module => module.name === "modules")!.tools.map(tool => tool.name)).toEqual([
-    "switch", "compatibility", "list", "describe", "tools", "health", "admit", "source", "submit", "receipt", "register", "enable", "disable", "remove", "operation",
+    "compatibility", "list", "describe", "tools", "health", "admit", "source", "receipt", "register",
   ]);
   const diagnostics = listSystemModules().find(module => module.name === "modules")!.tools.find(tool => tool.name === "health")!;
   expect(await f.call("modules.tools", { target: "modules.health" })).toMatchObject({ target: "modules.health",
     inputSchema: { type: "object", properties: { moduleId: { type: "string" } } }, outputSchema: { type: "object" },
     admission: { visibility: diagnostics.visibility, uses: "modules.health" } });
-  for (const target of ["modules.checkout", "modules.propose", "modules.check", "modules.request-group", "modules.settings-get", "modules.settings-set", "modules.catalog", "modules.upstream"]) {
+  for (const target of ["modules.operation", "modules.checkout", "modules.propose", "modules.check", "modules.request-group", "modules.settings-get", "modules.settings-set", "modules.catalog", "modules.upstream"]) {
     await expect(f.call("modules.tools", { target })).rejects.toMatchObject({ code: "not_found" });
   }
   const app = await active(f);
@@ -164,20 +164,6 @@ test("reference source follows the selected approved version without falling bac
   expect(await activeModuleReferences(f.ports, f.workspace.id)).toEqual([]);
   await expect(interfaceReference(f.ports, f.workspace.id, target)).rejects.toMatchObject({ code: "not_found" });
   await expect(interfaceReference(f.ports, f.workspace.id, "target")).rejects.toMatchObject({ code: "not_found" });
-});
-
-test("[KERNEL-063] Store rejects discovery and calls from wildcard applications", async () => {
-  const f = await fixture();
-  const create = async (name: string) => {
-    const app = await f.db.module.create({ data: { workspaceId: f.workspace.id, name, activeHash: "v1" } });
-    const hash = await installTestModuleVersion(f.ports, app, { ...manifest, name, uses: ["*"], admin: true });
-    return { kind: "module" as const, module: name, moduleId: app.id, hash };
-  };
-  const store = await create("store");
-  const other = await create("other"), web = await create("web");
-  await expect(f.call("modules.tools", { target: "store.read" }, other)).rejects.toMatchObject({ code: "not_found" });
-  await expect(f.call("store.read", {}, other)).rejects.toMatchObject({ code: "forbidden" });
-  expect(await f.call("modules.tools", { target: "store.read" }, web)).toMatchObject({ target: { moduleId: store.moduleId, tool: "read" } });
 });
 
 test("discovery stays workspace scoped and honors the current caller admission", async () => {

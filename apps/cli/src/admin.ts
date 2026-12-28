@@ -1,8 +1,5 @@
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { createInterface } from "node:readline/promises";
-import { approveCandidate, openActivation } from "./setup";
 import { serviceLockError } from "./start-server";
 import { PrismaClient } from "@chrona/db/generated/prisma/client";
 import { acquireSqliteRuntimeLock } from "@chrona/db/sqlite-runtime-lock";
@@ -11,76 +8,28 @@ import { createSqliteAdapter } from "@chrona/db";
 import type { SystemLock } from "@chrona/runtime-config/workspace";
 import { configRoot, rememberConfig, resolvePlan } from "./config";
 import { isDeepStrictEqual } from "node:util";
-import { applySettings, configFor, configView, restoreVersion, saveVersion, recoveryTarget,
+import { jointPlan, admitPackage, type JointInput, applySettings, configFor, configView, restoreVersion, saveVersion, recoveryTarget,
   currentRelease, storedConfiguration, installedGeneration,
   generationProgress, trackGeneration, trialPages, generationHistory, generationPreview, moduleContext,
   activateGeneration, buildGeneration, migrateApprovedData, buildPending, createSecrets, createStewardService, rejectionSummary,
-  moduleSupervisor, refreshInstallationReceipts, type StewardPorts } from "@chrona/kernel";
+  moduleSupervisor, type StewardPorts } from "@chrona/kernel";
 import { getChronaDataDir } from "./start-server";
 import { ensurePortableGit } from "./portable-git";
 import { createModuleRuntimePorts } from "@chrona/host";
-import { moduleInstallRequestSchema, moduleVersionHashSchema, type ModuleInstallRequest, type ModuleInstallResult } from "@chrona/contracts/steward";
+import { moduleVersionHashSchema } from "@chrona/contracts/steward";
 
 
-export type AdminCommand = "config-view" | "config-save" | "config-restore" | "active-lock" | "kernel-lock" | "rollback-target" | "submit" | "activate-generation" | "build" | "propose" | "history" | "trial" | "prepare-plan" | "switch" | "generation" | "prepare" | "diagnostics" | "modules" | "catalog" | "install" | "disable" | "enable" |
-  "remove" | "approvals" | "approve" | "reject";
+export type AdminCommand = "config-view" | "config-save" | "config-restore" | "active-lock" | "kernel-lock" | "rollback-target" | "submit" | "activate-generation" | "build" | "propose" | "history" | "trial" | "prepare-plan" | "switch" | "generation" | "prepare" | "diagnostics" | "modules" | "catalog" | "approvals" | "approve" | "reject";
 type AdminApi = ReturnType<ReturnType<typeof createStewardService>["forWorkspace"]>;
-export async function changeModule(db: PrismaClient, api: AdminApi, command: AdminCommand, args: string[]) {
+async function prepareModule(db: PrismaClient, api: AdminApi, args: string[]) {
   const workspaceId = "ws_default";
   if (!args[0]) throw new Error("Module name or id is required");
   const module = await db.module.findFirst({ where: { workspaceId, OR: [{ id: args[0] }, { name: args[0] }] } });
   if (!module) throw new Error("Module not found");
-  if (command === "disable") return api.modules.disable(module.id, "cli");
-  if (command === "enable") return api.modules.lifecycle("enable", module.id, { reason: "cli" }, true);
-  if (command === "remove") return api.modules.lifecycle("remove", module.id, { reason: "Removal requested through stopped-service CLI administration", deleteData: args[1] === "--delete-data" }, true);
   const parsedHash = moduleVersionHashSchema.safeParse(args[1]);
   if (!parsedHash.success) throw new Error("An approved external module version hash is required");
   const hash = parsedHash.data;
   return api.modules.prepare(module.id, hash);
-}
-const pendingInstall = new Set(["pending", "building", "pending_approval"]);
-async function isCurrentInstall(db: PrismaClient, previous: { mode: string; status: string; hash: string | null; moduleId: string | null },
-  selection: ModuleInstallRequest, releaseHash: string) {
-  if (previous.mode !== selection.mode || previous.status !== "installed" || previous.hash !== releaseHash || !previous.moduleId) return false;
-  const module = await db.module.findUnique({ where: { id: previous.moduleId }, select: { activeHash: true } });
-  return module?.activeHash === releaseHash;
-}
-async function automaticInstallSelection(api: AdminApi, db: PrismaClient, selection: ModuleInstallRequest): Promise<ModuleInstallRequest> {
-  const head = await db.moduleInstallationHead.findUnique({ where: { workspaceId_package: { workspaceId: "ws_default", package: selection.package } },
-    include: { installation: true } });
-  const previous = head?.installation;
-  if (previous?.mode === selection.mode && pendingInstall.has(previous.status)) return { ...selection, requestKey: previous.requestKey };
-  const candidate = (await api.modules.catalog()).find(entry => entry.name === selection.package);
-  if (!candidate?.releaseHash) throw new Error(`No fixed release material for ${selection.package}`);
-  if (previous && await isCurrentInstall(db, previous, selection, candidate.releaseHash)) {
-    return { ...selection, requestKey: previous.requestKey };
-  }
-  const attempt = createHash("sha256").update(`${candidate.releaseHash}:${previous?.id ?? "first"}`).digest("hex");
-  return { ...selection, expectedReleaseHash: candidate.releaseHash, requestKey: `admin:${selection.mode}:${attempt}` };
-}
-async function confirmInstall(api: AdminApi, selection: ModuleInstallRequest, receipt: ModuleInstallResult) {
-  if (receipt.status !== "pending_approval" || !process.stdin.isTTY || !process.stdout.isTTY) return receipt;
-  const terminal = createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    const approved = await approveCandidate(api, receipt, async candidate => {
-      console.log(`${candidate.name} ${candidate.hash}\n${candidate.detail}`);
-      return (await terminal.question("Approve activation? [y/N] ")).trim().toLowerCase() === "y";
-    });
-    return approved ? api.modules.install(selection) : receipt;
-  } finally { terminal.close(); }
-}
-async function installApplication(api: AdminApi, db: PrismaClient, args: string[]) {
-  if (args.length > 3) throw new Error("Invalid install arguments");
-  const [name, mode, explicitKey] = args as [string | undefined, string | undefined, string | undefined];
-  const selection = moduleInstallRequestSchema.parse({ package: name, mode, requestKey: explicitKey ?? "automatic" });
-  if (explicitKey !== undefined) return api.modules.install(selection);
-  const request = await automaticInstallSelection(api, db, selection);
-  let receipt = await api.modules.install(request);
-  if (receipt.status === "building" || receipt.status === "pending_approval" && !await openActivation(api, receipt)) {
-    await api.modules.buildPending();
-    receipt = await api.modules.install(request);
-  }
-  return confirmInstall(api, request, receipt);
 }
 async function submitPackage(api: AdminApi, context: ReturnType<typeof moduleContext>, directory: string) {
   const path = resolve(directory), dir = basename(path);
@@ -106,9 +55,9 @@ function adminLocation(options: { dataDir?: string; databaseUrl?: string }) {
 }
 const readOnlyAdmin = (command: AdminCommand) => ["config-view", "config-save", "active-lock", "kernel-lock", "rollback-target", "modules", "approvals", "diagnostics", "catalog", "generation", "history", "propose"].includes(command);
 async function adminPorts(db: PrismaClient, dataDir: string, command: AdminCommand): Promise<StewardPorts> {
-  if (["config-view", "config-save", "config-restore", "activate-generation", "switch", "remove"].includes(command)) await ensurePortableGit(dataDir);
-  if (["activate-generation", "build", "switch", "enable", "trial", "submit"].includes(command)) return createModuleRuntimePorts(db, { dataDir });
-  if (!["install", "catalog", "approve", "prepare", "prepare-plan"].includes(command)) return { db, dataDir, now: () => new Date(), publicUrl: null };
+  if (["config-view", "config-save", "config-restore", "activate-generation", "switch"].includes(command)) await ensurePortableGit(dataDir);
+  if (["activate-generation", "build", "switch", "trial", "submit"].includes(command)) return createModuleRuntimePorts(db, { dataDir });
+  if (!["catalog", "approve", "prepare", "prepare-plan"].includes(command)) return { db, dataDir, now: () => new Date(), publicUrl: null };
   await ensurePortableGit(dataDir);
   return createModuleRuntimePorts(db, { dataDir });
 }
@@ -128,34 +77,66 @@ export async function applyManaged(root: string, hashes: Record<string, string>,
 function adminConfig(options: { config?: SwitchOptions; configDir?: string; dataDir?: string }) {
   return options.config?.root ?? (options.dataDir ? options.configDir : configRoot());
 }
-type SwitchOptions = Parameters<typeof import("./config").prepareSwitch>[1] & { root: string; plan: string };
+type SwitchOptions = Parameters<typeof import("./config").prepareSwitch>[1] & { root: string; plan: string; reviewedPlanId?: string; joint?: { input: JointInput; draft: string } };
 async function activeConfiguration(context: ReturnType<typeof moduleContext>) {
   const current = await currentRelease(context.db, context.workspaceId);
   return current && storedConfiguration(context, current.digest);
 }
+async function admitJoint(ports: StewardPorts, workspaceId: string, options: SwitchOptions,
+  catalog: Awaited<ReturnType<typeof generationPreview>>) {
+  const { reviewedBaseline } = await import("@chrona/runtime-config/plan");
+  const { input, draft } = options.joint!;
+  if (typeof catalog === "string" || !("active" in catalog) || catalog.baseline !== input.catalog.baseline ||
+      !isDeepStrictEqual(input.snapshot, options.snapshot) || !options.reviewedPlanId) throw new Error("Joint review changed");
+  // The target may understand inactive releases the previous kernel could not read after rollback.
+  // Recheck the reviewed catalog against live records, without adding unreviewed alternatives.
+  const reviewed = new Set(input.catalog.releases.map(item => item.hash));
+  const releases = catalog.releases.filter(item => reviewed.has(item.hash));
+  const { plan, pending } = await jointPlan({ ...input, catalog: { ...catalog, releases } });
+  reviewedBaseline(plan, options.reviewedPlanId, plan.pending.length === plan.pageTrials.length);
+  if (!isDeepStrictEqual(plan.lock, options.hashes)) throw new Error("Joint selection changed");
+  const context = moduleContext(ports, workspaceId);
+  const approved = new Set(catalog.releases.map(item => item.hash));
+  for (const candidate of pending) if (!approved.has(candidate.hash)) await admitPackage(context, candidate, "user");
+  return { plan, draft };
+}
+function verifyJointPlan(checked: Awaited<ReturnType<typeof resolvePlan>>, draft: string, plan: Awaited<ReturnType<typeof jointPlan>>["plan"]) {
+  if (checked.draft !== draft || checked.plan.baseline !== plan.baseline || !isDeepStrictEqual(checked.plan.changes, plan.changes) ||
+    !isDeepStrictEqual(checked.plan.impacts, plan.impacts)) throw new Error("Joint plan changed after admission");
+}
 export async function applyConfiguration(ports: StewardPorts, workspaceId: string, operation: "build" | "prepare" | "switch" | "trial", options?: SwitchOptions) {
   if (!options) throw new Error("Missing configuration selection");
   const { prepareSwitch } = await import("./config");
-  const catalog = await generationPreview(ports, workspaceId, "catalog");
-  const prepared = await prepareSwitch(options.root, options, catalog, options.plan, operation === "prepare" || operation === "trial");
+  let catalog = await generationPreview(ports, workspaceId, "catalog");
+  if (options.joint) {
+    const { plan, draft } = await admitJoint(ports, workspaceId, options, catalog);
+    catalog = await generationPreview(ports, workspaceId, "catalog");
+    const checked = await resolvePlan(options.root, options, catalog);
+    verifyJointPlan(checked, draft, plan);
+    options = { ...options, plan: checked.plan.planId };
+  }
+  const { root, plan: planId } = options;
+  const prepared = await prepareSwitch(root, options, catalog, planId, ["prepare", "trial"].includes(operation));
   const { baseline, record } = prepared;
   if (operation === "switch" && record.plan.changes.every(item => item.before === item.after)) {
     const context = moduleContext(ports, workspaceId);
     const active = await activeConfiguration(context);
     if (active && (!options.kernel || isDeepStrictEqual(active.kernelLock, options.kernel))) {
-      return applySettings(context, record.snapshot, record.plan.lock!, baseline, { draft: record.draft, planId: options.plan,
+      return applySettings(context, record.snapshot, record.plan.lock!, baseline, { draft: record.draft, planId: options.reviewedPlanId ?? options.plan,
         restart: record.plan.impacts.filter(item => item.apply === "restart").map(item => item.module) });
     }
   }
   const total = operation === "trial" ? 1 : record.plan.buildOrder.length + Number(operation !== "prepare");
-  return trackGeneration(ports, workspaceId, { operation, baseline, total, planId: record.plan.planId }, (operationId, advance) =>
+  return trackGeneration(ports, workspaceId, { operation, baseline, total, planId: options.reviewedPlanId ?? record.plan.planId }, (operationId, advance) =>
     executePlan(ports, workspaceId, operation, prepared, { operationId, advance, options }));
 }
 async function executePlan(ports: StewardPorts, workspaceId: string, operation: "build" | "prepare" | "switch" | "trial",
   { baseline, record, trial }: Awaited<ReturnType<typeof import("./config").prepareSwitch>>,
   { operationId, advance, options }: { options: SwitchOptions; operationId: string; advance: (completed: number) => Promise<void> }) {
   if (operation === "trial") return trialPages(moduleContext(ports, workspaceId), record.plan.enabled, record.plan.settings);
-  {
+  const results = await prepareModules();
+  if (operation === "prepare") return { status: "prepared", baseline, results, pending: record.plan.pending, replan: record.plan.pending.length > 0 };
+  async function prepareModules() {
     const target = new Map(Object.entries(record.plan.lock!));
     const api = createStewardService(ports).forWorkspace(workspaceId);
     const results = [];
@@ -165,7 +146,7 @@ async function executePlan(ports: StewardPorts, workspaceId: string, operation: 
       results.push(await api.modules.prepare(module.id, target.get(name)!, target));
       await advance(results.length);
     }
-    if (operation === "prepare") return { status: "prepared", baseline, results, pending: record.plan.pending, replan: record.plan.pending.length > 0 };
+    return results;
   }
   const { prepareSwitch, writeLock } = await import("./config");
   await prepareSwitch(options.root, options, await generationPreview(ports, workspaceId, "catalog"), options.plan);
@@ -177,16 +158,18 @@ async function executePlan(ports: StewardPorts, workspaceId: string, operation: 
     await writeLock(options.root, (await configFor(context, ports.db, target)).lock);
     return { status: "built", generationId: target.id, revision: target.revision };
   }
-  const activation = { operationId, planId: record.plan.planId, configured: Object.keys(record.plan.writes) };
-  const migration = record.plan.changes.find(item => item.migration);
-  if (migration) return migrateApprovedData(context, migration.name, { ...activation, generationId: target.id, baseline });
+  const updates = record.plan.changes.flatMap(({ name, before, after }) =>
+    before && after && before !== after ? [{ name, before, after }] : []);
+  const activation = { updates, operationId, planId: options.reviewedPlanId ?? record.plan.planId, configured: Object.keys(record.plan.writes) };
+  const migrations = record.plan.changes.filter(item => item.migration).map(item => item.name);
+  if (migrations.length) return migrateApprovedData(context, migrations, { ...activation, generationId: target.id, baseline });
   return activateGeneration(context, target.id, baseline, { ...activation, draft: record.draft });
 }
 function printResult(result: unknown, command: AdminCommand) {
   console.log(typeof result === "string" ? result : JSON.stringify(result, null, 2));
   if ((result as { status?: string } | null)?.status === "pending_approval" && command === "switch") {
     console.log("Keep Chrona stopped. Review the snapshot and possible data loss with chrona admin approvals before confirming.");
-  } else if (!readOnlyAdmin(command) && !["trial", "build", "submit"].includes(command)) console.log("Restart Chrona after changes to start modules with their selected versions.");
+  } else if (!readOnlyAdmin(command) && !["trial", "build"].includes(command)) console.log("Restart Chrona after changes to start modules with their selected versions.");
 }
 
 /** Local filesystem ownership, never API_KEY or Provider credentials, authorizes administration. */
@@ -242,7 +225,6 @@ export async function runAdmin(command: AdminCommand, args: string[] = [],
         }
         return (await import("./config-candidate")).proposeConfiguration(dataDir, await generationPreview(ports, workspaceId, "catalog"), proposal);
       },
-      submit: () => submitPackage(api, moduleContext(ports, workspaceId), args[0]!),
       history: () => generationHistory(db, workspaceId),
       build: () => applyConfiguration(ports, workspaceId, "build", options.config),
       "prepare-plan": () => applyConfiguration(ports, workspaceId, "prepare", options.config),
@@ -250,16 +232,16 @@ export async function runAdmin(command: AdminCommand, args: string[] = [],
       switch: () => applyConfiguration(ports, workspaceId, "switch", options.config),
       generation: () => args[0] === "progress" ? generationProgress(ports, workspaceId) : generationPreview(ports, workspaceId, args[0]),
       "activate-generation": () => activateGeneration(moduleContext(ports, workspaceId), args[0]!, args[1]),
+      submit: () => submitPackage(api, moduleContext(ports, workspaceId), args[0]!),
       modules: () => api.modules.list(),
       diagnostics: () => api.modules.diagnostics(args[0]),
       catalog: () => api.modules.catalog(),
-      install: () => installApplication(api, db, args),
       approvals: () => api.approvals.list("open"),
-      approve: async () => { const resolved = (await api.approvals.resolve(args[0]!, { decision: "approve", scope: "once" }, "cli")).approval; await refreshInstallationReceipts(ports, workspaceId); return resolved; },
-      reject: async () => { const resolved = (await api.approvals.resolve(args[0]!, { decision: "deny", scope: "once" }, "cli")).approval; await refreshInstallationReceipts(ports, workspaceId); return resolved; },
+      approve: async () => (await api.approvals.resolve(args[0]!, { decision: "approve", scope: "once" }, "cli")).approval,
+      reject: async () => (await api.approvals.resolve(args[0]!, { decision: "deny", scope: "once" }, "cli")).approval,
     };
     const handler = Object.hasOwn(handlers, command) ? handlers[command] : undefined;
-    const result = handler ? await handler() : await changeModule(db, api, command, args);
+    const result = handler ? await handler() : await prepareModule(db, api, args);
     if (!options.quiet) printResult(result, command);
     return result;
   } finally {

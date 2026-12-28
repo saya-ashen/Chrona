@@ -294,6 +294,46 @@
       "default": false,
       "type": "boolean"
     },
+    "cli": {
+      "minItems": 1,
+      "maxItems": 32,
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+      }
+    },
+    "skills": {
+      "minItems": 1,
+      "maxItems": 20,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{1,40}$"
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240,
+            "pattern": "^[^\\r\\n]+$"
+          },
+          "entry": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "entry"
+        ],
+        "additionalProperties": false
+      }
+    },
     "registrationKeys": {
       "type": "object",
       "propertyNames": {
@@ -414,317 +454,58 @@
         "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
       },
       "additionalProperties": {
-        "anyOf": [
-          {
-            "type": "object",
-            "properties": {
-              "description": {
-                "type": "string",
-                "minLength": 1
-              },
-              "scope": {
-                "type": "string",
-                "enum": [
-                  "module",
-                  "workspace",
-                  "device"
-                ]
-              },
-              "apply": {
-                "type": "string",
-                "enum": [
-                  "immediate",
-                  "next-task",
-                  "reload",
-                  "restart",
-                  "rebuild",
-                  "migrate",
-                  "maintenance"
-                ]
-              },
-              "title": {
-                "type": "string",
-                "minLength": 1
-              },
-              "itemKey": {
-                "type": "string",
-                "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
-              },
-              "schema": {
-                "type": "object",
-                "propertyNames": {
-                  "type": "string"
-                },
-                "additionalProperties": {
-                  "$ref": "#/$defs/__schema3"
-                }
-              }
-            },
-            "required": [
-              "description",
-              "scope",
-              "apply",
-              "title",
-              "schema"
-            ],
-            "additionalProperties": false
+        "type": "object",
+        "properties": {
+          "description": {
+            "type": "string",
+            "minLength": 1
           },
-          {
-            "type": "object",
-            "properties": {
-              "type": {
-                "type": "string",
-                "enum": [
-                  "boolean",
-                  "string",
-                  "number",
-                  "strings"
-                ]
-              },
-              "min": {
-                "type": "number"
-              },
-              "max": {
-                "type": "number"
-              },
-              "choices": {
-                "minItems": 1,
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "description": {
-                "type": "string",
-                "minLength": 1
-              },
-              "scope": {
-                "type": "string",
-                "enum": [
-                  "module",
-                  "workspace",
-                  "device"
-                ]
-              },
-              "apply": {
-                "type": "string",
-                "enum": [
-                  "immediate",
-                  "next-task",
-                  "reload",
-                  "restart",
-                  "rebuild",
-                  "migrate",
-                  "maintenance"
-                ]
-              },
-              "default": {
-                "anyOf": [
-                  {
-                    "type": "boolean"
-                  },
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "number"
-                  },
-                  {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  }
-                ]
-              },
-              "example": {
-                "anyOf": [
-                  {
-                    "type": "boolean"
-                  },
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "number"
-                  },
-                  {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  }
-                ]
-              }
-            },
-            "required": [
-              "type",
-              "description",
-              "scope",
-              "apply",
-              "default"
-            ],
-            "additionalProperties": false
+          "scope": {
+            "type": "string",
+            "enum": [
+              "module",
+              "workspace",
+              "device"
+            ]
           },
-          {
+          "apply": {
+            "type": "string",
+            "enum": [
+              "immediate",
+              "next-task",
+              "reload",
+              "restart",
+              "rebuild",
+              "migrate",
+              "maintenance"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "itemKey": {
+            "type": "string",
+            "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+          },
+          "schema": {
             "type": "object",
-            "properties": {
-              "description": {
-                "type": "string",
-                "minLength": 1
-              },
-              "scope": {
-                "type": "string",
-                "enum": [
-                  "module",
-                  "workspace",
-                  "device"
-                ]
-              },
-              "apply": {
-                "type": "string",
-                "enum": [
-                  "immediate",
-                  "next-task",
-                  "reload",
-                  "restart",
-                  "rebuild",
-                  "migrate",
-                  "maintenance"
-                ]
-              },
-              "type": {
-                "type": "string",
-                "const": "collection"
-              },
-              "itemKey": {
-                "type": "string",
-                "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
-              },
-              "fields": {
-                "type": "object",
-                "propertyNames": {
-                  "type": "string",
-                  "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
-                },
-                "additionalProperties": {
-                  "type": "object",
-                  "properties": {
-                    "type": {
-                      "type": "string",
-                      "enum": [
-                        "boolean",
-                        "string",
-                        "number",
-                        "strings"
-                      ]
-                    },
-                    "min": {
-                      "type": "number"
-                    },
-                    "max": {
-                      "type": "number"
-                    },
-                    "choices": {
-                      "minItems": 1,
-                      "type": "array",
-                      "items": {
-                        "type": "string"
-                      }
-                    },
-                    "optional": {
-                      "type": "boolean"
-                    },
-                    "format": {
-                      "type": "string",
-                      "enum": [
-                        "slug",
-                        "http-url"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "type"
-                  ],
-                  "additionalProperties": false
-                }
-              },
-              "default": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "propertyNames": {
-                    "type": "string",
-                    "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
-                  },
-                  "additionalProperties": {
-                    "anyOf": [
-                      {
-                        "type": "boolean"
-                      },
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "number"
-                      },
-                      {
-                        "type": "array",
-                        "items": {
-                          "type": "string"
-                        }
-                      }
-                    ]
-                  }
-                }
-              },
-              "example": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "propertyNames": {
-                    "type": "string",
-                    "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
-                  },
-                  "additionalProperties": {
-                    "anyOf": [
-                      {
-                        "type": "boolean"
-                      },
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "number"
-                      },
-                      {
-                        "type": "array",
-                        "items": {
-                          "type": "string"
-                        }
-                      }
-                    ]
-                  }
-                }
-              },
-              "max": {
-                "type": "integer",
-                "exclusiveMinimum": 0,
-                "maximum": 9007199254740991
-              }
+            "propertyNames": {
+              "type": "string"
             },
-            "required": [
-              "description",
-              "scope",
-              "apply",
-              "type",
-              "itemKey",
-              "fields",
-              "default"
-            ],
-            "additionalProperties": false
+            "additionalProperties": {
+              "$ref": "#/$defs/__schema3"
+            }
           }
-        ]
+        },
+        "required": [
+          "description",
+          "scope",
+          "apply",
+          "title",
+          "schema"
+        ],
+        "additionalProperties": false
       }
     },
     "listen": {

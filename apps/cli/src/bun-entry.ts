@@ -11,6 +11,18 @@ async function startServer(options: StartCommandOptions) {
 
 async function main() {
   const args = process.argv.slice(2);
+  if (args[0] === "--joint-switch") {
+    const { switchJoint } = await import("./maintenance");
+    await switchJoint(await Bun.stdin.json());
+    return;
+  }
+  if (args[0] === "--joint-preflight") {
+    const { jointPlan } = await import("@chrona/kernel");
+    const { version } = await import("../package.json");
+    const { plan, packages } = await jointPlan(await Bun.stdin.json());
+    await Bun.write(Bun.stdout, JSON.stringify({ version, plan, packages }));
+    return;
+  }
   const { createProgram } = await import("./program.js");
 
   if (args.length > 0 && args[0] !== "start") {

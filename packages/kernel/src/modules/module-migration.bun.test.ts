@@ -21,7 +21,7 @@ test("a leftover data-old from a committed migration never replaces current data
   closes.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "stale migration recovery" } });
   const now = new Date("2026-11-05T12:00:00Z");
-  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => now, sandbox: { available: true, isolated: true, async runModule(input) {
+  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => now, sandbox: { available: true, async runModule(input) {
     await writeFile(join(input.dataDir, "value.txt"), "migrated");
     return { status: "succeeded", output: "", error: null, exitCode: 0 };
   } } };
@@ -57,7 +57,7 @@ test.each([false, true])("paused app migration preserves state and data (failure
   const db = testDb(), dataDir = await mkdtemp("/tmp/chrona-paused-migration-");
   closes.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "migration" } });
-  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-05T12:00:00Z"), sandbox: { available: true, isolated: true, async runModule(input) {
+  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-05T12:00:00Z"), sandbox: { available: true, async runModule(input) {
     await writeFile(join(input.dataDir, "value.txt"), "migrated");
     return { status: failure ? "failed" : "succeeded", output: "", error: failure ? "synthetic failure" : null, exitCode: failure ? 1 : 0 };
   } } };
@@ -85,7 +85,7 @@ test.each([false, true])("migration completion shares the activation transaction
   const db = testDb(), dataDir = await mkdtemp("/tmp/chrona-migration-completion-");
   closes.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspace = await db.workspace.create({ data: { name: "migration completion" } });
-  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-05T12:00:00Z"), sandbox: { available: true, isolated: true, async runModule(input) {
+  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-05T12:00:00Z"), sandbox: { available: true, async runModule(input) {
     await writeFile(join(input.dataDir, "value.txt"), "migrated");
     return { status: "succeeded", output: "", error: null, exitCode: 0 };
   } } };
@@ -233,8 +233,7 @@ test.each(rollbackCrashes)("reopens and recovers a snapshot rollback interrupted
   if (committed) {
     await expect(stat(join(f.live, "migration-effects"))).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readFile(join(f.live, "after-commit"), "utf8")).toBe("still current");
-    // The first read after disabling the app must use the durable completion written before reply loss.
-    await f.api().modules.disable(f.moduleId, "cli");
+    await requestStatus(moduleContext(f.ports, f.workspaceId), f.moduleId, "paused", "maintenance");
   }
   expect(await f.ports.db.approval.count({ where: { id: submitted.approvalId, status: "approved" } })).toBe(1);
   expect(await f.processRuns()).toBe("index.ts\n");

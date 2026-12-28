@@ -23,6 +23,33 @@ async function fixture(name = "example", status = "active") {
   return { db, workspace, module, context, manifest, hash };
 }
 
+test("[KERNEL-239] a resident listener can switch online without changing schema or storage", async () => {
+  const { db, context, workspace, module, manifest } = await fixture("web");
+  const { previewSource, switchSource } = await import("./generation-preview");
+  const spec = moduleManifestSchema.parse({ ...manifest, listen: "/api/web", storage: { state: { kind: "kv" } },
+    tools: [{ name: "save", description: "Save state", visibility: ["owner"], output: { type: "object", properties: {} }, parameters: { type: "object", properties: {} } }] });
+  async function approve(candidate: typeof manifest, label: string) {
+    const hash = await storeTestModuleMaterial(context.platform, candidate, label);
+    await db.moduleVersion.create({ data: { moduleId: module.id, hash, manifest: candidate, source: "user", status: "approved", intent: {}, report: {} } });
+    return hash;
+  }
+  const first = await approve(spec, "first");
+  await db.$transaction(tx => activateIn(context, tx, { moduleId: module.id, hash: first, reason: "activate" }));
+  const { currentRelease, storedConfiguration } = await import("./generation-store");
+  const current = await currentRelease(db, workspace.id);
+  const { snapshot } = await storedConfiguration(context, current!.digest);
+  const input = (web: string) => ({ ...snapshot, lock: { web } });
+  for (const candidate of [{ ...spec, data: { ...spec.data, schema: spec.data.schema + 1 } }, { ...spec, storage: {} }]) {
+    const hash = await approve(candidate, "maintenance");
+    expect((await previewSource(context.ports, workspace.id, input(hash))).generation.maintenance).toBe(true);
+  }
+  const next = await approve(spec, "next");
+  const { generation } = await previewSource(context.ports, workspace.id, input(next));
+  expect(generation.maintenance).toBe(false);
+  await switchSource(context.ports, workspace.id, input(next), generation.planId, "user");
+  expect((await currentRelease(db, workspace.id))?.manifest.selected).toMatchObject([{ hash: next }]);
+});
+
 test("[KERNEL-244] a fault hold preserves declared dependencies and routes until an explicit disable", async () => {
   const { db, context, module, manifest, workspace } = await fixture();
   const { setStatusIn } = await import("./module-status");
@@ -119,7 +146,7 @@ test("[CLI-057] [KERNEL-246] applying settings preserves the committed switch an
   const { evaluateDeclarations } = await import("@chrona/runtime-config/declarations");
   await db.moduleVersion.create({ data: { moduleId: module.id, hash, manifest, source: "user", status: "approved", intent: { prepare: true }, report: {} } });
   const snapshot = (timezone: string) => ({ sources: {
-    "chrona.config.ts": `export const systemConfig = {modules:{example:{}}, kernel:{timezone:"${timezone}"}};`,
+    "chrona.config.ts": `export default {modules:{example:{}}, kernel:{timezone:"${timezone}"}};`,
   } });
   const lock = { example: hash }, target = await buildGeneration(context, snapshot("UTC"), lock);
   const { baseline } = await installedGeneration(db, workspace.id), planId = "a".repeat(64);

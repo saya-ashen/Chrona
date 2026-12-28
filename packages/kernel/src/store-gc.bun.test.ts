@@ -16,7 +16,6 @@ import { moduleSupervisor } from "./modules/module-supervisor";
 import * as moduleArtifacts from "./modules/module-artifacts";
 import { moduleContext } from "./modules/module-context";
 import { checkoutModule, type ModuleFile } from "./modules/module-files";
-import { installExternal, installationId } from "./modules/module-install";
 import { ensureVersionMaterial } from "./modules/module-source";
 import type { StewardPorts } from "./ports";
 
@@ -167,8 +166,8 @@ test("daily collection expires old version records and reclaims both checkout an
 test("[KERNEL-217] stable generation survives but activation history alone does not retain material", async () => {
   const f = await fixture(), active = await f.version("active"), previous = await f.version("previous");
   const pending = await f.version("pending", { status: "pending_review" }), restore = await f.version("restore");
-  const migration = await f.version("migration"), installation = await f.version("installation"), obsolete = await f.version("obsolete");
-  const recovery = await f.version("recovery", { status: "rejected" }), peer = await f.version("restore-peer");
+  const migration = await f.version("migration"), obsolete = await f.version("obsolete");
+  const peer = await f.version("restore-peer");
   const moduleId = f.module.id, workspaceId = f.workspace.id;
   await f.db.module.update({ where: { id: moduleId }, data: { activeHash: active.hash, status: "migrating" } });
   await f.db.generation.create({ data: { id: "restore", workspaceId, digest: "target", revision: "restore", createdAt: new Date(0),
@@ -183,37 +182,19 @@ test("[KERNEL-217] stable generation survives but activation history alone does 
   await f.db.moduleMigration.create({ data: { moduleId, hash: migration.hash, toSchema: 2, previousStatus: "active", createdAt: now } });
   await f.db.approval.create({ data: { workspaceId, moduleId, action: "activate_module", title: "Restore", detail: "", preview: "",
     payload: { kind: "activate_module", moduleId, hash: restore.hash, restore: { schema: 1, target: { generationId: "restore" } } }, status: "approved", resolvedAt: now } });
-  await f.db.moduleInstallation.create({ data: { id: "install", workspaceId, moduleId, requestKey: "install", package: f.module.name, hash: installation.hash,
-    status: "building", mode: "update" } });
-  await f.db.moduleInstallation.create({ data: { id: "recover", workspaceId, requestKey: "recover", package: f.module.name,
-    status: "pending", mode: "update", submission: { create: { id: "submission", hash: recovery.hash, phase: "proposing",
-      existingVersionId: recovery.id, marker: "marker" } } } });
-  const request = { package: f.module.name, requestKey: "marker-recovery", mode: "install" as const };
-  const receiptId = installationId(workspaceId, request.requestKey);
-  const marker = `Official installation ${receiptId}`;
-  const marked = await f.version("marker-recovery", { status: "rejected", intent: { changes: [marker], preserves: [] } });
-  await f.db.moduleInstallation.create({ data: { id: receiptId, workspaceId, ...request, status: "pending", submission: { create: {
-    id: `${receiptId}:submission`, hash: marked.hash, phase: "proposing", existingVersionId: null, marker,
-  } } } });
   expect(await collectStore(f.ports, now)).toEqual({ versionsRemoved: 1, checkoutsRemoved: 1, indexesRemoved: 1, objectsRemoved: 1 });
-  const pendingRecovery = [pending, restore, peer, migration, installation, recovery, marked];
+  const pendingRecovery = [pending, restore, peer, migration];
   const hashes = [active, previous, ...pendingRecovery].map(version => version.hash).sort();
   expect((await readdir(f.store)).sort()).toEqual(hashes);
   for (const hash of hashes) expect(await readStoredVersionMaterial(f.platform, hash)).toHaveLength(4);
   expect(await f.db.moduleVersion.findUnique({ where: { id: obsolete.id } })).toBeNull();
-  expect(await installExternal(f.ports, workspaceId, request)).toMatchObject({
-    package: request.package, requestKey: request.requestKey, status: "failed", moduleId, hash: marked.hash,
-    error: { reason: "installation_rejected" },
-  });
-
   const settledAt = new Date(now.getTime() + 1);
   await f.db.$transaction([
     f.db.moduleVersion.update({ where: { id: pending.id }, data: { status: "rejected" } }),
     f.db.module.update({ where: { id: moduleId }, data: { status: "active" } }),
-    f.db.moduleInstallation.updateMany({ where: { id: { in: ["install", "recover"] } }, data: { status: "failed" } }),
     f.db.moduleActivation.create({ data: { ...activation, activationId: "successor", createdAt: settledAt, updatedAt: settledAt } }),
   ]);
-  expect(await collectStore(f.ports, new Date(now.getTime() + DAY_MS))).toEqual({ versionsRemoved: 7, checkoutsRemoved: 7, indexesRemoved: 7, objectsRemoved: 7 });
+  expect(await collectStore(f.ports, new Date(now.getTime() + DAY_MS))).toEqual({ versionsRemoved: 4, checkoutsRemoved: 4, indexesRemoved: 4, objectsRemoved: 4 });
   expect((await readdir(f.store)).sort()).toEqual([active.hash, previous.hash].sort());
   for (const version of pendingRecovery) await expect(readStoredVersionMaterial(f.platform, version.hash)).rejects.toMatchObject({ code: "ENOENT" });
 });
@@ -280,7 +261,7 @@ test("GC retains a superseded checkout through event drain and shutdown until ex
     const context = moduleContext(f.ports, f.workspace.id);
     for (const retainGenerations of [2, 1]) {
       const target = await buildGeneration(context, { sources: {
-        "chrona.config.ts": `export const systemConfig = {modules:{example:{}},retainGenerations:${retainGenerations}};`,
+        "chrona.config.ts": `export default {modules:{example:{}},retainGenerations:${retainGenerations}};`,
       } }, { example: next.hash });
       await activateGeneration(context, target.id);
     }

@@ -11,7 +11,7 @@ const models = [
   "Approval",
   "Audit", "StewardState", "AgentContext",
   "AgentRunAdmission", "AgentCommand", "AgentProvider", "AgentRunProvider", "ProviderLaunch", "RunEvent", "RunInteraction",
-  "ModuleMigration", "ModuleInstallation", "ModuleInstallationHead", "ModuleInstallationSubmission", "ModuleRemoval", "ModuleActivation", "ModuleExecutionResult", "KernelFact", "KernelFactConsumer", "CandidateAdmission", "CandidateReceipt", "CandidateMember",
+  "ModuleMigration", "ModuleCallback", "ModuleRemoval", "ModuleActivation", "ModuleExecutionResult", "KernelFact", "KernelFactConsumer", "CandidateAdmission", "CandidateReceipt", "CandidateMember",
 ];
 
 const tempRoots: string[] = [];
@@ -70,7 +70,7 @@ describe("clean steward SQLite baseline", () => {
     });
   });
 
-  test("fresh database with all migrations has a nullable module schema and no connector tables (v2-8)", () => {
+  test("fresh database with the initial schema has a nullable module schema and no connector tables", () => {
     const options = { ...fixture(), migrationsDir: resolve("packages/db/prisma/migrations") };
     ensureSqliteDatabase(options);
     inspect(options.databasePath, db => {
@@ -79,31 +79,13 @@ describe("clean steward SQLite baseline", () => {
       const tables = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => row.name);
       expect(tables).not.toContain("Connector"); expect(tables).not.toContain("InboundItem");
       expect(db.query('SELECT name FROM "_chrona_migrations" ORDER BY name').all()).toEqual([
-        { name: "0001_initial" }, { name: "0002_agent_context_tool_allowances" }, { name: "0003_module_callbacks" }, { name: "0004_manifest_v1" },
-        { name: "0005_candidate_activation_result" }, { name: "0006_current_provider_directory" },
+        { name: "0001_initial" },
       ]);
       expect(db.query('PRAGMA table_info("AgentContext")').all()).toContainEqual(expect.objectContaining({ name: "toolAllowances", notnull: 0 }));
       const retired = ["ExecutionExecutor", "ExecutorPairing", "ExecutorAssignment", "ExecutorSourceReceipt"];
       for (const name of retired) expect(tables).not.toContain(name);
-      expect(tables.filter(name => name !== "_chrona_migrations").sort()).toEqual([...models, "ModuleCallback"].sort());
+      expect(tables.filter(name => name !== "_chrona_migrations").sort()).toEqual([...models].sort());
     });
-  });
-
-  test("[KERNEL-027] upgrade removes orphaned and superseded registrations but retains paused providers", () => {
-    const options = fixture();
-    ensureSqliteDatabase(options);
-    const db = new Database(options.databasePath);
-    try {
-      db.run(`INSERT INTO "Workspace" (id, name, updatedAt) VALUES ('ws', 'Test', CURRENT_TIMESTAMP)`);
-      db.run(`INSERT INTO "Module" (id, workspaceId, name, activationId, activeHash, status) VALUES ('app', 'ws', 'provider', 'act', 'new', 'paused')`);
-      for (const [id, owner, hash] of [["orphan", "gone", "new"], ["old", "app", "old"], ["valid", "app", "new"]] as const) {
-        db.run(`INSERT INTO "AgentProvider" (workspaceId, id, moduleId, hash, revision, declaration, updatedAt)
-          VALUES ('ws', ?, ?, ?, 'revision', '{}', CURRENT_TIMESTAMP)`, [id, owner, hash]);
-      }
-    } finally { db.close(); }
-    addMigration(options.migrationsDir, "0006_current_provider_directory", readFileSync(resolve("packages/db/prisma/migrations/0006_current_provider_directory/migration.sql"), "utf8"));
-    ensureSqliteDatabase(options);
-    inspect(options.databasePath, db => expect(db.query('SELECT id FROM "AgentProvider"').all()).toEqual([{ id: 'valid' }]));
   });
 
   test("workspace scheduling and delivery indexes exist", () => {
@@ -137,28 +119,6 @@ describe("clean steward SQLite baseline", () => {
     ensureSqliteDatabase({ ...options, log: (message) => messages.push(message) });
     expect(messages).toEqual([]);
     expect(readFileSync(options.databasePath)).toEqual(before);
-  });
-
-  test("upgrades an applied initial baseline and preserves existing contexts", () => {
-    const options = fixture();
-    ensureSqliteDatabase(options);
-    const db = new Database(options.databasePath);
-    db.run(`INSERT INTO "Workspace" (id, name, updatedAt) VALUES ('workspace', 'Personal', CURRENT_TIMESTAMP)`);
-    db.run(`INSERT INTO "AgentContext" (id, workspaceId, ownerId, hash) VALUES ('context', 'workspace', 'owner', 'hash')`);
-    db.run(`INSERT INTO "Module" (id, workspaceId, name, activationId, activeHash) VALUES ('app', 'workspace', 'legacy', 'act', 'original')`);
-    db.run(`INSERT INTO "ModuleVersion" (id, moduleId, hash, manifest, intent, source, report, status)
-      VALUES ('v', 'app', 'original', '{"name":"legacy","register":true}', '{}', 'git', '{}', 'approved')`);
-    const before = db.query('SELECT * FROM "_chrona_migrations"').get();
-    db.close();
-
-    ensureSqliteDatabase({ ...options, migrationsDir: resolve("packages/db/prisma/migrations") });
-    inspect(options.databasePath, upgraded => {
-      const row = upgraded.query<{ hash: string; manifest: string }, []>('SELECT hash, manifest FROM ModuleVersion').get()!;
-      expect(row.hash).toBe("original");
-      expect(JSON.parse(row.manifest)).toEqual({ name: "legacy", register: true, manifestVersion: 1, version: "0.0.0-legacy", requires: { "kernel.lifecycle": "^1.1.0" } });
-      expect(upgraded.query('SELECT id, toolAllowances FROM "AgentContext"').get()).toEqual({ id: "context", toolAllowances: null });
-      expect(upgraded.query(`SELECT * FROM "_chrona_migrations" WHERE name = '0001_initial'`).get()).toEqual(before);
-    });
   });
 
   test("tampered applied checksum fails closed before any pending SQL", () => {

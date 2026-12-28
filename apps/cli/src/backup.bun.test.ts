@@ -184,8 +184,8 @@ test("[CLI-044] [DB-051] transfers drafts, saved history, detached generation co
     writeFileSync(join(data, kernel, "chrona"), binary);
     chmodSync(join(data, kernel, "chrona"), mode);
     mkdirSync(join(configDir, "modules"), { recursive: true });
-    const snapshot = { sources: { "chrona.config.ts": "export const systemConfig = { modules: managedModules() };",
-      "modules/web.ts": "export const moduleConfig = { settings: { title: text('title.txt') } };" },
+    const snapshot = { sources: { "chrona.config.ts": "export default { modules: managedModules() };",
+      "modules/web.ts": "export default { title: text('title.txt') };" },
       inputs: { "title.txt": "original" }, managed: { web: "modules/web.ts" } };
     const lock = { kernel: kernelLock, modules: {} };
     const head = await saveConfig(configDir, snapshot, lock, "first");

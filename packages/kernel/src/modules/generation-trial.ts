@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { type SettingValue, moduleManifestSchema, moduleRuntimeParams, type ModuleCall, type ModuleManifest } from "@chrona/contracts/steward";
+import { kernelAgentInputs, type SettingValue, moduleManifestSchema, moduleRuntimeParams, type ModuleCall, type ModuleManifest } from "@chrona/contracts/steward";
 import { createModuleChannel } from "./module-channel";
 import type { ModuleContext } from "./module-context";
 import { approvedRuntimeFiles, ensureVersionMaterial } from "./module-source";
@@ -73,6 +73,10 @@ async function register(context: ModuleContext, app: App, bindings: Record<strin
   const now = context.ports.now().toISOString();
   let failure: string | undefined, calls = 0;
   const route: Handler = async call => {
+    if (call.method === "call" && call.params.target === "agent.skill-set" && app.manifest.uses.includes("agent.skill-set")) {
+      const { skills } = kernelAgentInputs["skill-set"].parse(call.params.args);
+      return { id: call.id, result: { output: { count: skills.length } } };
+    }
     if (++calls > 20 || call.method !== "call" || !pageTarget(call, web)) {
       failure = "Unexpected registration operation";
       return denied(call.id);

@@ -18,12 +18,3 @@ export const timerSetInput = z.object({ id: z.string().min(1).max(120), schedule
 export const timerViewSchema = z.object({ id: z.string(), revision: z.string(), schedule: timerScheduleSchema, status: z.enum(["active", "running", "paused", "stale", "done", "cancelled", "failed", "unknown"]), nextAt: z.string().nullable(), lastResult: z.string().nullable() }).strict();
 export const PUBLIC_CALL_ERRORS = ["invalid", "forbidden", "not_found", "conflict", "unavailable", "cycle", "failed", "unknown"] as const;
 export const PUBLIC_CALL_REASONS = ["capacity", "budget_exceeded", "cursor_expired", "reauthorize", "unsupported", "unconfigured", "too_large", "timeout", "module_paused", "not_dispatched", "submission_refused"] as const;
-const operationBase = z.object({ operationId: z.string(), moduleId: z.string(), approvalId: z.string().optional(), result: z.json().optional() }).strict();
-const operationError = z.object({ code: z.enum(PUBLIC_CALL_ERRORS), message: z.string() }).strict();
-export const lifecycleOperationSchema = z.discriminatedUnion("status", [
-  operationBase.extend({ status: z.literal("pending_approval"), approvalId: z.string() }),
-  operationBase.extend({ status: z.literal("running") }),
-  operationBase.extend({ status: z.literal("done") }),
-  operationBase.extend({ status: z.literal("failed"), error: operationError }),
-  operationBase.extend({ status: z.literal("unknown"), error: operationError.optional() }),
-]);

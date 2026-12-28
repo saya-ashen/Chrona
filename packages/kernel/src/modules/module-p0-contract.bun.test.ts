@@ -5,11 +5,11 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { KERNEL_MODULE_NAMES, MODULE_OPERATIONS, moduleManifestSchema, moduleInstallRequestSchema } from "@chrona/contracts/steward";
+import { KERNEL_MODULE_NAMES, MODULE_OPERATIONS, moduleManifestSchema } from "@chrona/contracts/steward";
 import { assertExternalName, assertExternalModule, assertModuleOperation, moduleIdentity } from "./module-identity";
 import { seedTestModuleRelease } from "../__testing__/module-release-test-fixture";
 import { resolveExternalRelease } from "./module-release";
-import { installExternal, recordInstallationResult, externalPackageCatalog } from "./module-install";
+import { externalPackageCatalog } from "./module-install";
 import { testDb } from "../__testing__/test-db";
 import type { StewardPorts } from "../ports";
 import { createModules } from "./modules";
@@ -77,36 +77,11 @@ test("trusted release binds manifest and exact code hash; missing, drift, mismat
   await expect(resolveExternalRelease(f.ports, "qq")).rejects.toMatchObject({ reason: "invalid_release" });
 });
 
-test("install is bounded, idempotent and explicit; uncertain receipts do not execute twice", async () => {
-  const f = await fixture(); let calls = 0;
-  f.ports.moduleExternalInstaller = async ({ request, release }) => {
-    calls++;
-    return { package: request.package, requestKey: request.requestKey, status: "building", moduleId: null, hash: release.hash, approvalId: null, error: null };
-  };
-  const first = await installExternal(f.ports, f.workspaceId, fixtures.install);
-  expect(first.status).toBe("building");
-  expect(await installExternal(f.ports, f.workspaceId, fixtures.install)).toEqual(first);
-  expect(calls).toBe(1);
-  await expect(installExternal(f.ports, f.workspaceId, { ...fixtures.install, package: "notify" })).rejects.toMatchObject({ code: "conflict" });
-  await recordInstallationResult(f.ports, f.workspaceId, { ...first, status: "failed", error: fixtures.failedInstall.error });
-  expect((await installExternal(f.ports, f.workspaceId, fixtures.install)).status).toBe("failed");
-  expect(calls).toBe(1);
-  expect(moduleInstallRequestSchema.safeParse({ ...fixtures.install, dir: "/private" }).success).toBe(false);
-  expect(moduleInstallRequestSchema.safeParse({ ...fixtures.install, package: "custom-entry" }).success).toBe(true);
-  for (const name of ["../escape", "Uppercase"]) expect(moduleInstallRequestSchema.safeParse({ ...fixtures.install, package: name }).success).toBe(false);
-  expect(new Set((await externalPackageCatalog(f.ports, f.workspaceId)).map(item => item.name))).toEqual(new Set(["fixture-backend", "fixture-entry", "fixture-notifier", "pi", "qq"]));
-  // Other packages' history cannot push this package out of a global latest-N window.
-  await f.db.moduleInstallation.createMany({ data: Array.from({ length: 205 }, (_, i) => ({ id: `noise-${i}`, workspaceId: f.workspaceId, package: "mind", mode: "install", requestKey: `noise-${i}`, status: "failed" })) });
-  expect((await externalPackageCatalog(f.ports, f.workspaceId)).find(item => item.name === "qq")?.installation).toMatchObject({ requestKey: fixtures.install.requestKey, status: "failed" });
-  const unavailable = await installExternal({ ...f.ports, moduleExternalInstaller: undefined }, f.workspaceId, { package: "fixture-notifier", mode: "install", requestKey: "no-adapter" });
-  expect(unavailable).toMatchObject({ status: "unavailable", error: { reason: "installer_unavailable" } });
-});
-
 test("queued callbacks reject same-name reinstalls and invalid arguments but survive tool contract changes", async () => {
   for (const change of ["reinstall", "contract", "arguments"] as const) {
     const f = await fixture(); let starts = 0;
     const peer = testModuleProcess(async event => { if (event.trigger.kind !== "tool") return {}; starts++; return { result: 42 }; });
-    f.ports.sandbox = { available: true, isolated: false, startModule: peer.startModule };
+    f.ports.sandbox = { available: true, startModule: peer.startModule };
     const manifest = moduleManifestSchema.parse({ ...fixtures.external.manifest, tools: [{ name: "receive", description: "Fixture", parameters: { type: "object", properties: {}, required: [] }, visibility: ["kernel"], idempotent: true,
         output: {}
     }] });

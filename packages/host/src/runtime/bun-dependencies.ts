@@ -36,7 +36,7 @@ function dependencies(project: string) {
   return [...files, ...patches].sort();
 }
 
-function inputKey(project: string, inputs: string[], tool: string) {
+export function inputKey(project: string, inputs: string[], tool: string) {
   const hash = createHash("sha256").update(JSON.stringify(["bun-deps-v1", process.platform, process.arch, tool]));
   for (const file of inputs) {
     const bytes = readFileSync(join(project, file));
@@ -104,7 +104,7 @@ export async function prepareBunInputs(source: string, cache: string, declared: 
   } finally { await rm(home, { recursive: true, force: true }); }
 }
 
-async function publish(project: string, destination: string, key: string) {
+export async function publish(project: string, destination: string, key: string) {
   const modules = join(project, "node_modules"), ready = join(project, "../ready");
   const digest = fingerprint(modules, true);
   await mkdir(ready);

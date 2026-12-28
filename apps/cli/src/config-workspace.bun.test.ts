@@ -2,13 +2,13 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cliTestEnv, spawnCli } from "./cli-process.fixture";
+import { cliTestEnv, managerDiagnostics, spawnCli } from "./cli-process.fixture";
 import { moduleSource } from "@chrona/runtime-config/declarations";
 
 async function runtimePackage(root: string, appVersion: string) {
   await mkdir(root, { recursive: true });
   const manifest = { manifestVersion: 1, version: appVersion, name: "sample", entry: "index.ts", keepAlive: true,
-    settingsSchema: { thinking: { type: "string", scope: "module", default: "", description: "Reasoning", apply: "reload", choices: ["", "low", "high"] } } };
+    settingsSchema: { thinking: { title: "Reasoning", scope: "module", description: "Reasoning", apply: "reload", schema: { type: "string", default: "", enum: ["", "low", "high"] } } } };
   await writeFile(join(root, "module.json"), JSON.stringify(manifest));
   await writeFile(join(root, "index.ts"), 'import { on } from "chrona"; on("tool", async () => ({}));');
   await writeFile(join(root, "chrona-material.json"), JSON.stringify({ schema: 1, source: ["module.json", "index.ts"], artifacts: [],
@@ -24,12 +24,12 @@ test("[CLI-069] [KERNEL-246] live configuration, Git restore, frozen settings an
   const command = (...args: string[]) => spawnCli(root, env, "bun-entry.ts", ...args).result;
   async function run(...args: string[]) {
     const result = await command(...args);
-    expect(result.code, result.stderr + result.stdout).toBe(0);
+    expect(result.code, await managerDiagnostics(root, result)).toBe(0);
     return result.stdout;
   }
   delete env.CHRONA_CONFIG_DIR;
   const file = join(config, "modules/sample.ts"), lockPath = join(config, "chrona.lock");
-  const source = (thinking: string) => moduleSource({ source: { package: "../sample" }, enabled: true, settings: { thinking } });
+  const source = (thinking: string) => moduleSource({ source: { package: "../sample" }, enabled: true, thinking });
   const show = async () => JSON.parse(await run("config", "show"));
   const status = async () => JSON.parse(await run("status"));
   try {
@@ -57,14 +57,14 @@ test("[CLI-069] [KERNEL-246] live configuration, Git restore, frozen settings an
     expect((await show()).effective.modules.sample.settings.thinking).toBe("high");
     await run("config", "restore", original, "--yes");
     expect(await readFile(file, "utf8")).toBe(source("low"));
-    await run("disable", "sample");
+    await writeFile(file, moduleSource({ source: { package: "../sample" }, enabled: false, thinking: "low" }));
+    await run("apply", "--yes");
     expect((await show()).effective.modules.sample.enabled).toBe(false);
-    await run("enable", "sample");
     await writeFile(file, source("high"));
-    await run("apply");
+    await run("apply", "--yes");
     expect((await status()).pid).toBe(first.pid);
     expect(await readFile(lockPath, "utf8")).toBe(lock);
-    expect(JSON.parse(await run("generation", "list"))).toHaveLength(1);
+    expect(JSON.parse(await run("config", "publications"))).toHaveLength(1);
     await runtimePackage(dir, "1.1.0");
     await writeFile(file, source("low"));
     await run("update", "sample", "--yes");
@@ -73,13 +73,17 @@ test("[CLI-069] [KERNEL-246] live configuration, Git restore, frozen settings an
     await runtimePackage(dir, "1.2.0");
     await writeFile(file, source("high"));
     await run("update", "sample", "--yes");
-    const latest = JSON.parse(await run("generation", "list"))[0].generationId;
+    const latest = JSON.parse(await run("config", "publications"))[0].operationId;
     const latestLock = await readFile(lockPath, "utf8");
-    await run("rollback");
+    const refused = await command("rollback");
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("--yes");
+    expect(await readFile(lockPath, "utf8")).toBe(latestLock);
+    await run("rollback", "--yes");
     expect((await status()).modules[0].version).toBe("1.1.0");
     expect(await readFile(lockPath, "utf8")).toBe(middleLock);
     expect(await readFile(file, "utf8")).toBe(source("low"));
-    await run("rollback");
+    await run("rollback", "--yes");
     expect((await status()).modules[0].version).toBe("1.0.0");
     expect(await readFile(lockPath, "utf8")).toBe(lock);
     expect(await readFile(file, "utf8")).toBe(source("high"));
@@ -87,13 +91,13 @@ test("[CLI-069] [KERNEL-246] live configuration, Git restore, frozen settings an
     const oldest = await status();
     const exhausted = await command("rollback");
     expect(exhausted.code).not.toBe(0);
-    expect(exhausted.stderr).toContain("No matching previous generation");
+    expect(exhausted.stderr).toContain("No matching previous publication");
     expect((await status()).pid).toBe(oldest.pid);
     expect(await readFile(lockPath, "utf8")).toBe(lock);
-    await run("rollback", latest);
+    await run("rollback", latest, "--yes");
     expect((await status()).modules[0].version).toBe("1.2.0");
     expect(await readFile(lockPath, "utf8")).toBe(latestLock);
-    await run("rollback");
+    await run("rollback", "--yes");
     expect(await readFile(lockPath, "utf8")).toBe(middleLock);
     await run("stop");
     const offline = await command("config", "restore", original);

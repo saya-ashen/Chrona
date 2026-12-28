@@ -102,14 +102,22 @@ const agentRecoverOutput = z.discriminatedUnion("state", [
   z.object({ state: z.literal("pending"), runId: id, contextId: id }).strict(),
   z.object({ state: z.literal("stopped"), runId: id, contextId: id, effectsPending: z.boolean() }).strict(),
 ]);
+const skill = z.strictObject({ name: tool, description: z.string().trim().min(1).max(240).regex(/^[^\r\n]+$/),
+  content: z.string().trim().min(1).max(24000) });
 export const kernelAgentInputs = {
+  "skill-set": z.strictObject({ skills: z.array(skill).max(20) }).refine(({ skills }) =>
+    new Set(skills.map(item => item.name)).size === skills.length && JSON.stringify(skills).length <= 96000,
+    "Expected distinct skill names and at most 96000 characters"),
+  "skill-read": z.strictObject({ ref: z.string().min(1).max(160) }),
   register: agentProviderRegisterInput,
-  prune: z.object({ keep: z.array(agentProviderRegisterInput.shape.id).max(100) }).strict(),
+  prune: z.object({ keep: z.array(agentProviderRegisterInput.shape.id).max(153) }).strict(),
   providers: pageInput.extend({ declarationsOnly: z.boolean().optional(), id: z.string().min(1).max(64).optional() }),
   inspect: agentInspectInput, run: agentRunInput, read: agentReadInput, write: agentWriteInput,
   stop: z.object({ runId: id }).strict(), native: agentNativeInput, recover: agentRecoverInput,
 };
 export const kernelAgentOutputs = {
+  "skill-set": z.strictObject({ count: z.int().min(0).max(20) }),
+  "skill-read": skill.extend({ module: tool }),
   prune: z.object({ removed: z.number().int().nonnegative() }).strict(),
   register: agentProviderViewSchema, providers: pageOutput(agentProviderViewSchema), inspect: agentInspectOutput,
   run: agentRunViewSchema, read: agentReadOutput,

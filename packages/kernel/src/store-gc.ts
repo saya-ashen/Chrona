@@ -21,14 +21,6 @@ async function expireVersions(db: StewardPorts["db"], cutoff: Date, live: Set<st
         AND g."moduleId" = v."moduleId" AND g."hash" = v."hash")
       AND NOT EXISTS (SELECT 1 FROM "CandidateMember" b JOIN "CandidateReceipt" r ON r."id" = b."receiptId"
         WHERE b."versionId" = v."id" AND r."state" NOT IN ('approved', 'rejected'))
-      AND NOT EXISTS (SELECT 1 FROM "ModuleInstallation" i WHERE i."workspaceId" = m."workspaceId"
-        AND i."package" = m."name" AND i."hash" = v."hash" AND (i."moduleId" IS NULL OR i."moduleId" = m."id")
-        AND i."status" IN ('pending', 'building', 'pending_approval'))
-      AND NOT EXISTS (SELECT 1 FROM "ModuleInstallationSubmission" s JOIN "ModuleInstallation" i ON i."id" = s."installationId"
-        WHERE i."status" = 'pending' AND i."workspaceId" = m."workspaceId" AND i."package" = m."name"
-        AND s."hash" = v."hash" AND (s."moduleId" IS NULL OR s."moduleId" = m."id") AND s."phase" IN ('proposing', 'submitted')
-        AND (s."existingVersionId" = v."id" OR EXISTS (
-          SELECT 1 FROM json_each(v."intent", '$.changes') change WHERE change.value = s."marker")))
       AND NOT EXISTS (SELECT 1 FROM "Approval" p WHERE p."moduleId" = m."id" AND p."action" = 'activate_module'
         AND json_extract(p."payload", '$.hash') = v."hash"
         AND p."status" = 'open')

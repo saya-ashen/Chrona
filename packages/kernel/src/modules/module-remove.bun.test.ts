@@ -39,7 +39,11 @@ test("[KERNEL-093] removal retains data for complete generation recovery and exp
   const { context, module, db, data, workspace } = await fixture();
   const current = () => installedGeneration(db, workspace.id);
   const before = await current();
+  const prior = await db.moduleInvocation.create({ data: { workspaceId: workspace.id, caller: "owner", target: module.name,
+    tool: "read", mode: "sync", args: {}, key: "historical", status: "unknown", finishedAt: new Date() } });
+  await expect(requestRemove(context, module.id, "delete data")).rejects.toMatchObject({ code: "conflict" });
   await detachModule(context, module.id);
+  expect((await db.moduleInvocation.findUniqueOrThrow({ where: { id: prior.id } })).status).toBe("unknown");
   const detached = await current();
   expect(detached.modules).toEqual([]);
   expect(await db.approval.count()).toBe(0);

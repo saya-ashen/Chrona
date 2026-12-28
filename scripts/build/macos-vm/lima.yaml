@@ -31,7 +31,7 @@ provision:
     script: |
       #!/bin/bash
       set -euo pipefail
-      # Store fetches approved source over Git.
+      # Setup fetches the pinned Web release over Git.
       apt-get update
       apt-get install -y --no-install-recommends git ca-certificates
 probes:

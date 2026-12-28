@@ -15,7 +15,7 @@ const lifecycle = fc.oneof<fc.Arbitrary<LifecycleFact>[]>(
     error: fc.option(text, { nil: null }), disconnected: fc.boolean() }),
 );
 const facts = fc.oneof<fc.Arbitrary<KernelFact>[]>(
-  fc.record({ type: fc.constant("notice" as const), data: fc.record({ key: identity, kind: fc.constant("provider-input-required" as const), run: identity, session: optionalIdentity }) }),
+  fc.record({ type: fc.constant("notice" as const), data: fc.record({ key: identity, kind: fc.constant("provider-input-required" as const), run: identity, questionId: identity, session: optionalIdentity }) }),
   fc.record({ type: fc.constant("lifecycle" as const), data: fc.record({ key: identity, module: optionalIdentity, session: optionalIdentity, fact: lifecycle }) }),
   fc.record({ type: fc.constant("withdraw" as const), data: fc.record({ key: identity }) }),
   fc.record({ type: fc.constant("approval" as const), data: fc.record({ approval: identity, title: text, action: fc.constantFrom(...ACTIONS),

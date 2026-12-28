@@ -144,10 +144,9 @@ export async function callContextTool(ports: StewardPorts, context: NonNullable<
   if (!entry.confirmation) return deliver();
   if (!key) throw new CallError("invalid", "Confirmed tools require a call key");
   const contractHash = moduleCallbackContractHash(entry.tool);
-  const candidateSubmission = target === "author.submit";
   return confirmContextTool(ports, { runId: run.id, contextId: run.sessionId!, key, deadline: origin.deadline!, target,
     targetId: entry.module.id, targetHash: entry.module.activeHash!, contractHash,
-    confirmation: entry.confirmation, candidateSubmission, privateInput: entry.tool.retainInput === false || target === "secrets.set",
+    confirmation: entry.confirmation, privateInput: entry.tool.retainInput === false || target === "secrets.set",
     args: validArgs(entry.tool, raw), async checkRun(scope) {
       const resolved = await resolveTarget(ports.db, origin.workspaceId, target);
       assertExpectedTarget(resolved, expectedTarget);

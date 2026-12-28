@@ -72,7 +72,7 @@ async function fixture({ activated = false, stage = "unknown", fenceApplication 
     return { result: {} };
   });
   const now = new Date();
-  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => now, sandbox: { available: true, isolated: false, startModule: peer.startModule } };
+  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => now, sandbox: { available: true, startModule: peer.startModule } };
   cleanups.push(async () => { await moduleSupervisor(ports).stop(); await ports.db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); await rm(dirname(databasePath), { recursive: true, force: true }); });
   async function reopen() {
     await moduleSupervisor(ports).stop();

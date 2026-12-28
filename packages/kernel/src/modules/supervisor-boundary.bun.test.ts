@@ -30,7 +30,7 @@ async function until(condition: () => Promise<boolean>) {
 async function fixture(handler: Parameters<typeof testModuleProcess>[0] = async () => ({})) {
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp("/tmp/chrona-supervisor-boundary-");
   const peer = testModuleProcess(handler), fakeClock = clock();
-  const ports: StewardPorts = { db, dataDir, now: () => now, publicUrl: null, sandbox: { available: true, isolated: true, startModule: peer.startModule } };
+  const ports: StewardPorts = { db, dataDir, now: () => now, publicUrl: null, sandbox: { available: true, startModule: peer.startModule } };
   const supervisor = createModuleSupervisor(ports, { timers: fakeClock.timers });
   cleanups.push(async () => { await supervisor.stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   // Start observation before installing fixtures, without registering built-ins or loading application resources.
@@ -51,21 +51,21 @@ async function fixture(handler: Parameters<typeof testModuleProcess>[0] = async 
 test.each(["paused-entry"])("installed paused %s cannot launch through events, HTTP, reconciliation or activation announcements", async name => {
   const seen: ModuleEvent[] = [];
   const f = await fixture(async input => { seen.push(input); return {}; });
-  const paused = await f.app(name, { keepAlive: true, activated: true, listen: `/api/${name}` });
+  const paused = await f.app(name, { keepAlive: true, requires: { "kernel.lifecycle": "^1.1.0" }, register: true, activated: true, listen: `/api/${name}` });
   await f.db.module.update({ where: { id: paused.row.id }, data: { status: "paused", runtimeHold: "fault" } });
-  const ordinary = await f.app("ordinary", { keepAlive: true, activated: true, listen: "/api/ordinary" });
+  const ordinary = await f.app("ordinary", { keepAlive: true, requires: { "kernel.lifecycle": "^1.1.0" }, register: true, activated: true, listen: "/api/ordinary" });
   await expect(paused.deliver()).rejects.toMatchObject({ stage: "unavailable" });
   expect(await f.supervisor.listener(`/api/${name}`)).toBeNull();
   await f.supervisor.reconcile();
   await until(async () => {
     const record = await readFile(join(f.dataDir, "platform/activated.json"), "utf8").then(JSON.parse).catch(() => ({}));
-    return typeof record[ordinary.row.id] === "string";
+    return typeof record[ordinary.row.id] === "string" && seen.some(event => event.trigger.kind === "register");
   });
   await f.supervisor.reconcile();
   f.peer.processes[0]!.httpReady("http://127.0.0.1:32123");
   expect(await f.supervisor.listener("/api/ordinary")).toEqual({ endpoint: "http://127.0.0.1:32123", token: f.peer.processes[0]!.input.ipcToken, publicAccess: false });
   expect(f.peer.processes).toHaveLength(1);
-  expect(seen.map(input => input.trigger.kind)).toEqual(["activated"]);
+  expect(seen.map(input => input.trigger.kind)).toEqual(["activated", "register"]);
   expect(await f.db.moduleRun.count({ where: { moduleId: paused.row.id } })).toBe(0);
   expect(await f.db.module.findUniqueOrThrow({ where: { id: paused.row.id } })).toMatchObject({ status: "paused", activeHash: paused.hash });
   expect(f.supervisor.status(paused.row.id, paused.hash, true)).toEqual({ state: "unavailable", pid: null });

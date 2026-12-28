@@ -7,15 +7,15 @@ import { configDiff, configHistory, readConfigCommit, saveConfig, sourceDiff } f
 const entry = "chrona.config.ts";
 const snapshot = {
   sources: {
-    [entry]: "import { port } from './shared.ts';\nexport const systemConfig = { kernel: { port }, modules: managedModules() };\n",
+    [entry]: "import { port } from './shared.ts';\nexport default { kernel: { port }, modules: managedModules() };\n",
     "shared.ts": "export const port = 8080;\n",
-    "modules/web.ts": "export const moduleConfig = { settings: { title: text('ui/title.txt'), key: secret('personal') } };\n",
+    "modules/web.ts": "export default { title: text('ui/title.txt'), key: secret('personal') };\n",
   },
   inputs: { "ui/title.txt": "Hello\n" },
   managed: { web: "modules/web.ts" },
 };
 const lock = { web: { version: "1.0" } };
-const inline = { sources: { [entry]: "export const systemConfig = { modules: {}, kernel: { port: 8080 } };\n" } };
+const inline = { sources: { [entry]: "export default { modules: {}, kernel: { port: 8080 } };\n" } };
 
 function git(root: string, ...args: string[]) {
   const result = Bun.spawnSync(["git", "-c", "user.name=Test", "-c", "user.email=test@localhost", ...args], { cwd: root });
@@ -85,7 +85,7 @@ test("[CLI-067] refuses credential files and undeclared inputs before saving a v
   const root = await mkdtemp(join(tmpdir(), "chrona-history-"));
   try {
     for (const path of [".env", "credentials.json", "secrets/key.txt"]) {
-      const sources = { [entry]: `export const systemConfig = { value: text('${path}') };` };
+      const sources = { [entry]: `export default { value: text('${path}') };` };
       await expect(saveConfig(root, { sources, inputs: { [path]: "fixture" } }, {}, "save")).rejects.toThrow();
     }
     await expect(saveConfig(root, { ...inline, inputs: { "notes.txt": "fixture" } }, {}, "save")).rejects.toThrow("Undeclared");
@@ -99,7 +99,7 @@ test("[CLI-067] compares evaluated fields separately from source and declared te
   expect(sourceDiff(snapshot, formatted)).toContain("+// default");
   expect(sourceDiff(snapshot, snapshot)).toBe("");
   const changed = { ...snapshot, inputs: { "ui/title.txt": "你好\n" } };
-  expect(configDiff(snapshot, changed)).toEqual([{ path: "modules.web.settings.title", before: "Hello\n", after: "你好\n" }]);
+  expect(configDiff(snapshot, changed)).toEqual([{ path: "modules.web.title", before: "Hello\n", after: "你好\n" }]);
   expect(sourceDiff(snapshot, changed)).toContain("-Hello\n+你好");
   expect(configDiff(snapshot, inline)).toEqual([{ path: "modules.web", before: expect.anything() }]);
   expect(configDiff(inline, snapshot)).toEqual([{ path: "modules.web", after: expect.anything() }]);

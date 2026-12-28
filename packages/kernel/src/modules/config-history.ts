@@ -6,6 +6,8 @@ import type { ModuleContext } from "./module-context";
 import { configuration, evaluate, saveVersion } from "./config-workspace";
 import { redactSensitiveText } from "@chrona/logging/redaction";
 
+import { restartImpact, restartModules, withRestart } from "./config-restart";
+
 function settingsOnly(snapshot: Snapshot) {
   const { kernel = {}, modules } = evaluate(snapshot);
   return { kernel, modules: Object.fromEntries(Object.entries(modules).map(([name, value]) =>
@@ -62,14 +64,15 @@ export async function configView(context: ModuleContext, commit?: string) {
 async function readView(context: ModuleContext, commit?: string) {
   const state = await configuration(context);
   const { root, active, disk, revision } = state;
-  const rows = await context.db.publication.findMany({ where: { workspaceId: context.workspaceId }, select: { details: true, generationId: true } });
-  const ids = new Map(rows.map(row => [(row.details as { commit?: string }).commit, row.generationId]));
-  const entries = (await configHistory(root)).map(item => ({ ...item, generationId: ids.get(item.commit) }));
-  const info = { root, revision, entries, effective: active.effective, defaults: active.defaults, overrides: settingsOnly(disk.snapshot),
+  const entries = (await configHistory(root)).map(item => ({ ...item,
+    message: item.message.replace(/^generation: [a-f0-9]{64}$/, "Configuration applied") }));
+  const info = { root, revision, baseline: state.baseline, entries, effective: active.effective, defaults: active.defaults,
+    overrides: settingsOnly(disk.snapshot),
     pending: configDiff(active.snapshot, disk.snapshot) };
   if (commit) {
     const { candidate, plan, changes, blockers } = await previewRestore(context, state, commit);
-    return { ...info, changes, sourceDiff: sourceDiff(disk.snapshot, candidate), impacts: plan.impacts, blockers };
+    return { ...info, restart: await restartImpact(context.ports, context.workspaceId, restartModules(plan)), changes,
+      sourceDiff: sourceDiff(disk.snapshot, candidate), impacts: plan.impacts, blockers };
   }
   const last = entries[0] ? (await readConfigCommit(root, entries[0].commit)).snapshot : active.snapshot;
   return { ...info, changes: configDiff(last, disk.snapshot), sourceDiff: sourceDiff(last, disk.snapshot), impacts: [], blockers: [] };
@@ -82,7 +85,8 @@ export async function restoreVersion(context: ModuleContext, commit: string, rev
   if (blockers.length) throw new ActivationConflict(blockers.join("\n"));
   await saveVersion(context, "Before configuration restore", revision);
   const { applySettings } = await import("./module-generation");
-  await applySettings(context, candidate, plan.lock!, state.baseline, { draft: state.disk.revision, planId: plan.planId,
-    restart: plan.impacts.filter(item => item.apply === "restart").map(item => item.module) });
+  await withRestart(context.ports, context.workspaceId, restartModules(plan), () =>
+    applySettings(context, candidate, plan.lock!, state.baseline, { draft: state.disk.revision, planId: plan.planId,
+    restart: plan.impacts.filter(item => item.apply === "restart").map(item => item.module) }));
   return saveVersion(context, "restore: " + commit);
 }

@@ -1,29 +1,21 @@
-import { randomUUID } from "node:crypto";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { matchesUse } from "@chrona/contracts/steward";
-import { Prisma } from "@chrona/db";
 import { candidateAdmissionInputSchema, candidateCheckInputSchema, candidateReceiptSchema, candidateSourceInputSchema,
-  candidateSubmitInputSchema, fixedCandidateSubmitInputSchema, type CandidateReceipt, type CandidateSubmitInput, type CandidateAdmissionOutput,
+  type CandidateReceipt, type CandidateAdmissionOutput,
   type CandidateSourceInput, type CandidateSourceOutput } from "../../../contracts/src/steward/module-candidates";
 import type { Caller } from "./module-call-types";
 import { CallError } from "./module-call-error";
-import { audit } from "../audit";
 import { assertExternalModule } from "./module-identity";
-import { assertCompatible } from "./module-compatibility";
-import { assertInitialInstallRetry } from "./module-proposal";
 import { currentCallerManifest } from "./module-owner";
 import type { StewardPorts } from "../ports";
 import { parseInput, StewardError } from "../errors";
-import { json, moduleContext, moduleVersionGit, type BuildReport, type ModuleContext } from "./module-context";
+import { json, moduleContext, moduleVersionGit, type ModuleContext } from "./module-context";
 import { openModuleDirectory, publishModuleCheckout } from "./module-files";
-import { moduleGitHash,
-  existingRepository, moduleRepository, recordedUpstream, releaseUpstream, retainGitSource, withGitChanges, type GitChanges } from "./module-git";
-import { repositoryFiles } from "./module-repository";
-import { materialManifest, previewGitMaterial, readGitMaterial, readPinnedGitMaterial } from "./module-git-material";
+import { existingRepository, moduleRepository, recordedUpstream } from "./module-git";
+import { previewGitMaterial, readPinnedGitMaterial } from "./module-git-material";
 import { readVersionMaterial } from "./module-source";
-import { moduleMaterialDigest, snapshotModuleMaterial } from "./module-artifacts";
-import { storeVersionMaterial, withMaterialPublication } from "./module-artifacts";
+import { moduleMaterialDigest } from "./module-artifacts";
 import { assertCandidateAdmissionIn, assertCandidateIssuer, assertCandidateSubmitter, assertCandidateTargetIn, candidateDigest, candidateRequestId,
   readCandidateAdmissionIn, readCandidateSetIn, type CandidateAdmissionRecord, type CandidateDb,
   setCandidateSetStateIn, type CandidateSet } from "./module-candidate-records";
@@ -107,213 +99,6 @@ async function receiptView(context: ModuleContext, db: CandidateDb, set: Candida
   }) : null;
   return { ...set, state, member, ...(review?.detail ? { reviewReason: review.detail.slice(0, 4000) } : {}),
     ...(activationFailed ? { activationFailed: true as const } : {}) };
-}
-async function replay(context: ModuleContext, db: CandidateDb, caller: Caller, input: CandidateSubmitInput) {
-  const receiptId = candidateRequestId("submission", context.workspaceId, caller, input.requestKey);
-  const row = await db.candidateReceipt.findFirst({ where: { id: receiptId, admission: { workspaceId: context.workspaceId } } });
-  if (!row) return null;
-  if (row.requestDigest !== candidateDigest(input)) throw new StewardError("conflict", "Submission request key was already used with different arguments");
-  await authorizedAdmission(context, db, caller, input.admissionId);
-  const set = (await readCandidateSetIn(context, db, receiptId))!;
-  return receiptView(context, db, set);
-}
-function exactItem(admission: CandidateAdmissionRecord, input: CandidateSubmitInput) {
-  if (admission.input.target.name !== input.item.name) throw new StewardError("conflict", "Submit exactly the admitted target");
-}
-/** Only the claimed system invocation can prove refusal; publication fences exclude competing direct calls. */
-async function submissionRefusal<T>(proof: boolean, operation: () => Promise<T>): Promise<T> {
-  try { return await operation(); }
-  catch (error) {
-    if (proof && error instanceof StewardError && error.code !== "conflict" && !("reason" in error)) throw new CallError(error.code,
-      error.message, "submission_refused");
-    throw error;
-  }
-}
-async function freezeItem(context: ModuleContext, admission: CandidateAdmissionRecord, input: CandidateSubmitInput, changes: GitChanges) {
-  const item = input.item, target = admission.input.target;
-  const root = await ownContent(context, admission.input.submitter.moduleId);
-  const moduleId = target.moduleId ?? randomUUID(), versionId = randomUUID();
-  if ("commit" in item) {
-    const sourceCommit = item.commit;
-    return retainGitSource(context, { moduleId, name: item.name, commit: sourceCommit, from: { root, dir: item.dir } }, changes, async repo => {
-      if (!item.runtime) throw new StewardError("invalid", "Git submission requires a package built by Author");
-      const runtime = await snapshotModuleMaterial(root, item.runtime.dir, { verifyTree: true });
-      if (moduleMaterialDigest(runtime) !== item.runtime.digest) throw new StewardError("conflict", "Git runtime changed before submission");
-      const runtimeDigest = await storeVersionMaterial(context.platform, runtime);
-      const { files, digest, manifest } = await readGitMaterial(repo, sourceCommit, item.name,
-        { name: item.name, platform: context.platform, digest: runtimeDigest });
-      return { item, target, moduleId, versionId, sourceCommit, hash: moduleGitHash(item.name, sourceCommit),
-        materialDigest: digest, manifest, files, runtimeDigest };
-    });
-  }
-  const files = item.repository ? await repositoryFiles(context, item.name, item.repository) : await snapshotModuleMaterial(root, item.dir);
-  const materialDigest = moduleMaterialDigest(files);
-  if (item.materialDigest !== undefined && item.materialDigest !== materialDigest) throw new StewardError("invalid", "Candidate material changed before submission");
-  return { item, target, manifest: materialManifest(files, item.name), files, moduleId, versionId, materialDigest,
-    hash: materialDigest, sourceCommit: undefined };
-}
-async function submissionInvocation(db: CandidateDb, workspaceId: string, caller: Caller, input: CandidateSubmitInput) {
-  if (caller.kind !== "module") return null;
-  return db.moduleInvocation.findFirst({
-    where: { workspaceId, caller: `module:${caller.moduleId}`, callerHash: caller.hash,
-      targetIdentity: "system:modules", tool: "submit", key: input.requestKey, mode: "sync" },
-    select: { id: true, status: true, errorReason: true },
-  });
-}
-function submissionInput(workspaceId: string, caller: Caller, raw: unknown): { input: CandidateSubmitInput; inline?: CandidateAdmissionRecord } {
-  if (!raw || typeof raw !== "object" || !("target" in raw)) return { input: parseInput(candidateSubmitInputSchema, raw) };
-  const fixed = parseInput(fixedCandidateSubmitInputSchema, raw);
-  if (caller.kind !== "module") throw new StewardError("forbidden", "Fixed submission requires a current module submitter");
-  const inline: CandidateAdmissionRecord = {
-    input: { requestKey: fixed.requestKey, target: fixed.target, submitter: { moduleId: caller.moduleId, hash: caller.hash } },
-    issuer: caller, receiptId: null,
-  };
-  return { inline, input: { item: fixed.item, requestKey: fixed.requestKey,
-    admissionId: candidateRequestId("admission", workspaceId, caller, `submit:${candidateDigest(inline.input)}`) } };
-}
-
-/** Retain verified material before exposing a runnable version to the checker. */
-export async function submitCandidates(
-  ports: StewardPorts, workspaceId: string, caller: Caller, raw: unknown,
-  { invocationId }: { invocationId?: string } = {},
-): Promise<CandidateReceipt> {
-  const context = moduleContext(ports, workspaceId);
-  const { input, inline } = submissionInput(workspaceId, caller, raw);
-  const initial = await ports.db.$transaction(async tx => {
-    const previous = await replay(context, tx, caller, input);
-    if (previous) return { previous };
-    if (invocationId) {
-      const invocation = await submissionInvocation(tx, workspaceId, caller, input);
-      if (invocation?.id !== invocationId || invocation.status !== "running") throw new StewardError("conflict",
-        "Candidate submission invocation is not current");
-    }
-    const admission = inline ?? await submissionRefusal(!!invocationId, () => authorizedAdmission(context, tx, caller, input.admissionId));
-    if (admission.receiptId) throw new StewardError("conflict", "Candidate admission was already consumed");
-    exactItem(admission, input);
-    await submissionRefusal(!!invocationId, () => assertCandidateAdmissionIn(context, tx, admission, caller));
-    return { admission };
-  });
-  if (initial.previous) return initial.previous;
-  // Classify explicit refusals before confinedMaterial translates raw I/O errors.
-  const freeze = (changes: GitChanges) => confinedMaterial(() => submissionRefusal(!!invocationId,
-    () => freezeItem(context, initial.admission!, input, changes)));
-  if ("commit" in input.item) return withMaterialPublication(context.platform, () => withGitChanges(async changes => {
-    const previous = await replay(context, ports.db, caller, input);
-    if (previous) return previous;
-    return publishCandidate(context, caller, input, await freeze(changes), { invocationId, inline });
-  }));
-  const frozen = await freeze([]);
-  // Identity can change while application content is being read. No runnable rows exist yet.
-  const completed = inline ? null : await ports.db.$transaction(async tx => {
-    const previous = await replay(context, tx, caller, input);
-    if (previous) return previous;
-    const admission = await submissionRefusal(!!invocationId, () => authorizedAdmission(context, tx, caller, input.admissionId));
-    if (admission.receiptId) throw new StewardError("conflict", "Candidate admission was already consumed");
-    await submissionRefusal(!!invocationId, () => assertCandidateAdmissionIn(context, tx, admission, caller));
-    return null;
-  });
-  if (completed) return completed;
-  return withMaterialPublication(context.platform, async () => {
-    await storeVersionMaterial(context.platform, frozen.files);
-    return publishCandidate(context, caller, input, frozen, { invocationId, inline });
-  });
-}
-
-type Frozen = Awaited<ReturnType<typeof freezeItem>>;
-
-async function queueCandidate(db: CandidateDb, workspaceId: string, item: Frozen, report: BuildReport, createdAt: Date) {
-  const { moduleId, hash, sourceCommit } = item;
-  const retry = "retryReceiptId" in item.item ? item.item.retryReceiptId : undefined;
-  const data = { id: item.versionId, moduleId, hash, source: sourceCommit ? "git" : "candidate",
-    manifest: json(item.manifest), intent: json(item.item.intent), report: json(report), status: "building", createdAt };
-  if (retry) {
-    const version = await rejectedGitCandidate(db, item, retry);
-    const runtimeDigest = moduleVersionGit(version)?.runtimeDigest;
-    if (runtimeDigest && runtimeDigest !== report.git?.runtimeDigest) throw new StewardError("conflict", "Retry changed the fixed runtime");
-    await audit(db, { workspaceId, actor: "chrona", kind: item.target.expectedActiveHash === null ? "module_install_retried" : "module_update_retried", subjectId: moduleId,
-      details: { receiptId: retry, versionId: version.id, nextVersionId: item.versionId, hash,
-        errors: (version.report as BuildReport).errors ?? [] } });
-    // A new version ID keeps the original receipt terminal even when this hash becomes active.
-    await db.moduleVersion.update({ where: { id: version.id, status: "rejected" }, data: { ...data, report: json(report) } });
-    return;
-  }
-  if (item.target.moduleId === null) await db.module.create({ data: { id: moduleId, workspaceId, name: item.item.name } });
-  else await assertNewCandidate(db, workspaceId, moduleId, hash);
-  await db.moduleVersion.create({ data });
-}
-
-async function rejectedGitCandidate(db: CandidateDb, item: Frozen, retry: string) {
-  const { moduleId, hash } = item;
-  const version = await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } } });
-  if (version?.status !== "rejected" || version.source !== "git" || !item.item.intent.requireApproval) {
-    throw new StewardError("conflict", "Only a rejected Git version with a new review can be retried");
-  }
-  const binding = await db.candidateMember.findUnique({ where: { versionId: version.id }, include: { receipt: true } });
-  if (!binding || binding.receipt.state !== "rejected" || binding.receiptId !== retry) {
-    throw new StewardError("conflict", "The rejected installation changed or cannot be retried");
-  }
-  if (item.target.expectedActiveHash === null) {
-    await assertInitialInstallRetry(db, await db.module.findUniqueOrThrow({ where: { id: moduleId } }));
-  } else if (!retryableUpdate(binding.receipt, item)) {
-    throw new StewardError("conflict", "Only failed validation or activation on the same baseline can be retried");
-  }
-  return version;
-}
-
-function retryableUpdate(receipt: { approvalId: string | null; activationFailed: boolean; members: unknown }, item: Frozen) {
-  if (!Array.isArray(receipt.members)) return false;
-  const previous = receipt.members[0] as CandidateSet["member"] | undefined;
-  return previous?.expectedActiveHash === item.target.expectedActiveHash && (!receipt.approvalId || receipt.activationFailed);
-}
-
-async function assertNewCandidate(db: CandidateDb, workspaceId: string, moduleId: string, hash: string) {
-  const version = await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } }, select: { id: true } });
-  const archived = version ? [] : await db.$queryRaw<[{ id: string }] | []>(Prisma.sql`
-    SELECT r."id" FROM "CandidateReceipt" r JOIN "CandidateAdmission" a ON a."id" = r."admissionId"
-    WHERE a."workspaceId" = ${workspaceId} AND json_extract(r."members", '$[0].moduleId') = ${moduleId}
-      AND json_extract(r."members", '$[0].hash') = ${hash} LIMIT 1`);
-  if (version || archived.length) throw new StewardError("conflict", "Candidate version already exists; terminal versions cannot be resubmitted");
-}
-
-async function publishCandidate(context: ModuleContext, caller: Caller, input: CandidateSubmitInput,
-  frozen: Awaited<ReturnType<typeof freezeItem>>,
-  { invocationId, inline }: { invocationId?: string; inline?: CandidateAdmissionRecord }) {
-  const { ports, workspaceId } = context;
-  const commit = frozen.sourceCommit;
-  const upstream = commit ? await releaseUpstream(context, frozen.item.name, commit) ??
-    (frozen.target.moduleId ? await recordedUpstream(context, frozen.target.moduleId) : undefined) : undefined;
-  const git = commit ? { commit, runtimeDigest: frozen.runtimeDigest, ...(upstream ? { upstream } : {}) } : undefined;
-  const report: BuildReport = { tests: [], ...(git ? { git } : {}) };
-  const sourceMetadata = git ? { sourceCommit: git.commit } : {};
-  return ports.db.$transaction(async tx => {
-    const previous = await replay(context, tx, caller, input);
-    if (previous) return previous;
-    // The routed invocation owns this key until a terminal outcome, and after a
-    // proven refusal. Run interruption can leave its handler executing as unknown.
-    // Fence publication so direct calls already freezing cannot invalidate proof.
-    const invocation = await submissionInvocation(tx, workspaceId, caller, input);
-    if (invocation && invocation.id !== invocationId && (
-      invocation.status !== "succeeded" && invocation.status !== "failed" || invocation.errorReason === "submission_refused"
-    )) throw new StewardError("conflict", "Candidate submission belongs to a routed invocation");
-    const admission = inline ?? await authorizedAdmission(context, tx, caller, input.admissionId);
-    if (admission.receiptId) throw new StewardError("conflict", "Candidate admission was already consumed");
-    await assertCandidateAdmissionIn(context, tx, admission, caller);
-    if (!frozen.item.intent.prepare) await submissionRefusal(!!invocationId, () => assertCompatible(tx, workspaceId, frozen.manifest.name, frozen.manifest));
-    if (inline) await createAdmission(context, tx, input.admissionId, inline);
-    const receiptId = candidateRequestId("submission", workspaceId, caller, input.requestKey);
-    const set: CandidateSet = {
-      receiptId, admissionId: input.admissionId, requestKey: input.requestKey,
-      submitter: admission.input.submitter, member: { name: frozen.item.name, moduleId: frozen.moduleId, hash: frozen.hash,
-        versionId: frozen.versionId, materialDigest: frozen.materialDigest, expectedActiveHash: frozen.target.expectedActiveHash,
-        ...sourceMetadata },
-        state: "submitted", approvalId: null,
-    };
-    await queueCandidate(tx, workspaceId, frozen, report, ports.now());
-    await tx.candidateReceipt.create({ data: { id: receiptId, admissionId: input.admissionId, requestKey: input.requestKey,
-      requestDigest: candidateDigest(input), state: set.state, approvalId: null, createdAt: ports.now(), members: json([set.member]),
-      memberBindings: { create: { versionId: set.member.versionId } } } });
-    return receiptView(context, tx, set);
-  });
 }
 /** Export only the admitted active baseline into the fixed submitter's content. */
 export async function candidateSource(ports: StewardPorts, workspaceId: string, caller: Caller, raw: unknown): Promise<CandidateSourceOutput> {

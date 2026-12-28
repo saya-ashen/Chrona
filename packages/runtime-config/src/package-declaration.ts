@@ -4,7 +4,7 @@ import { z } from "zod";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { providerContract } from "./provider-contract";
-import { validInputPath, isSetting, type Value } from "./declarations";
+import { validInputPath, isSetting } from "./declarations";
 
 const path = z.string().refine(validInputPath, "Expected a module-relative path");
 const presentation = z.strictObject({
@@ -17,39 +17,10 @@ const presentation = z.strictObject({
 });
 const registration = presentation.extend({ title: z.string().min(1),
   registrations: z.record(z.string(), z.union([presentation, z.object({ slot: z.string() }).catchall(z.string())])).optional() });
-const builder = z.strictObject({
-  registration: registration.optional(),
-  type: z.enum(["bun", "python", "rust", "native", "page"]),
-  entry: path.optional(), styles: z.array(path).max(32).optional(), inputs: z.array(path).min(1).max(256), outputs: z.array(path).min(1).max(256),
-  target: z.string().min(1), toolchain: z.string().min(1), sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
-});
-const requiredInputs = { bun: ["package.json", "bun.lock"], python: ["pyproject.toml", "uv.lock"], rust: ["Cargo.toml", "Cargo.lock"],
-  native: [], page: ["package.json", "bun.lock"] };
-function checkPin(step: z.output<typeof builder>) {
-  if (step.type === "native" && (step.inputs.length !== 1 || !step.sha256)) throw new Error("Pin one native input and its sha256");
-  if (step.styles && (step.type !== "page" || step.styles.some(file => !file.endsWith(".css") || !step.inputs.includes(file)))) {
-    throw new Error("Declare each page style input");
-  }
-  if (step.type === "page" && !step.sha256) throw new Error("Pin the target Web SDK builder sha256");
-  if (!["native", "page"].includes(step.type) && step.sha256) throw new Error("Only prebuilt native and page SDK inputs use sha256");
-}
-function buildDeclaration(input: Value | undefined) {
-  if (input === undefined) return { build: [], assets: [] };
-  const { steps, assets } = z.strictObject({ steps: z.array(builder).min(1).max(32),
-    assets: z.array(moduleArtifactSchema.extend({ npm: z.string().refine(isModuleMaterialPath).optional() })).max(1000).default([]) }).parse(input);
-  const outputs = new Set(["module.json", "meta.json", MODULE_MATERIAL_FILE]);
-  function declare(file: string) {
-    if (outputs.has(file)) throw new Error(`Conflicting build output: ${file}`);
-    outputs.add(file);
-  }
-  for (const asset of assets) declare(asset.path);
-  for (const step of steps) {
-    checkPin(step);
-    for (const file of requiredInputs[step.type]) if (!step.inputs.includes(file)) throw new Error(`Missing ${step.type} build input: ${file}`);
-    for (const file of step.outputs) declare(file);
-  }
-  return { build: steps, assets };
-}
+type StandardBuilder = {
+  type: "bun" | "page"; entry: string; inputs: string[]; outputs: string[]; target: string; toolchain: string;
+  styles?: string[]; registration?: z.output<typeof registration>;
+};
 const excluded = (name: string) => name.startsWith(".") || ["node_modules", "dist", "coverage", "target", "data", "secrets"].includes(name);
 function localFiles(root: string, prefix = ""): string[] {
   return readdirSync(join(root, prefix), { withFileTypes: true }).flatMap(file => {
@@ -77,7 +48,7 @@ function standardBuild(manifest: z.output<typeof moduleManifestSchema>, files: s
   if (typeof manifest.entry !== "string") throw new Error("Explicit build required for native entry");
   const entries = new Set([manifest.entry, ...manifest.tests, ...Object.keys(scripts)]);
   if (manifest.data.migrate) entries.add(manifest.data.migrate);
-  const build: z.output<typeof builder>[] = [...entries].map(output => ({ type: "bun", entry: scripts[output] ?? output,
+  const build: StandardBuilder[] = [...entries].map(output => ({ type: "bun", entry: scripts[output] ?? output,
     inputs, outputs: [output], target: process.platform + "-" + process.arch, toolchain: Bun.version }));
   if (page !== undefined) {
     const { entry, styles, output = "dist/page.js", ...fixed } = typeof page === "string" ? { entry: page, styles: [] } : page;
@@ -89,26 +60,33 @@ function standardBuild(manifest: z.output<typeof moduleManifestSchema>, files: s
   if (new Set(outputs).size !== outputs.length) throw new Error("Conflicting build output");
   return { build, assets };
 }
-function sections(result: Record<string, Value>) {
+function sections(result: unknown) {
   const { metadata: display, storage: resources, settings: options, page, scripts, assets, ...module } =
-    z.record(z.string(), z.unknown()).parse(result.moduleConfig);
+    z.record(z.string(), z.unknown()).parse(result);
   const metadata = moduleMetadataSchema.optional().parse(display);
   if (Array.isArray(module.tools)) module.tools = module.tools.map(providerContract);
-  if (resources !== undefined && Object.hasOwn(result, "storageConfig")) throw new Error("Conflicting storage.config.ts");
-  if (options !== undefined && Object.hasOwn(result, "settingsConfig")) throw new Error("Conflicting settings.config.ts");
-  if (result.buildConfig && [page, scripts, assets].some(value => value !== undefined)) throw new Error("Conflicting build.config.ts");
-  return { module, metadata, recipe: { page, scripts, assets }, resources: resources ?? result.storageConfig, options: options ?? result.settingsConfig };
+  return { module, metadata, recipe: { page, scripts, assets }, resources, options };
 }
-export function moduleDeclaration(result: Record<string, Value>, files?: string | Iterable<string>) {
+export function moduleDeclaration(result: unknown, files: string | Iterable<string>) {
   const { module, metadata, resources, options, recipe: standard } = sections(result);
   const storage = storageSchema.optional().parse(resources);
   if (Object.hasOwn(module, "settingsSchema")) throw new Error("Use settings, not settingsSchema");
   const settings = settingsSchema.parse(options ?? {});
-  if (options && !result.settingsConfig) for (const key of Object.keys(settings)) if (!isSetting(key)) throw new Error("Reserved setting " + key);
+  if (options) for (const key of Object.keys(settings)) if (!isSetting(key)) throw new Error("Reserved setting " + key);
   validateSettings(settings, {});
-  const manifest = moduleManifestSchema.parse({ entry: "index.ts", manifestVersion: 1, version: "0.1.0", ...module, ...(storage ? { storage } : {}),
+  const manifest = moduleManifestSchema.parse({ entry: "index.ts", manifestVersion: 1, ...module, ...(storage ? { storage } : {}),
     ...(options ? { settingsSchema: settings } : {}) });
-  const inferred = ["buildConfig", "settingsConfig", "storageConfig"].every(key => !Object.hasOwn(result, key));
-  const recipe = inferred && files ? standardBuild(manifest, files, standard) : buildDeclaration(result.buildConfig);
+  const recipe = standardBuild(manifest, files, standard);
+  if (manifest.cli) checkCliAssets(manifest.cli, recipe.assets);
   return { manifest, settings, metadata, ...recipe };
+}
+
+function checkCliAssets(cli: string[], assets: { path: string; executable?: boolean; sha256?: string }[]) {
+  const commands = new Set(cli.map(name => "bin/" + name));
+  for (const asset of assets) {
+    if (asset.path.startsWith("bin/") && (!("executable" in asset && asset.executable) || !asset.sha256 || !commands.delete(asset.path))) {
+      throw Error("Expected a declared, pinned executable CLI asset: " + asset.path);
+    }
+  }
+  if (commands.size) throw Error("Missing CLI assets: " + [...commands].join(", "));
 }

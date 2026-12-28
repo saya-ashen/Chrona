@@ -14,10 +14,10 @@ import { createProviderChannel } from "../agent/provider-channel";
 import { providerStartGate } from "../agent/provider-start";
 import { startLocalProvider } from "../execution/local-runtime";
 import type { ProviderAdapter } from "@chrona/contracts/steward";
-import { refreshInstallationReceipts } from "../modules/module-install";
 import { pruneHistory } from "../retention";
 import { collectStore } from "../store-gc";
 
+import { skillPrompt } from "../agent/skills";
 import { contextRunTools } from "../agent/agent-context-tools";
 import { contextRunImages } from "../agent/agent-context-read";
 
@@ -151,7 +151,6 @@ export function createTick(ports: StewardPorts) {
       }
       for (const [stage, action] of [
         // Keep unrelated startup stages running even if one shipped app fails registration.
-        ["installations", async () => { await refreshInstallationReceipts(ports, workspaceId); }],
         ["modules", async () => { await createModules(ports, workspaceId).recoverMigrations(now); startInstallCheck(ports, installChecks,
           checkFailures, workspaceId, now); }],
         ["timers", async () => { void drainTimers(ports, workspaceId, now).catch(error => { checkFailures.set(workspaceId, error); }); }],
@@ -191,6 +190,10 @@ const conversationSystemPrompt = [
 async function genericInput(ports: StewardPorts, run: ClaimedRun, sessionId: string | null) {
   const tools = await contextRunTools(ports, run);
   if (!tools) return null;
+  const skills = tools.entries.some(entry => entry.name === "m_agent_skill_read") ? await skillPrompt(ports, run.workspaceId) : "";
+  const development = tools.entries.some(entry => entry.name === "m_author_template" || entry.name === "m_author_checkout")
+    ? "For Chrona app development, consult relevant skills, discover reusable capabilities, use official templates or exact active sources. Preserve data, source, settings and existing behavior. Use the SDK and shared UI. Verify each requirement; report built, tested, activated and verified separately. Never activate without explicit user confirmation."
+    : "";
   return { images: await contextRunImages(ports, run), prompt: run.prompt, inbound: null,
-    sessionId, hostPaths: [], systemPrompt: run.lane === "foreground" ? conversationSystemPrompt : "", resources: "configured" as const };
+    sessionId, hostPaths: [], systemPrompt: [run.lane === "foreground" ? conversationSystemPrompt : "", development, skills].filter(Boolean).join("\n\n"), resources: "configured" as const };
 }

@@ -5,7 +5,7 @@ import { evaluateDeclarations, isSetting } from "@chrona/runtime-config/declarat
 import { capture, readLock } from "@chrona/runtime-config/workspace";
 import { z } from "zod";
 import { systemSelection } from "@chrona/runtime-config/plan";
-import { binding, readRepository, repositoryAt, selectEntry } from "@chrona/runtime-config/repository";
+import { binding, repositoryAt, repositorySelection } from "@chrona/runtime-config/repository";
 import { configRoot } from "./config-root";
 import { moduleManifestSchema, secretNames, updateSettingsSchema } from "@chrona/contracts/steward";
 import type { ModuleMaterial } from "@chrona/contracts/module-material";
@@ -16,10 +16,12 @@ export type ModuleSource = "official" | GitSource | { path: string } | { package
 export type ModuleSourceItem = {
   root: string; kind: "source" | "package"; source: ModuleSource; declaration: ReturnType<typeof moduleDeclaration>;
   sourceName?: string; origin?: object; platform?: string;
+  preview?: { hash: string } & ReturnType<typeof import("@chrona/runtime-config/plan").modulePageContract>;
   digest: string; commit?: string; repository?: string; sha256?: string; material?: ModuleMaterial; hash?: string;
 };
 
-export type InspectOptions = { build?: boolean; cache?: string; json?: boolean; settings?: true | string; installed?: boolean; template?: boolean };
+export type InspectOptions = { build?: boolean; cache?: string; json?: boolean; settings?: true | string; installed?: boolean; template?: boolean;
+  selection?: { source: ModuleSource; root: string; version?: string } };
 type Settings = ModuleSourceItem["declaration"]["settings"];
 
 export function sourceFor(input: string): ModuleSource {
@@ -46,24 +48,14 @@ function literal(value: unknown): string {
   const fields = Object.entries(value).map(([key, child]) => `${keyText(key)}: ${literal(child)}`);
   return fields.length ? `{ ${fields.join(", ")} }` : "{}";
 }
-function settingLiteral(spec: Settings[string], field: "default" | "example" = "default") {
-  if ("schema" in spec) {
-    const value = spec.schema.default;
-    if (!spec.itemKey || !Array.isArray(value)) return literal(value);
-    const id = spec.itemKey;
-    return literal(Object.fromEntries(value.map(row => {
-      const { [id]: name, ...rest } = row as Record<string, unknown>;
-      return [name, rest];
-    })));
-  }
-  if (spec.type !== "collection") return literal(spec[field]);
-  return literal(Object.fromEntries(spec[field]!.map(row => {
-    const { [spec.itemKey]: id, ...fields } = row;
-    return [id, fields];
+function settingLiteral(spec: Settings[string]) {
+  const value = spec.schema.default;
+  if (!spec.itemKey || !Array.isArray(value)) return literal(value);
+  const id = spec.itemKey;
+  return literal(Object.fromEntries(value.map(row => {
+    const { [id]: name, ...rest } = row as Record<string, unknown>;
+    return [name, rest];
   })));
-}
-function scalarType(field: { type: string; choices?: string[] }) {
-  return field.choices?.map(literal).join(" | ") ?? (field.type === "strings" ? "string[]" : field.type);
 }
 type Shape = { type?: string; enum?: unknown[]; const?: unknown; oneOf?: Shape[]; anyOf?: Shape[];
   properties?: Record<string, Shape>; required?: string[]; items?: Shape; additionalProperties?: boolean | Shape };
@@ -80,21 +72,10 @@ function schemaType(schema: Shape, omit?: string): string {
   return schema.type && ["null", "number", "boolean", "string"].includes(schema.type) ? schema.type : "unknown";
 }
 function settingType(spec: Settings[string]) {
-  if ("schema" in spec) return spec.itemKey ? `Record<string, ${schemaType(spec.schema.items as Shape, spec.itemKey)}>` : schemaType(spec.schema);
-  if (spec.type !== "collection") return scalarType(spec);
-  const fields = Object.entries(spec.fields).filter(([name]) => name !== spec.itemKey)
-    .map(([name, rule]) => `${keyText(name)}${rule.optional ? "?" : ""}: ${scalarType(rule)}`);
-  return `Record<string, { ${fields.join("; ")} }>`;
+  return spec.itemKey ? `Record<string, ${schemaType(spec.schema.items as Shape, spec.itemKey)}>` : schemaType(spec.schema);
 }
 function settingDetails(spec: Settings[string]) {
-  if ("schema" in spec) return `${spec.description} (${spec.apply}, ${settingType(spec)})`;
-  const details: string[] = [spec.type === "strings" ? "string[]" : spec.type, spec.scope, spec.apply];
-  if (spec.type === "collection") details.push(`dictionary key: ${spec.itemKey}`, `fields: ${settingType(spec)}`);
-  else if (spec.choices) details.push(`choices: ${spec.choices.map(literal).join(", ")}`);
-  if (spec.type !== "collection" && spec.min !== undefined) details.push(`min: ${spec.min}`);
-  if (spec.max !== undefined) details.push(`max: ${spec.max}`);
-  if (spec.example !== undefined) details.push(`example: ${settingLiteral(spec, "example")}`);
-  return `${spec.description} (${details.join(", ")})`;
+  return `${spec.description} (${spec.apply}, ${settingType(spec)})`;
 }
 
 export async function configTypes(root: string, loadCatalog: () => Promise<unknown>) {
@@ -194,18 +175,22 @@ function checkInspectOptions(source: ModuleSource, options: InspectOptions) {
   if (options.build && (source === "official" || !("path" in source || "git" in source))) throw new Error("Use --build with a local source directory or Git URL");
   if (options.installed && source !== "official") throw new Error("Use --installed with an application name");
 }
+function inspectSelection(system: z.output<typeof systemSelection>, name: string, root: string, options: InspectOptions) {
+  const spec = Object.hasOwn(system.modules, name) ? system.modules[name] : undefined;
+  const source = spec?.source ?? system.defaultSource;
+  options.selection = { source: typeof source === "object" ? source : "official", root, version: spec?.version };
+  return { source, version: spec?.version };
+}
 async function inspectRepository(name: string, options: InspectOptions) {
   const root = configRoot();
   if (!existsSync(join(root, "chrona.config.ts"))) return false;
   const system = systemSelection.parse(evaluateDeclarations(await capture(root, {})).result.systemConfig);
-  const spec = Object.hasOwn(system.modules, name) ? system.modules[name] : undefined;
-  const source = spec?.source ?? system.defaultSource;
+  const { source, version } = inspectSelection(system, name, root, options);
   if (typeof source === "object") return false;
   const repo = repositoryAt(root, system, source);
   if (!repo) return false;
-  const entry = selectEntry((await readRepository(repo)).modules[name] ?? [], spec?.version);
+  const entry = await repositorySelection(repo, new Map(), source ?? system.defaultSource ?? "official", name, version);
   const manifest = moduleManifestSchema.parse(entry.manifest);
-  if (manifest.name !== name || manifest.version !== entry.version) throw new Error("Repository declaration mismatch");
   console.log(render({ root, kind: "package", source: "official", sourceName: source, origin: binding(system, source)!.origin,
     digest: entry.sha256, sha256: entry.sha256,
     platform: entry.platform, declaration: { manifest, metadata: undefined, settings: manifest.settingsSchema ?? {}, build: [], assets: [] } }, options));
@@ -214,12 +199,9 @@ async function inspectRepository(name: string, options: InspectOptions) {
 async function inspectDirectory(source: { path: string }, options: InspectOptions) {
   const { inspectConfig } = await import("./config-inspect");
   const item = await inspectConfig("eval", source.path, { module: true });
-  if ("message" in item && item.status === "build-required") {
-    if (options.template || options.settings) throw new Error(item.message);
-    return console.log(options.json ? JSON.stringify(item, null, 2) : item.message);
-  }
-  if (!("declaration" in item)) throw new Error("Missing application declaration");
-  return console.log(render({ root: source.path, source, kind: "source", declaration: item.declaration, digest: item.revision }, options));
+  if (!("message" in item)) throw new Error("Missing build instructions");
+  if (options.template || options.settings) throw new Error(item.message);
+  return console.log(options.json ? JSON.stringify(item, null, 2) : item.message);
 }
 export function registerInspect(program: Command, otherwise: (input: string, options: InspectOptions) => Promise<void>) {
   program.command("inspect <source>").description("Inspect an application without installing it")

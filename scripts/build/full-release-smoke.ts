@@ -80,35 +80,6 @@ async function firstLogin(link: URL) {
   return call;
 }
 
-async function installOnboardingApps(call: ReturnType<typeof api>) {
-  const { items } = (await (await call("onboarding/catalog")).json()) as {
-    items: { name: string; commit: string }[];
-  };
-  const selected = ["chat", "direct"].map(name => {
-    const item = items.find(entry => entry.name === name);
-    assert(item, `Missing official catalog entry ${name}`);
-    return item;
-  });
-  await call("onboarding", { status: "incomplete", step: "review", selected: ["direct"], preferred: "direct" });
-  await Promise.all(selected.map(({ name, commit }) => call("onboarding/install", { name, commit })));
-  const granted = new Set<string>(), deadline = Date.now() + 60_000;
-  while (Date.now() < deadline && granted.size < selected.length) {
-    const apps = await (await call("onboarding/catalog")).json() as {
-      items: { name: string; approvalId?: string; status: string; submission?: { error?: string } }[];
-    };
-    const approvals = await (await call("approvals")).json() as { id: string; action: string }[];
-    for (const { name } of selected) {
-      if (granted.has(name)) continue;
-      const app = apps.items.find(item => item.name === name);
-      const approval = approvals.find(item => item.id === app?.approvalId && item.action === "activate_module");
-      if (approval) { await call(`approvals/${approval.id}/resolve`, { decision: "approve" }); granted.add(name); }
-      else if (app?.status === "rejected") throw new Error(`${name}: ${app.submission?.error ?? "installation rejected"}`);
-    }
-    if (granted.size < selected.length) await Bun.sleep(250);
-  }
-  assert.equal(granted.size, selected.length, "Both applications must require approval");
-}
-
 async function waitForChatPage(call: ReturnType<typeof api>) {
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
@@ -122,7 +93,7 @@ async function waitForChatPage(call: ReturnType<typeof api>) {
 
 async function chat(call: ReturnType<typeof api>, baseUrl: string) {
   const modules = await (await call("modules")).json() as { id: string; name: string; status: string }[];
-  for (const name of ["web", "direct", "chat", "store", "author"]) {
+  for (const name of ["web", "direct", "chat", "author"]) {
     assert(modules.some(module => module.name === name && module.status === "active"), `${name} is not active`);
   }
   const direct = modules.find(module => module.name === "direct")!;
@@ -245,10 +216,11 @@ async function main() {
       console.log("Web served its browser runtime and chunks");
       const call = await firstLogin(link);
       const bundled = await assertOfficialBootstrap(join(root, "data", "chrona.db"), release);
-      if (!bundled) await installOnboardingApps(call);
-      console.log(bundled ? "First login and four bundled Git apps verified" : "First login and separate Git app approvals succeeded");
-      await chat(call, new URL("/v1", model.url).href);
-      console.log("Chat received the model reply");
+      console.log(bundled ? "First login and four bundled Git apps verified" : "First login and pinned Web verified");
+      if (bundled) {
+        await chat(call, new URL("/v1", model.url).href);
+        console.log("Chat received the model reply");
+      }
     }
     catch (error) {
       console.error(server.diagnostics());
@@ -259,7 +231,7 @@ async function main() {
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
   const behavior = windows ? "REL-013" : macos ? "REL-015" : "REL-012";
-  console.log(`[${behavior}] Setup, first login and Direct Chat passed on ${process.platform} without Bun on PATH`);
+  console.log(`[${behavior}] Setup and first login passed on ${process.platform} without Bun on PATH`);
 }
 
 await main();

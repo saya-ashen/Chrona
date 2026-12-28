@@ -43,6 +43,32 @@ async function fixture() {
   return { db, ports, workspaceId, caller, provider, session, independent, runs, queued, bind, launch, idle, aborted: () => aborted };
 }
 
+test("[CONFIG-003] service restart aborts live work before switching", async () => {
+  const { withRestart } = await import("../modules/config-restart");
+  const f = await fixture(), run = await f.launch("conversation");
+  const active = liveRuns.get(run.id)!;
+  active.abort = async () => {
+    await f.runs.finish(run.id, { outcome: "finished", sessionId: null, error: null }, { stopEvidence: "provider_exited" });
+  };
+  await withRestart(f.ports, f.workspaceId, null, async () => {
+    expect(await f.db.run.findUniqueOrThrow({ where: { id: run.id } })).toMatchObject({ status: "cancelled", stopStatus: "confirmed" });
+  });
+});
+
+test("[CONFIG-003] Apply cancels only affected tasks and fences admission until restart completes", async () => {
+  const { restartImpact, withRestart } = await import("../modules/config-restart");
+  const f = await fixture();
+  const enqueue = (sessionId: string) => f.runs.enqueue({ sessionId, lane: "background", trigger: "source", prompt: "Next" });
+  const other = await enqueue(f.independent.id);
+  expect((await restartImpact(f.ports, f.workspaceId, ["caller"])).tasks).toEqual([f.queued.id]);
+  await withRestart(f.ports, f.workspaceId, ["caller"], async () => {
+    await expect(enqueue(f.session.id)).rejects.toMatchObject({ code: "conflict" });
+    expect(await f.db.run.findUniqueOrThrow({ where: { id: f.queued.id } })).toMatchObject({ status: "cancelled", stopStatus: "confirmed" });
+  });
+  const next = await enqueue(f.session.id);
+  expect((await restartImpact(f.ports, f.workspaceId, null)).tasks.sort()).toEqual([other.id, next.id].sort());
+});
+
 for (const kind of ["conversation", "completion"] as const) for (const owner of ["caller", "provider"] as const) {
   test.each(["running", "unknown"] as const)(`[KERNEL-182] ${kind} ${owner} drain holds its context after %s until actual Provider exit`, async stage => {
     const f = await fixture(), run = await f.launch(kind);

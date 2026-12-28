@@ -2,7 +2,7 @@ import { dirname, resolve } from "node:path";
 import { processHelperPath, resourcePath } from "./resource-path";
 import type { PrismaClient } from "@chrona/db";
 import { resolveRuntimeDatabaseUrl, sqlitePathFromFileUrl } from "@chrona/db/sqlite-url";
-import { createExternalModuleInstaller, type StewardPorts } from "@chrona/kernel";
+import { type StewardPorts } from "@chrona/kernel";
 import { createScriptSandbox } from "./script-sandbox";
 import { createModuleResources } from "./module-resources";
 import { createModulePackages } from "../packages/module-packages";
@@ -46,6 +46,5 @@ export function createModuleRuntimePorts(db: PrismaClient, options: { dataDir?: 
     sandbox: options.sandbox ?? { ...scriptSandbox.health, isolatedTrial: scriptSandbox.isolatedTrial, executionMode: mode,
       runModule: scriptSandbox.runModule, startModule: scriptSandbox.startModule },
   };
-  ports.moduleExternalInstaller = createExternalModuleInstaller(ports);
   return Object.assign(ports, { maintainResources: resources?.maintain });
 }

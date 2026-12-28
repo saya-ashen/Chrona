@@ -10,6 +10,7 @@
   },
   "exports": {
     ".": "./src/runtime-config.ts",
+    "./app-intent": "./src/app-intent.ts",
     "./declarations": "./src/declarations.ts",
     "./plan": "./src/plan.ts",
     "./repository": "./src/repository.ts",

@@ -42,7 +42,7 @@ export async function finishRunIn(tx: Prisma.TransactionClient, workspaceId: str
     WHERE i."runId" = ${runId} AND i."mode" = 'sync' AND i."status" IN ('succeeded', 'failed')
       AND i."finishedAt" IS NOT NULL AND i."key" GLOB 'provider:' || i."runId" || ':*'
       AND i."leaseToken" IS NULL AND i."leaseUntil" IS NULL AND NOT i."reply" AND i."callbackId" IS NULL
-      AND i."operationOutput" IS NULL AND EXISTS (
+      AND EXISTS (
         SELECT 1 FROM "AgentRunAdmission" a, json_each(a."targets") b
         WHERE a."runId" = i."runId" AND json_extract(b.value, '$.target') = i."target" || '.' || i."tool"
           AND json_extract(b.value, '$.confirmation') IS NULL
