@@ -11,10 +11,10 @@ import { createSqliteAdapter } from "@chrona/db";
 import { PrismaClient } from "@chrona/db/generated/prisma/client";
 import { installTestModuleVersion } from "../../packages/kernel/src/__testing__/module-release-test-fixture";
 
-const root = resolve(import.meta.dir, "../.."), feed = join(root, "dist/releases"), name = `chrona-${currentBuildTarget()}`;
+const root = resolve(import.meta.dir, "../.."), feed = join(root, "dist/releases"), name = `chrona-${currentBuildTarget()}-kernel`;
 const tmp = await mkdtemp(join(root, "dist/u-")), data = join(tmp, "data"), from = join(tmp, "old");
 const env: NodeJS.ProcessEnv = { ...releaseSmokeEnvironment(data, join(tmp, "config")), CHRONA_UPDATE_DIRECTORY: feed };
-const binary = join(from, "chrona");
+const binary = join(from, "chrona-kernel");
 const port = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
 const url = new URL("/health", port.url), args = [binary, "start", "--no-open", "--port", String(port.port)];
 await port.stop(true);
@@ -125,7 +125,7 @@ try {
     const next = await receipt();
     assert.equal(next.previous, previous.release);
     assert(await Bun.file(next.backup).exists());
-    assert(await Bun.file(join(previous.release, "chrona")).exists());
+    assert(await Bun.file(join(previous.release, "chrona-kernel")).exists());
     assert(!(await Bun.file(previous.backup).exists()));
     assert(!(await Bun.file(previous.backup + ".tar").exists()));
     console.log("[REL-016] signed HTTP update passed, previous release retained and superseded backup retired");

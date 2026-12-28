@@ -2,18 +2,14 @@ import { installTestModuleVersion } from "../__testing__/module-release-test-fix
 import { agent } from "../system/agent";
 import { afterEach, expect, test } from "bun:test";
 import "../modules/module-effects";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { moduleMaterialDigest, snapshotModuleMaterial } from "../modules/module-artifacts";
-import { buildPending } from "../modules/module-build";
-import { moduleContext } from "../modules/module-context";
-import { checkCandidates } from "../modules/module-candidates";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fixedCandidateSubmitInputSchema, moduleManifestSchema, runToolResultSchema, type AgentRunTool } from "@chrona/contracts/steward";
+import { moduleManifestSchema, runToolResultSchema, type AgentRunTool } from "@chrona/contracts/steward";
 import { admitContextPrimitive } from "./agent-context";
 import { callContextTool, contextRunTools, selectContextTools } from "./agent-context-tools";
 import { callSync, kernelOrigin } from "../modules/module-calls";
-import { registerSystemModules } from "../system/system-modules";
+import { admissionProvider, testProviderPorts } from "../__testing__/test-provider";
 import { moduleSupervisor } from "../modules/module-supervisor";
 import { testModuleProcess } from "../__testing__/module-test-process";
 import { createRuns, liveRuns } from "../execution/runs";
@@ -33,8 +29,7 @@ const targets = ["context-origin.observe", "context-origin.self", "context-origi
 
 /** Real admission, Run claim, router and supervisor; the wire peer only replaces application handlers. */
 async function fixture(selectedTargets: AgentRunTool[] | ((moduleId: string) => AgentRunTool[]) = targets, beforeStart?: () => Promise<void>, admin = false, providerRole = false, extraUses: string[] = []) {
-  registerSystemModules();
-  const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp(join(tmpdir(), "chrona-context-entry-"));
+  const db = testDb(), dataDir = await mkdtemp(join(tmpdir(), "chrona-context-entry-"));
   const databases = await db.$queryRawUnsafe<{ name: string; file: string }[]>("PRAGMA database_list");
   const database = databases.find(row => row.name === "main")!.file;
   const workspaceId = (await db.workspace.create({ data: { name: "detached Agent entry" } })).id;
@@ -49,36 +44,22 @@ async function fixture(selectedTargets: AgentRunTool[] | ((moduleId: string) => 
       const params = { target: "tool-delegation.invoke" as const, args: { reference: event.trigger.args.reference as string, args: {}, key: "capture" }, mode: "sync" as const, reply: false };
       return { result: { first: await call("call", params), second: await call("call", params), reference: event.trigger.args.reference } };
     }
-    if (name === "submit") {
-      const { requestKey, ...args } = fixedCandidateSubmitInputSchema.parse(event.trigger.args);
-      const reply = await call("call", { target: "modules.submit", args, mode: "sync", reply: false, key: requestKey }) as { result?: { output?: unknown } };
-      return { result: reply.result?.output };
-    }
-    if (name === "checkout") {
-      const { moduleId, hash, to } = event.trigger.args;
-      const target = { name: "mail", moduleId: String(moduleId), expectedActiveHash: String(hash) };
-      const issuer = event.trigger.call;
-      const admission = await call("call", { target: "modules.admit", args: { target, submitter: event.trigger.args.submitter as Record<string, string> },
-        mode: "sync", reply: false, key: issuer?.key ?? "checkout" }) as { result?: { output?: { admissionId: string } } };
-      const args = { admissionId: String(admission.result?.output?.admissionId), moduleId: String(moduleId), hash: String(hash), to: String(to) };
-      const reply = await call("call", { target: "modules.source", args, mode: "sync", reply: false }) as { result?: { output?: unknown } };
-      return { result: reply.result?.output };
-    }
     if (name === "capture") return { result: { caller: event.trigger.caller, delegate: event.trigger.call?.delegate } };
     if (name === "observe") return { result: { caller: event.trigger.caller } };
     if (name === "inspect") return { result: { caller: event.trigger.caller, value: event.trigger.args.value } };
     const target = name === "bounce" ? "context-peer.back" : "context-origin.observe";
     return { result: await call("call", { target, args: {}, mode: "sync", reply: false }) };
   }, beforeStart);
-  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, isolated: true, startModule: peer.startModule } };
+  const ports: StewardPorts = await testProviderPorts({ db, dataDir, publicUrl: null, now: () => new Date(), provider: admissionProvider,
+    sandbox: { available: true, startModule: peer.startModule } });
   cleanups.push(async () => {
     await moduleSupervisor(ports).stop(); await db.$disconnect();
     await rm(dataDir, { recursive: true, force: true }); await rm(dirname(database), { recursive: true, force: true });
   });
-  const origin = await db.module.create({ data: { workspaceId, name: "context-origin", status: "active", activeHash: "context-origin-v1" } });
-  const other = await db.module.create({ data: { workspaceId, name: "context-peer", status: "active", activeHash: "context-peer-v1" } });
+  const origin = await db.module.create({ data: { workspaceId, name: "context-origin", status: "active" } });
+  const other = await db.module.create({ data: { workspaceId, name: "context-peer", status: "active" } });
   for (const [module, tools] of [[origin, [
-    tool("observe"), tool("self"), { ...tool("bounce"), agentTool: true }, tool("unselected"),
+    { ...tool("observe"), readOnly: true }, tool("self"), { ...tool("bounce"), agentTool: true }, tool("unselected"),
     { ...tool("mutate", ["owner"]), agentTool: false }, { ...tool("capture"), agentTool: false },
     { ...tool("internal"), agentCallable: false },
     { ...tool("delegate", ["kernel"]), parameters: { type: "object", properties: { moduleId: { type: "string" }, recipientId: { type: "string" } }, required: ["moduleId", "recipientId"] } },
@@ -92,76 +73,30 @@ async function fixture(selectedTargets: AgentRunTool[] | ((moduleId: string) => 
     module.activeHash = await installTestModuleVersion(ports, module, manifest);
   }
   const principal = { workspaceId, ownerId: "owner", caller: { kind: "module" as const, moduleId: origin.id, hash: origin.activeHash! } };
-  const admitted = await admitContextPrimitive(ports, principal, "context", { requestKey: "context" }) as { contextId: string };
-  await admitContextPrimitive(ports, principal, "run", { requestKey: "run", contextId: admitted.contextId, lane: "background", prompt: "offline", tools: typeof selectedTargets === "function" ? selectedTargets(origin.id) : selectedTargets, attachments: [] });
+  const request = { requestKey: "run", lane: "background", prompt: "offline",
+    tools: typeof selectedTargets === "function" ? selectedTargets(origin.id) : selectedTargets, attachments: [] };
+  await admitContextPrimitive(ports, principal, "run", request);
   const run = (await createRuns(ports, workspaceId).claimNext("background"))!;
   const context = (await contextRunTools(ports, run))!;
   const invoke = (name: string, candidate = context) => callContextTool(ports, candidate, name, {}, { deadline: Date.now() + 5000 });
-  return { db, ports, workspaceId, origin, other, run, context, principal, invoke };
+  return { db, ports, workspaceId, origin, other, run, context, principal, request, invoke };
 }
 
-test.each(["new", "registered", "active"])("a tool explicitly marked ask still confirms submission (%s)", async kind => {
-  const f = await fixture([], undefined, false, false, ["author.*"]);
-  const runs = createRuns(f.ports, f.workspaceId);
-  await runs.finish(f.run.id, { outcome: "finished", sessionId: null, error: null }, { stopEvidence: "provider_exited" });
-  const submitter = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "author" } });
-  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: submitter.name, entry: "index.ts", tests: ["test.ts"], effects: [], content: true, admin: true, uses: ["modules.*"],
-    tools: [{ ...tool("submit", ["owner"]), parameters: { type: "object", properties: {
-      requestKey: { type: "string" }, target: { type: "object", properties: {}, additionalProperties: true },
-      item: { type: "object", properties: {}, additionalProperties: true },
-    }, required: ["requestKey", "target", "item"] }, policy: "ask" }, {
-      ...tool("checkout", ["owner"]), parameters: { type: "object", properties: {
-        moduleId: { type: "string" }, hash: { type: "string" }, to: { type: "string" }, submitter: { type: "object", properties: {}, additionalProperties: true },
-      }, required: ["moduleId", "hash", "to", "submitter"] },
-    }] });
-  const submitterHash = await installTestModuleVersion(f.ports, submitter, manifest);
-  const existing = kind === "new" ? null : await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "mail" } });
-  const baseline = existing && kind === "active" ? await installTestModuleVersion(f.ports, existing,
-    moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "mail", entry: "index.ts", effects: [], tools: [], keepAlive: true })) : null;
-  const content = join(f.ports.dataDir, "platform", "content", submitter.id), dir = "mail";
-  await mkdir(join(content, dir), { recursive: true });
-  await writeFile(join(content, dir, "module.json"), JSON.stringify({ manifestVersion: 1, version: "0.1.0", name: "mail", entry: "index.ts", effects: [], tools: [], keepAlive: true }));
-  await writeFile(join(content, dir, "index.ts"), "export {};");
-  await writeFile(join(content, dir, "chrona-material.json"), JSON.stringify({ schema: 1, source: ["module.json", "index.ts"], artifacts: [],
-    build: { commands: [], toolchain: "bun", target: "test" } }));
-  const materialDigest = moduleMaterialDigest(await snapshotModuleMaterial(content, dir));
-  await admitContextPrimitive(f.ports, f.principal, "run", { requestKey: "publish-run", contextId: f.run.sessionId, lane: "background",
-    prompt: "Submit Mail", attachments: [], confirmationTimeoutSeconds: 180,
-    tools: [{ moduleId: submitter.id, tool: "submit", confirmation: false },
-      { moduleId: submitter.id, tool: "checkout", confirmation: false, expectedHash: submitterHash }] });
-  const run = (await runs.claimNext("background"))!;
-  const context = await contextRunTools(f.ports, run);
-  expect(context?.entries.find(entry => entry.tool.name === "submit")?.confirmation?.timeoutSeconds).toBe(180);
-  if (existing && baseline) {
-    const checkout = await createTools(f.ports).call(run.token, "m_author_checkout", {
-      moduleId: existing.id, hash: baseline, to: "checkout", submitter: { moduleId: submitter.id, hash: submitterHash },
-    }, { key: "checkout-mail", timeoutSeconds: 4 });
-    expect(checkout).toMatchObject({ result: { moduleId: existing.id, hash: baseline } });
-  }
-  let signal!: (question: ProviderInteraction) => void;
-  const pending = new Promise<ProviderInteraction>(resolve => { signal = resolve; });
-  const channel = createProviderChannel(f.ports, run, async item => { if (item.status === "pending") signal(item); });
-  liveRuns.set(run.id, { done: new Promise(() => {}), inject: async () => {}, abort: async () => {} });
-  cleanups.push(async () => { liveRuns.delete(run.id); await channel.close(); });
-  const args = { requestKey: "submit-mail", target: { name: "mail", moduleId: existing?.id ?? null, expectedActiveHash: baseline },
-    item: { name: "mail", dir, materialDigest, intent: { changes: ["Connect mail"], preserves: [] } } };
-  const invoke = () => createTools(f.ports).call(run.token, "m_author_submit", args, { key: "confirm-mail", timeoutSeconds: 4 });
-  const result = invoke();
-  const question = await Promise.race([pending, result.then(() => { throw new Error("Submission skipped confirmation"); })]);
-  expect(question.question).toMatchObject({ title: `${existing ? "Submit update" : "Submit new application"} · mail`, options: ["Submit"] });
-  expect(question.question.message).not.toContain(materialDigest);
-  await admitContextPrimitive(f.ports, f.principal, "respond", { runId: run.id, questionId: question.id,
-    requestKey: "approve-mail", answer: { decision: "submit", value: 0 } });
-  const accepted = await result;
-  expect(accepted).toMatchObject({ result: { state: "submitted", member: { moduleId: existing?.id ?? expect.any(String), materialDigest } } });
-  expect(await invoke()).toEqual(accepted);
-  await buildPending(moduleContext(f.ports, f.workspaceId));
-  const receipt = await checkCandidates(f.ports, f.workspaceId, {
-    kind: "module", moduleId: submitter.id, module: submitter.name, hash: submitterHash,
-  }, { requestKey: args.requestKey });
-  expect(receipt).toMatchObject(baseline
-    ? { state: "approved", approvalId: null, member: { materialDigest, selected: true } }
-    : { state: "pending_approval", approvalId: expect.any(String), member: { materialDigest, selected: false } });
+test("[KERNEL-248] Run reads replay until confirmed stop; write receipts survive", async () => {
+  const f = await fixture(["context-origin.observe", "context-peer.inspect"]);
+  const tools = createTools(f.ports), runs = createRuns(f.ports, f.workspaceId);
+  const read = () => tools.call(f.run.token, "m_context_origin_observe", {}, { key: "read" });
+  const first = await read();
+  expect(await read()).toEqual(first);
+  await tools.call(f.run.token, "m_context_peer_inspect", { value: "write" }, { key: "effect" });
+  const receipts = async () => (await f.db.moduleInvocation.findMany({ where: { runId: f.run.id },
+    select: { tool: true }, orderBy: { tool: "asc" } })).map(row => row.tool);
+  expect(await receipts()).toEqual(["inspect", "observe"]);
+  const outcome = { outcome: "finished" as const, sessionId: null, error: null };
+  await runs.finish(f.run.id, outcome, {});
+  expect(await receipts()).toEqual(["inspect", "observe"]);
+  await runs.finish(f.run.id, outcome, { stopEvidence: "provider_exited" });
+  expect(await receipts()).toEqual(["inspect"]);
 });
 
 test("delegated tool confirmation holds delivery, replays decisions, and revokes conversation allowance", async () => {
@@ -238,7 +173,7 @@ test("confirmation distinguishes changed arguments, contracts, contexts and targ
   const selection = [{ moduleId: f.other.id, tool: "inspect", confirmation: { previewFields: ["value"], allowForContext: true as const } },
     { moduleId: f.origin.id, tool: "observe" }];
   let notify: (item: ProviderInteraction) => void;
-  async function launch(key: string, contextId: string) {
+  async function launch(key: string, contextId?: string) {
     await admitContextPrimitive(f.ports, f.principal, "run", { requestKey: key, contextId, lane: "background", prompt: key, tools: selection, attachments: [] });
     const run = (await runs.claimNext("background"))!;
     liveRuns.set(run.id, { done: new Promise(() => {}), inject: async () => {}, abort: async () => {} });
@@ -299,8 +234,7 @@ test("confirmation distinguishes changed arguments, contracts, contexts and targ
   expect(await stopped).toMatchObject({ code: "forbidden" });
   await runs.finish(next.run.id, { outcome: "finished", sessionId: null, error: null }, { stopEvidence: "provider_exited" });
 
-  const { contextId } = await admitContextPrimitive(f.ports, f.principal, "context", { requestKey: "reset" }) as { contextId: string };
-  const separate = await launch("reset-confirm", contextId);
+  const separate = await launch("reset-confirm");
   const unrelated = request(separate.run, "unrelated", "read target A");
   const refused = unrelated.result.catch((error: unknown) => error);
   await answer(separate.run.id, await unrelated.pending, null);
@@ -326,7 +260,7 @@ test("an owner application can select credential management tools for its Run", 
 test("ordinary tools default to allow and governance still requires admin", async () => {
   const f = await fixture(["context-origin.mutate", "context-origin.observe"], undefined, false, false, ["context-origin.mutate"]);
   expect(f.context.entries.filter(entry => entry.confirmation)).toEqual([]);
-  for (const tool of ["secrets.set", "modules.remove", "approvals.resolve", "activity.consumer"]) {
+  for (const tool of ["secrets.set", "config.apply", "approvals.resolve", "activity.consumer"]) {
     await expect(selectContextTools(f.ports, f.principal, [tool])).rejects.toMatchObject({ code: "forbidden" });
   }
   const origin = { ...kernelOrigin(f.workspaceId), caller: f.context.caller };
@@ -336,8 +270,11 @@ test("ordinary tools default to allow and governance still requires admin", asyn
 
 test("[KERNEL-063] admin does not expose lifecycle, approval decisions, or material writes to Runs", async () => {
   const f = await fixture([], undefined, true);
-  const governance = ["modules.enable", "modules.disable", "modules.rollback", "modules.remove", "modules.operation",
-    "modules.admit", "modules.source", "modules.submit", "approvals.resolve", "approvals.withdraw", "settings.update", "activity.consumer", "secrets.get"] as const;
+  for (const target of ["modules.enable", "modules.disable", "modules.switch", "modules.remove", "modules.submit", "modules.operation"]) {
+    await expect(selectContextTools(f.ports, f.principal, [target])).rejects.toMatchObject({ code: "not_found" });
+  }
+  const governance = ["config.apply", "config.rollback",
+    "modules.admit", "modules.source", "approvals.resolve", "approvals.withdraw", "settings.update", "activity.consumer", "secrets.get"] as const;
   for (const target of governance) {
     await expect(selectContextTools(f.ports, f.principal, [target])).rejects.toMatchObject({ code: "forbidden" });
   }
@@ -414,8 +351,7 @@ test("[KERNEL-188] Run admission uses the same optional contracts as tool discov
   expect(labels).toContain("notify.observe");
   expect(labels).not.toContain("notify.history");
   const target = { moduleId: notify.moduleId, tool: "observe" };
-  const { contextId } = await admitContextPrimitive(f.ports, principal, "context", { requestKey: "chat" }) as { contextId: string };
-  await admitContextPrimitive(f.ports, principal, "run", { requestKey: "send", contextId, lane: "foreground", prompt: "offline", tools: [target], attachments: [] });
+  await admitContextPrimitive(f.ports, principal, "run", { requestKey: "send", lane: "foreground", prompt: "offline", tools: [target], attachments: [] });
   const run = (await createRuns(f.ports, f.workspaceId).claimNext("foreground"))!;
   const context = (await contextRunTools(f.ports, run))!;
   expect(context.entries.map(entry => entry.name)).toEqual(["m_notify_observe"]);
@@ -503,6 +439,16 @@ test("approvals.request is available to applications but cannot be selected or d
   await expect(contextRunTools(f.ports, f.run)).rejects.toMatchObject({ code: "forbidden" });
 });
 
+test("[KERNEL-245] Agent tools require a live generation even with an empty catalog", async () => {
+  const f = await fixture([], undefined, true);
+  expect((await contextRunTools(f.ports, f.run))?.catalog).toEqual([]);
+  await f.db.module.update({ where: { id: f.origin.id }, data: { runtimeHold: "restore" } });
+  await expect(contextRunTools(f.ports, f.run)).rejects.toMatchObject({ code: "forbidden" });
+  await f.db.module.update({ where: { id: f.origin.id }, data: { runtimeHold: null } });
+  await f.db.workspace.update({ where: { id: f.workspaceId }, data: { publicationId: null } });
+  await expect(contextRunTools(f.ports, f.run)).rejects.toMatchObject({ code: "forbidden" });
+});
+
 test("an ordinary module can delegate its own tool for one synchronous call", async () => {
   registerToolDelegations();
   const f = await fixture([]), origin = kernelOrigin(f.workspaceId);
@@ -565,7 +511,38 @@ test("the Provider manifest restricts direct calls before registration while the
   } finally { grant.release(); }
 });
 
-test("a Run cancelled during application startup cannot first deliver its tool", async () => {
+test.each(["cancel", "revoke"] as const)("[KERNEL-062] %s while accepting a conversation grant prevents delivery", async action => {
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const f = await fixture(moduleId => [{ moduleId, tool: "observe", confirmation: { previewFields: [], allowForContext: true } }],
+    action === "revoke" ? async () => { started.resolve(); await release.promise; } : undefined);
+  const question = Promise.withResolvers<ProviderInteraction>(), repeated = Promise.withResolvers<ProviderInteraction>();
+  let answered = false;
+  const channel = createProviderChannel(f.ports, f.run, async item => {
+    if (item.status === "pending") (answered ? repeated : question).resolve(item);
+    if (item.status !== "answered") return;
+    answered = true;
+    if (action === "cancel") await f.db.run.update({ where: { id: f.run.id }, data: { cancelRequestedAt: new Date() } });
+  });
+  liveRuns.set(f.run.id, { done: new Promise(() => {}), inject: async () => {}, abort: async () => {} });
+  cleanups.push(async () => { liveRuns.delete(f.run.id); await channel.close(); });
+  const result = callContextTool(f.ports, f.context, "m_context_origin_observe", {}, { key: "grant", deadline: Date.now() + 5000 });
+  const rejected = result.catch((error: unknown) => error);
+  await admitContextPrimitive(f.ports, f.principal, "respond", { runId: f.run.id, requestKey: "grant-answer",
+    questionId: (await question.promise).id, answer: { decision: "submit", value: 1 } });
+  if (action === "revoke") {
+    try {
+      await started.promise;
+      await admitContextPrimitive(f.ports, f.principal, "clear-tool-allowances", { requestKey: "revoke", contextId: f.run.sessionId });
+    } finally { release.resolve(); }
+    const retry = await Promise.race([repeated.promise, result.then(() => { throw new Error("Revoked grant used for delivery"); })]);
+    await admitContextPrimitive(f.ports, f.principal, "respond", { runId: f.run.id, requestKey: "deny-answer",
+      questionId: retry.id, answer: { decision: "cancel" } });
+  }
+  expect(await rejected).toMatchObject({ message: expect.stringContaining(action === "cancel" ? "Agent run is no longer active" : "declined") });
+  expect((await f.db.agentContext.findUniqueOrThrow({ where: { id: f.run.sessionId! } })).toolAllowances).toBeNull();
+});
+
+test("[KERNEL-248] a Run cancelled during application startup cannot first deliver its tool", async () => {
   const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const f = await fixture(["context-origin.capture"], async () => { started.resolve(); await release.promise; });
   const result = f.invoke("m_context_origin_capture");
@@ -574,7 +551,8 @@ test("a Run cancelled during application startup cannot first deliver its tool",
     await f.db.run.update({ where: { id: f.run.id }, data: { cancelRequestedAt: new Date() } });
   } finally { release.resolve(); }
   await expect(result).rejects.toThrow("Agent run is no longer active");
-  expect(await f.db.moduleInvocation.findFirst({ where: { tool: "capture" } })).toMatchObject({ status: "failed" });
+  expect(await f.db.moduleInvocation.findFirst({ where: { tool: "capture" } })).toBeNull();
+  expect(await f.db.runEvent.findFirstOrThrow({ where: { runId: f.run.id, kind: "tool-result" } })).toMatchObject({ payload: { value: { status: "failed" } } });
 });
 
 test("keyless system reads in an admitted Run return live results without invocation or tool-result rows", async () => {
@@ -586,7 +564,7 @@ test("keyless system reads in an admitted Run return live results without invoca
   expect(await f.db.runEvent.count({ where: { runId: f.run.id, kind: "tool-result" } })).toBe(before);
 });
 
-test("detached entry preserves the original principal for self-owned and cross-module tools", async () => {
+test("[KERNEL-248] detached entry preserves the original principal for self-owned and cross-module tools", async () => {
   const f = await fixture();
   const caller = { ...f.principal.caller, module: f.origin.name };
   expect(f.run).toMatchObject({ deadlineAt: null, leaseUntil: null });
@@ -594,8 +572,8 @@ test("detached entry preserves the original principal for self-owned and cross-m
   expect(await f.invoke("m_context_origin_observe")).toEqual({ result: { caller } });
   // The peer can call back into the original module: that module has no waiting event.
   expect(await f.invoke("m_context_peer_back")).toMatchObject({ result: { result: { output: { caller: { kind: "module", moduleId: f.other.id, module: f.other.name, hash: f.other.activeHash } } } } });
-  const row = await f.db.moduleInvocation.findFirstOrThrow({ where: { callerModuleId: f.origin.id, target: f.origin.name, tool: "observe" } });
-  expect(row).toMatchObject({ caller: `module:${f.origin.id}`, callerHash: f.origin.activeHash, chain: [], status: "succeeded" });
+  expect(await f.db.moduleInvocation.count({ where: { runId: f.run.id } })).toBe(0);
+  expect(await f.db.runEvent.count({ where: { runId: f.run.id, kind: "tool-result" } })).toBe(3);
 });
 
 test("a Run ID cannot change ordinary sync routing; nested self and cross-module cycles remain blocked", async () => {
@@ -610,6 +588,7 @@ test("a Run ID cannot change ordinary sync routing; nested self and cross-module
 
 test("detached entry requires a real Run and its exact workspace and current module identity", async () => {
   const f = await fixture();
+  const before = await f.db.moduleInvocation.count();
   const candidates = [
     { ...f.context, runId: "selection-only-no-model" },
     { ...f.context, runId: undefined as unknown as string },
@@ -622,11 +601,12 @@ test("detached entry requires a real Run and its exact workspace and current mod
     await f.db.module.update({ where: { id: f.origin.id }, data: change });
     await expect(f.invoke("m_context_origin_observe")).rejects.toMatchObject({ code: "forbidden" });
   }
-  expect(await f.db.moduleInvocation.count()).toBe(0);
+  expect(await f.db.moduleInvocation.count()).toBe(before);
 });
 
 test("detached entry uses persisted selection and never acquires owner mutation rights", async () => {
   const f = await fixture();
+  const before = await f.db.moduleInvocation.count();
   const extra = await selectContextTools(f.ports, f.principal, ["context-origin.unselected"]);
   const forged = { ...f.context, entries: [...f.context.entries, ...extra.entries] };
   await expect(f.invoke("m_context_origin_unselected", forged)).rejects.toMatchObject({ code: "forbidden" });
@@ -634,11 +614,12 @@ test("detached entry uses persisted selection and never acquires owner mutation 
   await expect(f.invoke("m_context_origin_mutate")).rejects.toMatchObject({ code: "forbidden" });
   await f.db.agentRunAdmission.update({ where: { runId: f.run.id }, data: { targets: [] } });
   await expect(f.invoke("m_context_origin_observe")).rejects.toMatchObject({ code: "forbidden" });
-  expect(await f.db.moduleInvocation.count()).toBe(0);
+  expect(await f.db.moduleInvocation.count()).toBe(before);
 });
 
 test("ended, unclaimed, expired and cancelled Runs cannot admit detached tools", async () => {
   const f = await fixture();
+  const before = await f.db.moduleInvocation.count();
   for (const status of ["queued", "finished", "cancelled"]) {
     await f.db.run.update({ where: { id: f.run.id }, data: { status } });
     await expect(f.invoke("m_context_origin_observe")).rejects.toMatchObject({ code: "forbidden" });
@@ -653,16 +634,17 @@ test("ended, unclaimed, expired and cancelled Runs cannot admit detached tools",
   await f.db.run.update({ where: { id: f.run.id }, data: { status: "running", deadlineAt: f.run.deadlineAt, leaseUntil: f.run.leaseUntil } });
   await f.db.run.update({ where: { id: f.run.id }, data: { cancelRequestedAt: new Date() } });
   await expect(f.invoke("m_context_origin_observe")).rejects.toMatchObject({ code: "forbidden" });
-  expect(await f.db.moduleInvocation.count()).toBe(0);
+  expect(await f.db.moduleInvocation.count()).toBe(before);
 });
 
-test("audit retention does not change context ownership, admitted tools or fixed command receipts", async () => {
+test("[KERNEL-248] audit retention does not change context ownership, admitted tools or fixed command receipts", async () => {
   const f = await fixture();
   await f.db.audit.deleteMany();
-  const replay = await admitContextPrimitive(f.ports, f.principal, "context", { requestKey: "context" });
-  expect(replay).toEqual({ contextId: f.run.sessionId });
+  const replay = await admitContextPrimitive(f.ports, f.principal, "run", f.request);
+  expect(replay).toMatchObject({ contextId: f.run.sessionId, runId: f.run.id, status: "queued" });
   expect((await contextRunTools(f.ports, f.run))?.caller).toEqual(f.context.caller);
   expect(await f.invoke("m_context_origin_observe")).toMatchObject({ result: { caller: f.context.caller } });
+  expect(await f.db.moduleInvocation.count({ where: { runId: f.run.id } })).toBe(0);
   const event = await f.db.runEvent.findFirstOrThrow({ where: { runId: f.run.id, kind: "tool-result" } });
   expect(runToolResultSchema.safeParse((event.payload as { value: unknown }).value).success).toBe(true);
   expect(event.payload).toMatchObject({ type: "tool-result", value: { runId: f.run.id, target: { moduleId: f.origin.id, tool: "observe" }, moduleId: f.origin.id, hash: f.origin.activeHash, status: "succeeded", outputState: "complete", output: { caller: f.context.caller } } });
@@ -670,7 +652,7 @@ test("audit retention does not change context ownership, admitted tools or fixed
   expect(page.items).toEqual([expect.objectContaining({ sequence: event.sequence, payload: event.payload })]);
 });
 
-test("a receipt persistence failure cannot turn an executed tool into retryable failure or fabricated success", async () => {
+test("[KERNEL-064] [KERNEL-248] a receipt persistence failure cannot turn an executed tool into retryable failure or fabricated success", async () => {
   const f = await fixture();
   await f.db.$executeRawUnsafe("CREATE TRIGGER fail_tool_receipt BEFORE INSERT ON RunEvent BEGIN SELECT RAISE(ABORT, 'Synthetic event storage failure'); END");
   await expect(f.invoke("m_context_origin_observe")).rejects.toMatchObject({ code: "unknown" });
@@ -679,6 +661,6 @@ test("a receipt persistence failure cannot turn an executed tool into retryable 
   await f.db.$executeRawUnsafe("DROP TRIGGER fail_tool_receipt");
   await createRuns(f.ports, f.workspaceId).finish(f.run.id, { outcome: "failed", sessionId: null, error: "Provider disconnected" }, { stopEvidence: "provider_exited" });
   expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: call.id } })).toMatchObject({ status: "unknown" });
-  expect(await f.db.moduleRun.count({ where: { moduleId: f.origin.id, triggerId: "tool:observe" } })).toBe(1);
+  expect(await f.db.moduleRun.count({ where: { moduleId: f.origin.id, triggerId: "tool:observe" } })).toBe(0);
   expect(await f.db.runEvent.findFirstOrThrow({ where: { runId: f.run.id, kind: "tool-result" } })).toMatchObject({ payload: { value: { callId: call.id, status: "unknown", outputState: "omitted" } } });
 });

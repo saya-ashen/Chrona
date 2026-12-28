@@ -17,21 +17,29 @@ interface CompletionContext {
   releaseCallback: () => void;
 }
 
+function completionOptions(options: Record<string, unknown>) {
+  return {
+    ...(typeof options.model === "string" ? { model: options.model } : {}),
+    ...(typeof options.thinking === "string" ? { thinking: options.thinking } : {}),
+    ...(typeof options.system === "string" ? { system: options.system } : {}),
+  };
+}
+
 /** Reconcile one claimed completion without replaying uncertain acceptance or releasing unknown effects. */
 export async function startProviderCompletion(context: CompletionContext) {
   const { ports, workspaceId, input, operationId, deadline, binding, declaration, endpoint, releaseCallback } = context;
   const budget = providerCompletionBudgetSchema.parse(binding.completion);
   const options = binding.providerOptions as Record<string, unknown>;
-  const timeoutMs = Math.max(1, Math.min(budget.limits.eventTimeoutMs, deadline ? deadline.getTime() - ports.now().getTime() : budget.limits.eventTimeoutMs));
+  const timeoutMs = Math.max(1, Math.min(budget.limits.eventTimeoutMs ?? Infinity, deadline ? deadline.getTime() - ports.now().getTime() : Infinity));
+  const maxOutputTokens = Math.min(budget.maxOutputTokens ?? Infinity, budget.limits.maxOutputTokens ?? Infinity);
   let durablySettled = false;
   try {
     const settled = await awaitRegisteredCompletion(endpoint, operationId, {
       commandKey: operationId, prompt: input.prompt,
-      maxOutputTokens: Math.min(budget.maxOutputTokens, budget.limits.maxOutputTokens), timeoutMs,
+      ...(Number.isFinite(maxOutputTokens) ? { maxOutputTokens } : {}),
+      ...(Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
       ...(declaration.configuration?.revision ? { configurationRevision: declaration.configuration.revision } : {}),
-      ...(typeof options.model === "string" ? { model: options.model } : {}),
-      ...(typeof options.thinking === "string" ? { thinking: options.thinking } : {}),
-      ...(typeof options.system === "string" ? { system: options.system } : {}),
+      ...completionOptions(options),
     }, timeoutMs);
     const outcome = await settleRunCompletion(ports, workspaceId, operationId, settled, [input.token]);
     durablySettled = true;

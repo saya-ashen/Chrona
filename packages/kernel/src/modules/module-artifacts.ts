@@ -1,3 +1,5 @@
+import { moduleMaterialEntryPath, moduleMetadataSchema } from "@chrona/contracts/module-material";
+import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { mkdir } from "node:fs/promises";
@@ -8,6 +10,19 @@ import { StewardError } from "../errors";
 
 const sorted = (files: ModuleFile[]) => [...files].sort((a, b) => a.path.localeCompare(b.path));
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+export function inspectMaterial(files: ModuleFile[]) {
+  const decode = new TextDecoder("utf-8", { fatal: true });
+  const material = moduleMaterialRecord(files)!;
+  const file = (path: string) => files.find(item => item.path === path)?.bytes;
+  const manifest = moduleManifestSchema.parse(JSON.parse(decode.decode(file("module.json"))));
+  if (!file(moduleMaterialEntryPath(manifest.entry)) || (manifest.data.migrate && !file(manifest.data.migrate))) {
+    throw new Error("Missing declared package entry or migration");
+  }
+  const meta = file("meta.json"), metadata = meta && moduleMetadataSchema.parse(JSON.parse(decode.decode(meta)));
+  const declaration = { manifest, metadata, settings: manifest.settingsSchema ?? {}, build: [], assets: [] };
+  return { declaration, material, digest: moduleMaterialDigest(files) };
+}
+
 export function moduleMaterialRecord(files: ModuleFile[]): ModuleMaterial | null {
   const file = files.find(file => file.path === MODULE_MATERIAL_FILE);
   if (!file) return null;
@@ -38,8 +53,9 @@ export function moduleSourceFiles(files: ModuleFile[]): ModuleFile[] {
   return sorted(source);
 }
 /** Explicit materials include ignored source/build inputs and bounded binary artifacts. */
-export async function snapshotModuleMaterial(root: string, path: string, options: { verifyTree?: boolean } = {}): Promise<ModuleFile[]> {
-  const snapshot = new ModuleSnapshot();
+export async function snapshotModuleMaterial(root: string, path: string,
+  options: { verifyTree?: boolean; snapshot?: ModuleSnapshot } = {}): Promise<ModuleFile[]> {
+  const snapshot = options.snapshot ?? new ModuleSnapshot();
   const directory = await openModuleDirectory(root, path, false, snapshot);
   let recordFile: ModuleFile;
   try { recordFile = await directory.read(MODULE_MATERIAL_FILE, MODULE_SOURCE_MAX_BYTES); }

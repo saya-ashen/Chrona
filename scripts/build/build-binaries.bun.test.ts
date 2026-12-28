@@ -7,6 +7,18 @@ import { buildArtifacts, buildTargets, currentBuildTarget, type BuildTargetName 
 import { readElfInterpreter, readElfLibraryPathTags } from "./portable-elf";
 import { processCapability, spawnSupervised } from "../../packages/process/src/index";
 
+test("[REL-018] standalone Manager excludes the host barrel, Prisma, server, kernel, SDK and application entry points", async () => {
+  const inputs = new Set<string>();
+  const result = await Bun.build({ entrypoints: [join(import.meta.dir, "../../apps/cli/src/manager-entry.ts")], target: "bun",
+    plugins: [{ name: "manager-inputs", setup(build) {
+      build.onLoad({ filter: /.*/ }, args => { inputs.add(args.path.replaceAll("\\", "/")); });
+    } }] });
+  expect(result.success).toBe(true);
+  expect([...inputs].some(path => path.endsWith("/manager-entry.ts"))).toBe(true);
+  expect([...inputs].filter(path => /\/(packages\/(kernel|app-sdk)|apps\/server|chrona-module-[^/]+)\//.test(path))).toEqual([]);
+  expect([...inputs].filter(path => /\/(packages\/host\/src\/index\.ts$|generated\/prisma\/|@prisma\/)/.test(path))).toEqual([]);
+});
+
 test("every release target pins production compilation independently of parent test environment", () => {
   const previous = process.env.NODE_ENV;
   try {

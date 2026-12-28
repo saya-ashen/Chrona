@@ -7,6 +7,7 @@ import { callSync, type Caller, type SystemModule } from "./module-calls";
 import { isAdminCaller } from "./module-owner";
 import type { StewardPorts } from "../ports";
 import { createStewardService } from "../runtime/service";
+import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
 import { testDb } from "../__testing__/test-db";
 import { approvals } from "../system/approvals";
 import { settings } from "../system/settings";
@@ -24,9 +25,9 @@ async function fixture() {
   const api = createStewardService(ports).forWorkspace(workspaceId);
   async function moduleNamed(name: string, part: Record<string, unknown> = {}): Promise<Extract<Caller, { kind: "module" }>> {
     const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], ...part });
-    const module = await db.module.create({ data: { workspaceId, name, activeHash: "v1" } });
-    await db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", manifest, source: "provider", intent: {}, report: {}, status: "approved" } });
-    return { kind: "module", moduleId: module.id, module: name, hash: "v1" };
+    const module = await db.module.create({ data: { workspaceId, name } });
+    const hash = await installTestModuleVersion(ports, module, manifest);
+    return { kind: "module", moduleId: module.id, module: name, hash };
   }
   const direct = (caller: Caller, system: SystemModule, tool: string, args: Record<string, unknown> = {}) => system.handle({ ports, workspaceId, caller }, tool, args);
   const routed = (caller: Caller, target: string, args: Record<string, unknown> = {}) => callSync(ports, { workspaceId, caller, chain: [], path: [] }, target, args);
@@ -71,7 +72,7 @@ test("owner authority binds workspace, id, name, active hash/status and approved
     expect(await isAdminCaller(f.db, f.workspaceId, caller)).toBe(false);
     await expect(f.routed(caller, "approvals.list")).rejects.toMatchObject({ code: "forbidden" });
   }
-  await f.db.module.update({ where: { id: caller.moduleId }, data: { status: "active", activeHash: "v1" } });
+  await f.db.module.update({ where: { id: caller.moduleId }, data: { status: "active", activeHash: caller.hash } });
   const where = { moduleId_hash: { moduleId: caller.moduleId, hash: caller.hash } };
   await f.db.moduleVersion.update({ where, data: { status: "candidate" } });
   expect(await isAdminCaller(f.db, f.workspaceId, caller)).toBe(false);
@@ -83,20 +84,17 @@ test("owner authority binds workspace, id, name, active hash/status and approved
   }
 });
 
-test("checked wildcard and real owners manage resources while preserving caller provenance and secret declarations", async () => {
+test("[KERNEL-248] checked wildcard and real owners manage resources without keyless receipts", async () => {
   const f = await fixture();
   const wildcard = await f.moduleNamed("checked", { uses: ["*"], admin: true });
   const ordinary = await f.moduleNamed("ordinary");
   for (const caller of [wildcard, { kind: "owner", via: null }, { kind: "owner", via: "web" }] satisfies Caller[]) {
     expect(await isAdminCaller(f.db, f.workspaceId, caller)).toBe(true);
     expect(await f.routed(caller, "approvals.list")).toMatchObject({ output: { items: [], nextCursor: null } });
-    const updated = await f.routed(caller, "settings.update", { timezone: "UTC" });
-    expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: updated.callId } })).toMatchObject({
-      caller: caller.kind === "module" ? `module:${caller.moduleId}` : "owner",
-      callerModuleId: caller.kind === "module" ? caller.moduleId : null,
-      callerHash: caller.kind === "module" ? caller.hash : null,
-    });
-    await f.routed(caller, "activity.consumer", { moduleId: ordinary.moduleId });
+    await expect(f.routed(caller, "settings.update", { timezone: "UTC" })).rejects.toMatchObject({ code: "conflict" });
+    const updated = await f.routed(caller, "activity.consumer", { moduleId: ordinary.moduleId });
+    expect(updated.output).toMatchObject({ moduleId: ordinary.moduleId });
+    expect(await f.db.moduleInvocation.findUnique({ where: { id: updated.callId } })).toBeNull();
     await f.routed(caller, "secrets.set", { name: "demo_key", value: { key: "private" } });
     expect(await f.routed(caller, "secrets.list")).toMatchObject({ output: { items: [{ name: "demo_key", configured: true }] } });
     await expect(f.direct(caller, secrets, "get", { name: "demo_key" })).rejects.toMatchObject({ code: "forbidden" });
@@ -109,7 +107,7 @@ test("checked wildcard and real owners manage resources while preserving caller 
     expect(await f.db.audit.findFirstOrThrow({ where: { kind: "approval_resolved", subjectId: approval.id } })).toMatchObject({ details: { source: caller.kind === "module" ? caller.module : caller.via ?? "owner" } });
     await f.routed(caller, "secrets.remove", { name: "demo_key" });
   }
-  expect(await f.direct(ordinary, settings, "get")).toHaveProperty("timezone", "UTC");
+  expect(await f.direct(ordinary, settings, "get")).toHaveProperty("timezone", "Asia/Shanghai");
   for (const caller of [wildcard, { kind: "owner", via: null }] satisfies Caller[]) {
     const discovered = await f.routed(caller, "modules.tools", { query: "approvals" });
     expect(discovered.output).not.toEqual(expect.arrayContaining([expect.objectContaining({ target: "approvals.grants" })]));

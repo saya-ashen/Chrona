@@ -56,6 +56,15 @@ function guardConnection(adapter: BunSqliteAdapter, reader?: SqlDriverAdapter): 
     return typeof value === "function" ? value.bind(object) : value;
   } });
 }
+// The adapter's WAL option attempts the journal switch before applying busy_timeout.
+// Set the timeout first, including on reopen while another process is starting.
+function configureWal(database: Database) {
+  database.exec("PRAGMA busy_timeout = 5000");
+  const mode = database.query<{ journal_mode: string }, []>("PRAGMA journal_mode = WAL").get();
+  if (mode?.journal_mode !== "wal") throw new Error("Failed to enable WAL mode");
+  database.exec("PRAGMA synchronous = FULL");
+}
+
 export function guardSqliteAdapter(factory: PrismaBunSqlite): PrismaBunSqlite {
   return new Proxy(factory, { get(target, property) {
     if (property === "connect") return async () => {
@@ -66,8 +75,10 @@ export function guardSqliteAdapter(factory: PrismaBunSqlite): PrismaBunSqlite {
         const database = adapter.getDatabase();
         database.exec("PRAGMA foreign_keys = ON");
         if (database.filename !== ":memory:") {
+          configureWal(database);
           reader = await target.connect();
           if (!(reader instanceof BunSqliteAdapter)) throw new Error("Unsupported Bun SQLite adapter implementation");
+          configureWal(reader.getDatabase());
           reader.getDatabase().exec("PRAGMA query_only = ON");
         }
         return guardConnection(adapter, reader);

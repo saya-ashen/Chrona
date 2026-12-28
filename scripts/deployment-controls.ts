@@ -70,7 +70,7 @@ export type DataStateSummary = {
 function stoppedRunReleaseReceipts(db: Database) {
   const receipts = db.query<{ id: string; requestDigest: string }, []>(`SELECT i.id, i.requestDigest FROM "ModuleInvocation" i
     WHERE i.status = 'unknown' AND i.caller = 'kernel' AND i.mode = 'sync' AND i.targetBound = 1 AND i.runId IS NULL
-      AND i.finishedAt IS NOT NULL AND i.leaseToken IS NULL AND i.leaseUntil IS NULL AND i.reply = 0 AND i.requestDigest IS NOT NULL
+      AND i.finishedAt IS NOT NULL AND i.leaseToken IS NULL AND i.leaseUntil IS NULL AND i.reply = 0 AND i.nextAttemptAt IS NULL AND i.requestDigest IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM "AgentProvider" p WHERE p.workspaceId = i.workspaceId AND p.moduleId = i.targetModuleId
         AND json_extract(p.declaration, '$.endpoints.abort') = i.tool)`).all();
   const stopped = db.query<{ runId: string }, [string]>(`SELECT r.id AS runId FROM "ModuleInvocation" i
@@ -108,9 +108,12 @@ export function summarizeDataState(db: Database, bootTimeSeconds: number | null 
   const unknownStops = count("Run", `"stopStatus" = 'unknown'`);
   const invocations = db.query<{ unsettled: number; abortReceipts: number }, []>(`SELECT COUNT(*) AS unsettled,
     COUNT(*) FILTER (WHERE i."status" = 'unknown' AND i."caller" = 'kernel' AND i."mode" = 'sync' AND i."targetBound" = 1
-      AND i."runId" IS NULL AND i."finishedAt" IS NOT NULL AND i."leaseToken" IS NULL AND i."leaseUntil" IS NULL AND i."reply" = 0
-      AND EXISTS (SELECT 1 FROM "AgentProvider" p WHERE p."workspaceId" = i."workspaceId"
-        AND p."moduleId" = i."targetModuleId" AND json_extract(p."declaration", '$.endpoints.abort') = i."tool")) AS abortReceipts
+      AND i."runId" IS NULL AND i."finishedAt" IS NOT NULL AND i."leaseToken" IS NULL AND i."leaseUntil" IS NULL AND i."reply" = 0 AND i."nextAttemptAt" IS NULL
+      AND (EXISTS (SELECT 1 FROM "AgentProvider" p WHERE p."workspaceId" = i."workspaceId"
+        AND p."moduleId" = i."targetModuleId" AND json_extract(p."declaration", '$.endpoints.abort') = i."tool")
+        OR EXISTS (SELECT 1 FROM AgentRunProvider p JOIN Run r ON r.id = p.runId
+          WHERE r.workspaceId = i.workspaceId AND p.moduleId = i.targetModuleId AND p.hash = i.targetHash
+            AND r.stopStatus = 'confirmed' AND r.endedAt IS NOT NULL AND json_extract(p.declaration, '$.endpoints.abort') = i.tool))) AS abortReceipts
     FROM "ModuleInvocation" i WHERE i."status" NOT IN (${TERMINAL_INVOCATIONS.map(value => `'${value}'`).join(",")})`).get()!;
   const historicalReleaseReceipts = stoppedRunReleaseReceipts(db);
   const historical = historicalUnknownInvocations(db, bootTimeSeconds, stopCheck);
@@ -154,9 +157,8 @@ function candidateMigrations(releaseDir: string): { name: string; checksum: stri
   })).sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function installedRequirements(row: { name: string; manifest: string }, upgrading: boolean) {
+function installedRequirements(row: { name: string; manifest: string }) {
   const manifest = JSON.parse(row.manifest);
-  if (upgrading && manifest.manifestVersion === undefined) return manifest.register ? { "kernel.lifecycle": "^1.1.0" } : undefined;
   if (manifest.manifestVersion !== 1) throw new Error(`Unsupported installed manifest for ${row.name}`);
   return manifestFields.requires.parse(manifest.requires);
 }
@@ -169,16 +171,14 @@ export function assertKernelCompatibility(db: Database, release: string) {
   const path = join(release, "resources/kernel-contracts.json");
   const candidate = existsSync(path) && JSON.parse(readFileSync(path, "utf8"));
   if (candidate?.manifestVersion !== 1 || !candidate.provides) throw new Error("Candidate lacks Manifest 1 contract metadata");
-  const upgrading = !db.query("SELECT 1 FROM _chrona_migrations WHERE name='0004_manifest_v1'").get() &&
-    existsSync(join(release, "resources/prisma/migrations/0004_manifest_v1/migration.sql"));
   for (const row of rows) {
-    const requires = installedRequirements(row, upgrading);
+    const requires = installedRequirements(row);
     const issue = dependencyIssues([{ name: row.name, requires }], candidate.provides).find(i => i.contract.startsWith("kernel."));
     if (issue) throw new Error(dependencyMessage(issue));
   }
 }
 
-export function migrationCheck(db: Database, releaseDir: string): DeploymentCheck {
+export function migrationCheck(db: Database, releaseDir: string, reversible = false): DeploymentCheck {
   const present = tables(db);
   if (!present.has("_chrona_migrations")) return { key: "migrationCompatibility", status: "error", message: "Database has no tracked Chrona migration baseline; deployment refuses an untracked database." };
   const applied = db.query<{ name: string; checksum: string }, []>('SELECT name, checksum FROM "_chrona_migrations" ORDER BY name').all();
@@ -189,6 +189,7 @@ export function migrationCheck(db: Database, releaseDir: string): DeploymentChec
       return { key: "migrationCompatibility", status: "error", message: `Applied migration ${prior.name} is incompatible with the candidate; one-off storage conversion is not automatic.` };
     }
   }
+  if (reversible && candidate.length !== applied.length) return { key: "migrationCompatibility", status: "error", message: "Joint update requires reversible storage" };
   return { key: "migrationCompatibility", status: "ok", message: `${candidate.length - applied.length} candidate migration(s) remain; no conversion or replay is performed.` };
 }
 

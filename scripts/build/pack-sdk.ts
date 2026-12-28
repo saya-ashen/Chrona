@@ -11,7 +11,7 @@ export function packSdk(output = join(root, "dist")): number {
     const exportPaths = Object.values(sdkExports).flatMap(entry => typeof entry === "string" ? [entry] : Object.values(entry));
     const files = [...new Set([
       ...exportPaths.map(path => path.slice(2)),
-      "helpers.ts", "helpers.d.ts", "chrona-sdk-loader.ts", "calls.d.ts", "module-entry.ts", "module-entry.d.ts", "windows-transport.ts", "build-contract.md",
+      "helpers.ts", "helpers.d.ts", "chrona-sdk-loader.ts", "calls.d.ts", "manifest.d.ts", "module-entry.ts", "module-entry.d.ts", "windows-transport.ts", "build-contract.md",
     ])];
     for (const file of files) copyFileSync(join(root, "packages/app-sdk", file), join(staging, file));
     copyFileSync(join(root, "LICENSE"), join(staging, "LICENSE"));

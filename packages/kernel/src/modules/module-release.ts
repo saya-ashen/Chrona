@@ -1,6 +1,6 @@
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
-import { moduleInstallRequestSchema, manifestHeaderError, moduleManifestSchema, type ModuleManifest } from "@chrona/contracts/steward";
+import { slug, manifestHeaderError, moduleManifestSchema, type ModuleManifest } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
 import { moduleMaterialDigest, snapshotModuleMaterial } from "./module-artifacts";
 import type { ModuleFile } from "./module-files";
@@ -38,7 +38,7 @@ async function findExternalRelease(ports: Pick<StewardPorts, "moduleExternalReso
 }
 /** Only host configuration supplies the release root; request arguments cannot grant a host path. */
 export async function resolveExternalRelease(ports: Pick<StewardPorts, "moduleExternalResources" | "moduleBundledResources">, name: string, expectedHash?: string): Promise<ModuleRelease> {
-  if (!moduleInstallRequestSchema.shape.package.safeParse(name).success) throw new ModuleReleaseError("not_found", "release_not_found", `Unknown release ${name}`);
+  if (!slug.safeParse(name).success) throw new ModuleReleaseError("not_found", "release_not_found", `Unknown release ${name}`);
   const codeDir = await findExternalRelease(ports, name);
   try {
     const files = await readReleaseMaterial(codeDir), hash = moduleMaterialDigest(files);

@@ -7,22 +7,21 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { connectLoopbackChannel } from "./transport";
 import { createApplicationCall, ModelError, readItems, type CallOptions, type CallState, type CallTarget, type KernelTarget } from "./helpers";
 import type { ChronaCalls } from "./calls";
+import type { Manifest } from "./manifest";
+import { declaredResource, type Resource } from "./storage";
 export { ModelError, readItems };
 export type { CallOptions, CallState, CallTarget, KernelTarget };
 export type { ChronaCalls } from "./calls";
 
 /** Who called a tool, as Chrona recorded it. */
 export type Caller = { kind: "module"; module: string; moduleId: string; hash: string } | { kind: "owner"; via: string | null } | { kind: "kernel" };
-/** Private wire shape used to settle retained timer receipts. */
-type WireTrigger = { kind: "timer"; id: string; eventId: string; timerId: string; timerRevision: string; scheduledAt: string; firedAt: string; payload: unknown }
-  | { kind: "schedule"; id: string; firedAt: string; scheduleId?: string; payload?: Record<string, unknown> }
+export type Trigger = { kind: "timer"; id: string; eventId: string; timerId: string; timerRevision: string; scheduledAt: string; firedAt: string; payload: unknown }
   | { kind: "tool"; id: string; firedAt: string; args: Record<string, unknown>; caller?: Caller; call?: { id: string; key: string | null; attempt: number; chain: string[]; delegate?: Caller; /** Kernel-bound original Agent run, absent for ordinary module calls. */ executionRunId?: string; deadlineAt?: string } }
   | { kind: "call_result"; id: "call"; firedAt: string; callId: string; target: CallTarget; key: string; status: "succeeded" | "failed" | "unknown"; output?: unknown; error?: string }
   /** Once per active version, and again when a declared dependency changes version: renew its registrations here. */
   /** Idempotent registrations only. May run again after an unknown outcome. */
   | { kind: "register"; id: "register"; firedAt: string }
   | { kind: "activated"; id: "activated"; firedAt: string };
-export type Trigger = Exclude<WireTrigger, { kind: "schedule" }>;
 type EventResult = { result?: unknown };
 const initialBindings: unknown = JSON.parse(process.env.CHRONA_MODULE_BINDINGS ?? "{}");
 if (!initialBindings || typeof initialBindings !== "object" || Array.isArray(initialBindings) || Object.values(initialBindings).some(id => typeof id !== "string" || !id.length || id.length > 128)) throw new Error("Invalid module bindings");
@@ -36,17 +35,67 @@ type ArgsOf<K extends NamedContract> = ChronaCalls[K] extends { args: infer A } 
 type OutputOf<K extends NamedContract> = ChronaCalls[K] extends { output: infer O } ? O : never;
 type SyncOptions = CallOptions & { mode?: "sync" };
 // These kernel tools never enqueue routed async work; a Run has its own lifecycle.
-const syncOnlyAgentTargets = ["agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover"] as const;
+const syncOnlyAgentTargets = ["agent.skill-set", "agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover"] as const;
 type SyncOnlyAgentTarget = typeof syncOnlyAgentTargets[number];
 type Call = {
-  <K extends Contract>(target: K, ...rest: object extends ArgsOf<K> ? [args?: ArgsOf<K>, options?: SyncOptions] : [args: ArgsOf<K>, options?: SyncOptions]): Promise<OutputOf<K>>;
+  <K extends Contract>(target: K, ...rest: object extends ArgsOf<K>
+    ? [args?: ArgsOf<K>, options?: SyncOptions] : [args: ArgsOf<K>, options?: SyncOptions]): Promise<OutputOf<K>>;
   <K extends Contract>(target: Exclude<K, SyncOnlyAgentTarget>, args: ArgsOf<K>, options: CallOptions & { mode: "async" }): Promise<CallState>;
   <S extends CallTarget>(target: S & (S extends Contract | SyncOnlyAgentTarget ? never : unknown), args: Record<string, unknown>, options: CallOptions & { mode: "async" }): Promise<CallState>;
   /** Literal Agent targets require sync. Explicit result generics default S broadly; the runtime guard also covers that escape. */
-  <T = unknown, S extends CallTarget = CallTarget>(target: S & (S extends Contract ? never : unknown), args?: Record<string, unknown>, options?: S extends SyncOnlyAgentTarget ? SyncOptions : CallOptions): Promise<T>;
+  <T = unknown, S extends CallTarget = CallTarget>(target: S & (S extends Contract ? never : unknown),
+    args?: Record<string, unknown>, options?: S extends SyncOnlyAgentTarget ? SyncOptions : CallOptions): Promise<T>;
 };
-type Handler = (event: WireTrigger & { now: string; params: Record<string, string | number | boolean> }) => EventResult | void | Promise<EventResult | void>;
-const handlers = new Map<WireTrigger["kind"], Handler>();
+type Scalar = string | number | boolean | string[];
+type SettingObject = { [name: string]: Scalar | SettingObject };
+export type ModuleParams = Record<string, Scalar | Record<string, Scalar>[] | SettingObject>;
+type Handler = (event: Trigger & { now: string; params: ModuleParams }) => EventResult | void | Promise<EventResult | void>;
+type Schema = { readonly _zod: { output: unknown } };
+type Tool = Omit<NonNullable<Manifest["tools"]>[number], "name" | "parameters" | "output" | "agentTool" | "agentCallable"> & { agent?: "default" | "explicit" | "never"; agentTool?: never; agentCallable?: never } & (
+  { input: Schema; output: Schema } | { contract: "provider"; input?: Schema; output?: Schema }
+);
+type Secret = Exclude<NonNullable<Manifest["secrets"]>[number], string>;
+type Page = {
+  title?: string; description?: string; icon?: string; layout?: "document" | "workspace"; surface?: "page" | "modal" | "inline";
+  localizations?: Record<string, { title?: string; description?: string }>; tools?: string[]; props?: Record<string, unknown>;
+  content?: { tool: string }; transfer?: { tool: string }; match?: Record<string, string>;
+};
+export type Definition = Pick<Manifest, "name" | "description" | "provides" | "content" | "beforeAgentStart" | "skills" | "cli"> & {
+  version?: string;
+  dependencies?: Record<string, { version: string; optional?: boolean; feature?: string; uses?: string[]; register?: Manifest["registrationKeys"] }>;
+  runtime?: Partial<Pick<Manifest, "entry" | "keepAlive" | "activated" | "register" | "listen" | "publicListen">>;
+  permissions?: Pick<Manifest, "effects" | "uses" | "admin">;
+  data?: { schema?: number; migrate?: string; storage?: Manifest["storage"] };
+  settings?: Record<string, { schema: Schema; title: string; description?: string; itemKey?: string; apply: "reload" | "restart" | "next-task" }>;
+  secrets?: Record<string, Omit<Secret, "name" | "label" | "fields"> & {
+    title?: string; accounts?: string; fields?: Record<string, Omit<NonNullable<Secret["fields"]>[number], "name">>;
+  }>;
+  tools?: Record<string, Tool>;
+  page?: Page & { entry: string; styles?: string[]; output?: string; registrations?: Record<string, Page | { slot: string; [key: string]: string }> };
+  build?: { assets?: (string | { path: string; sha256: string; npm?: string; executable?: boolean })[]; tests?: string[]; scripts?: Record<string, string> };
+  metadata?: { schema: 1; title: string; titleZh: string; description: string; descriptionEn: string; category: string; categoryZh: string; icon?: string };
+};
+export function defineModule<const M extends Definition>(config: M & Record<Exclude<keyof M, keyof Definition>, never>): M { return config; }
+type Parsed<S> = S extends Schema ? S["_zod"]["output"] : unknown;
+type StorageOf<M extends Definition> = NonNullable<NonNullable<M["data"]>["storage"]>;
+type ToolContext<M extends Definition> = Extract<Trigger, { kind: "tool" }> & {
+  now: string; params: { [K in keyof M["settings"]]: M["settings"][K] extends { schema: infer S } ? Parsed<S> : never };
+  storage: { [K in keyof StorageOf<M>]: Resource<StorageOf<M>[K]["kind"]> };
+};
+type Handlers<M extends Definition, T extends Record<string, Tool> = NonNullable<M["tools"]>> = {
+  [K in keyof T]: (args: Parsed<T[K]["input"]>, context: ToolContext<M>) => Parsed<T[K]["output"]> | Promise<Parsed<T[K]["output"]>>;
+};
+export function defineHandlers<M extends Definition>(tools: Handlers<M>) {
+  const storage = new Proxy(Object.create(null), { get: (_, name) => declaredResource(String(name)) });
+  on("tool", async event => {
+    if (!Object.hasOwn(tools, event.id)) throw new ModelError("not_found", "Unknown tool: " + event.id);
+    const handler = tools[event.id]!;
+    return { result: await handler(event.args as Parsed<NonNullable<M["tools"]>[string]["input"]>, { ...event, storage } as ToolContext<M>) };
+  });
+  return tools;
+}
+
+const handlers = new Map<Trigger["kind"], Handler>();
 const pending = new Map<string, { resolve(result: unknown): void; reject(error: Error): void }>();
 let stopped = false;
 const eventContext = new AsyncLocalStorage<{ id?: string; active: boolean; bindings: Record<string, string> }>();
@@ -72,20 +121,45 @@ function ensureChannel() {
   return channel;
 }
 function send(message: unknown) { ensureChannel().send(message); }
-async function event(message: { id: string; event: { trigger: WireTrigger; now: string; bindings?: Record<string, string>; params: Record<string, string | number | boolean> } }) {
+async function registerSkills(skills: NonNullable<Manifest["skills"]>) {
+  const entries = await Promise.all(skills.map(async ({ entry, ...spec }) => {
+    const content = await fs.readFile(join(paths.module, entry), "utf8");
+    const header = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(content);
+    const meta = header && Bun.YAML.parse(header[1]!);
+    if (entry.split("/").slice(-2).join("/") !== spec.name + "/SKILL.md" ||
+        !meta || typeof meta !== "object" || !("name" in meta) || meta.name !== spec.name ||
+        !("description" in meta) || meta.description !== spec.description) {
+      throw new Error("Expected <name>/SKILL.md with matching YAML name and description: " + entry);
+    }
+    return { ...spec, content };
+  }));
+  await chrona.call("agent.skill-set", { skills: entries });
+}
+async function event(message: { id: string; event: { trigger: Trigger; now: string; bindings?: Record<string, string>; params: ModuleParams } }) {
   try {
     const bindings = dependencySnapshot(message.event.bindings ?? {});
     dependencies = bindings;
     const handler = handlers.get(message.event.trigger.kind);
     // Results of async calls are optional to handle (callStatus reads them too), and so is `activated`.
     if (!handler && (message.event.trigger.kind === "call_result" || message.event.trigger.kind === "activated")) { send({ id: message.id, result: {} }); return; }
-    if (!handler) throw new Error("No handler for " + message.event.trigger.kind);
+    const file = join(paths.module, "module.json");
+    const skills = message.event.trigger.kind === "register" && existsSync(file)
+      ? (JSON.parse(await fs.readFile(file, "utf8")) as Manifest).skills : undefined;
+    if (!handler && !skills) throw new Error("No handler for " + message.event.trigger.kind);
     const context = { id: message.id, active: true, bindings };
     try {
-      const result = await eventContext.run(context, () => handler({ ...message.event.trigger, now: message.event.now, params: message.event.params }));
+      const result = await eventContext.run(context, async () => {
+        const reply = await handler?.({ ...message.event.trigger, now: message.event.now, params: message.event.params });
+        if (skills) await registerSkills(skills);
+        return reply;
+      });
       send({ id: message.id, result: result ?? {} });
     } finally { context.active = false; }
-  } catch (error) { send({ id: message.id, error: (error instanceof Error ? error.message : String(error)).slice(0, 2000), ...(error instanceof ModelError ? { errorCode: error.code, ...(error.reason ? { errorReason: error.reason } : {}) } : {}) }); }
+  } catch (error) { sendEventError(message.id, error); }
+}
+function sendEventError(id: string, error: unknown) {
+  const detail = error instanceof ModelError ? { errorCode: error.code, ...(error.reason ? { errorReason: error.reason } : {}) } : {};
+  send({ id, error: (error instanceof Error ? error.message : String(error)).slice(0, 2000), ...detail });
 }
 function receive(value: unknown) {
   if (typeof value !== "object" || value === null || !("id" in value) || typeof value.id !== "string") throw new Error("Invalid Chrona message");
@@ -103,7 +177,7 @@ function receive(value: unknown) {
     else call.resolve(message.result);
   }
 }
-export function on<K extends Trigger["kind"]>(kind: K, handler: (event: Extract<Trigger, { kind: K }> & { now: string; params: Record<string, string | number | boolean> }) => EventResult | void | Promise<EventResult | void>) {
+export function on<K extends Trigger["kind"]>(kind: K, handler: (event: Extract<Trigger, { kind: K }> & { now: string; params: ModuleParams }) => EventResult | void | Promise<EventResult | void>) {
   ensureChannel();
   handlers.set(kind, handler as Handler);
 }
@@ -157,7 +231,7 @@ export const chrona = {
    * Reads a credential listed in the manifest's `secrets`. Requires `uses` to match `secrets.get`.
    * Returns `unavailable` if no value is available. Never log, store or return the value.
    */
-  secret: (params: { name: string }) => chrona.call<{ value: Record<string, string> }>("secrets.get", params),
+  secret: (params: { name: string }) => chrona.call<{ value: Record<string, string>; authorizedAccounts?: string[] }>("secrets.get", params),
   /** Reads a short-lived OAuth token. Requires `uses` to match `secrets.token`; `reauthorize` means renewed consent is needed. */
   token: (params: { name: string; provider: "google" | "microsoft"; account?: string }) => chrona.call<{ accessToken: string; expiresAt: string }>("secrets.token", params),
   /** Runs a tool without a shell, passing credentials only to the child and redacting its output. */
@@ -176,9 +250,12 @@ export const chrona = {
       if (!Object.hasOwn(secrets.get(secret)!, field)) throw new Error(`Missing secret field: ${secret}.${field}`);
     }
     const tokens: Record<string, string> = {};
-    for (const [name, { secret, provider, account }] of Object.entries(options.tokenEnv ?? {})) tokens[name] = (await chrona.token({ name: secret, provider, ...(account ? { account } : {}) })).accessToken;
+    for (const [name, { secret, provider, account }] of Object.entries(options.tokenEnv ?? {})) {
+      tokens[name] = (await chrona.token({ name: secret, provider, ...(account ? { account } : {}) })).accessToken;
+    }
     // Only the fields handed to the child are redacted: other fields (a username, a host) may legitimately appear in output.
-    const values = [...new Set([...[...Object.values(options.secretEnv ?? {}), ...Object.values(options.secretFiles ?? {})].map(({ secret, field }) => secrets.get(secret)![field]!), ...Object.values(tokens)])]
+    const fields = [...Object.values(options.secretEnv ?? {}), ...Object.values(options.secretFiles ?? {})];
+    const values = [...new Set([...fields.map(({ secret, field }) => secrets.get(secret)![field]!), ...Object.values(tokens)])]
       .filter(Boolean).sort((a, b) => b.length - a.length);
     const cap = options.maxOutputBytes ?? 1_048_576, slack = Buffer.byteLength(values[0] ?? "");
     // Output is kept up to cap + the longest value, redacted, then cut to cap, so a value split by the cap cannot leak a prefix.

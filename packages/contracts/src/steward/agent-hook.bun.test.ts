@@ -23,8 +23,6 @@ const invalidSources = fc.oneof(
   fc.tuple(sources, fc.nat()).map(([source, scopeRevision]) => ({ ...source, scopeRevision })),
 );
 const invalidContributions = fc.oneof(
-  contributions.map(value => ({ ...value, system: "s".repeat(4001) })),
-  contributions.map(value => ({ ...value, reference: "r".repeat(8001) })),
   fc.tuple(contributions, id).map(([value, sourceModuleId]) => ({ ...value, sourceModuleId })),
   contributions.map(value => ({ ...value, reference: null })),
 );
@@ -42,11 +40,11 @@ test("Hook sources and contributions preserve JSON values and parse idempotently
   }));
 });
 
-test("Hook wire contracts reject invalid fields and accept their exact length limits", () => {
+test("Hook contracts validate source identifiers and preserve long contributions", () => {
   fc.assert(fc.property(invalidSources, source => expect(agentTurnSource.safeParse(source).success).toBe(false)));
   fc.assert(fc.property(invalidContributions, contribution => expect(agentHookContribution.safeParse(contribution).success).toBe(false)));
   const source = { conversationId: "会".repeat(128), messageId: "m".repeat(128), channelModuleId: "c".repeat(128), admission: "a".repeat(512) };
-  const contribution = { system: "系".repeat(4000), reference: "参".repeat(8000) };
+  const contribution = { system: "系".repeat(4001), reference: "参".repeat(8001) };
   expect(agentTurnSource.parse(source)).toStrictEqual(source);
   expect(agentHookContribution.parse(contribution)).toStrictEqual(contribution);
   expect(agentTurnSource.safeParse({}).success).toBe(false);

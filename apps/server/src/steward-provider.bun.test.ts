@@ -16,7 +16,7 @@ beforeEach(async () => {
   db = testDb(); workspaceId = (await db.workspace.create({ data: { name: "owner" } })).id; answers = [];
   ports = { db, ...testReleaseRuntimeChecks(), now: () => new Date(), dataDir: await mkdtemp(join(tmpdir(), "chrona-provider-api-")), publicUrl: null };
   service = createStewardService(ports);
-  const session = await createTestAgentContext(db, workspaceId);
+  const session = await createTestAgentContext(ports, workspaceId);
   await service.forWorkspace(workspaceId).runs.enqueue({ sessionId: session.id, lane: "background", trigger: "source", prompt: "Fixture only" });
 
 });

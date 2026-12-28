@@ -3,17 +3,22 @@ import { z } from "zod";
 export type ModuleToolParameter =
   | { anyOf: ModuleToolParameter[]; type?: never; description?: string }
   | { type: ("string" | "number" | "boolean" | "null")[]; description?: string }
-  | { type: "string"; description?: string; enum?: string[] }
+  | { type: "string"; description?: string; enum?: string[]; minLength?: number; maxLength?: number; pattern?: string }
   | { type: "number" | "integer"; description?: string; minimum?: number; maximum?: number; exclusiveMinimum?: number; exclusiveMaximum?: number }
   | { type: "boolean" | "null"; description?: string }
   | { type: "array"; description?: string; items: ModuleToolParameter }
   | { type: "object"; description?: string; properties: Record<string, ModuleToolParameter>; required?: string[]; additionalProperties?: boolean };
 
+export const stringConstraints = {
+  minLength: z.int().nonnegative().optional(), maxLength: z.int().nonnegative().optional(),
+  pattern: z.string().refine(value => {
+    try { new RegExp(value); return true; } catch (error) { if (error instanceof SyntaxError) return false; throw error; } }).optional(),
+};
 const description = z.string().max(300).optional();
 const parameter: z.ZodType<ModuleToolParameter> = z.lazy(() => z.union([
   z.object({ anyOf: z.array(parameter).min(1).max(10), description }).strict(),
   z.object({ type: z.array(z.enum(["string", "number", "boolean", "null"])).min(2).max(4), description }).strict(),
-  z.object({ type: z.literal("string"), description, enum: z.array(z.string().max(100)).min(1).optional() }).strict(),
+  z.object({ type: z.literal("string"), description, ...stringConstraints, enum: z.array(z.string().max(100)).min(1).optional() }).strict(),
   z.object({ type: z.enum(["number", "integer"]), description, minimum: z.number().optional(), maximum: z.number().optional(),
     exclusiveMinimum: z.number().optional(), exclusiveMaximum: z.number().optional() }).strict(),
   z.object({ type: z.enum(["boolean", "null"]), description }).strict(),

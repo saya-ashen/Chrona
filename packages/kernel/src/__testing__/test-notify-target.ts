@@ -1,3 +1,5 @@
+import { selectTestVersion } from "./module-release-test-fixture";
+import { checkoutModule } from "../modules/module-files";
 import { storeVersionMaterial } from "../modules/module-artifacts";
 import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
@@ -16,8 +18,10 @@ on('tool', event => ({ result: { id: event.args.key, status: 'queued', duplicate
   ];
   files.push({ path: "chrona-material.json", bytes: Buffer.from(JSON.stringify({ schema: 1, source: files.map(file => file.path), artifacts: [], build: { commands: [], toolchain: "fixture", target: "host" } })) });
   const hash = await storeVersionMaterial(join(ports.dataDir, "platform"), files);
+  await checkoutModule(join(ports.dataDir, "platform"), join("store", hash), files);
   const module = await ports.db.module.create({ data: { workspaceId, name: "notify", status: "active", activeHash: hash } });
   await ports.db.moduleVersion.create({ data: { moduleId: module.id, hash, manifest, source: "user", status: "approved", intent: {}, report: {} } });
+  await selectTestVersion(ports, module.id, hash);
   const codeDir = join(ports.dataDir, "platform/store", hash);
   if (mockDelivery) {
     // Use a separate peer so background delivery cannot re-enter the caller's test handler.

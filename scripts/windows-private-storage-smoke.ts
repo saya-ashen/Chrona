@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { buildTargets } from "./build/manifest";
+import { releasePaths, releaseSmokeEnvironment } from "./build/release-smoke";
 import { sqliteRuntimeLockPath } from "../packages/db/src/sqlite-runtime-lock";
 
 if (process.platform !== "win32") {
@@ -13,7 +13,7 @@ if (process.platform !== "win32") {
 }
 
 const ROOT = resolve(import.meta.dirname, "..");
-const binary = resolve(ROOT, "dist/releases", buildTargets["windows-x64"].releaseName, buildTargets["windows-x64"].binaryName);
+const { binaryPath: binary, releaseDir } = releasePaths("windows-x64");
 const root = mkdtempSync(join(tmpdir(), "chrona-windows-acl-"));
 const data = join(root, "data");
 const config = join(root, "config");
@@ -22,21 +22,32 @@ const databaseUrl = `file:${join(data, "chrona.db")}`;
 const server = Bun.serve({ port: 0, fetch: () => new Response("ok") });
 const port = server.port;
 server.stop(true);
-const env = { ...process.env, APPDATA: appdata, CHRONA_DATA_DIR: data, CHRONA_CONFIG_DIR: config, CHRONA_NO_OPEN: "1", DATABASE_URL: databaseUrl };
+const env = { ...releaseSmokeEnvironment(data, config), APPDATA: appdata, CHRONA_RESOURCE_DIR: join(releaseDir, "resources") };
+
+async function waitForHealth(runtime: Bun.Subprocess) {
+  const deadline = Date.now() + 25_000;
+  let reason = "unreachable";
+  while (Date.now() < deadline) {
+    if (runtime.exitCode !== null) throw new Error(`Windows packaged Chrona exited early: ${runtime.exitCode}`);
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) });
+      if (response.ok) return;
+      reason = response.statusText;
+    } catch (error) { reason = String(error); }
+    await Bun.sleep(200);
+  }
+  throw new Error("Windows packaged Chrona did not become healthy: " + reason);
+}
 
 try {
   mkdirSync(appdata, { recursive: true });
   const runtime = Bun.spawn([binary, "start", "--host", "127.0.0.1", "--port", String(port), "--no-open"], { cwd: ROOT, env, stdout: "pipe", stderr: "pipe" });
-  const deadline = Date.now() + 25_000;
-  while (Date.now() < deadline) {
-    try {
-      if ((await fetch(`http://127.0.0.1:${port}/health`)).ok) break;
-    } catch { /* retry */ }
-    await Bun.sleep(200);
+  try {
+    await waitForHealth(runtime);
+  } finally {
+    if (runtime.exitCode === null) runtime.kill();
+    await runtime.exited;
   }
-  if (Date.now() >= deadline) throw new Error("Windows packaged Chrona did not become healthy.");
-  runtime.kill();
-  await runtime.exited;
   // Windows termination does not run the child exit hook. The smoke harness
   // observed that exact process exit, so it can safely remove only its lock.
   rmSync(sqliteRuntimeLockPath(databaseUrl), { force: true });

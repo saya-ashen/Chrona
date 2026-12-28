@@ -5,11 +5,11 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { KERNEL_MODULE_NAMES, MODULE_OPERATIONS, moduleManifestSchema, moduleInstallRequestSchema } from "@chrona/contracts/steward";
+import { KERNEL_MODULE_NAMES, MODULE_OPERATIONS, moduleManifestSchema } from "@chrona/contracts/steward";
 import { assertExternalName, assertExternalModule, assertModuleOperation, moduleIdentity } from "./module-identity";
 import { seedTestModuleRelease } from "../__testing__/module-release-test-fixture";
 import { resolveExternalRelease } from "./module-release";
-import { installExternal, recordInstallationResult, externalPackageCatalog } from "./module-install";
+import { externalPackageCatalog } from "./module-install";
 import { testDb } from "../__testing__/test-db";
 import type { StewardPorts } from "../ports";
 import { createModules } from "./modules";
@@ -77,56 +77,31 @@ test("trusted release binds manifest and exact code hash; missing, drift, mismat
   await expect(resolveExternalRelease(f.ports, "qq")).rejects.toMatchObject({ reason: "invalid_release" });
 });
 
-test("install is bounded, idempotent and explicit; uncertain receipts do not execute twice", async () => {
-  const f = await fixture(); let calls = 0;
-  f.ports.moduleExternalInstaller = async ({ request, release }) => {
-    calls++;
-    return { package: request.package, requestKey: request.requestKey, status: "building", moduleId: null, hash: release.hash, approvalId: null, error: null };
-  };
-  const first = await installExternal(f.ports, f.workspaceId, fixtures.install);
-  expect(first.status).toBe("building");
-  expect(await installExternal(f.ports, f.workspaceId, fixtures.install)).toEqual(first);
-  expect(calls).toBe(1);
-  await expect(installExternal(f.ports, f.workspaceId, { ...fixtures.install, package: "notify" })).rejects.toMatchObject({ code: "conflict" });
-  await recordInstallationResult(f.ports, f.workspaceId, { ...first, status: "failed", error: fixtures.failedInstall.error });
-  expect((await installExternal(f.ports, f.workspaceId, fixtures.install)).status).toBe("failed");
-  expect(calls).toBe(1);
-  expect(moduleInstallRequestSchema.safeParse({ ...fixtures.install, dir: "/private" }).success).toBe(false);
-  expect(moduleInstallRequestSchema.safeParse({ ...fixtures.install, package: "custom-entry" }).success).toBe(true);
-  for (const name of ["../escape", "Uppercase"]) expect(moduleInstallRequestSchema.safeParse({ ...fixtures.install, package: name }).success).toBe(false);
-  expect(new Set((await externalPackageCatalog(f.ports, f.workspaceId)).map(item => item.name))).toEqual(new Set(["fixture-backend", "fixture-entry", "fixture-notifier", "pi", "qq"]));
-  // Other packages' history cannot push this package out of a global latest-N window.
-  await f.db.moduleInstallation.createMany({ data: Array.from({ length: 205 }, (_, i) => ({ id: `noise-${i}`, workspaceId: f.workspaceId, package: "mind", mode: "install", requestKey: `noise-${i}`, status: "failed" })) });
-  expect((await externalPackageCatalog(f.ports, f.workspaceId)).find(item => item.name === "qq")?.installation).toMatchObject({ requestKey: fixtures.install.requestKey, status: "failed" });
-  const unavailable = await installExternal({ ...f.ports, moduleExternalInstaller: undefined }, f.workspaceId, { package: "fixture-notifier", mode: "install", requestKey: "no-adapter" });
-  expect(unavailable).toMatchObject({ status: "unavailable", error: { reason: "installer_unavailable" } });
-});
-
 test("queued callbacks reject same-name reinstalls and invalid arguments but survive tool contract changes", async () => {
   for (const change of ["reinstall", "contract", "arguments"] as const) {
     const f = await fixture(); let starts = 0;
     const peer = testModuleProcess(async event => { if (event.trigger.kind !== "tool") return {}; starts++; return { result: 42 }; });
-    f.ports.sandbox = { available: true, isolated: false, startModule: peer.startModule };
+    f.ports.sandbox = { available: true, startModule: peer.startModule };
     const manifest = moduleManifestSchema.parse({ ...fixtures.external.manifest, tools: [{ name: "receive", description: "Fixture", parameters: { type: "object", properties: {}, required: [] }, visibility: ["kernel"], idempotent: true,
         output: {}
     }] });
-    const row = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "alpha", activeHash: "a".repeat(64) } });
+    const row = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "alpha" } });
     row.activeHash = await installTestModuleVersion(f.ports, row, manifest);
     const call = await enqueueCall({ tx: f.db, ports: f.ports, origin: kernelOrigin(f.workspaceId), target: "alpha.receive", raw: {} }, { key: "callback-one" });
-    expect(await f.db.moduleInvocation.findUnique({ where: { id: call.callId } })).toMatchObject({ targetModuleId: row.id, targetContractHash: null });
+    expect(await f.db.moduleInvocation.findUnique({ where: { id: call.callId } })).toMatchObject({ targetModuleId: row.id });
     if (change === "reinstall") {
       await f.db.module.delete({ where: { id: row.id } });
-      const replacement = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "alpha", activeHash: row.activeHash } });
-      await f.db.moduleVersion.create({ data: { moduleId: replacement.id, hash: row.activeHash!, status: "approved", source: "user", manifest, intent: {}, report: {} } });
+      const replacement = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "alpha" } });
+      expect(await installTestModuleVersion(f.ports, replacement, manifest)).toBe(row.activeHash);
     } else {
       manifest.tools[0]!.description = "Updated callback description";
       manifest.tools[0]!.output = { type: "number" };
       if (change === "arguments") manifest.tools[0]!.parameters = { type: "object", properties: { value: { type: "string" } }, required: ["value"] };
-      await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: row.id, hash: row.activeHash! } }, data: { manifest } });
+      await installTestModuleVersion(f.ports, row, manifest, change);
     }
     await runDueCalls(f.ports, f.workspaceId);
     const result = await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: call.callId } });
-    if (change === "contract") expect(result).toMatchObject({ status: "succeeded", output: 42, error: null, targetModuleId: row.id, targetContractHash: null });
+    if (change === "contract") expect(result).toMatchObject({ status: "succeeded", output: 42, error: null, targetModuleId: row.id });
     else expect(result).toMatchObject({ status: "failed", error: expect.stringContaining(change === "reinstall" ? "conflict: queued callback target identity" : "Invalid tool arguments:") });
     if (change === "arguments") await expect(callSync(f.ports, kernelOrigin(f.workspaceId), "alpha.receive", {})).rejects.toMatchObject({ code: "invalid" });
     expect(starts).toBe(change === "contract" ? 1 : 0);
@@ -136,8 +111,8 @@ test("queued callbacks reject same-name reinstalls and invalid arguments but sur
 test("credential list exposes saved and adapter metadata without values or readiness claims", async () => {
   const f = await fixture();
   const manifest = moduleManifestSchema.parse({ ...fixtures.external.manifest, secrets: [{ name: "test_credential", label: "Fixture", fields: [{ name: "token", label: "Token" }] }] });
-  const module = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "alpha", activeHash: "a".repeat(64) } });
-  await f.db.moduleVersion.create({ data: { moduleId: module.id, hash: module.activeHash!, manifest, status: "approved", source: "user", intent: {}, report: {} } });
+  const module = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "alpha" } });
+  await installTestModuleVersion(f.ports, module, manifest);
   const credentials = () => secrets.handle({ ports: f.ports, workspaceId: f.workspaceId, caller: { kind: "owner", via: null } }, "list", {}) as Promise<{ items: { name: string; configured: boolean; updatedAt: string | null }[] }>;
   expect((await credentials()).items[0]).toMatchObject({ name: "test_credential", configured: false, updatedAt: null });
   f.ports.secretConfigured = async name => name === "test_credential";

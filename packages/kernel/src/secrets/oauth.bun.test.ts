@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { installTestModuleVersion, selectTestVersion } from "../__testing__/module-release-test-fixture";
 import { testDb } from "../__testing__/test-db";
 import { handleModuleCall } from "../modules/module-effects";
 import { completeOAuth, resetOAuth } from "./oauth";
@@ -17,17 +18,21 @@ const microsoft: OAuthDefinition = { provider: "microsoft", authorizationUrl: "h
 const cleanups: (() => Promise<unknown>)[] = [], realFetch = globalThis.fetch;
 afterEach(async () => { globalThis.fetch = realFetch; resetOAuth(); for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-async function fixture(definition = google, publicUrl: string | null = "https://chrona.example", name = "mail_google") {
+async function fixture(definition = google, publicUrl: string | null = "https://chrona.example", name = "mail_google", linked = false) {
   registerSystemModule(secrets);
   const db = testDb({ injectedAgent: false });
   const dataDir = await mkdtemp("/tmp/chrona-oauth-");
   cleanups.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspaceId = (await db.workspace.create({ data: { name: "oauth" } })).id;
   const ports: StewardPorts = { db, dataDir, now: () => new Date(), publicUrl };
-  const manifest = (oauth: OAuthDefinition) => moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "mail", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: ["network"], uses: ["secrets.*"], secrets: [{ name, oauth }] });
+  const manifest = (oauth: OAuthDefinition) => moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "mail", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: ["network"], uses: ["secrets.*"],
+    secrets: [{ name, oauth, ...(linked && { accounts: "accounts" }) }],
+    ...(linked && { settingsSchema: { accounts: { title: "Accounts", description: "Accounts", scope: "module", apply: "reload", itemKey: "id",
+      schema: { type: "array", default: [], items: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } } } } }) });
   const initial = manifest(definition);
-  const module = await db.module.create({ data: { workspaceId, name: "mail", activeHash: "v1" } });
-  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", manifest: initial, source: "provider", intent: {}, report: {}, status: "approved" } });
+  const module = await db.module.create({ data: { workspaceId, name: "mail" } });
+  const hash = await installTestModuleVersion(ports, module, initial);
+  const restore = () => selectTestVersion(ports, module.id, hash);
   let id = 0;
   async function call(target: string, args: Record<string, unknown>, callerId = module.id) {
     const row = await db.module.findUniqueOrThrow({ where: { id: callerId } });
@@ -38,9 +43,8 @@ async function fixture(definition = google, publicUrl: string | null = "https://
   }
   const store = createSecrets(dataDir);
   await store.write(name, { clientId: "cid", clientSecret: "cs" });
-  async function update(next: OAuthDefinition, hash = "v2") {
-    await db.moduleVersion.create({ data: { moduleId: module.id, hash, manifest: manifest(next), source: "provider", intent: {}, report: {}, status: "approved" } });
-    await db.module.update({ where: { id: module.id }, data: { activeHash: hash } });
+  async function update(next: OAuthDefinition, label = "v2") {
+    await installTestModuleVersion(ports, module, manifest(next), label);
   }
   async function bound(account = "", oauth = definition, token = "r-1") {
     const suffix = account ? `_${account}` : "";
@@ -56,12 +60,36 @@ async function fixture(definition = google, publicUrl: string | null = "https://
     const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "web", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["*"],
         admin: true
     });
-    const page = await db.module.create({ data: { workspaceId, name: "web", activeHash: "page" } });
-    await db.moduleVersion.create({ data: { moduleId: page.id, hash: "page", manifest, source: "provider", intent: {}, report: {}, status: "approved" } });
+    const page = await db.module.create({ data: { workspaceId, name: "web" } });
+    await installTestModuleVersion(ports, page, manifest);
     return (target: string, args: Record<string, unknown>) => call(target, args, page.id);
   }
-  return { db, ports, store, module, workspaceId, call, update, bound, args, authorize, owner };
+  return { db, ports, store, module, hash, restore, workspaceId, call, update, bound, args, authorize, owner };
 }
+test("[KERNEL-143] owner edits cannot unmask OAuth secrets; revocation only clears the selected account", async () => {
+  const f = await fixture(), owner = await f.owner(), { name } = f.args;
+  await f.bound();
+  const initial = { ...await f.store.read(name), scope: "mail", refreshToken_work: "work", oauthBinding_work: "bound", scope_work: "mail" };
+  await f.store.write(name, initial);
+  for (const field of ["oauthManaged", "scope", "oauthBinding_work", "refreshToken", "refreshToken_work"]) {
+    for (const merge of [false, true]) await expect(owner("secrets.set", { name, merge, value: { [field]: "changed" } })).rejects.toMatchObject({ code: "invalid" });
+    if (!field.startsWith("refreshToken")) await expect(owner("secrets.remove", { name, field })).rejects.toMatchObject({ code: "invalid" });
+  }
+  expect(await f.store.read(name)).toEqual(initial);
+  await owner("secrets.remove", { name, field: "refreshToken_work" });
+  expect(await f.store.read(name)).toEqual(Object.fromEntries(Object.entries(initial).filter(([key]) => !key.endsWith("_work"))));
+  await owner("secrets.remove", { name, field: "refreshToken" });
+  expect(await f.store.read(name)).toEqual({ clientId: "cid", clientSecret: "cs", oauthManaged: "1" });
+  for (const action of ["set", "remove"]) {
+    await f.bound();
+    await owner(`secrets.${action}`, { name, ...action === "set" ? { merge: true, value: { clientId: "new" } } : { field: "clientId" } });
+    const stored = await f.store.read(name);
+    expect(stored).toMatchObject({ oauthManaged: "1", clientSecret: "cs" });
+    expect(stored).not.toHaveProperty("refreshToken");
+    expect((await f.call("secrets.get", { name })).value).not.toHaveProperty("clientSecret");
+  }
+});
+
 function provider(replies: (body: URLSearchParams) => { status?: number; json: Record<string, unknown> }) {
   const requests: { url: string; body: URLSearchParams }[] = [];
   globalThis.fetch = (async (url: string, init: RequestInit) => {
@@ -114,7 +142,7 @@ test("identity canonicalizes parameter and scope order; changed definitions requ
 });
 
 test("PKCE/state, Google offline extras, bound callback, rotation and cache remain functional", async () => {
-  const f = await fixture(), { started, url, state } = await f.authorize("work");
+  const f = await fixture(google, "https://chrona.example", "mail_google", true), { started, url, state } = await f.authorize("work");
   expect(started.redirectUri).toBe("https://chrona.example/oauth/callback");
   expect(url.origin + url.pathname).toBe(google.authorizationUrl);
   expect(Object.fromEntries(url.searchParams)).toMatchObject({ client_id: "cid", access_type: "offline", prompt: "consent", response_type: "code", code_challenge_method: "S256" });
@@ -127,6 +155,7 @@ test("PKCE/state, Google offline extras, bound callback, rotation and cache rema
   expect(url.searchParams.get("code_challenge")).toBe(createHash("sha256").update(exchange.get("code_verifier")!).digest("base64url"));
   expect(await f.store.read("mail_google")).toMatchObject({ refreshToken_work: "r-1", oauthBinding_work: oauthDefinitionIdentity("mail_google", google), oauthManaged: "1" });
   const visible = await f.call("secrets.get", { name: "mail_google" });
+  expect(visible.authorizedAccounts).toEqual(["work"]);
   expect(visible.value).not.toHaveProperty("oauthBinding_work");
   expect(visible.value).not.toHaveProperty("refreshToken_work");
   expect(visible.value).not.toHaveProperty("clientSecret");
@@ -151,7 +180,7 @@ test("credential names do not grant or block OAuth: qq_bot follows its approved 
   for (const value of ["qq-refresh-private", "qq-access-private"]) expect(records).not.toContain(value);
 
   // The same name without an approved OAuth definition has no OAuth capability.
-  const where = { moduleId_hash: { moduleId: f.module.id, hash: "v1" } };
+  const where = { moduleId_hash: { moduleId: f.module.id, hash: f.hash } };
   const version = await f.db.moduleVersion.findUniqueOrThrow({ where });
   await f.db.moduleVersion.update({ where, data: { manifest: { ...moduleManifestSchema.parse(version.manifest), secrets: ["qq_bot"] } } });
   await expect(f.call("secrets.authorize", { ...f.args, scopes: google.scopes })).rejects.toMatchObject({ code: "forbidden" });
@@ -170,17 +199,17 @@ test("entry authorization uses the approved manifest; credential edits clear bin
   await expect(f.call("secrets.token", { ...f.args, account: "work" })).rejects.toMatchObject({ code: "unavailable", reason: "reauthorize" });
   for (const merge of [true, false]) await expect(owner("secrets.set", { name: "mail_google", merge, value: { oauthBinding_work: "forged" } })).rejects.toMatchObject({ code: "invalid" });
   await owner("secrets.set", { name: "mail_google", merge: true, value: { clientId: "new-client" } });
-  expect(await f.store.read("mail_google")).toEqual({ clientId: "new-client", clientSecret: "cs" });
+  expect(await f.store.read("mail_google")).toEqual({ clientId: "new-client", clientSecret: "cs", oauthManaged: "1" });
   await f.bound();
   await owner("secrets.remove", { name: "mail_google", field: "clientSecret" });
-  expect(await f.store.read("mail_google")).toEqual({ clientId: "cid" });
+  expect(await f.store.read("mail_google")).toEqual({ clientId: "cid", oauthManaged: "1" });
 });
 
 test("entry authorization refuses ambiguous definitions for the same declared secret", async () => {
   const f = await fixture(), owner = await f.owner();
   const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "other", entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], secrets: [{ name: "mail_google", oauth: { ...google, tokenUrl: "https://other.example/token" } }] });
-  const module = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "other", activeHash: "v1" } });
-  await f.db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", manifest, source: "provider", intent: {}, report: {}, status: "approved" } });
+  const module = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "other" } });
+  await installTestModuleVersion(f.ports, module, manifest);
   await expect(owner("secrets.authorize", { ...f.args, scopes: google.scopes })).rejects.toMatchObject({ code: "forbidden" });
   expect(new URL((await f.authorize()).started.url).origin).toBe("https://accounts.google.com");
 });
@@ -188,7 +217,7 @@ test("entry authorization refuses ambiguous definitions for the same declared se
 test("undeclared OAuth authorization requires checked owner authority rather than entry inference", async () => {
   const f = await fixture(), owner = await f.owner();
   const page = await f.db.module.findFirstOrThrow({ where: { workspaceId: f.workspaceId, name: "web" } });
-  const where = { moduleId_hash: { moduleId: page.id, hash: "page" } };
+  const where = { moduleId_hash: { moduleId: page.id, hash: page.activeHash! } };
   const version = await f.db.moduleVersion.findUniqueOrThrow({ where });
   const manifest = moduleManifestSchema.parse(version.manifest);
   const args = { ...f.args, scopes: google.scopes };
@@ -214,7 +243,7 @@ test("Microsoft offline_access is declared, not inferred from provider name", as
   expect(requests[0]!.url).toBe(microsoft.tokenUrl);
 });
 
-test("unbound legacy tokens and same-name endpoint changes never send credentials; rollback restores the matching binding", async () => {
+test("unbound legacy tokens and same-name endpoint changes never send credentials; a reviewed release restores the matching binding", async () => {
   const f = await fixture();
   const requests = provider(() => ({ json: { access_token: "a", expires_in: 3600 } }));
   await f.store.write("mail_google", { clientId: "cid", refreshToken: "legacy" });
@@ -224,15 +253,16 @@ test("unbound legacy tokens and same-name endpoint changes never send credential
   await f.update({ ...google, tokenUrl: "https://new.example/token" });
   await expect(f.call("secrets.token", f.args)).rejects.toMatchObject({ code: "unavailable", reason: "reauthorize" });
   expect(requests).toHaveLength(1);
-  await f.db.module.update({ where: { id: f.module.id }, data: { activeHash: "v1" } });
+  await f.restore();
   await f.call("secrets.token", f.args);
   expect(requests).toHaveLength(1);
 });
 
-for (const change of ["definition", "client", "paused", "unapproved"] as const) test(`pending callback rejects changed ${change} before exchange`, async () => {
+for (const change of ["definition", "client", "paused", "unapproved", "held"] as const) test(`pending callback rejects changed ${change} before exchange`, async () => {
   const f = await fixture(), { state } = await f.authorize();
   if (change === "definition") await f.update({ ...google, tokenUrl: "https://new.example/token" });
   if (change === "client") await f.store.write("mail_google", { clientId: "changed", clientSecret: "cs" });
+  if (change === "held") await f.db.module.update({ where: { id: f.module.id }, data: { runtimeHold: "restore" } });
   if (change === "paused") await f.db.module.update({ where: { id: f.module.id }, data: { status: "paused" } });
   if (change === "unapproved") await f.db.moduleVersion.updateMany({ where: { moduleId: f.module.id }, data: { status: "pending_review" } });
   const requests = provider(() => ({ json: { refresh_token: "r" } }));
@@ -241,10 +271,10 @@ for (const change of ["definition", "client", "paused", "unapproved"] as const) 
   expect(await f.store.read("mail_google")).not.toHaveProperty("refreshToken");
 });
 
-test("unrelated update and rollback to frozen definition allow callback", async () => {
+test("an approved return to the frozen definition allows the callback", async () => {
   const f = await fixture(), { state } = await f.authorize();
   await f.update({ ...google, tokenUrl: "https://new.example/token" });
-  await f.db.module.update({ where: { id: f.module.id }, data: { activeHash: "v1" } });
+  await f.restore();
   await f.update(google, "v3");
   const requests = provider(() => ({ json: { refresh_token: "r" } }));
   expect((await completeOAuth(f.ports, { state, code: "c" })).ok).toBe(true);
@@ -271,9 +301,9 @@ test("concurrent refreshes coalesce, but credential replacement prevents token r
 for (const changed of ["none", "first", "second"] as const) test(`two modules share one rotating refresh; changed approval: ${changed}`, async () => {
   const f = await fixture();
   await f.bound("work");
-  const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.module.id, hash: "v1" } } });
-  const sibling = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "other", activeHash: "v1" } });
-  await f.db.moduleVersion.create({ data: { moduleId: sibling.id, hash: "v1", manifest: { ...moduleManifestSchema.parse(version.manifest), name: "other" }, source: "provider", intent: {}, report: {}, status: "approved" } });
+  const version = await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: f.module.id, hash: f.hash } } });
+  const sibling = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "other" } });
+  const otherHash = await installTestModuleVersion(f.ports, sibling, { ...moduleManifestSchema.parse(version.manifest), name: "other" });
   let release!: () => void, started!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; }), entered = new Promise<void>(resolve => { started = resolve; });
   let requests = 0;
@@ -287,7 +317,7 @@ for (const changed of ["none", "first", "second"] as const) test(`two modules sh
   const args = { ...f.args, account: "work" };
   const result = Promise.allSettled([f.call("secrets.token", args), f.call("secrets.token", args, sibling.id)]);
   await entered;
-  if (changed !== "none") await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: changed === "first" ? f.module.id : sibling.id, hash: "v1" } }, data: { status: "pending_review" } });
+  if (changed !== "none") await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: changed === "first" ? f.module.id : sibling.id, hash: changed === "first" ? f.hash : otherHash } }, data: { status: "pending_review" } });
   release();
   const replies = await result;
   for (const [index, reply] of replies.entries()) {

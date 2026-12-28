@@ -1,4 +1,4 @@
-import { PrismaClient } from "@/generated/prisma/client";
+import { PrismaClient } from "./generated/prisma/client";
 import { inDatabaseTransaction, transactionAwareClient } from "./transaction-context";
 import { guardSqliteAdapter } from "./sqlite-adapter-guards";
 export { afterDatabaseCommit, DatabasePostCommitError } from "./transaction-context";
@@ -40,12 +40,7 @@ function resolveEffectiveDatabaseUrl(): string {
 }
 
 export function createSqliteAdapter(databaseUrl: string) {
-  return guardSqliteAdapter(new PrismaBunSqlite({
-    url: resolveSqliteAdapterUrl(databaseUrl),
-    // Keep committed receipts durable while avoiding rollback-journal fsyncs on
-    // every routed call. Configure every adapter connection, including reopen.
-    wal: { enabled: true, synchronous: "FULL", busyTimeout: 5000 },
-  }));
+  return guardSqliteAdapter(new PrismaBunSqlite({ url: resolveSqliteAdapterUrl(databaseUrl) }));
 }
 
 function createDbClient() {

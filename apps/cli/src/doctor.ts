@@ -170,17 +170,6 @@ function externalResources(): string {
   return process.env.CHRONA_MODULE_RESOURCES ?? (root ? join(root, "external") : "");
 }
 
-function rejectedUpdateMessage(
-  entry: Awaited<ReturnType<typeof externalPackageCatalog>>[number],
-  module: { id: string; activeHash: string | null },
-): string | undefined {
-  const candidate = entry.installation;
-  if (candidate?.moduleId === module.id && candidate.hash && candidate.hash !== module.activeHash
-    && candidate.error?.reason === "installation_rejected") {
-    return `${entry.name}: update ${candidate.hash.slice(0, 8)} was rejected: ${candidate.error.message}`;
-  }
-}
-
 async function externalAppMessages(db: PrismaClient) {
   const catalog = await externalPackageCatalog({ db, dataDir: getChronaDataDir(), now: () => new Date(), publicUrl: null, moduleExternalResources: externalResources() || undefined }, "ws_default");
   const messages: string[] = [];
@@ -189,14 +178,16 @@ async function externalAppMessages(db: PrismaClient) {
     if (entry.error) messages.push(`${entry.name}: ${entry.error}`);
     if (entry.moduleId) {
       const module = await db.module.findUniqueOrThrow({ where: { id: entry.moduleId } });
-      const rejection = rejectedUpdateMessage(entry, module);
-      if (rejection) {
+      const candidate = entry.releaseHash && entry.releaseHash !== module.activeHash
+        ? await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: entry.releaseHash } } }) : null;
+      if (candidate?.status === "rejected") {
         rejected = true;
-        messages.push(rejection);
+        const { rejectionSummary } = await import("@chrona/kernel");
+        messages.push(`${entry.name}: update ${candidate.hash.slice(0, 8)} was rejected: ${rejectionSummary(candidate.report)}`);
       } else if (!module.activeHash) {
         messages.push(`${entry.name}: installed but not yet active (waiting for approval or build); run chrona admin approvals to see pending items`);
       } else if (entry.releaseHash && entry.releaseHash !== module.activeHash) {
-        messages.push(`${entry.name}: bundled material differs from the active version; inspect local application changes before selecting chrona admin install ${entry.name} --update --request-key <new-key>`);
+        messages.push(`${entry.name}: bundled material differs from the active version; inspect local application changes before selecting chrona update ${entry.name}`);
       }
     }
   }

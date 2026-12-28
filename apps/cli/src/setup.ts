@@ -1,59 +1,16 @@
+type SetupRuntime = Awaited<ReturnType<typeof prepareChronaRuntime>>;
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { link, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { cp, link, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { moduleInstallRequestSchema, type ModuleInstallResult } from "@chrona/contracts/steward";
 import { ensurePrivateDirectory, secureGeneratedPrivateFile } from "@chrona/db/sqlite-url";
-import { installGitBase, setupProgress } from "./setup-git";
-import { setupNames, type SetupOptions } from "./setup-pins";
+import { currentRelease, generationPreview } from "@chrona/kernel";
+import { configRoot, initConfig, rememberConfig, resolvePlan } from "./config";
+import { setupNames, bundledNames, type ManagedWeb, type SetupOptions } from "./setup-pins";
 import type { prepareChronaRuntime } from "./runtime";
+import { waitUntilReady } from "./start-server";
 
-type SetupCandidate = { name: string; hash: string; approvalId: string; detail: string };
-type SetupApproval = (candidate: SetupCandidate) => Promise<boolean>;
 type Workspace = ReturnType<Awaited<ReturnType<typeof prepareChronaRuntime>>["steward"]["service"]["forWorkspace"]>;
-
-function requireInstalled(receipt: ModuleInstallResult) {
-  if (receipt.status !== "installed") {
-    const next = receipt.status === "failed"
-      ? "排除故障后，运行 chrona setup --retry 重试已失败的安装。"
-      : "再次运行 chrona setup 可查询原回执。";
-    throw new Error(`${receipt.package} 安装未完成。${receipt.error?.message ?? receipt.status}。${next}`);
-  }
-}
-
-export async function openActivation(api: Workspace, receipt: ModuleInstallResult) {
-  return (await api.approvals.list("open")).find(item => item.id === receipt.approvalId &&
-    item.action === "activate_module" && item.moduleId === receipt.moduleId);
-}
-
-export async function approveCandidate(api: Workspace, receipt: ModuleInstallResult, confirm: SetupApproval): Promise<boolean> {
-  const approval = await openActivation(api, receipt);
-  if (!receipt.hash || !approval) {
-    throw new Error(`找不到 ${receipt.package} 的激活审批。`);
-  }
-  if (!await confirm({ name: receipt.package, hash: receipt.hash, approvalId: approval.id, detail: `${approval.detail}\n${approval.preview}` })) return false;
-  if (!await openActivation(api, receipt)) throw new Error(`${receipt.package} 的待批版本已变化，请重新检查。`);
-  await api.approvals.resolve(approval.id, { decision: "approve", scope: "once" }, "cli");
-  return true;
-}
-
-async function requestSetupInstall(api: Workspace, name: string, selection: { requestKey: string; releaseHash?: string }, retry: boolean) {
-  const request = moduleInstallRequestSchema.parse({ package: name, mode: "install", requestKey: selection.requestKey,
-    expectedReleaseHash: selection.releaseHash });
-  let receipt = await api.modules.install(request);
-  if (retry && receipt.status === "failed") {
-    request.requestKey = `setup:${name}:retry:${randomUUID()}`;
-    receipt = await api.modules.install(request);
-  }
-  if (receipt.status === "building" || (receipt.status === "pending_approval" && !await openActivation(api, receipt))) {
-    await api.modules.buildPending();
-    receipt = await api.modules.install(request);
-  }
-  return { request, receipt };
-}
-
-const base = setupNames;
-type SetupRuntime = Awaited<ReturnType<typeof prepareChronaRuntime>>;
 
 async function writeWebConfig(directory: string, file: string, value: object, replace = false) {
   ensurePrivateDirectory(directory);
@@ -73,26 +30,6 @@ function activeModule(api: Workspace, name: string) {
     module.name === name && module.status === "active" && module.activeHash));
 }
 
-async function installBase(runtime: SetupRuntime, name: typeof base[number], releaseHash: string,
-  webConfig: ReturnType<typeof setupHostConfig>, retry: boolean) {
-  const { ports, service } = runtime.steward;
-  const api = service.forWorkspace("ws_default");
-  const prefix = `setup:${name}:`;
-  const head = await ports.db.moduleInstallationHead.findUnique({
-    where: { workspaceId_package: { workspaceId: "ws_default", package: name } }, include: { installation: true },
-  });
-  const previous = head?.installation;
-  const selection = previous?.requestKey.startsWith(prefix) && previous.status !== "installed" ? { requestKey: previous.requestKey }
-    : { requestKey: `${prefix}${releaseHash}`, releaseHash };
-  const { request, receipt } = await requestSetupInstall(api, name, selection, retry);
-  if (receipt.status !== "pending_approval") return requireInstalled(receipt);
-  if (name === "web" && receipt.moduleId) {
-    await setSetupOrigin(join(ports.dataDir, "platform", "data", receipt.moduleId), new URL(webConfig.publicUrl));
-  }
-  await approveCandidate(api, receipt, async () => true);
-  requireInstalled(await api.modules.install(request));
-}
-
 function assertLinkOrigin(target: URL) {
   if (target.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(target.hostname)) {
     throw new Error("首次设置链接需要 HTTPS 或本机回环地址，请检查 --public-url。");
@@ -103,7 +40,7 @@ function setupHostConfig(origin: string) {
   return { publicUrl: origin, requireSetupLink: true };
 }
 
-async function setSetupOrigin(directory: string, target: URL) {
+async function setSetupOrigin(directory: string, target: URL, useConfigured = false) {
   const configPath = join(directory, "web-host.json");
   const marker = "web-setup-origin.json";
   if (!existsSync(configPath)) {
@@ -112,12 +49,43 @@ async function setSetupOrigin(directory: string, target: URL) {
     return;
   }
   const existing = JSON.parse(await readFile(configPath, "utf8"));
-  const origin = existing.publicUrl && new URL(existing.publicUrl).origin;
+  const origin = existing.publicUrl ? new URL(existing.publicUrl).origin : undefined;
   if (!origin || origin === target.origin) return;
   const owned = existsSync(join(directory, marker)) && JSON.parse(await readFile(join(directory, marker), "utf8")).origin === origin;
+  if (!owned && useConfigured) return origin;
   if (!owned) throw new Error(`Web 首登链接使用已配置的地址 ${origin}。请用该地址启动。`);
   await writeWebConfig(directory, "web-host.json", { ...existing, publicUrl: target.origin }, true);
   await writeWebConfig(directory, marker, { origin: target.origin }, true);
+}
+
+
+// Web reads web-host.json once, before it starts serving browser requests.
+export async function prepareManagedWeb(runtime: SetupRuntime, localUrl: string): Promise<ManagedWeb | undefined> {
+  if (!process.env.CHRONA_MANAGER_KERNEL) return;
+  const { ports, service } = runtime.steward;
+  const web = await activeModule(service.forWorkspace("ws_default"), "web");
+  if (!web) return;
+  const directory = join(ports.dataDir, "platform", "data", web.id);
+  const target = new URL(ports.publicUrl ?? localUrl);
+  try {
+    const configured = await setSetupOrigin(directory, target, true);
+    return { directory, localUrl, origin: configured ?? target.origin };
+  } catch (error) {
+    console.error(JSON.stringify({ component: "cli", event: "web.configuration_failed", error: String(error) }));
+  }
+}
+
+export async function showManagedWeb(web?: ManagedWeb) {
+  if (!web) return console.log("Web 未启用或不可用，请检查应用状态和 chrona logs。");
+  console.log(`Web: ${web.origin}`);
+  if (!await waitUntilReady(web.localUrl)) return console.log("Web 尚未就绪，请运行 chrona logs web 查看日志。");
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return;
+  try {
+    const link = await issueLoginLink(web.directory, new URL("/onboarding", web.origin), false);
+    if (new URL(link).hash) process.stdout.write(`在浏览器设置登录密码（链接 15 分钟内有效）\n${link}\n`);
+  } catch (error) {
+    console.error(JSON.stringify({ component: "cli", event: "web.login_link_failed", error: String(error) }));
+  }
 }
 
 async function issueLoginLink(directory: string, target: URL, reissue: boolean) {
@@ -133,63 +101,42 @@ async function issueLoginLink(directory: string, target: URL, reissue: boolean) 
   return target.href;
 }
 
-async function confirmInstallation(options: SetupOptions, confirm?: () => Promise<boolean>) {
-  if (options.yes) return true;
-  if (confirm) return confirm();
-  if (options.setup) throw new Error("非交互初始化请使用 chrona setup --yes。");
-  return false;
-}
-
-async function missingBase(runtime: SetupRuntime) {
-  const api = runtime.steward.service.forWorkspace("ws_default");
-  const installed = await Promise.all(base.map(name => activeModule(api, name)));
-  return base.filter((_, index) => !installed[index]);
-}
-
-async function bootstrapBase(runtime: SetupRuntime, target: URL, options: SetupOptions, confirm?: () => Promise<boolean>) {
-  const missing = await missingBase(runtime);
-  if (!missing.length) return true;
-  const pins = options.setupPins;
-  const local = runtime.steward.ports.moduleExternalResources;
-  if (!pins && !options.setup && (!local || !missing.some(name => existsSync(join(local, name))))) return;
-  assertLinkOrigin(target);
-  if (!await confirmInstallation(options, confirm)) return false;
-  if (!pins) return bootstrapLocal(runtime, target, missing, options.retry === true);
-  for (const name of missing) {
-    await installGitBase(runtime, name, pins[name], options.retry === true, async id => {
-      if (name === "web") await setSetupOrigin(join(runtime.steward.ports.dataDir, "platform", "data", id), target);
-    });
+async function installSetup(runtime: SetupRuntime, options: SetupOptions, confirm?: () => Promise<boolean>) {
+  const root = configRoot(), { ports } = runtime.steward;
+  if (existsSync(join(root, "chrona.config.ts")) || await currentRelease(ports.db, "ws_default")) {
+    throw new Error("已有配置，请检查 Web 声明并运行 chrona apply。");
   }
-  return true;
-}
-
-async function bootstrapLocal(runtime: SetupRuntime, target: URL, missing: Awaited<ReturnType<typeof missingBase>>, retry: boolean) {
-  const local = runtime.steward.ports.moduleExternalResources;
-  if (!local || !missing.some(name => existsSync(join(local, name)))) {
-    throw new Error("缺少联网发行的 Web 和 Store 提交配置，请使用带 setup-pins.json 的发行包。");
-  }
-  const { service } = runtime.steward;
-  const catalog = await service.forWorkspace("ws_default").modules.catalog();
-  const selected = missing.map(name => {
-    const candidate = catalog.find(entry => entry.name === name);
-    if (!candidate?.releaseHash) throw new Error(`找不到 ${name} 的有效模块材料。${candidate?.error ?? ""}`);
-    return { name, releaseHash: candidate.releaseHash };
+  if (!options.yes && !confirm) throw new Error("请在交互终端确认，或运行 chrona setup --yes。");
+  const { reviewSetup } = await import("./deploy-applications");
+  const names = options.setupPins && "chat" in options.setupPins ? bundledNames : setupNames;
+  return reviewSetup(runtime, names, options, async install => {
+    if (!options.yes && !await confirm!()) return false;
+    const { deploymentKernel } = await import("./manager-kernel");
+    const kernel = await deploymentKernel({ root, kernel: {}, lock: undefined }, {});
+    const cache = options.setupRoot && join(options.setupRoot, "build-cache");
+    if (cache && existsSync(cache)) await cp(cache, join(ports.dataDir, "build-cache"), { recursive: true, force: false, verbatimSymlinks: true });
+    const hashes = await install(runtime);
+    await initConfig(root, names);
+    const catalog = await generationPreview(ports, "ws_default", "catalog");
+    const { plan } = await resolvePlan(root, { hashes, kernel }, catalog);
+    const { applyConfiguration } = await import("./admin");
+    await applyConfiguration(ports, "ws_default", "switch", { root, hashes, kernel, plan: plan.planId });
+    await rememberConfig(root);
+    return true;
   });
-  for (const { name, releaseHash } of selected) {
-    await setupProgress(`[${name}] 正在校验和安装显式指定的本地材料…`, () =>
-      installBase(runtime, name, releaseHash, setupHostConfig(target.origin), retry));
-  }
-  return true;
 }
 
 export async function runSetup(runtime: SetupRuntime, origin: string, options: SetupOptions, confirm?: () => Promise<boolean>) {
   const { ports, service } = runtime.steward;
   const target = new URL("/onboarding", origin);
-  if (!options.loginLink) {
-    const installed = await bootstrapBase(runtime, target, options, confirm);
-    if (!installed) return installed;
+  const api = service.forWorkspace("ws_default");
+  let web = await activeModule(api, "web");
+  if (!web && !options.loginLink) {
+    if (!options.setup && !options.setupPins && ![ports.moduleExternalResources, ports.moduleBundledResources].some(root => root && existsSync(join(root, "web")))) return;
+    assertLinkOrigin(target);
+    if (!await installSetup(runtime, options, confirm)) return false;
+    web = await activeModule(api, "web");
   }
-  const web = await activeModule(service.forWorkspace("ws_default"), "web");
-  if (!web) throw new Error("Web 尚未安装，请先运行 chrona setup。");
+  if (!web) throw new Error("Web 尚未安装，请先通过 chrona apply 部署 Web。");
   return issueLoginLink(join(ports.dataDir, "platform", "data", web.id), target, options.loginLink === true);
 }

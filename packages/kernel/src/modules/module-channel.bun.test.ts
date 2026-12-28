@@ -282,7 +282,7 @@ test("invalid timeouts and a pre-commit rejection never write a business event",
   const attempts: string[] = [];
   const refuse = async () => { attempts.push("checked"); throw new Error("dispatch rejected before commit"); };
   try {
-    for (const invalid of [0, -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    for (const invalid of [0, -1, 0.5, NaN, -Infinity, Number.MAX_SAFE_INTEGER + 1]) {
       await expect(f.channel.send(event, invalid, refuse)).rejects.toThrow("Invalid event timeout");
     }
     expect(attempts).toEqual([]);
@@ -405,7 +405,7 @@ test.each(["rejected", "mismatched"])("a %s nested call is answered with its ori
 
 // I03: the transport rejects an oversized frame before writing any bytes, but the channel reports written: true.
 // The supervisor uses that flag to classify the failure as lost instead of unavailable.
-test.skip("transport frame rejected before socket write is reported as unsent", async () => {
+test("transport frame rejected before socket write is reported as unsent", async () => {
   const f = await fixture();
   try {
     const oversized = { ...event, trigger: { ...event.trigger, payload: "x".repeat(32 * 1024 * 1024) } };

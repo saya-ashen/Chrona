@@ -13,7 +13,7 @@ async function fixture(settings = {}) {
   return { db, workspace, service: createSettings({ db, workspaceId: workspace.id, now: () => new Date("2026-10-21T04:00:00Z") }) };
 }
 
-test("kernel settings default to disabled; owner can configure, preserve, and disable budgets", async () => {
+test("kernel settings default to unlimited; owner can configure, preserve, and clear budgets", async () => {
   const f = await fixture();
   expect(await f.service.get()).toMatchObject({ wake: { minIntervalMs: 60_000 }, timezone: "Asia/Shanghai", runTimeoutMinutes: null, moduleModel: null });
   expect((await f.service.update({ moduleModel: limits })).moduleModel).toEqual(limits);

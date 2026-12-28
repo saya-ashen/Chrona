@@ -1,7 +1,8 @@
 import type { Prisma } from "@chrona/db/generated/prisma/client";
-import { expectedModuleTargetSchema, moduleManifestSchema, type ExpectedModuleTarget, type RoutedTarget } from "@chrona/contracts/steward";
+import { runtimeMember } from "./generation-runtime";
+import { expectedModuleTargetSchema, type ExpectedModuleTarget, type ModuleEvent, type RoutedTarget } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
-import type { Caller, RoutedTool } from "./module-call-types";
+import type { Caller, RoutedTool, CallOrigin } from "./module-call-types";
 import type { SystemModule } from "./module-system-types";
 import { CallError } from "./module-call-error";
 import { admitsCallback } from "./module-callback-admission";
@@ -9,6 +10,14 @@ import { admitted } from "./module-call-admission";
 import { injectedModules, localModules, systemModules } from "./module-registry";
 
 type Db = StewardPorts["db"] | Prisma.TransactionClient;
+
+export function routeAdmission(db: Db, { caller, workspaceId }: Pick<CallOrigin, "caller" | "workspaceId">, target: Target, callbackId?: string | null) {
+  return callbackId ? admitsCallback(db, workspaceId, caller, callbackId, target) : admitted(db, caller, target.tool, workspaceId, target.module);
+}
+export function toolEvent(target: Target, args: Record<string, unknown>, now: Date, caller: Caller, call: { id: string; key: string | null;
+  attempt: number; chain: string[]; delegate?: Caller; executionRunId?: string }): ModuleEvent {
+  return { trigger: { id: target.tool.name, kind: "tool", firedAt: now.toISOString(), args, caller, call }, now: now.toISOString(), params: {} };
+}
 
 /** Target identity and delivery fences share one resolution policy. */
 export type Target = {
@@ -37,8 +46,7 @@ export function targetFence(ports: StewardPorts, resolved: Target, { workspaceId
     try {
       assertExpectedTarget(current, { moduleId: resolved.module.id, hash: resolved.module.activeHash });
       if (current instanceof CallError) throw current;
-      if (!(callbackId ? await admitsCallback(ports.db, workspaceId, caller, callbackId, current) :
-        await admitted(ports.db, caller, current.tool, workspaceId, current.module))) throw new CallError("forbidden", "Target no longer accepts this caller");
+      if (!await routeAdmission(ports.db, { workspaceId, caller }, current, callbackId)) throw new CallError("forbidden", "Target no longer accepts this caller");
       await beforeDelivery?.();
     } catch (error) { throw Object.assign(error instanceof Error ? error : new Error(String(error)), { stage: "unavailable" }); }
   };
@@ -47,31 +55,27 @@ export async function bindInvocationTarget(tx: Db, input: { workspaceId: string;
   const { workspaceId, callId, resolved, target } = input;
   // An unavailable known app still has an identity. Bind it before a later same-name reinstall can take over.
   const module = resolved instanceof CallError ? await tx.module.findFirst({ where: { workspaceId, name: splitTarget(target).module } }) : resolved.module;
-  // Explicit null identity authorizes only a never-sent missing target to bind later; absence is legacy, not permission.
+  // Explicit null identity authorizes only a never-sent missing target to bind later; an unbound row cannot be delivered.
   const binding = { moduleId: module?.id ?? null };
-  await tx.moduleInvocation.update({ where: { id: callId }, data: { targetBound: true, targetModuleId: binding.moduleId, targetContractHash: null } });
+  await tx.moduleInvocation.update({ where: { id: callId }, data: { targetBound: true, targetModuleId: binding.moduleId } });
 }
 const differentBinding = (binding: { moduleId: string | null }, current: { moduleId: string }) =>
   binding.moduleId !== null && binding.moduleId !== current.moduleId;
-const differentActivation = (active: Target | CallError, resolved: Target) =>
-  active instanceof CallError || active.module.id !== resolved.module.id || active.module.activeHash !== resolved.module.activeHash;
 export async function checkInvocationTarget(ports: StewardPorts, row: { id: string; workspaceId: string; leaseToken: string | null;
   target: string; tool: string }, resolved: Target) {
   return ports.db.$transaction(async tx => {
     const previous = await tx.moduleInvocation.findFirst({ where: { id: row.id, workspaceId: row.workspaceId, status: "running",
       leaseToken: row.leaseToken } });
-    if (!previous?.targetBound) return false;
-    const current = { moduleId: resolved.module.id };
-    const binding = { moduleId: previous.targetModuleId };
-    // A reviewed version must survive queueing and retries; unpinned callbacks still follow the active version.
-    if (differentBinding(binding, current) || previous.targetHash !== null && previous.targetHash !== resolved.module.activeHash) return false;
-    // Resolve and claim the exact identity inside the transaction. Supervisor rechecks id/hash before sending.
+    if (!previous?.targetBound) return null;
+    // Unpinned, never-sent work may follow the same application. Never substitute another reviewed version.
     const active = await resolveTarget(tx, row.workspaceId, `${row.target}.${row.tool}`);
-    if (differentActivation(active, resolved)) return false;
-
-    await tx.moduleInvocation.update({ where: { id: row.id }, data: { idempotent: resolved.tool.idempotent,
-      targetModuleId: current.moduleId, targetContractHash: null } });
-    return true;
+    if (active instanceof CallError || active.module.id !== resolved.module.id) return null;
+    const current = { moduleId: active.module.id };
+    if (differentBinding({ moduleId: previous.targetModuleId }, current) ||
+      previous.targetHash !== null && previous.targetHash !== active.module.activeHash) return null;
+    await tx.moduleInvocation.update({ where: { id: row.id }, data: { idempotent: active.tool.idempotent,
+      targetModuleId: current.moduleId } });
+    return active;
   });
 }
 
@@ -112,10 +116,11 @@ export async function resolveTarget(db: Db, workspaceId: string, target: string)
   const module = await db.module.findFirst({ where: { workspaceId, name: name.module } });
   if (!module) return new CallError("not_found", `Module ${name.module} not found`);
   if (module.status !== "active" || !module.activeHash) return new CallError("unavailable", `Module ${name.module} is not active`);
-  const version = await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: module.activeHash } } });
-  const manifest = moduleManifestSchema.safeParse(version?.manifest).data;
-  const tool = manifest?.tools.find(candidate => candidate.name === name.tool);
-  if (!manifest || !tool) return new CallError("not_found", `Tool ${target} not found`);
+  const member = await runtimeMember(db, module.id, module.activeHash);
+  if (!member) return new CallError("unavailable", "Module " + name.module + " is not active");
+  const { manifest } = member;
+  const tool = manifest.tools.find(candidate => candidate.name === name.tool);
+  if (!tool) return new CallError("not_found", `Tool ${target} not found`);
   return { module: { ...module, activeHash: module.activeHash, provides: manifest.provides }, tool };
 }
 

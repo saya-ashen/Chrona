@@ -8,15 +8,13 @@ import { z } from "zod";
 import { redactSensitiveText } from "@chrona/logging/redaction";
 import { StewardError } from "../errors";
 import { CallError } from "./module-call-error";
-import { legacyVersionGit, moduleVersionGit, type ModuleContext } from "./module-context";
-import { openModuleDirectory, type ModuleFile } from "./module-files";
+import { moduleVersionGit, type ModuleContext } from "./module-context";
+import { openModuleDirectory } from "./module-files";
 
 const noHooks = process.platform === "win32" ? "NUL" : "/dev/null";
 const safeEnvironment = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TMPDIR|TEMP|TMP|LANG)$/i.test(key)));
 const gitEnvironment = { ...safeEnvironment, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: noHooks, GIT_TERMINAL_PROMPT: "0" };
-const gitActor = { GIT_AUTHOR_NAME: "Chrona", GIT_AUTHOR_EMAIL: "chrona@localhost",
-  GIT_COMMITTER_NAME: "Chrona", GIT_COMMITTER_EMAIL: "chrona@localhost" };
 
 type GitProgress = (phase: "receive" | "resolve", percent: number) => void;
 
@@ -40,7 +38,7 @@ export function moduleGit(repo: string, args: string[], options: {
     ...(options.fetchHttps ? ["-c", "protocol.https.allow=always", "-c", "http.followRedirects=false"] : []),
     "-C", repo, ...args];
   return new Promise((accept, reject) => {
-    const env = { ...gitEnvironment, PATH: process.env.PATH, ...gitActor, GIT_CEILING_DIRECTORIES: dirname(repo),
+    const env = { ...gitEnvironment, PATH: process.env.PATH, GIT_CEILING_DIRECTORIES: dirname(repo),
       ...(options.onProgress ? { LC_ALL: "C" } : {}) };
     const child = execFile("git", command, { env, encoding: "buffer",
       maxBuffer: options.maxBuffer ?? 2 * 1024 * 1024, timeout: options.fetchHttps ? 120_000 : 30_000 }, (error, stdout, stderr) => {
@@ -57,8 +55,8 @@ export function moduleGit(repo: string, args: string[], options: {
   });
 }
 
-export function moduleGitHash(moduleId: string, commit: string) {
-  return createHash("sha256").update(`chrona-git\0${moduleId}\0${commit}`).digest("hex");
+export function moduleGitHash(name: string, commit: string) {
+  return createHash("sha256").update(`chrona-git\0${name}\0${commit}`).digest("hex");
 }
 export function moduleRepository(platform: string, moduleId: string) {
   if (!/^[a-zA-Z0-9_-]+$/.test(moduleId)) throw new StewardError("invalid", "Invalid application repository identity");
@@ -189,7 +187,7 @@ export async function recordedUpstream(context: ModuleContext, moduleId: string)
   const versions = await context.db.moduleVersion.findMany({ where: { moduleId, status: "approved" },
     orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { source: true, report: true } });
   for (const version of versions) {
-    const upstream = (moduleVersionGit(version) ?? legacyVersionGit(version))?.upstream;
+    const upstream = moduleVersionGit(version)?.upstream;
     if (upstream) return upstream;
   }
 }
@@ -245,45 +243,4 @@ async function createRepository<T>(context: ModuleContext, moduleId: string, obj
     changes.push(() => rm(moduleRepository(context.platform, moduleId), { recursive: true, force: true }));
     return value;
   } finally { await rm(staging, { recursive: true, force: true }); }
-}
-
-type GitTree = Map<string, string | GitTree>;
-async function writeTree(repo: string, tree: GitTree): Promise<string> {
-  const entries: string[] = [];
-  for (const [name, entry] of tree) {
-    const object = typeof entry === "string" ? entry : `040000 tree ${await writeTree(repo, entry)}`;
-    entries.push(`${object}\t${name}\0`);
-  }
-  return (await moduleGit(repo, ["mktree", "-z"], { input: Buffer.from(entries.join("")) })).toString().trim();
-}
-
-async function retainedTree(repo: string, files: ModuleFile[]) {
-  const root: GitTree = new Map();
-  for (const { path, bytes, executable } of files) {
-    const parts = path.split("/"), name = parts.pop()!;
-    let tree = root;
-    for (const part of parts) {
-      if (!tree.has(part)) tree.set(part, new Map());
-      tree = tree.get(part) as GitTree;
-    }
-    const oid = (await moduleGit(repo, ["hash-object", "-w", "--stdin"], { input: Buffer.from(bytes) })).toString().trim();
-    tree.set(name, `${executable ? "100755" : "100644"} blob ${oid}`);
-  }
-  return writeTree(repo, root);
-}
-
-export async function createLocalGitBaseline(context: ModuleContext, moduleId: string, ref: string, files: ModuleFile[], changes: GitChanges) {
-  const prepare = async (repo: string) => {
-    const tree = await retainedTree(repo, files);
-    const commit = (await moduleGit(repo, ["commit-tree", tree, "-m", "Import retained Chrona application material"])).toString().trim();
-    await moduleGit(repo, ["update-ref", "--stdin"], { input: Buffer.from(`update ${commitRef(commit)} ${commit}\ncreate ${ref} ${commit}\n`) });
-    return { commit, value: commit };
-  };
-  const current = await existingRepository(context, moduleId);
-  if (!current) return createRepository(context, moduleId, "0".repeat(40), changes, prepare);
-  const { commit } = await prepare(current);
-  changes.push(() => moduleGit(current, ["update-ref", "--stdin"], {
-    input: Buffer.from(`delete ${ref} ${commit}\ndelete ${commitRef(commit)} ${commit}\n`),
-  }));
-  return commit;
 }

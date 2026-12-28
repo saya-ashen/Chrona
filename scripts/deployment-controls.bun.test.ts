@@ -87,13 +87,15 @@ test("a release receipt is historical only when its original request matches a c
   try {
     f.db.exec(runSql + `UPDATE Run SET endedAt = CURRENT_TIMESTAMP;
       INSERT INTO AgentRunProvider (runId, providerId, moduleId, hash, revision, declaration, providerOptions)
-      VALUES ('run', 'provider', 'provider-module', 'pinned', 'revision', '{"endpoints":{"release":"release"}}', '{}');`);
+      VALUES ('run', 'provider', 'provider-module', 'pinned', 'revision', '{"endpoints":{"release":"release","abort":"abort"}}', '{}');`);
     const digest = moduleRequestDigest({ args: { operationId: "run" }, mode: "sync" });
     f.db.run(`INSERT INTO ModuleInvocation (id, workspaceId, caller, target, targetBound, targetModuleId, targetHash, tool, args, key,
       requestDigest, mode, status, finishedAt) VALUES ('release', 'workspace', 'kernel', 'provider', 1, 'provider-module', 'pinned',
       'release', '{}', 'original', ?, 'sync', 'unknown', CURRENT_TIMESTAMP)`, [digest]);
     expect(summarizeDataState(f.db)).toMatchObject({ unsettledInvocations: 0, historicalReleaseReceipts: 1 });
-    f.db.exec("UPDATE Run SET stopStatus = 'unknown'");
+    f.db.exec("UPDATE ModuleInvocation SET tool = 'abort'");
+    expect(summarizeDataState(f.db)).toMatchObject({ unsettledInvocations: 0, historicalAbortReceipts: 1 });
+    f.db.exec("UPDATE ModuleInvocation SET tool = 'release'; UPDATE Run SET stopStatus = 'unknown'");
     expect(summarizeDataState(f.db)).toMatchObject({ unknownStops: 1, unsettledInvocations: 1, historicalReleaseReceipts: 0 });
     f.db.exec("UPDATE Run SET stopStatus = 'confirmed'; UPDATE ModuleInvocation SET requestDigest = 'other'");
     expect(summarizeDataState(f.db)).toMatchObject({ unsettledInvocations: 1, historicalReleaseReceipts: 0 });

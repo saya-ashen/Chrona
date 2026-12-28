@@ -18,11 +18,11 @@ test.skipIf(process.platform === "win32").each([
       globalThis.setTimeout = (callback, delay, ...args) => originalTimeout(callback, delay === 30_000 ? 25 : delay, ...args);
     }
     mock.module(${JSON.stringify(new URL('./update-runtime.ts', import.meta.url).href)}, () => ({
-      inheritedLock() {}, async selectKernel() {}, async attachUpdater() { return () => {}; },
+      async attachControl() { return () => {}; },
     }));
     mock.module(${JSON.stringify(runtime)}, () => ({ async prepareChronaRuntime() {
       return {
-        steward: { start() {} },
+        steward: { ports: { dataDir: ".", db: { workspace: { async findUniqueOrThrow() { return {}; } } } }, start() {} },
         async stop() {
           console.log(JSON.stringify({ phase: "runtime stopping" }));
           if (mode === "failure") throw new Error("fixture runtime could not stop");

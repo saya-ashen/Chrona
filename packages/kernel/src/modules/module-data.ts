@@ -1,51 +1,28 @@
-import { lstatSync, mkdirSync, readdirSync, renameSync } from "node:fs";
-import { lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { constants, lstatSync, mkdirSync, readdirSync, renameSync } from "node:fs";
+import { copyFile, lstat, mkdir, opendir } from "node:fs/promises";
 import { join } from "node:path";
-import { RUN_LIMITS } from "@chrona/contracts/steward";
-import type { StewardPorts } from "../ports";
 import type { ModuleContext } from "./module-context";
 import { StewardError } from "../errors";
 
 export async function dataEmpty(live: string) {
   try {
     if (!(await lstat(live)).isDirectory()) throw new Error("Unsafe data directory");
-    return (await readdir(live)).length === 0;
+    const directory = await opendir(live);
+    try { return await directory.read() === null; } finally { await directory.close(); }
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; return true; }
 }
-export async function copyData(live: string, data: string): Promise<boolean> {
+async function copyData(live: string, data: string) {
   if (!(await lstat(live)).isDirectory()) throw new Error("Unsafe data directory");
   await mkdir(data, { recursive: true });
-  let bytes = 0, count = 0;
-  async function copy(relative: string): Promise<boolean> {
-    for (const entry of await readdir(join(live, relative), { withFileTypes: true })) {
-      const path = relative ? `${relative}/${entry.name}` : entry.name, source = join(live, path), target = join(data, path);
-      if (entry.isDirectory()) { await mkdir(target); if (!await copy(path)) return false; }
-      else if (entry.isFile()) {
-        const info = await lstat(source);
-        if (!info.isFile()) throw new Error("Unsafe data file");
-        if (++count > 5000 || (bytes += info.size) > 50 * 1024 * 1024) return false;
-        const content = await readFile(source);
-        bytes += content.length - info.size;
-        if (bytes > 50 * 1024 * 1024) return false;
-        await writeFile(target, content);
-      } else throw new Error("Unsafe data file");
-    }
-    return true;
+  for await (const entry of await opendir(live)) {
+    const source = join(live, entry.name), target = join(data, entry.name);
+    if (entry.isDirectory()) await copyData(source, target);
+    else if (entry.isFile() && (await lstat(source)).isFile()) {
+      await copyFile(source, target, constants.COPYFILE_EXCL);
+    } else throw new Error("Unsafe data file");
   }
-  return copy("");
 }
-export async function runOffline(ports: StewardPorts, codeDir: string, dataDir: string, entry: string, input: unknown) {
-  return runOfflineLimited(ports, codeDir, dataDir, { entry, input });
-}
-async function runOfflineLimited(ports: StewardPorts, codeDir: string, dataDir: string, options: { entry: string; input: unknown; timeoutMs?: number }) {
-  const { entry, input, timeoutMs = RUN_LIMITS.jobTimeoutMs } = options;
-  if (!ports.sandbox?.available || !ports.sandbox.runModule) throw new Error("Sandbox unavailable");
-  const result = await ports.sandbox.runModule({ codeDir, dataDir, entry, input, network: false, timeoutMs: Math.min(timeoutMs,
-    RUN_LIMITS.jobTimeoutMs), maxOutputBytes: RUN_LIMITS.jobOutputBytes });
-  const output = { stdout: result.output.slice(0, RUN_LIMITS.jobOutputBytes), stderr: (result.error ?? "").slice(0,
-    RUN_LIMITS.jobOutputBytes), exitCode: result.exitCode ?? 1 };
-  return { result, output, succeeded: result.status === "succeeded" && result.exitCode === 0 && Buffer.byteLength(result.output) <= RUN_LIMITS.jobOutputBytes };
-}
+
 export function snapshotAt(context: ModuleContext, moduleId: string, schema: number) {
   try {
     const info = lstatSync(join(context.platform, "snapshots", moduleId, `schema-${schema}`));
@@ -71,9 +48,9 @@ export async function prepareData(context: ModuleContext, moduleId: string, atte
   if (restore && snapshotAt(context, moduleId, to) !== restore.snapshotAt) throw new Error("Snapshot changed");
   // Copy only into this attempt's directory. Recovery and successors cannot publish its contents.
   if (restore && await dataEmpty(live)) await mkdir(backup, { recursive: true });
-  else if (!await copyData(live, backup)) throw new Error("Data too large");
+  else await copyData(live, backup);
   const source = restore ? join(platform, "snapshots", moduleId, `schema-${to}`) : backup;
-  if (!await copyData(source, next)) throw new Error("Data too large");
+  await copyData(source, next);
 }
 export function publishDataBackup(context: ModuleContext, moduleId: string, attempt: string,
   schema: { from: number | null; to: number }, restore?: Restore) {

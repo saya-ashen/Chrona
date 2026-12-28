@@ -1,6 +1,23 @@
 import { expect, test } from "bun:test";
 import { updateDrain } from "./update-drain";
 
+test.each(["before", "reading", "cancel"])("[REL-017] subscription settles once on %s", async phase => {
+  const drain = updateDrain(), abort = new AbortController();
+  const request = new Request("http://localhost/events", { signal: abort.signal });
+  let cancelled = 0;
+  const body = new ReadableStream({ cancel() { cancelled++; } });
+  if (phase === "before") abort.abort();
+  const reader = drain.track(request, new Response(body, { headers: {
+    "content-type": "text/event-stream", "x-chrona-reconnect": "update",
+  } })).body!.getReader();
+  const pending = reader.read();
+  if (phase === "cancel") await reader.cancel();
+  abort.abort();
+  expect((await pending).done).toBe(true);
+  expect(drain.idle(0)).toBe(true);
+  expect(cancelled).toBe(1);
+});
+
 test("[REL-017] live SSE can reconnect but writes, downloads and ordinary streams block switching", async () => {
   const drain = updateDrain(), pending = Promise.withResolvers<void>();
   let released = false, stopping = false;

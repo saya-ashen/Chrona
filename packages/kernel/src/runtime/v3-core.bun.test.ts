@@ -1,3 +1,4 @@
+import { seedTestGeneration } from "../__testing__/module-release-test-fixture";
 import { createTestAgentContext } from "../__testing__/test-provider";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
@@ -14,9 +15,10 @@ const finished = { outcome: "finished", sessionId: null, error: null } as const;
 beforeEach(async () => {
   db = testDb();
   workspaceId = (await db.workspace.create({ data: { name: "run-governance", settings: { timezone: "Asia/Shanghai" } } })).id;
-  sessionId = (await createTestAgentContext(db, workspaceId)).id;
+
   now = new Date("2026-10-15T15:59:00Z");
   ports = { db, dataDir: await mkdtemp(join(tmpdir(), "chrona-core-")), now: () => now, publicUrl: null };
+  sessionId = (await createTestAgentContext(ports, workspaceId)).id;
   service = createStewardService(ports);
   api = service.forWorkspace(workspaceId);
 });
@@ -31,7 +33,7 @@ async function cancel(runId: string) {
 
 test("the service admits only active workspace Agent contexts and stores their private cwd", async () => {
   const foreignWorkspace = await db.workspace.create({ data: { name: "foreign" } });
-  const foreign = await createTestAgentContext(db, foreignWorkspace.id);
+  const foreign = await createTestAgentContext(ports, foreignWorkspace.id);
   await expect(enqueue(foreign.id)).rejects.toMatchObject({ code: "not_found" });
   await expect(api.runs.enqueue({ lane: "foreground", trigger: "message", prompt: "No session" })).rejects.toMatchObject({ code: "invalid" });
   await db.agentContext.update({ where: { id: sessionId }, data: { status: "ended" } });
@@ -82,7 +84,7 @@ test.each(["deadline", "lease", "cancel"] as const)("%s invalidates a capability
 });
 
 test("lease expiry blocks only the affected foreground session until actual stop", async () => {
-  await db.workspace.update({ where: { id: workspaceId }, data: { settings: { runTimeoutMinutes: 1 } } });
+  await seedTestGeneration(ports, workspaceId, ["context-test-owner"], [], { runTimeoutMinutes: 1 });
   await enqueue();
   const running = (await api.runs.claimNext("foreground"))!;
   const background = await enqueue(sessionId, "background");
@@ -94,11 +96,11 @@ test("lease expiry blocks only the affected foreground session until actual stop
   expect(await api.runs.expireLeases()).toBe(0);
   expect(await db.run.findUniqueOrThrow({ where: { id: running.id } })).toMatchObject({ status: "failed", stopStatus: "unknown", leaseUntil: running.leaseUntil });
   expect(await api.runs.claimNext("background")).toBeNull();
-  const independentBackground = await enqueue((await createTestAgentContext(db, workspaceId)).id, "background");
+  const independentBackground = await enqueue((await createTestAgentContext(ports, workspaceId)).id, "background");
   expect((await api.runs.claimNext("background"))?.id).toBe(independentBackground.id);
   const sameSession = await enqueue();
   now = new Date(now.getTime() + 1);
-  const otherSession = await enqueue((await createTestAgentContext(db, workspaceId)).id);
+  const otherSession = await enqueue((await createTestAgentContext(ports, workspaceId)).id);
   expect((await api.runs.claimNext("foreground"))?.id).toBe(otherSession.id);
   expect(await api.runs.claimNext("foreground")).toBeNull();
   await api.runs.finish(running.id, finished, { stopEvidence: "provider_exited" });
@@ -111,7 +113,7 @@ test("lease expiry blocks only the affected foreground session until actual stop
 
 test.each(["inactive", "cancelled"] as const)("claim rechecks a queued run's %s admission and continues to eligible work", async reason => {
   const stale = await enqueue();
-  const other = await createTestAgentContext(db, workspaceId);
+  const other = await createTestAgentContext(ports, workspaceId);
   now = new Date(now.getTime() + 1);
   const eligible = await enqueue(other.id);
   if (reason === "inactive") await db.agentContext.update({ where: { id: sessionId }, data: { status: "ended" } });

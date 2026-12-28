@@ -1,7 +1,6 @@
 import { moduleGitHash, retainGitSource, withGitChanges } from "./module-git";
-import { materialManifest, readGitMaterial } from "./module-git-material";
+import { readGitMaterial } from "./module-git-material";
 import { randomUUID } from "node:crypto";
-import { bunCommand } from "@chrona/process";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
@@ -13,14 +12,11 @@ import { intentSchema, json, publicBuildReport, type ModuleContext, type BuildRe
 import { storeVersionMaterial, moduleMaterialDigest, snapshotModuleMaterial, withMaterialPublication } from "./module-artifacts";
 import { moduleMaterialEntryPath } from "../../../contracts/src/steward/module-material";
 import type { ModuleFile } from "./module-files";
-import { assertExactReleaseUpdateIn, assertExactReleaseCandidate } from "./module-exact-release";
-import type { ExactReleaseBaseline } from "./module-install-types";
 import { assertExternalModule, assertExternalName } from "./module-identity";
 
 type Manifest = z.output<typeof moduleManifestSchema>;
-type ProposalInput = { dir: string; intent: z.input<typeof intentSchema>; root: string; allowed?: string[];
-  /** Internal official installation/update path; never part of routed tool input. */
-  exactReleaseUpdate?: ExactReleaseBaseline; expectedHash?: string; expectedModuleId?: string | null; retryInitialInstall?: boolean };
+type ProposalInput = { intent: z.input<typeof intentSchema>; allowed?: string[];
+  expectedHash?: string; expectedModuleId?: string | null };
 type Submission = { moduleId: string; hash: string; versionId: string; manifest: Manifest; intent: z.output<typeof intentSchema>;
   source: ModuleSource | "git"; report: BuildReport };
 export class InitialInstallRetryConflict extends StewardError {
@@ -33,26 +29,12 @@ export async function assertInitialInstallRetry(tx: Prisma.TransactionClient,
     throw new InitialInstallRetryConflict("Initial installation cannot be retried while a version is selected or awaiting a decision");
   }
 }
-function assertInitialRetryMaterial(previous: { status: string; report: unknown } | null) {
-  if (!previous) return;
-  const report = previous.report as BuildReport | null;
-  if (previous.status === "rejected" && report?.dependencies && report.continuity === undefined &&
-    report.errors?.length === 1 && report.errors[0] === "bun is not available on this host" && bunCommand()) {
-    return;
-  }
-  throw new InitialInstallRetryConflict("Retry initial installation with material that has not already been submitted");
-}
-async function queueVersion(context: ModuleContext, submission: Submission, retryInitialInstall?: boolean) {
+async function queueVersion(context: ModuleContext, submission: Submission) {
   const { db, ports } = context, { moduleId, hash, versionId, manifest, intent, source, report } = submission;
   return db.$transaction(async tx => {
-    const module = await assertExternalModule(tx, context.workspaceId, moduleId, "propose");
-    await assertCompatible(tx, context.workspaceId, manifest.name, manifest);
-    await assertExactReleaseUpdateIn(context, tx, moduleId, report, module);
-    if (retryInitialInstall) {
-      await assertInitialInstallRetry(tx, module);
-      const previous = await tx.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId, hash } }, select: { status: true, report: true } });
-      assertInitialRetryMaterial(previous);
-    }
+    await assertExternalModule(tx, context.workspaceId, moduleId, "propose");
+    // The complete generation checks dependencies for staged materials and setup.
+    if (!intent.prepare && !report.git?.initialMaterialDigest) await assertCompatible(tx, context.workspaceId, manifest.name, manifest);
     // Preserve submission order for failure streaks even within one millisecond.
     const latest = await tx.moduleVersion.findFirst({ where: { moduleId }, orderBy: { createdAt: "desc" } });
     const createdAt = new Date(Math.max(ports.now().getTime(), (latest?.createdAt.getTime() ?? 0) + 1));
@@ -101,13 +83,13 @@ async function readManifest(staging: string): Promise<{ manifest: Manifest } | {
 function submissionErrors(manifest: Manifest, hasEntry: boolean, hasMigrate: boolean) {
   return [...(hasEntry ? [] : [`entry: ${manifest.entry} not found`]), ...(hasMigrate ? [] : [`data.migrate: ${manifest.data.migrate} not found`])];
 }
-function proposedModule(context: ModuleContext, manifest: Manifest, expectedModuleId?: string | null) {
+function proposedModule(context: ModuleContext, manifest: Manifest, { expectedModuleId, intent }: ProposalInput) {
   const { db, workspaceId, ports } = context;
   return db.$transaction(async tx => {
     const existing = await assertExternalName(tx, workspaceId, manifest.name, "propose");
     if (expectedModuleId !== undefined && (existing?.id ?? null) !== expectedModuleId) throw new StewardError("conflict",
       "Module identity changed before proposal");
-    if (!existing) await assertCompatible(tx, workspaceId, manifest.name, manifest);
+    if (!existing && !intent.prepare) await assertCompatible(tx, workspaceId, manifest.name, manifest);
     return existing ?? tx.module.create({ data: { workspaceId, name: manifest.name, createdAt: ports.now() } });
   });
 }
@@ -130,12 +112,9 @@ async function submitStaging(context: ModuleContext, submission: Omit<Submission
   if ("errors" in parsed) return { moduleId: null, hash, status: "rejected", report: { ...report, errors: parsed.errors } };
   const { manifest } = parsed;
   assertDeclared(manifest.name, input.allowed);
-  const module = await proposedModule(context, manifest, input.expectedModuleId);
-  await assertExactReleaseUpdateIn(context, db, module.id, report);
+  const module = await proposedModule(context, manifest, input);
   await storeVersionMaterial(context.platform, files);
   const existing = await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash } } });
-  assertExactReleaseCandidate(existing, input.exactReleaseUpdate);
-  if (input.retryInitialInstall) assertInitialRetryMaterial(existing);
   const hasEntry = files.some(file => file.path === moduleMaterialEntryPath(manifest.entry));
   const hasMigrate = hasMigration(manifest, files);
   if (existing?.status === "approved") return { moduleId: module.id, hash, status: "approved", report: publicBuildReport(existing.report as BuildReport) };
@@ -143,24 +122,23 @@ async function submitStaging(context: ModuleContext, submission: Omit<Submission
     errors: submissionErrors(manifest, hasEntry, hasMigrate) } };
   if (existing && ["building", "testing", "pending_review"].includes(existing.status)) return { moduleId: module.id, hash,
     status: existing.status as Proposal["status"], report: publicBuildReport(existing.report as BuildReport) };
-  const queued = await queueVersion(context, { ...submission, hash, moduleId: module.id, manifest }, input.retryInitialInstall);
+  const queued = await queueVersion(context, { ...submission, hash, moduleId: module.id, manifest });
   if (queued.id !== versionId) return { moduleId: module.id, hash, status: queued.status as Proposal["status"], report: publicBuildReport(queued.report as BuildReport) };
   return { moduleId: module.id, hash, status: "building", report, retained: true };
 }
 /** Proposals are read only from an explicitly supplied build or session directory. */
 /** `allowed`: a build conversation submits only the modules it was asked to change (v2-15). */
-export async function propose(context: ModuleContext, input: ProposalInput, source: ModuleSource): Promise<Proposal> {
+export async function propose(context: ModuleContext, input: ProposalInput & { root: string; dir: string }, source: ModuleSource): Promise<Proposal> {
   if (!["provider", "user", "build"].includes(source)) throw new StewardError("invalid", "Invalid module source");
-  return submitProposal(context, input, source);
+  return proposeFiles(context, input, source, await snapshotModuleMaterial(input.root, input.dir));
 }
-async function submitProposal(context: ModuleContext, input: ProposalInput, source: ModuleSource): Promise<Proposal> {
+export async function proposeFiles(context: ModuleContext, input: ProposalInput, source: ModuleSource, files: ModuleFile[]): Promise<Proposal> {
   const { platform } = context;
   const intent = parseInput(intentSchema, input.intent);
-  const files = await snapshotModuleMaterial(input.root, input.dir);
   const hash = moduleMaterialDigest(files);
   if (input.expectedHash !== undefined && input.expectedHash !== hash) throw new StewardError("conflict",
     "Submitted material differs from the selected release");
-  const report: BuildReport = { tests: [], ...(input.exactReleaseUpdate ? { exactReleaseUpdate: input.exactReleaseUpdate } : {}) };
+  const report: BuildReport = { tests: [] };
   const versionId = randomUUID(), staging = join(platform, "staging", versionId);
   let retained = false;
   await mkdir(staging, { recursive: true });
@@ -172,32 +150,34 @@ async function submitProposal(context: ModuleContext, input: ProposalInput, sour
   } finally { if (!retained) await rm(staging, { recursive: true, force: true }); }
 }
 
-/** Host setup submits an initial Git version without impersonating an application caller. */
+/** Setup activates only fresh installations. Manager prepares materials for a separate generation switch. */
 export async function proposeInitialGit(context: ModuleContext, input: {
-  name: string; commit: string; upstream: NonNullable<NonNullable<BuildReport["git"]>["upstream"]>;
-  root: string; dir: string; retry: boolean;
+  name: string; commit: string; upstream?: NonNullable<BuildReport["git"]>["upstream"];
+  root: string; dir: string; retry: boolean; runtime?: { root: string; digest: string }; prepare?: { web?: string };
 }) {
   const { db, workspaceId } = context;
   const { name, commit, upstream, root, dir } = input;
   const existing = await assertExternalName(db, workspaceId, name, "propose");
-  if (existing && (existing.activeHash || existing.dataSchema !== null || existing.status !== "active")) {
+  const bootstrap = input.prepare ? null : existing;
+  if (bootstrap && (bootstrap.activeHash || bootstrap.dataSchema !== null || bootstrap.status !== "active")) {
     throw new StewardError("conflict", "Git setup only installs an application that has never been activated");
   }
-  const id = existing?.id ?? randomUUID(), hash = moduleGitHash(id, commit);
+  const id = existing?.id ?? randomUUID(), hash = moduleGitHash(name, commit);
   const previous = await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: id, hash } } });
   if (previous && (previous.status !== "rejected" || !input.retry)) return previous;
-  if (existing) await assertInitialInstallRetry(db, existing);
+  if (bootstrap) await assertInitialInstallRetry(db, bootstrap);
   return withMaterialPublication(context.platform, () => withGitChanges(async changes => {
-    const { manifest, digest } = await retainGitSource(context, { moduleId: id, name, commit, from: { root, dir }, upstream }, changes, async repo => {
-      const { files, digest } = await readGitMaterial(repo, commit);
-      return { manifest: materialManifest(files, name), digest };
-    });
-    if (!existing) {
-      await assertCompatible(db, workspaceId, name, manifest);
-      await db.module.create({ data: { id, workspaceId, name } });
-    }
+    const { manifest, digest } = await retainGitSource(context, { moduleId: id, name, commit, from: { root, dir }, upstream }, changes,
+      repo => readGitMaterial(repo, commit, name, input.runtime && { name, ...input.runtime }));
+    const runtimeDigest = input.runtime && await storeSetupRuntime(context, name, input.runtime);
+    if (!existing) await db.module.create({ data: { id, workspaceId, name } });
     return queueVersion(context, { moduleId: id, hash, versionId: randomUUID(), manifest, source: "git",
-      intent: { changes: [`Install ${name} from ${upstream.url} at ${commit}`], preserves: [], requireApproval: true },
-      report: { tests: [], git: { commit, upstream, initialMaterialDigest: digest } } });
+      intent: { changes: [`Install ${name} from ${upstream?.url ?? "Git"} at ${commit}`], preserves: [], requireApproval: true, prepare: input.prepare },
+      report: { tests: [], git: { commit, upstream, initialMaterialDigest: digest, runtimeDigest } } });
   }));
+}
+async function storeSetupRuntime(context: ModuleContext, name: string, runtime: { root: string; digest: string }) {
+  const files = await snapshotModuleMaterial(runtime.root, name, { verifyTree: true });
+  if (moduleMaterialDigest(files) !== runtime.digest) throw new StewardError("conflict", "Bundled runtime digest mismatch: " + name);
+  return storeVersionMaterial(context.platform, files);
 }

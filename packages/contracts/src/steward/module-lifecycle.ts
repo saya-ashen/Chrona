@@ -1,11 +1,9 @@
 import { z } from "zod";
-import { slug } from "./module-tool";
 
 /** Public kernel namespaces, reserved independently of database initialization. */
-export const KERNEL_MODULE_NAMES = ["modules", "approvals", "settings", "secrets", "activity", "timers", "agent"] as const;
+export const KERNEL_MODULE_NAMES = ["modules", "approvals", "settings", "config", "secrets", "activity", "timers", "agent"] as const;
 /** Private kernel host identities routed internally; never installable applications. */
 export const LOCAL_CAPABILITY_NAMES = ["runtime-callback", "tool-delegation", "workspace-local", "module-callback"] as const;
-const releaseNameSchema = slug;
 export const moduleVersionHashSchema = z.string().regex(/^[a-f0-9]{64}$/);
 export const moduleOriginSchema = z.enum(["kernel", "external"]);
 export type ModuleOrigin = z.infer<typeof moduleOriginSchema>;
@@ -26,18 +24,3 @@ export const MODULE_OPERATION_ERRORS = {
   invalid: { code: "invalid", reason: "invalid_release" },
   unavailable: { code: "unavailable", reason: "installer_unavailable" },
 } as const;
-/** Used by explicit local release installation and the owner CLI. */
-export const moduleInstallRequestSchema = z.object({
-  package: releaseNameSchema,
-  mode: z.enum(["install", "update"]),
-  requestKey: z.string().trim().min(1).max(120),
-  expectedReleaseHash: moduleVersionHashSchema.optional(),
-}).strict();
-export type ModuleInstallRequest = z.infer<typeof moduleInstallRequestSchema>;
-export const moduleInstallResultSchema = z.object({
-  package: releaseNameSchema, requestKey: z.string(),
-  status: z.enum(["pending", "building", "pending_approval", "installed", "failed", "unavailable"]),
-  moduleId: z.string().nullable(), hash: moduleVersionHashSchema.nullable(), approvalId: z.string().nullable(),
-  error: z.object({ code: z.enum(["invalid", "forbidden", "conflict", "not_found", "failed", "unavailable"]), reason: z.string(), message: z.string() }).strict().nullable(),
-}).strict();
-export type ModuleInstallResult = z.infer<typeof moduleInstallResultSchema>;

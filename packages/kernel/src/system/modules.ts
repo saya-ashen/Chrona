@@ -1,7 +1,7 @@
+import { repositoryOffers } from "../modules/module-repository";
 import { moduleHealthSummarySchema } from "../modules/module-diagnostics";
 import { apiPage, pagePosition } from "../api-page";
 import { moduleSupervisor } from "../modules/module-supervisor";
-import { moduleOperation } from "../modules/module-operation";
 import { routedTargetName } from "../modules/module-calls";
 import { moduleManifestSchema, type RoutedTarget } from "@chrona/contracts/steward";
 import { moduleToolContract } from "../modules/module-tool-contract";
@@ -11,18 +11,18 @@ import { createModules } from "../modules/modules";
 import { runToolEntries } from "../modules/module-tools";
 import { discoveryAdmission } from "../modules/module-call-admission";
 import { CallError } from "../modules/module-call-error";
-import { checkManifest } from "../modules/module-compatibility";
+import { checkManifest, pagePreflight } from "../modules/module-compatibility";
 import { listSystemModules } from "../modules/module-registry";
 import { normalizedToolInputSchema } from "../modules/module-tool-contract";
 import type { Caller, Json, Tool } from "../modules/module-call-types";
 import type { SystemModule } from "../modules/module-system-types";
 import type { SystemTool } from "../modules/module-system-tool-types";
-import { admitCandidates, candidateSource, submitCandidates, checkCandidates } from "../modules/module-candidates";
+import { admitCandidates, candidateSource, previewGit, checkCandidates } from "../modules/module-candidates";
 import { activeModuleReferences, interfaceReference } from "../modules/module-reference";
 import type { StewardPorts } from "../ports";
 import { moduleContext } from "../modules/module-context";
-import { readVersionMaterial } from "../modules/module-source";
-import { json } from "./shared";
+import { approvedRuntimeFiles, readVersionMaterial } from "../modules/module-source";
+import { json, requireAdmin } from "./shared";
 
 type ToolSearchOptions = { workspaceId: string; canRead: Awaited<ReturnType<typeof discoveryAdmission>>; words: string[]; userTools: boolean };
 function searchMatch({ canRead, words, userTools }: ToolSearchOptions, target: string, candidate: SystemTool | Tool,
@@ -36,8 +36,8 @@ type ToolSearchResult = {
   visibility: Tool["visibility"]; agentCallable: boolean; readOnly?: true;
   outputSchema: Json | null; examples: Json[] | null; sideEffects: string[] | null; errors: Json[] | null; retry: string; idempotent: boolean;
 };
-function searchSystemResult(target: string, candidate: SystemTool): ToolSearchResult { return { target, description: candidate.description, visibility: candidate.visibility, agentCallable: candidate.agentCallable !== false, inputSchema: moduleToolContract(candidate).input, outputSchema: moduleToolContract(candidate).output as Json | null, examples: (candidate as { examples?: Json[] }).examples ?? null, sideEffects: "sideEffects" in candidate ? (candidate as { sideEffects?: string[] }).sideEffects ?? null : null, errors: "errors" in candidate ? (candidate as { errors?: Json[] }).errors ?? null : null, retry: candidate.idempotent ? "May be redelivered after an unknown async outcome; target declares idempotent." : "Unknown async outcomes are not redelivered automatically.", idempotent: candidate.idempotent }; }
-function searchModuleResult(target: string, candidate: Tool): ToolSearchResult { return { target, description: candidate.description, visibility: candidate.visibility, agentCallable: candidate.agentCallable !== false, inputSchema: normalizedToolInputSchema(candidate), ...(candidate.readOnly && { readOnly: true }), outputSchema: candidate.output, examples: candidate.examples ? candidate.examples as unknown as Json[] : null, sideEffects: candidate.sideEffects ?? null, errors: candidate.errors ? candidate.errors as unknown as Json[] : null, retry: candidate.idempotent ? "May be redelivered after an unknown async outcome; target declares idempotent." : "Unknown async outcomes are not redelivered automatically.", idempotent: candidate.idempotent }; }
+function searchSystemResult(target: string, candidate: SystemTool): ToolSearchResult { return { target, description: candidate.description, visibility: candidate.visibility, agentCallable: candidate.agentCallable !== false, inputSchema: moduleToolContract(candidate).input, outputSchema: moduleToolContract(candidate).output as Json | null, examples: (candidate as { examples?: Json[] }).examples ?? null, sideEffects: "sideEffects" in candidate ? (candidate as { sideEffects?: string[] }).sideEffects ?? null : null, errors: "errors" in candidate ? (candidate as { errors?: Json[] }).errors ?? null : null, retry: "Unknown async outcomes are not redelivered automatically.", idempotent: candidate.idempotent }; }
+function searchModuleResult(target: string, candidate: Tool): ToolSearchResult { return { target, description: candidate.description, visibility: candidate.visibility, agentCallable: candidate.agentCallable !== false, inputSchema: normalizedToolInputSchema(candidate), ...(candidate.readOnly && { readOnly: true }), outputSchema: candidate.output, examples: candidate.examples ? candidate.examples as unknown as Json[] : null, sideEffects: candidate.sideEffects ?? null, errors: candidate.errors ? candidate.errors as unknown as Json[] : null, retry: "Unknown async outcomes are not redelivered automatically.", idempotent: candidate.idempotent }; }
 async function searchActiveModuleTools(ports: StewardPorts, options: ToolSearchOptions, found: ToolSearchResult[]) {
   for (const { target, tool, moduleId, source, provides } of await activeModuleReferences(ports, options.workspaceId)) {
     if (searchMatch(options, target, tool, moduleId, provides)) {
@@ -77,7 +77,7 @@ async function describe(ports: StewardPorts, workspaceId: string, selector: { id
   }) : null;
   let observationInventory: unknown = inventory ? null : undefined;
   if (inventory && module.activeHash && module.status === "active") {
-    const files = await readVersionMaterial(moduleContext(ports, workspaceId), moduleId, module.activeHash);
+    const files = await readVersionMaterial(moduleContext(ports, workspaceId), moduleId, module.activeHash, { runtime: true });
     const declaration = files.find(file => file.path === "observation-points.json");
     if (declaration) {
       if (declaration.bytes.byteLength > 32768) throw new CallError("invalid", "Observation inventory exceeds 32 KiB");
@@ -121,15 +121,47 @@ async function list(ports: StewardPorts, workspaceId: string, args: Record<strin
   if (args.detail) return json(apiPage(await api.list(position), input, scope, row => row.id));
   return json(apiPage(await api.directory(position), input, scope, row => row.id));
 }
-async function writeCandidates({ ports, workspaceId, caller, call }: Parameters<SystemModule["handle"]>[0], name: "admit" | "submit", args: Record<string, unknown>) {
+async function writeCandidates(context: Parameters<SystemModule["handle"]>[0], args: Record<string, unknown>) {
+  const { ports, workspaceId, caller, call } = context;
   if (!call?.key) throw new CallError("invalid", "Material writes require a call key");
   const input = { ...args, requestKey: call.key };
-  if (name === "admit") return json(await admitCandidates(ports, workspaceId, caller, input));
-  return json(await submitCandidates(ports, workspaceId, caller, input, { invocationId: call.mode === "sync" ? call.id : undefined }));
+  return json(await admitCandidates(ports, workspaceId, caller, input));
 }
 function receiptSelector(args: Record<string, unknown>) {
   if (args.receiptId) return { receiptId: args.receiptId };
   return { ...(args.admissionId === undefined ? {} : { admissionId: args.admissionId }), requestKey: args.requestKey ?? args.key };
+}
+async function gitCompatibility(context: Parameters<SystemModule["handle"]>[0], args: Record<string, unknown>) {
+  const { ports, workspaceId, caller } = context;
+  await requireAdmin(ports.db, workspaceId, caller);
+  const app = moduleContext(ports, workspaceId);
+  const preview = await previewGit(app, caller, args.git as Parameters<typeof previewGit>[2]);
+  return json({ candidate: { name: preview.name }, requiresBuild: true,
+    blockers: [], warnings: ["Compatibility will be checked after Author builds the selected commit."] });
+}
+async function targetWebSdk({ ports, workspaceId, caller }: Parameters<SystemModule["handle"]>[0], hash: string) {
+  await requireAdmin(ports.db, workspaceId, caller);
+  const version = await ports.db.moduleVersion.findFirst({ where: { module: { workspaceId, name: "web" }, hash, status: "approved" } });
+  if (!version) throw new CallError("conflict", "Target Web SDK is not approved");
+  const files = await approvedRuntimeFiles(moduleContext(ports, workspaceId), version);
+  const sdk = files.find(file => file.path === "sdk/build-page.js");
+  if (!sdk) throw new CallError("not_found", "Target Web SDK is missing");
+  return json({ blockers: [], warnings: [], webSdk: new TextDecoder().decode(sdk.bytes) });
+}
+async function compatibility(context: Parameters<SystemModule["handle"]>[0], args: Record<string, unknown>) {
+  const { ports, workspaceId, caller } = context;
+  if (args.repository) {
+    await requireAdmin(ports.db, workspaceId, caller);
+    return json({ blockers: [], warnings: [], repository: await repositoryOffers(moduleContext(ports, workspaceId)) });
+  }
+  if (typeof args.webSdk === "string") return targetWebSdk(context, args.webSdk);
+  if (args.git) return gitCompatibility(context, args);
+  const result = await checkManifest(ports.db, workspaceId, args);
+  if (!args.offline && typeof args.page === "string") {
+    const page = await pagePreflight(moduleContext(ports, workspaceId), [{ path: "dist/page.js", bytes: Buffer.from(args.page) }]);
+    return json({ ...result, blockers: [...result.blockers, ...page.blockers ?? []], warnings: [...result.warnings, ...page.warnings ?? []] });
+  }
+  return json(result);
 }
 /** Fixed materials and governed lifecycle; authoring, distribution and application preferences belong to applications. */
 export const modules: SystemModule = {
@@ -139,8 +171,8 @@ export const modules: SystemModule = {
   // Pure reads omit keyless invocation receipts; keys retain deduplication.
   unrecorded: ["compatibility", "list", "describe", "tools", "health", "receipt"],
   async handle(context, name, args) {
-    const { ports, workspaceId, caller, call } = context;
-    if (name === "compatibility") return json(await checkManifest(ports.db, workspaceId, args));
+    const { ports, workspaceId, caller } = context;
+    if (name === "compatibility") return compatibility(context, args);
     if (name === "list") return list(ports, workspaceId, args);
     if (name === "describe") {
       const selector = typeof args.name === "string" ? { name: args.name } : { id: String(args.moduleId) };
@@ -149,12 +181,9 @@ export const modules: SystemModule = {
     if (name === "tools") return toolReferences(ports, workspaceId, caller, args);
     if (name === "health") return health(ports, workspaceId, args);
     if (name === "register") return register(ports, workspaceId, args);
-    if (["admit", "submit"].includes(name)) return writeCandidates(context, name as "admit" | "submit", args);
+    if (name === "admit") return writeCandidates(context, args);
     if (name === "source") return json(await candidateSource(ports, workspaceId, caller, args));
     if (name === "receipt") return json(await checkCandidates(ports, workspaceId, caller, receiptSelector(args)));
-    if (["operation", "rollback", "disable", "enable", "remove"].includes(name)) {
-      return json(await moduleOperation({ ports, workspaceId, caller, call }, name, args));
-    }
     throw new CallError("not_found", `modules.${name} not found`);
   },
 };

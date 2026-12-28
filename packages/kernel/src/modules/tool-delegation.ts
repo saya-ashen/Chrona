@@ -8,7 +8,7 @@ import { CallError, callSync, duplicateReply, previousCall, registerLocalModule,
 import { moduleRequestDigest } from "./module-request-digest";
 import { assertExpectedTarget, resolveTarget, routedTargetName } from "./module-call-target";
 import { acceptsCallKey, admitted } from "./module-call-admission";
-import { currentCallerManifest } from "./module-owner";
+import { currentCallerManifest, requireRuntimeMember } from "./module-owner";
 
 type Principal = Extract<Caller, { kind: "module" }>;
 type Binding = Pick<Principal, "moduleId" | "hash">;
@@ -91,10 +91,10 @@ export function registerToolDelegations() {
     async handle({ ports, workspaceId, caller, run }, _name, raw) {
       const request = input.parse(raw);
       const scoped = grants.get(ports.db), grant = scoped?.get(request.reference);
-      if (!grant || grant.workspaceId !== workspaceId || caller.kind !== "module" || caller.moduleId !== grant.recipient.moduleId || caller.hash !== grant.recipient.hash ||
-          !await currentCallerManifest(ports.db, workspaceId, caller) || !await currentCallerManifest(ports.db, workspaceId, grant.authorizer)) {
+      if (!grant || grant.workspaceId !== workspaceId || caller.kind !== "module" || caller.moduleId !== grant.recipient.moduleId || caller.hash !== grant.recipient.hash) {
         throw new CallError("forbidden", "Tool delegation requires a live grant and its approved recipient and authorizer");
       }
+      await requireRuntimeMember(ports.db, workspaceId, grant.authorizer, true);
       await audit(ports.db, { workspaceId, actor: caller.moduleId, kind: "tool_delegation_attempted", subjectId: caller.moduleId,
         details: { target: grant.target, recipientHash: caller.hash, authorizer: grant.authorizer.moduleId, authorizerHash: grant.authorizer.hash } });
       return grant.invoke({ ...request, delegate: caller, run, active: () => scoped?.get(request.reference) === grant });

@@ -16,5 +16,5 @@ export async function readRunContent(ports: StewardPorts, workspaceId: string, m
   const full = await realpath(join(root, parsed.slice(slash + 1)));
   const rel = relative(root, full);
   if (!rel || rel.startsWith("..") || isAbsolute(rel)) throw new StewardError("forbidden", "Input content must stay inside its application");
-  return { bytes: await readBoundedFile(full), mime: Bun.file(full).type || "application/octet-stream" };
+  return { bytes: await readBoundedFile(full, Infinity), mime: Bun.file(full).type || "application/octet-stream" };
 }

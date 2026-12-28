@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { Socket } from "node:net";
 import { moduleContext } from "../modules/module-context";
-import { switchActiveIn } from "../modules/module-generation";
+import { activateIn } from "../modules/module-generation";
 import { ensureVersionMaterial } from "../modules/module-source";
 import { installTestModuleVersion, storeTestModuleMaterial } from "../__testing__/module-release-test-fixture";
 import { afterEach, expect, spyOn, test } from "bun:test";
@@ -27,10 +27,10 @@ async function fixture(handler?: Parameters<typeof testModuleProcess>[0]) {
   let time = Date.parse("2026-11-10T12:00:00Z");
   const received: ModuleEvent["trigger"][] = [];
   const peer = testModuleProcess(async (event, call, input) => { received.push(event.trigger); return handler ? handler(event, call, input) : { result: { ok: true } }; });
-  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(time), sandbox: { available: true, isolated: true, startModule: peer.startModule } };
+  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(time), sandbox: { available: true, startModule: peer.startModule } };
   cleanup.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   async function app(name: string) {
-    const row = await db.module.create({ data: { workspaceId: workspace.id, name, activeHash: `${name}-v1` } });
+    const row = await db.module.create({ data: { workspaceId: workspace.id, name, dataSchema: 1, activeHash: `${name}-v1` } });
     const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, uses: ["timers.*"], keepAlive: true, entry: "index.ts", tests: ["test.ts"], effects: [], tools: [{ name: "observe", description: "Observe", visibility: ["modules", "owner"], parameters: { type: "object", properties: {} }, output: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } }] });
     row.activeHash = await installTestModuleVersion(ports, row, manifest);
     const origin = { ...kernelOrigin(workspace.id), caller: { kind: "module" as const, module: name, moduleId: row.id, hash: row.activeHash! } };
@@ -101,7 +101,7 @@ test("slow handlers cannot backdate another application wake admission", async (
   expect(actualTimes).toEqual(["2026-11-10T12:02:00.000Z", "2026-11-10T12:03:00.000Z"]);
 });
 
-test("restart reconciles exact successful completion without redelivery", async () => {
+test("[KERNEL-248] restart reconciles exact successful completion without redelivery", async () => {
   const f = await fixture(), app = await f.app("recovery-clock");
   await callSync(f.ports, app.origin, "timers.set", { id: "check", schedule: { kind: "every", milliseconds: 60_000 } }, { key: "set" });
   let failSettlement = true;
@@ -124,7 +124,7 @@ test("restart reconciles exact successful completion without redelivery", async 
   await expect(drainTimers(firstPorts, f.workspace.id)).rejects.toThrow("simulated crash");
   const evidence = await f.db.moduleRun.findFirstOrThrow({ where: { moduleId: app.row.id } });
   const before = await f.db.moduleInvocation.findFirstOrThrow({ where: { mode: "timer" } });
-  expect(evidence.exitCode).toBe(0); expect(before.status).toBe("running");
+  expect(evidence).toMatchObject({ exitCode: 0, output: null }); expect(before.status).toBe("running");
   // Earlier attempts definitively rejected before send must not hide the later successful run.
   await f.db.moduleRun.create({ data: { moduleId: app.row.id, hash: app.row.activeHash!, triggerId: before.id, firedAt: f.ports.now(), exitCode: 1, output: { delivery: "not_sent" } } });
   // Retry the same runtime after its failed settlement, then verify restart is also harmless.
@@ -155,8 +155,7 @@ test("keyless set preserves an identical plan and updates changed configuration"
   expect((await callSync(f.ports, app.origin, "timers.set", update)).output).toMatchObject({ lastResult: "delivered" });
 });
 
-// Setting a timer with payload [{"__proto__":[]}] currently delivers [{}].
-test.skip("timers.set preserves a literal __proto__ payload key in the delivered event", async () => {
+test("timers.set preserves a literal __proto__ payload key in the delivered event", async () => {
   const f = await fixture(), app = await f.app("literal-payload-clock");
   const payload = [{ ["__proto__"]: [] }];
   await callSync(f.ports, app.origin, "timers.set", { ...every(), payload });
@@ -170,6 +169,14 @@ test.skip("timers.set preserves a literal __proto__ payload key in the delivered
 
 test("switching versions removes obsolete schedules before the replacement registers and preserves unknown outcomes", async () => {
   const f = await fixture(), app = await f.app("version-clock"), other = await f.app("other-clock");
+  const { buildGeneration } = await import("../modules/generation-store");
+  const { activateGeneration } = await import("../modules/module-generation");
+  const sources: Record<string, string> = { "chrona.config.ts": "export default {modules:managedModules()};" };
+  const managed = { "version-clock": "modules/version-clock.ts", "other-clock": "modules/other-clock.ts" };
+  for (const path of Object.values(managed)) sources[path] = "export default {};";
+  const ctx = moduleContext(f.ports, f.workspace.id);
+  const initial = await buildGeneration(ctx, { sources, managed }, { "version-clock": app.origin.caller.hash, "other-clock": other.origin.caller.hash });
+  await activateGeneration(ctx, initial.id);
   const args = { id: "check", schedule: { kind: "every", milliseconds: 60_000 } };
   await callSync(f.ports, app.origin, "timers.set", args, { key: "set-v1" });
   await callSync(f.ports, app.origin, "timers.set", { ...args, id: "uncertain" }, { key: "set-uncertain" });
@@ -177,7 +184,7 @@ test("switching versions removes obsolete schedules before the replacement regis
   await callSync(f.ports, other.origin, "timers.set", { ...args, schedule: { ...args.schedule, milliseconds: 300_000 } }, { key: "set-other" });
   const { context, hash } = await approveNextVersion(f, app);
   await ensureVersionMaterial(context, await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: app.row.id, hash: app.origin.caller.hash } } }));
-  await f.db.$transaction(tx => switchActiveIn(context, tx, app.row.id, hash));
+  await f.db.$transaction(tx => activateIn(context, tx, { moduleId: app.row.id, hash: hash, reason: "activate" }));
   expect(await f.db.timer.count({ where: { moduleId: app.row.id, timerId: "check" } })).toBe(0);
   const v2Origin = { ...app.origin, caller: { ...app.origin.caller, hash } };
   expect((await callSync(f.ports, v2Origin, "timers.list", {})).output).toMatchObject({ items: [{ id: "uncertain", status: "unknown" }] });
@@ -191,7 +198,7 @@ test("switching versions removes obsolete schedules before the replacement regis
   f.advance(60_000); await drainTimers(f.ports, f.workspace.id);
   expect(f.received).toHaveLength(1);
   const delivered = await f.db.moduleInvocation.findFirstOrThrow({ where: { mode: "timer", status: "succeeded", targetModuleId: app.row.id } });
-  await f.db.$transaction(tx => switchActiveIn(context, tx, app.row.id, app.origin.caller.hash, { operation: "rollback" }));
+  await f.db.$transaction(tx => activateIn(context, tx, { moduleId: app.row.id, hash: app.origin.caller.hash, reason: "rollback" }));
   expect((await callSync(f.ports, app.origin, "timers.list", {})).output).toMatchObject({ items: [{ id: "uncertain", status: "unknown" }] });
   expect(await f.db.moduleInvocation.findUnique({ where: { id: delivered.id } })).toMatchObject({ status: "succeeded" });
   f.advance(60_000); await drainTimers(f.ports, f.workspace.id);
@@ -236,8 +243,8 @@ test("an in-flight delivery cannot re-arm its timer after upgrade and rollback",
   const delivery = drainTimers(f.ports, f.workspace.id);
   try {
     await started.promise;
-    await f.db.$transaction(tx => switchActiveIn(context, tx, app.row.id, hash));
-    await f.db.$transaction(tx => switchActiveIn(context, tx, app.row.id, app.origin.caller.hash, { operation: "rollback" }));
+    await f.db.$transaction(tx => activateIn(context, tx, { moduleId: app.row.id, hash: hash, reason: "activate" }));
+    await f.db.$transaction(tx => activateIn(context, tx, { moduleId: app.row.id, hash: app.origin.caller.hash, reason: "rollback" }));
     expect((await callSync(f.ports, app.origin, "timers.list", {})).output).toMatchObject({ items: [] });
     await expect(callSync(f.ports, app.origin, "timers.set", { id: "check", schedule: { kind: "every", milliseconds: 60_000 } }))
       .rejects.toMatchObject({ code: "conflict" });
@@ -251,11 +258,23 @@ test("an in-flight delivery cannot re-arm its timer after upgrade and rollback",
   expect(f.received).toHaveLength(1);
 });
 
-test("listing clears stale schedules left by an earlier kernel", async () => {
+test("[KERNEL-156] listing hides stale schedules without rewriting the owner or deleting timers", async () => {
   const f = await fixture(), app = await f.app("stale-clock");
   await callSync(f.ports, app.origin, "timers.set", { id: "check", schedule: { kind: "every", milliseconds: 60_000 } }, { key: "set" });
   await f.db.timer.updateMany({ where: { moduleId: app.row.id }, data: { status: "stale", nextAt: null } });
+  await f.db.$executeRawUnsafe("CREATE TRIGGER forbid_list_write BEFORE UPDATE ON Workspace BEGIN SELECT RAISE(ABORT, 'read wrote workspace'); END");
   expect((await callSync(f.ports, app.origin, "timers.list", {})).output).toEqual({ items: [], nextCursor: null });
+  expect(await f.db.timer.count({ where: { moduleId: app.row.id, status: "stale" } })).toBe(1);
+});
+
+test("[KERNEL-156] past timer IDs do not exhaust future schedules", async () => {
+  const f = await fixture(), app = await f.app("many-timers");
+  const schedule = { kind: "every", milliseconds: 60_000 };
+  await f.db.timer.createMany({ data: Array.from({ length: 100 }, (_, i) => ({
+    id: `old-${i}`, timerId: `old-${i}`, workspaceId: app.row.workspaceId, moduleId: app.row.id,
+    rule: { hash: app.origin.caller.hash, revision: `r${i}`, schedule }, status: "done", payload: {},
+  })) });
+  expect((await callSync(f.ports, app.origin, "timers.set", { id: "new", schedule })).output).toMatchObject({ id: "new", status: "active" });
 });
 
 
@@ -563,7 +582,7 @@ test("switch committed before socket send retires the unsent timer and lets the 
   f.ports.sandbox!.startModule = input => {
     let child: ReturnType<typeof start> | undefined;
     const exited = (async () => {
-      await f.db.$transaction(tx => switchActiveIn(context, tx, app.row.id, hash));
+      await f.db.$transaction(tx => activateIn(context, tx, { moduleId: app.row.id, hash: hash, reason: "activate" }));
       child = start(input);
       return child.exited;
     })();
@@ -628,7 +647,7 @@ test.each(["mismatched success", "ambiguous success", "unproven earlier attempt"
 });
 
 // dispatchTimer recomputes nextAt from the regressed clock and repeats the already dispatched eventId.
-test.skip("a clock step backward during dispatch never reuses an already delivered occurrence", async () => {
+test("a clock step backward during dispatch never reuses an already delivered occurrence", async () => {
   const f = await fixture(), app = await f.app("clock-regression");
   await callSync(f.ports, app.origin, "timers.set", every());
   const start = f.ports.sandbox!.startModule!;

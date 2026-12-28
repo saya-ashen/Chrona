@@ -1,12 +1,10 @@
 import { expect, test } from "bun:test";
 import fc from "fast-check";
-import { candidateAdmissionInputSchema, candidateCheckInputSchema, candidateReceiptSchema, fixedCandidateSubmitInputSchema, lifecycleOperationSchema, resolveApprovalSchema, expectedModuleTargetSchema, modulesToolInputSchemas, moduleInstallRequestSchema, moduleInstallResultSchema, moduleVersionHashSchema } from "./index";
+import { candidateAdmissionInputSchema, candidateCheckInputSchema, candidateReceiptSchema, resolveApprovalSchema, expectedModuleTargetSchema, moduleVersionHashSchema } from "./index";
 
 test.each([64])("module source versions accept %i hex characters throughout lifecycle inputs", length => {
   const hash = "a".repeat(length);
   expect(moduleVersionHashSchema.parse(hash)).toBe(hash);
-  expect(modulesToolInputSchemas.rollback.parse({ moduleId: "example-id", hash, reason: "user selected version" })).toMatchObject({ hash });
-  expect(moduleInstallResultSchema.parse({ package: "qq", requestKey: "install", status: "building", moduleId: "module", hash, approvalId: null, error: null }).hash).toBe(hash);
 });
 
 test("material versions preserve module identity and reject retired Git hashes", () => {
@@ -25,11 +23,6 @@ test("candidate admission and fixed material distinguish new identities from upg
     expect(candidateAdmissionInputSchema.parse({ ...admission, target }).target).toEqual(target);
   }
   expect(candidateAdmissionInputSchema.safeParse({ ...admission, target: { ...newTarget, expectedActiveHash: hash } }).success).toBe(false);
-  const item = { name: "sample", dir: "releases/sample", intent: { changes: [" added tool "] }, materialDigest };
-  expect(fixedCandidateSubmitInputSchema.parse({ target: newTarget, requestKey: "build", item }).item).toEqual({ ...item, intent: { changes: ["added tool"], preserves: [] } });
-  for (const change of [{ materialDigest: undefined }, { materialDigest: "c".repeat(63) }, { dir: "a/../b" }, { intent: { changes: [" "] } }]) {
-    expect(fixedCandidateSubmitInputSchema.safeParse({ target: newTarget, requestKey: "build", item: { ...item, ...change } }).success).toBe(false);
-  }
 });
 
 test("candidate checks accept only exact selectors with no extra fields", () => {
@@ -57,17 +50,4 @@ test("approval and install lifecycle contracts distinguish decisions and outcome
   expect(resolveApprovalSchema.parse({ decision: "approve" })).toEqual({ decision: "approve", scope: "once" });
   expect(resolveApprovalSchema.parse({ decision: "deny", scope: "once" })).toEqual({ decision: "deny", scope: "once" });
   expect(resolveApprovalSchema.safeParse({ decision: "approve", scope: "always" }).success).toBe(false);
-  const request = { package: "sample", mode: "update" as const, requestKey: " exact ", expectedReleaseHash: hash };
-  expect(moduleInstallRequestSchema.parse(request)).toEqual({ ...request, requestKey: "exact" });
-  for (const change of [{ requestKey: " " }, { requestKey: "a".repeat(121) }, { mode: "rollback" }, { expectedReleaseHash: "a".repeat(63) }]) {
-    expect(moduleInstallRequestSchema.safeParse({ ...request, ...change }).success).toBe(false);
-  }
-  const base = { operationId: "operation", moduleId: "module" };
-  const error = { code: "unknown" as const, message: "Result unavailable" };
-  for (const change of [{ status: "pending_approval", approvalId: "approval" }, { status: "failed", error }, { status: "unknown" }, { status: "unknown", error }] as const) {
-    expect(lifecycleOperationSchema.parse({ ...base, ...change })).toEqual({ ...base, ...change });
-  }
-  for (const change of [{ status: "pending_approval" }, { status: "failed" }, { status: "done", error }]) {
-    expect(lifecycleOperationSchema.safeParse({ ...base, ...change }).success).toBe(false);
-  }
 });

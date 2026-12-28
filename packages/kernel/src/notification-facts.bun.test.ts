@@ -65,7 +65,7 @@ test("approval facts and withdrawal commit with state, exclude private payload a
   expect(JSON.stringify(facts)).not.toContain("payload");
   expect(facts.find(row => row.type === "withdraw")?.data).toEqual({ key: "approval:approval-a" });
 });
-const providerNotice = { type: "notice" as const, data: { key: "provider", kind: "provider-input-required" as const, run: "run-a", session: "session-a" } };
+const providerNotice = { type: "notice" as const, data: { key: "provider", kind: "provider-input-required" as const, run: "run-a", questionId: "question-a", session: "session-a" } };
 const pausedLifecycle = { type: "lifecycle" as const, data: { key: "paused", module: "module-a", session: "session-a", fact: { kind: "module-paused" as const, app: "app-a" } } };
 const policyFields = { title: "title", body: "body", level: "now", app: "app", approval: "approval", scoped: true, urgent: true, responds: true, recipient: "recipient", policy: "now" };
 for (const base of [providerNotice, pausedLifecycle]) {
@@ -78,6 +78,7 @@ for (const base of [providerNotice, pausedLifecycle]) {
   });
 }
 const invalidFacts: [string, unknown][] = [
+  ["notice without questionId", { type: "notice", data: { key: "provider", kind: "provider-input-required", run: "run-a", session: "session-a" } }],
   ["notice module", { ...providerNotice, data: { ...providerNotice.data, module: "module-a" } }],
   ["configure", { type: "configure", data: { "daily-cap": 8, timezone: "UTC", "digest-at": "18:00", at: "2026-11-08T00:00:00Z" } }],
   ...[
@@ -424,7 +425,7 @@ test("duplicate writes and acknowledgements preserve original projection and dra
       const caller = { ...first, moduleId: consumer.id };
       const { revision } = await selectFactConsumer(db, workspace.id, caller.moduleId, now);
       const write = (value: number, run: string) => recordKernelFact(db, workspace.id, `key:${value}`,
-        { type: "notice", data: { key: `key:${value}`, kind: "provider-input-required", run } }, now);
+        { type: "notice", data: { key: `key:${value}`, kind: "provider-input-required", run, questionId: `question:${value}` } }, now);
       const originals = new Map<string, number>();
       for (const [index, value] of [...base, ...writes].entries()) {
         const { id } = await write(value, `run:${index}`);

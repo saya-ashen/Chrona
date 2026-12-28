@@ -33,7 +33,7 @@ async function dispatchCallback(target: Pick<ProviderRunInput, "events">, owner:
   if (value.kind === "interrupt") {
     const controller = owner.controllers.get(value.requestId);
     if (controller) controller.abort();
-    else if (owner.interrupted.size < 12) owner.interrupted.add(value.requestId);
+    else owner.interrupted.add(value.requestId);
     return null;
   }
   if (value.kind === "question") {

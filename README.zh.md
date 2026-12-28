@@ -6,11 +6,11 @@ Chrona 提供通用 kernel、宿主 runtime、CLI 和 SDK，供独立维护的�
 
 kernel 负责应用生命周期、工具路由、真实调用方、审批、凭据、唯一 Run 队列、预算、取消及持久 timer。宿主提供本地进程执行与传输。CLI 启动 runtime、提供回环 HTTP kernel agent bridge，以及管理、诊断和备份命令。SDK 定义应用传输与构建合同。
 
-具体应用源码、页面、Provider 适配器、依赖包和发行制品由各自仓库维护，应用自行构建、发布并说明安装方式。内核归档不带应用。用户发行包由 CLI 联网安装 Web 和 Store，再进入浏览器引导。开发构建仍可直接启动空 kernel 并创建数据库和默认 workspace。
+具体应用源码、页面、Provider 适配器、依赖包和发行制品由各自仓库维护，应用自行构建、发布并说明安装方式。内核归档不带应用。完整发行包随附 Web、Chat、Direct 和 Author 的固定版本；浏览器引导仅需 Web。开发构建仍可直接启动空 kernel 并创建数据库和默认 workspace。
 
 ## 运行发行版
 
-解压发行包后运行 `./chrona` 或 `./chrona setup`（Windows 为 `.\chrona.exe setup`）。确认一次后联网拉取并安装固定 Git 提交的 Web 和应用商店，随后在浏览器设密码、选择模型提供方、逐项审批并配置模型。首登链接有效期为 15 分钟，停服后运行 `chrona setup --login-link` 可补发。服务器可用 `chrona setup --yes --no-open` 跳过终端确认及自动打开浏览器，加 `--service` 交给用户服务。使用反向代理时，通过 `--public-url` 指定外部 HTTPS 来源。
+解压发行包后运行 `./chrona` 或 `./chrona setup`（Windows 为 `.\chrona.exe setup`）。确认后安装随包应用，联网包仅安装固定提交的 Web。随后在浏览器设密码，可在应用中心预览并确认其他应用变更。首登链接有效期为 15 分钟，停服后运行 `chrona setup --login-link` 可补发。服务器可用 `chrona setup --yes --no-open` 跳过终端确认及自动打开浏览器，加 `--service` 交给用户服务。使用反向代理时，通过 `--public-url` 指定外部 HTTPS 来源。
 
 从 [GitHub Releases](https://github.com/saya-ashen/Chrona/releases) 下载对应平台的归档，用 `SHA256SUMS` 核对下载文件，然后解压并保留同目录下的发行资源。
 
@@ -38,7 +38,7 @@ $env:DATABASE_URL = "file:$env:CHRONA_DATA_DIR/chrona.db"
 
 如果正在使用 Chrona 0.3.x，请保留原数据目录和完整备份。重构后的 kernel 需要单独的数据库，会拒绝旧 schema。
 
-按各应用仓库的说明构建，把每个应用的完整发行材料放入同名子目录，例如 `external/pi`。将 `CHRONA_MODULE_RESOURCES` 设为 `external` 的绝对路径。kernel 初始化数据库后，先停服务，再在交互式终端运行 `chrona admin install pi`。命令会构建固定发行材料，重跑时复用原回执，只有实际需要激活审批时才提示。安装完成后重启 Chrona。恢复流程见[运维说明](docs/zh/operations.md)。
+用 `chrona source add <名称> <路径或网址>` 和 `chrona source default <名称>` 配置仓库，或在配置中声明运行包或 Git 来源。可先用 `chrona inspect pi` 检查，再运行 `chrona install pi`。恢复流程见[运维说明](docs/zh/operations.md)。
 
 ## 从源码运行
 
@@ -68,7 +68,7 @@ bun run build
 bun run build:smoke
 ```
 
-构建将 CLI/kernel、数据库迁移、SDK、runtime 声明和本机进程监管器打包至 `dist/releases/`。构建联网发行包时，通过 `CHRONA_SETUP_WEB_COMMIT` 和 `CHRONA_SETUP_STORE_COMMIT` 固定官方 Web 和 Store 提交。发行 smoke 检查打包 CLI，并用临时数据启动空 kernel，不需要应用、浏览器或模型。
+构建将 CLI/kernel、数据库迁移、SDK、runtime 声明和本机进程监管器打包至 `dist/releases/`。构建联网发行包时，通过 `CHRONA_SETUP_WEB_COMMIT` 固定官方 Web 提交。完整包另需 `CHRONA_SETUP_CHAT_COMMIT`、`CHRONA_SETUP_DIRECT_COMMIT`、`CHRONA_SETUP_AUTHOR_COMMIT`。发行 smoke 检查打包 CLI，并用临时数据启动空 kernel，不需要应用、浏览器或模型。
 
 应用在各自仓库构建和发行。根目录安装、lint、typecheck 和验证命令只处理本源码树，不恢复应用副本。
 

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { version } from "../../apps/cli/package.json";
 
 export async function writeUpdateFeed(dir: string, name: string, privateKey = process.env.CHRONA_UPDATE_SIGNING_KEY) {
+  const target = name.slice(7).replace(/-kernel$/, "");
   const file = `${name}.tar.gz`, identity = await readFile(join(dir, name, "release-identity.json"));
   const { host } = JSON.parse(identity.toString());
   const archive = join(dir, file), hash = createHash("sha256");
@@ -13,7 +14,7 @@ export async function writeUpdateFeed(dir: string, name: string, privateKey = pr
     if (done) break;
     hash.update(value);
   }
-  const payload = JSON.stringify({ target: name.slice(7), version, commit: host.commit, modified: host.workingTree !== "clean",
+  const payload = JSON.stringify({ target, version, commit: host.commit, modified: host.workingTree !== "clean",
     publishedAt: new Date().toISOString(), notes: (process.env.CHRONA_UPDATE_NOTES ?? "").slice(0, 4000),
     digest: createHash("sha256").update(identity).digest("hex"), size: (await stat(archive)).size, archive: hash.digest("hex") });
   let signature: string | null = null;
@@ -24,7 +25,7 @@ export async function writeUpdateFeed(dir: string, name: string, privateKey = pr
     if (process.env.CHRONA_OFFICIAL_UPDATE_KEY && process.env.CHRONA_OFFICIAL_UPDATE_KEY !== publicKey) throw new Error("Release key mismatch");
     signature = sign(null, Buffer.from(payload), key).toString("base64");
   }
-  const output = join(dir, `latest-${name.slice(7)}.json`);
+  const output = join(dir, `latest-${target}.json`);
   await writeFile(`${output}.tmp`, JSON.stringify({ payload, signature }));
   await rename(`${output}.tmp`, output);
 }

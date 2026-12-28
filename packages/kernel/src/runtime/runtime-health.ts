@@ -17,12 +17,12 @@ export async function runtimeHealth(ports: StewardPorts, workspaceId: string) {
     ports.db.stewardState.findUnique({ where: { workspaceId }, select: { lastTickAt: true } }),
   ]);
   const timezone = budgetTimezone(workspace.settings);
-  let provider: Health["provider"] = { name: "unconfigured", available: false, sandboxed: false, lastError: null };
+  let provider: Health["provider"] = { name: "unconfigured", available: false, lastError: null };
   const available = registered.items.filter(item => item.available);
-  if (registered.items.length) provider = { name: available.length === 1 ? available[0]!.name : "registered", available: available.length > 0, sandboxed: ports.sandbox?.isolated ?? false, lastError: available.length ? null : "No available registered provider" };
+  if (registered.items.length) provider = { name: available.length === 1 ? available[0]!.name : "registered", available: available.length > 0, lastError: available.length ? null : "No available registered provider" };
   const day = localDayKey(at, timezone);
   const counts = { queued: 0, running: 0, ...Object.fromEntries(runs.map(row => [row.status, row._count._all])) };
-  return { at: at.toISOString(), provider, moduleSandbox: ports.sandbox?.isolated ?? false,
+  return { at: at.toISOString(), provider, executionMode: ports.sandbox?.executionMode ?? null,
     queuedRuns: counts.queued, runningRuns: counts.running,
     failedRunsToday: failures.filter(r => localDayKey(r.endedAt ?? r.createdAt, timezone) === day).length,
     lastTickAt: state?.lastTickAt?.toISOString() ?? null };

@@ -47,7 +47,7 @@ export async function approvedCompletionFixture(cleanups: (() => Promise<void>)[
     }
     return { result: {} };
   });
-  const ports: StewardPorts = { db, dataDir, publicUrl: null, now, sandbox: { available: true, isolated: false, startModule: peer.startModule } };
+  const ports: StewardPorts = { db, dataDir, publicUrl: null, now, sandbox: { available: true, startModule: peer.startModule } };
   cleanups.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); await rm(dirname(databases.find(row => row.name === "main")!.file), { recursive: true, force: true }); });
   const backend = await db.module.create({ data: { workspaceId, name: "approved-completion-provider", status: "active", activeHash: "provider-v1" } });
   const tools = Object.values(declaration.endpoints).map(name => ({ name, description: name, visibility: ["kernel"], parameters: { type: "object", properties: name === "health" ? {} : name === "complete" ? { commandKey: string, prompt: string, maxOutputTokens: { type: "number" }, timeoutMs: { type: "number" } } : { operationId: string } }, output: {} }));

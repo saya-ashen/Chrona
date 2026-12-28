@@ -26,7 +26,7 @@ test("health and database readiness do not require an execution engine", async (
   const app = await createServerApp();
   const health = await app.request("/health");
   expect(health.status).toBe(200);
-  expect((await health.json()).provider).toEqual({ available: false, name: "registered", sandboxed: false });
+  expect((await health.json()).provider).toEqual({ available: false, name: "registered" });
   expect(await (await app.request("/ready")).json()).toEqual({ status: "ready" });
 });
 
@@ -69,7 +69,7 @@ test("the owner HTTP API and workspace discovery are gone (v2-9): modules serve 
   const missing = await app.request("/missing-page", { headers: { ...owner, "accept-language": "zh-CN" } });
   expect(missing.status).toBe(404);
   expect(await missing.json()).toEqual({ error: "Not found" });
-  for (const path of ["/api/workspaces", "/api/steward/today?workspaceId=x", "/api/steward/settings?workspaceId=x"]) expect((await app.request(path, { headers: owner })).status).toBe(404);
+  for (const path of ["/api/workspaces", "/api/steward/?workspaceId=x", "/api/steward/settings?workspaceId=x"]) expect((await app.request(path, { headers: owner })).status).toBe(404);
 });
 
 test("origin policy and body limit apply to /api routes", async () => {

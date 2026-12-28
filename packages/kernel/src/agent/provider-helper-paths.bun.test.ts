@@ -29,7 +29,7 @@ async function fixture() {
     if (event.trigger.id.endsWith("health")) await state.healthWait;
     return { result: event.trigger.id.endsWith("transcript") ? state.transcript : state.health };
   });
-  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-11T00:00:00Z"), sandbox: { available: true, isolated: false, startModule: peer.startModule } };
+  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-11T00:00:00Z"), sandbox: { available: true, startModule: peer.startModule } };
   cleanups.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); await rm(dirname(databases.find(row => row.name === "main")!.file), { recursive: true, force: true }); });
   async function register(id = "offline", options: { transcript?: boolean; conversation?: boolean } = {}) {
     const module = await db.module.create({ data: { workspaceId, name: `backend-${id}`, status: "active", activeHash: `${id}-v1` } });
@@ -43,7 +43,7 @@ async function fixture() {
     await registerAgentProvider(ports, workspaceId, { kind: "module", module: module.name, moduleId: module.id, hash: module.activeHash! }, declaration);
     return { module, registration: await db.agentProvider.findUniqueOrThrow({ where: { workspaceId_id: { workspaceId, id } } }) };
   }
-  async function session() { return createTestAgentContext(db, workspaceId); }
+  async function session() { return createTestAgentContext(ports, workspaceId); }
   async function run(sessionId: string, registration: Awaited<ReturnType<typeof register>>["registration"], createdAt = new Date("2026-11-11T00:00:00Z")) {
     const run = await db.run.create({ data: { workspaceId, sessionId, lane: "background", trigger: "source", provider: registration.id, tokenHash: crypto.randomUUID(), prompt: "fake", cwd: join(dataDir, "admitted", crypto.randomUUID()), createdAt } });
     await db.agentRunProvider.create({ data: { runId: run.id, providerId: registration.id, moduleId: registration.moduleId, hash: registration.hash, revision: registration.revision, declaration: registration.declaration as Prisma.InputJsonValue, providerOptions: { model: "vendor/exact-model" }, kind: "conversation" } });

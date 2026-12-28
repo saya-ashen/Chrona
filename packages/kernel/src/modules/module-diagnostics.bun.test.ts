@@ -1,4 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
 import { testDb } from "../__testing__/test-db";
 import { moduleIncidents, recordModuleFailure, recordModuleRecovery, incidentNextAction, moduleDiagnosticsOutputSchema, moduleHealthOutputSchema, recordModuleOutputMismatch, type ModuleFailureEvidence } from "./module-diagnostics";
 import { createModules, moduleHealthSummary } from "./modules";
@@ -113,22 +115,6 @@ test.each([
   expect(snapshots.map(row => (row.details as { revision: number }).revision)).toEqual(snapshots.map((_, i) => i + 1));
 });
 
-test("legacy hash-only incidents stay unattributed and immutable, never merged or recovered by a current activation", async () => {
-  const f = await fixture();
-  const current = (await f.fail())!;
-  const { activationId: _activationId, revision: _revision, attribution: _attribution, ...old } = current;
-  const legacy = { ...old, id: "legacy-incident" };
-  const row = await f.db.audit.create({ data: { workspaceId: f.workspace.id, subjectId: f.module.id, actorKey: "chrona", kind: "module_runtime_incident", createdAt: new Date("2026-10-26T00:00:00Z"), details: legacy } });
-  const output = await createModules(f.ports, f.workspace.id).diagnostics("example");
-  expect(output[0]!.incidents[0]).toEqual({ ...legacy, attribution: "legacy-unattributed" });
-  expect(output[0]!.incidents[0]).not.toHaveProperty("activationId");
-  expect(output[0]!.incidents[0]).not.toHaveProperty("revision");
-  await f.recovery("tool:fetch");
-  await f.fail();
-  expect((await f.incidents()).find(item => item.id === legacy.id)).toEqual({ ...legacy, attribution: "legacy-unattributed" });
-  expect((await f.db.audit.findUniqueOrThrow({ where: { id: row.id } })).details).toEqual(legacy);
-});
-
 test("duplicate observation of a real failure run changes neither streak nor incident revision", async () => {
   const f = await fixture();
   const first = (await f.fail())!;
@@ -201,7 +187,8 @@ test("health separates same-hash activations and legacy history, counts only att
   await f.db.audit.create({ data: { workspaceId: f.workspace.id, subjectId: f.module.id, actorKey: "chrona", kind: "module_runtime_incident", details: { ...legacy, id: "legacy" } } });
   const [view] = await api.diagnostics("example");
   expect(view).toMatchObject({ activation: { activationId: activation.activationId }, incident: null, consecutiveFailures: 0, contractFailureCount: 0, open: false, truncated: false });
-  expect(view!.incidents).toEqual(expect.arrayContaining([expect.objectContaining({ id: old.id, status: "unresolved" }), expect.objectContaining({ id: "legacy", attribution: "legacy-unattributed" })]));
+  expect(view!.incidents).toContainEqual(expect.objectContaining({ id: old.id, status: "unresolved" }));
+  expect(view!.incidents.some(item => item.id === "legacy")).toBe(false);
   await recordModuleOutputMismatch(f.db, { ...mismatch, callId: "current", activationId: activation.activationId });
   const health = await moduleHealthSummary(f.ports, f.workspace.id, f.module);
   expect(health).toMatchObject({ contractFailureCount: 1, open: true, incident: null });
@@ -238,13 +225,19 @@ test("health pages by name, filters open before pagination and isolates workspac
 
 test("detailed diagnostics require a declared use from modules and admit owner and system callers", async () => {
   const f = await fixture(); registerSystemModules();
-  await f.fail();
+  f.ports.dataDir = await mkdtemp("/tmp/chrona-diagnostics-");
+  cleanups.push(() => rm(f.ports.dataDir, { recursive: true, force: true }));
+  const version = await f.db.moduleVersion.findFirstOrThrow({ where: { moduleId: f.module.id } });
+  const hash = await installTestModuleVersion(f.ports, f.module, moduleManifestSchema.parse(version.manifest));
+  const { activationId } = await f.db.$transaction(tx => recordModuleActivation(moduleContext(f.ports, f.workspace.id), tx,
+    { moduleId: f.module.id, previousHash: "v1", hash }));
+  await f.fail({ hash, activationId });
   for (const name of ["web", "mcp", "other"]) {
-    const module = await f.db.module.create({ data: { workspaceId: f.workspace.id, name, activeHash: name } });
+    const module = await f.db.module.create({ data: { workspaceId: f.workspace.id, name } });
     const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [],
       uses: name === "other" ? [] : ["modules.health"] });
-    await f.db.moduleVersion.create({ data: { moduleId: module.id, hash: name, manifest, source: "user", status: "approved", report: {}, intent: {} } });
-    const origin = { workspaceId: f.workspace.id, caller: { kind: "module" as const, moduleId: module.id, module: name, hash: name }, chain: [], path: [] };
+    const callerHash = await installTestModuleVersion(f.ports, module, manifest);
+    const origin = { workspaceId: f.workspace.id, caller: { kind: "module" as const, moduleId: module.id, module: name, hash: callerHash }, chain: [], path: [] };
     const request = callSync(f.ports, origin, "modules.health", { moduleId: f.module.id, detail: true });
     if (name === "other") await expect(request).rejects.toMatchObject({ code: "forbidden" });
     else expect((await request).output).toMatchObject({ items: [{ module: "example", incidents: [{ failures: 1 }] }] });

@@ -1,10 +1,61 @@
 # Chrona 运维
 
-本仓库维护通用内核、宿主、CLI、数据库及 SDK。通用包启动时没有应用，联网用户包在首次安装时获取 Web 和 Store 的固定 Git 提交。应用页面、登录、客户端鉴权、Provider 配置和业务绑定由各应用维护。旧部署记录中的固定应用名单和环境桥接不适用于当前源码。
+本仓库维护通用内核、宿主、CLI、数据库及 SDK。通用包启动时没有应用，联网用户包在首次安装时获取 Web 的固定 Git 提交。应用页面、登录、客户端鉴权、Provider 配置和业务绑定由各应用维护。旧部署记录中的固定应用名单和环境桥接不适用于当前源码。
 
 2026-11-17 已按用户明确授权停止 `chrona-local-3005.service` 与 `chrona-provider-preview.service`，未禁用其自动启动配置；已删除源码根 `prisma/` 的数据库和运行材料。两服务对应的外部数据、其他部署、历史恢复根及备份未删除。本轮只编辑源码和静态核对，未构建、运行检查或部署。
 
 ## 启动与数据
+
+声明式部署只需解压 `chrona-<平台>-manager.tar.gz`，使用其中的单文件 `chrona`。新建配置、检查并部署可依次运行以下命令。
+
+```sh
+chrona init ./my-chrona
+chrona config check ./my-chrona
+chrona apply ./my-chrona
+```
+
+`chrona init [目录]` 默认在 `modules/` 下生成 `web.ts`、`chat.ts`、`direct.ts` 和 `author.ts`，四个应用均启用并跟随默认源。只需要内核和空应用列表时，改用 `chrona init --minimal ./my-chrona`。两种方式都会把系统入口、应用声明和初始 `chrona.lock` 保存为本地 Git 版本。初始化不会启动服务或覆盖已有配置。已有配置可直接执行 `chrona apply <目录>`。
+
+内核默认按锁从签名发行源获取。使用本地内核包时，将 `kernel.source` 设为 `{ package: "../chrona-linux-x64-kernel.tar.gz" }`，路径相对配置目录。离线应用可分别指定本地运行包。完整离线套件和轻量套件需保留解压目录结构。
+
+### 用户配置和编辑器提示
+
+可以直接新建 `chrona.config.ts`，不必先运行 init。以下示例需要软件源中有对应的发行包。
+
+```ts
+export default {
+  kernel: { timezone: "Asia/Shanghai", runTimeoutMinutes: 30 },
+  modules: {
+    web: {}, chat: { defaultProvider: "pi" }, pi: { thinking: "high" },
+    notify: {},
+    mail: { accounts: { personal: { provider: "gmail", user: "me@example.org" } } },
+  },
+};
+```
+
+空对象表示启用并使用默认设置；默认来源是 official。需要固定内核时，直接在 kernel 内加 version 或 source。邮箱等集合以对象键为身份，列表使用数组。凭据在应用设置中单独填写或授权；安装成功不代表已登录。缺少可选依赖只会禁用对应能力。
+
+应用后，在配置目录执行 `chrona config types . > chrona.types.d.ts`，根据锁定的模块契约生成编辑器提示。将主文件末尾的 `};` 换成 `} satisfies import("./chrona.types").Config;`。拆分时将模块对象原样提到 `modules/mail.ts`，以 `export default` 导出，可用 `satisfies import("../chrona.types").Modules["mail"]`；主文件的 modules 中用 `...managedModules()` 替换原来的 mail 项。更换版本后重新生成类型。声明文件不参与求值。
+
+### 具名软件源
+
+在开发仓库中运行 `bun scripts/build/repository.ts ../repository dist/releases/chrona-linux-x64-kernel.tar.gz ../release`，把同平台内核和验证过的应用运行包目录发布到本地目录。保留已有版本，同版本同平台内容发生变化时需换版本或改用全新目录。将整个目录作为静态 HTTP(S) 站点即可提供网络源。
+
+在新的默认配置目录中从本地源部署空内核，再单独安装 Web。下面的路径换成实际目录。应用名由文件名决定。相对源路径以配置目录为基准。
+
+```sh
+chrona init --minimal
+chrona source add local /absolute/path/to/repository
+chrona source default local
+chrona source list
+chrona inspect web
+chrona apply
+chrona install web
+```
+
+若想在首次 `apply` 时一并安装 Web，可提前在 `modules/web.ts` 中写入 `export default { enabled: true };`，省略最后的 `chrona install web`。显式 `source` 优先，未指定时跟随 `defaultSource`。删除未使用的源用 `chrona source remove local`。
+
+网络源可在 `systemConfig` 中配置 `sources: { team: { url: "https://example.org/repo", mirrors: ["https://mirror.example.org/repo"] } }, defaultSource: "team"`。镜像按顺序提供归档，索引与摘要来自原站。只使用你信任的原站，公网使用 HTTPS。修改后执行 `chrona apply`。刷新指定应用用 `chrona update pi`，更新内核与所有配置应用用 `chrona update --all`。
 
 源码使用 `bun run dev` 或 `bun run server:start`；打包 CLI 使用 `chrona start --no-open`。默认监听 `127.0.0.1:3101`。空内核可启动，不提供应用首页；应用安装与批准完成前，连接成功不表示业务可用。
 
@@ -22,11 +73,11 @@ schema 和唯一初始 SQL 位于 `packages/db/prisma/`，Client 生成路径为
 
 ## 管理与安装
 
-写管理前停止使用同一数据目录的服务。`chrona admin modules`、`catalog`、`approvals` 用于核对状态；`approve <approvalId>` 只批准具体动作。`chrona admin install` 使用 `CHRONA_MODULE_RESOURCES` 指定的材料。也可通过 Store 按官方 Git 提交安装。
+写管理前停止使用同一数据目录的服务。`chrona admin modules`、`catalog`、`approvals` 用于核对状态；`approve <approvalId>` 只批准具体动作。
 
-停服后可在交互式终端运行 `chrona admin install <package>`，从固定发行材料构建并继续原安装回执。内核若产生待批版本，命令会展示该版本并询问是否激活。`--request-key <key>` 保留原有脚本排队入口，查询未知结果使用原 key，明确重试才使用新 key。已有应用用 `--update` 提交更新。首次登录链接过期时，停服后运行 `chrona setup --login-link` 补发。
+通过 `chrona inspect <应用名>` 核对配置源或随包材料，再运行 `chrona install <应用名>`。批量安装可一次指定多个应用名。已有应用用 `chrona update <应用名>` 更新。首次登录链接过期时，停服后运行 `chrona setup --login-link` 补发。
 
-Git checkout、worktree、历史和可选 bundle 由 Author 或发行方通过现有工具维护。内核不提供 Git 关联或推送命令；安装、源码导出与回滚使用精确 SHA256 完整材料。参见[材料与 Git 边界](module-git.md)。
+Git 版本按完整提交构建并保留批准的运行包。恢复历史代际使用保存的运行包，无需连接上游或重新编译。参见[材料与 Git 边界](module-git.md)。
 
 `chrona doctor` 检查本地运行配置、数据库、完整性、权限、锁、迁移及显式安装资源。它不调用真实模型、不验证应用业务。确认进程退出后才使用 `--repair-stale-lock`；畸形锁须核对原因。
 
@@ -38,7 +89,7 @@ Git checkout、worktree、历史和可选 bundle 由 Author 或发行方通过�
 
 Linux 和 macOS 独立发行包使用完整发行目录和持久 SQLite 数据目录，主机需提供 tar。Windows、源码和 Nix store 安装不自动替换。容器或外部包管理器维护的实例应设置 `CHRONA_UPDATE_MANAGED=external`。旧内核首次接入需要按原部署流程升级一次。服务入口所在发行目录必须保留。
 
-在系统设置中选择更新源和策略。默认每天检查，下载与安装分别授权。只有官方稳定源可开启自动安装。商店「系统更新」显示版本、提交和摘要，确认后等待工作完成，备份数据库与应用数据再重启。等待期间仍可取消，`waitingFor` 区分 HTTP 请求和传输、运行任务、数据库未结算调用与写入。持续阻塞 15 分钟会终止本次安装并保留当前服务。切换前会通知并关闭声明可重连的事件订阅。重连后请核对运行摘要和应用登记状态。启动迁移失败时恢复备份及旧版本。若试启动中断，保留数据目录内的 `kernel-updates/trial.json` 及对应备份，停服核实数据库和恢复状态后再处理。不要删除正在使用的发行目录或回滚材料。
+在系统设置中选择更新源和策略。默认每天检查，下载与安装分别授权。只有官方稳定源可开启自动安装。「系统更新」显示版本、提交和摘要，确认后等待工作完成，备份数据库与应用数据再重启。等待期间仍可取消，`waitingFor` 区分 HTTP 请求和传输、运行任务、数据库未结算调用与写入。持续阻塞 15 分钟会终止本次安装并保留当前服务。切换前会通知并关闭声明可重连的事件订阅。重连后请核对运行摘要和应用登记状态。启动迁移失败时恢复备份及旧版本。若试启动中断，保留数据目录内的 `kernel-updates/trial.json` 及对应备份，停服核实数据库和恢复状态后再处理。不要删除正在使用的发行目录或回滚材料。
 
 - 官方源读取 GitHub Releases 最新稳定版。发布环境在构建时设置仓库变量 `CHRONA_OFFICIAL_UPDATE_KEY`（Ed25519 公钥，SPKI DER 的 Base64），签名步骤使用同一密钥对的 `CHRONA_UPDATE_SIGNING_KEY`（PEM 私钥，Actions secret）。未配置签名时发布失败。
 - 本地开发运行 `bun run build`，在目标服务环境中把 `CHRONA_UPDATE_DIRECTORY` 设为可信发行目录的绝对路径，在设置里选择对应的 `file:///绝对路径`。此目录允许无签名发行，只有可信构建者应有写权限。

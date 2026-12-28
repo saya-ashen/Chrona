@@ -43,7 +43,7 @@ function parameterValidator(parameter: import("@chrona/contracts/steward").Modul
   if ("anyOf" in parameter) return z.union(parameter.anyOf.map(parameterValidator));
   let schema: z.ZodType;
   switch (parameter.type) {
-    case "string": schema = parameter.enum ? z.enum(parameter.enum as [string, ...string[]]) : z.string(); break;
+    case "string": schema = z.fromJSONSchema(parameter); break;
     case "number": case "integer": schema = numericValidator(parameter); break;
     case "boolean": schema = z.boolean(); break;
     case "null": schema = z.null(); break;

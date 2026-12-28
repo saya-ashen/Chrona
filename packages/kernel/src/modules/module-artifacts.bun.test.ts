@@ -9,9 +9,10 @@ import { MODULE_MATERIAL_FILE, MODULE_SOURCE_MAX_BYTES, MODULE_SOURCE_MAX_FILES,
 // Engine imports must never inherit a developer/live database URL.
 const databaseRoot = mkdtempSync(join(tmpdir(), "chrona-material-test-db-"));
 process.env.DATABASE_URL = `file:${join(databaseRoot, "test.db")}`;
-const [{ snapshotModuleMaterial, moduleMaterialDigest, moduleSourceFiles, storeModuleArtifacts, storeVersionMaterial, readStoredVersionMaterial }, { snapshotModule, ModuleDirectory, checkoutModule }, { admitCandidates, submitCandidates, candidateSource, checkCandidates }, { testDb }, { moduleContext }, { buildPending }, { ensureVersionMaterial }, { rollback }, { testModuleProcess }, { createExternalModuleInstaller, installExternal }] = await Promise.all([
-  import("./module-artifacts"), import("./module-files"), import("./module-candidates"), import("../__testing__/test-db"), import("./module-context"), import("./module-build"), import("./module-source"), import("./module-activation"), import("../__testing__/module-test-process"), import("./module-install"),
+const [{ snapshotModuleMaterial, moduleMaterialDigest, moduleSourceFiles, storeModuleArtifacts, storeVersionMaterial, readStoredVersionMaterial }, { ModuleDirectory, checkoutModule }, { testDb }, { moduleContext }, { buildPending }, { ensureVersionMaterial }, { testModuleProcess }] = await Promise.all([
+  import("./module-artifacts"), import("./module-files"), import("../__testing__/test-db"), import("./module-context"), import("./module-build"), import("./module-source"), import("../__testing__/module-test-process"),
 ]);
+const { snapshotModule } = await import("../__testing__/module-snapshot.fixture");
 const roots: string[] = [];
 const closes: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const close of closes.splice(0)) await close(); for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
@@ -146,63 +147,6 @@ test("record paths are disjoint, portable, bounded and include module.json", asy
   }
   expect(moduleMaterialSchema.safeParse({ ...f.record, artifacts: Array.from({ length: 1001 }, (_, index) => ({ path: `bin/${index}`, sha256: "a".repeat(64) })) }).success).toBe(false);
 });
-test.each([true, false])("candidate receipts freeze materials, replay and export an admitted baseline (artifacts=%s)", async artifacts => {
-  const f = await fixture(), db = testDb(); closes.push(() => db.$disconnect());
-  if (!artifacts) {
-    await rm(join(f.dir, "bin"), { recursive: true });
-    f.record.artifacts = [];
-    f.record.build.commands = [];
-    await writeFile(join(f.dir, MODULE_MATERIAL_FILE), JSON.stringify(f.record));
-  }
-  const workspace = await db.workspace.create({ data: { name: "material test" } });
-  const authorMaterial = (await snapshotModuleMaterial(f.root, "submitted")).map(file =>
-    file.path === "index.ts" ? { ...file, bytes: Buffer.from("// Author entry") } : file);
-  const authorHash = await storeVersionMaterial(f.repository.platform, authorMaterial);
-  const author = await db.module.create({ data: { workspaceId: workspace.id, name: "author", activeHash: authorHash } });
-  await db.moduleVersion.create({ data: { moduleId: author.id, hash: authorHash, manifest: { ...f.manifest, name: "author", uses: ["*"],
-      admin: true
-}, intent: {}, report: {}, source: "user", status: "approved" } });
-  const ports = { db, dataDir: f.root, publicUrl: null, now: () => new Date() }, owner = { kind: "owner" as const, via: null };
-  const caller = { kind: "module" as const, module: "author", moduleId: author.id, hash: authorHash };
-  const content = join(f.root, "platform/content", author.id); await mkdir(content, { recursive: true });
-  const { rename } = await import("node:fs/promises"); await rename(f.dir, join(content, "submitted"));
-  const admission = await admitCandidates(ports, workspace.id, owner, { requestKey: "admit", submitter: { moduleId: author.id, hash: authorHash }, target: { name: "fixture", moduleId: null, expectedActiveHash: null } });
-  const input = { admissionId: admission.admissionId, requestKey: "submit", item: { name: "fixture", dir: "submitted", intent: { changes: ["material"], preserves: [] } } };
-  const files = await snapshotModuleMaterial(content, "submitted"), receipt = await submitCandidates(ports, workspace.id, caller, input), member = receipt.member;
-  expect(member.materialDigest).toBe(moduleMaterialDigest(files));
-  await rm(join(content, "submitted"), { recursive: true });
-  expect(await submitCandidates(ports, workspace.id, caller, input)).toEqual(receipt);
-  const version = await db.moduleVersion.update({ where: { id: member.versionId }, data: { status: "approved" } });
-  await db.module.update({ where: { id: member.moduleId }, data: { activeHash: member.hash } });
-  const baseline = await admitCandidates(ports, workspace.id, owner, { requestKey: "baseline", submitter: { moduleId: author.id, hash: authorHash }, target: { name: "fixture", moduleId: member.moduleId, expectedActiveHash: member.hash } });
-  const exported = await candidateSource(ports, workspace.id, caller, { admissionId: baseline.admissionId, moduleId: member.moduleId, hash: member.hash, to: "exported" });
-  expect(exported.materialDigest).toBe(member.materialDigest);
-  if (artifacts) {
-    expect(await readFile(join(content, "exported/bin/program"))).toEqual(f.binary);
-    expect((await stat(join(content, "exported/bin/program"))).mode & 0o111).toBe(0o111);
-  } else {
-    const context = moduleContext(ports, workspace.id), checkout = join(context.store, member.hash);
-    await expect(stat(checkout)).rejects.toMatchObject({ code: "ENOENT" });
-    await ensureVersionMaterial(context, version);
-    expect(await readFile(join(checkout, "index.ts"), "utf8")).toBe("export {};");
-    expect(moduleMaterialDigest(await snapshotModuleMaterial(context.platform, `store/${member.hash}`, { verifyTree: true }))).toBe(member.materialDigest);
-  }
-  const check = () => checkCandidates(ports, workspace.id, caller, { receiptId: receipt.receiptId });
-  expect(await check()).toMatchObject({ state: "approved", member: { selected: true } });
-  await db.module.update({ where: { id: member.moduleId }, data: { activeHash: null } });
-  const { collectStore } = await import("../store-gc");
-  const later = new Date(version.createdAt.getTime() + 31 * 24 * 3600_000);
-  expect(await collectStore(ports, later)).toMatchObject({ versionsRemoved: 1, indexesRemoved: 1 });
-  const archived = await check();
-  expect(archived).toMatchObject({ state: "approved", member: { versionId: member.versionId, status: "approved", selected: false } });
-  expect(await submitCandidates(ports, workspace.id, caller, input)).toEqual(archived);
-  const duplicate = await admitCandidates(ports, workspace.id, owner, { requestKey: "duplicate", submitter: { moduleId: author.id, hash: authorHash },
-    target: { name: "fixture", moduleId: member.moduleId, expectedActiveHash: null } });
-  await checkoutModule(content, "duplicate", files);
-  await expect(submitCandidates(ports, workspace.id, caller, { ...input, admissionId: duplicate.admissionId, requestKey: "duplicate",
-    item: { ...input.item, dir: "duplicate" } })).rejects.toThrow("terminal versions cannot be resubmitted");
-});
-
 test.each(["none", "bytes", "extra"])("the native checker preserves frozen artifacts and rollback bytes (mutation=%s)", async mutate => {
   const f = await fixture(), db = testDb(); closes.push(() => db.$disconnect());
   const workspace = await db.workspace.create({ data: { name: "native material checker test" } });
@@ -216,7 +160,7 @@ test.each(["none", "bytes", "extra"])("the native checker preserves frozen artif
   await rm(f.dir, { recursive: true });
   let checked = 0;
   const peer = testModuleProcess(async () => ({}));
-  const sandbox = { available: true, isolated: false, startModule(input: Parameters<typeof peer.startModule>[0]) {
+  const sandbox = { available: true, startModule(input: Parameters<typeof peer.startModule>[0]) {
     expect(readFileSync(join(input.codeDir, "bin/program"))).toEqual(f.binary);
     expect(statSync(join(input.codeDir, "bin/program")).mode & 0o111).toBe(0o111);
     checked++;
@@ -246,42 +190,13 @@ test.each(["none", "bytes", "extra"])("the native checker preserves frozen artif
   expect((await stat(join(installed, "bin/program"))).mode & 0o777).toBe(0o555);
   // An absent runtime copy is reconstructed from retained CAS, without running a compiler.
   await rm(installed, { recursive: true });
-  await rollback(context, module.id, revision);
+  await ensureVersionMaterial(context, result);
   expect(await readFile(join(installed, "bin/program"))).toEqual(f.binary);
   expect((await stat(join(installed, "bin/program"))).mode & 0o777).toBe(0o555);
   await chmod(join(installed, "bin/program"), 0o755);
   await writeFile(join(installed, "bin/program"), "changed runtime copy");
   await expect(ensureVersionMaterial(context, await db.moduleVersion.findUniqueOrThrow({ where: { id: version.id } }))).rejects.toMatchObject({ code: "conflict" });
   expect(await readFile(join(installed, "bin/program"), "utf8")).toBe("changed runtime copy");
-});
-
-test("offline releases install and update complete verified material without Git", async () => {
-  const f = await fixture(), db = testDb(); closes.push(() => db.$disconnect());
-  const resources = join(f.root, "external"), dir = join(resources, "files");
-  await mkdir(resources); await rename(f.dir, dir);
-  await writeFile(join(dir, "module.json"), JSON.stringify({ ...f.manifest, name: "files", entry: { path: "bin/program", args: [] } }));
-  const first = moduleMaterialDigest(await snapshotModuleMaterial(resources, "files"));
-  const workspace = await db.workspace.create({ data: { name: "artifact release test" } });
-  const ports = { db, dataDir: join(f.root, "runtime"), moduleExternalResources: resources, publicUrl: null, now: () => new Date() };
-  const installerPorts = { ...ports, moduleExternalInstaller: createExternalModuleInstaller(ports) };
-  const installed = await installExternal(installerPorts, workspace.id, { package: "files", mode: "install", requestKey: "native-install" });
-  expect(installed).toMatchObject({ status: "building", hash: first });
-  const platform = join(ports.dataDir, "platform");
-  const material = await readStoredVersionMaterial(platform, first);
-  expect(material.find(file => file.path === "bin/program")!.bytes).toEqual(f.binary);
-  expect(material.find(file => file.path === "bin/program")!.executable).toBe(true);
-  await db.moduleVersion.update({ where: { moduleId_hash: { moduleId: installed.moduleId!, hash: first } }, data: { status: "approved" } });
-  await db.module.update({ where: { id: installed.moduleId! }, data: { activeHash: first } });
-  const next = Buffer.from([0, 255, 127, 10]);
-  await writeFile(join(dir, "bin/program"), next);
-  f.record.artifacts[0]!.sha256 = digest(next);
-  await writeFile(join(dir, MODULE_MATERIAL_FILE), JSON.stringify(f.record));
-  const second = moduleMaterialDigest(await snapshotModuleMaterial(resources, "files"));
-  const updated = await installExternal(installerPorts, workspace.id, { package: "files", mode: "update", requestKey: "native-update" });
-  expect(updated).toMatchObject({ status: "building", hash: second, moduleId: installed.moduleId });
-  expect((await readStoredVersionMaterial(platform, second)).find(file => file.path === "bin/program")!.bytes).toEqual(next);
-  expect((await readStoredVersionMaterial(platform, first)).find(file => file.path === "bin/program")!.bytes).toEqual(f.binary);
-  expect(moduleSourceFiles(await readStoredVersionMaterial(platform, second)).some(file => file.path === "bin/program")).toBe(false);
 });
 
 test.each(["mixed", "mode", "replacement", "ancestor", "artifact", "root"] as const)("material snapshot rejects deferred %s changes", async change => {
@@ -372,13 +287,16 @@ test.each(["missing", "intact", "bytes", "extra", "mode", "cas"] as const)("ordi
   const manifest = { ...f.manifest, entry: { path: "bin/program", args: [] } };
   await writeFile(join(f.dir, "module.json"), JSON.stringify(manifest));
   const peer = testModuleProcess(async () => ({}));
-  const ports = { db, dataDir: f.root, publicUrl: null, now: () => new Date(), sandbox: { available: true, isolated: false, startModule: peer.startModule } };
+  const ports = { db, dataDir: f.root, publicUrl: null, now: () => new Date(), sandbox: { available: true, startModule: peer.startModule } };
   const context = moduleContext(ports, workspace.id), files = await snapshotModuleMaterial(f.root, "submitted");
   const revision = await storeVersionMaterial(context.platform, files);
   const version = await db.moduleVersion.create({ data: { moduleId: module.id, hash: revision, manifest, source: "user", intent: {}, status: "approved", report: { tests: [] } } });
   await db.module.update({ where: { id: module.id }, data: { activeHash: revision } });
   const installed = join(context.store, revision);
-  if (state !== "missing") await ensureVersionMaterial(context, version);
+  await ensureVersionMaterial(context, version);
+  const { selectTestVersion } = await import("../__testing__/module-release-test-fixture");
+  await selectTestVersion(ports, module.id, revision);
+  if (state === "missing") await rm(installed, { recursive: true });
   if (state === "bytes") { await chmod(join(installed, "bin/program"), 0o755); await writeFile(join(installed, "bin/program"), "poison"); }
   if (state === "extra") await writeFile(join(installed, "helper.js"), "unbound");
   if (state === "mode") await chmod(join(installed, "bin/program"), 0o444);
@@ -390,8 +308,9 @@ test.each(["missing", "intact", "bytes", "extra", "mode", "cas"] as const)("ordi
   // Cleanup must stop the peer before disconnecting its database.
   closes.unshift(() => supervisor.stop());
   await supervisor.reconcile();
-  expect(peer.processes).toHaveLength(state === "missing" || state === "intact" ? 1 : 0);
-  if (state === "missing" || state === "intact") {
+  expect(peer.processes).toHaveLength(state === "intact" ? 1 : 0);
+  if (state === "missing") expect(await Bun.file(join(installed, "bin/program")).exists()).toBe(false);
+  if (state === "intact") {
     expect(await readFile(join(installed, "bin/program"))).toEqual(f.binary);
     expect(peer.processes[0]!.input.entry).toEqual(manifest.entry);
     expect(peer.processes[0]!.input.env).not.toHaveProperty("CHRONA_AGENT_TOKEN");

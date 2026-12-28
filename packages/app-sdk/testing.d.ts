@@ -8,7 +8,7 @@ type Call = {
 type Event = {
     trigger: Trigger;
     now: string;
-    params: Record<string, string | number | boolean>;
+    params: import("./sdk").ModuleParams;
 };
 type Reply = {
     id: string;

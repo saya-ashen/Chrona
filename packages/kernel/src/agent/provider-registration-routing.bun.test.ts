@@ -4,12 +4,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { moduleManifestSchema, type AgentProviderRegistration } from "@chrona/contracts/steward";
-import { registerAgentProvider, selectAgentProvider, assertProviderBinding, callProviderEndpoint, listAgentProviders } from "./agent-provider";
+import { providerSnapshot, providerDigest, pruneAgentProviders, registerAgentProvider, selectAgentProvider, assertProviderBinding, callProviderEndpoint, listAgentProviders } from "./agent-provider";
 import { admitContextPrimitive } from "./agent-context";
+import { moduleRequestDigest } from "../modules/module-request-digest";
 import { moduleSupervisor } from "../modules/module-supervisor";
 import { testModuleProcess } from "../__testing__/module-test-process";
 import { testDb } from "../__testing__/test-db";
 import type { StewardPorts } from "../ports";
+import { registerSystemModules } from "../system/system-modules";
 import { callSync, kernelOrigin } from "../modules/module-calls";
 import { evidence } from "../modules/module-supervisor-state";
 import "../modules/module-effects";
@@ -38,12 +40,12 @@ async function fixture() {
     const available = providerId !== "remote-offline";
     return { result: privateReply ?? { name: "offline", supportsRunModel: true, complete: false, available, sandboxed: false, error: available ? null : "offline" } };
   });
-  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, isolated: false, startModule: peer.startModule } };
+  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, startModule: peer.startModule } };
   cleanups.push(async () => { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); await rm(dirname(databases.find(row => row.name === "main")!.file), { recursive: true, force: true }); });
   async function install(name: string, visibility: "kernel" | "modules" = "kernel", routed = false) {
-    const module = await db.module.create({ data: { workspaceId, name, status: "active", activeHash: `${name}-v1` } });
+    const module = await db.module.create({ data: { workspaceId, name } });
     const endpoints = [...Object.values(declaration().endpoints), ...(routed ? ["inspect", "transcript"] : [])];
-    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.register"], tools: endpoints.map(endpoint => ({ name: endpoint, description: endpoint, visibility: [visibility], parameters: { type: "object", properties: {
+    const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], keepAlive: true, uses: ["agent.register", "agent.prune"], tools: endpoints.map(endpoint => ({ name: endpoint, description: endpoint, visibility: [visibility], parameters: { type: "object", properties: {
       ...(endpoint === "start" ? { token: { type: "string" }, prompt: { type: "string" } } : {}),
       ...(routed && ["health", "start", "inspect", "transcript"].includes(endpoint) ? { providerId: { type: "string" } } : {}),
     } }, output: {} })) });
@@ -53,7 +55,7 @@ async function fixture() {
   return { db, ports, workspaceId, install, requests, routedRequests, reply(value: Record<string, unknown>) { privateReply = value; }, reject(value: string) { privateError = value; } };
 }
 
-test("registered backend resolves through its actual module and a colliding application cannot take its id", async () => {
+test("[KERNEL-248] registered backend resolves through its actual module and a colliding application cannot take its id", async () => {
   const f = await fixture(), first = await f.install("backend-first"), second = await f.install("backend-second");
   await expect(selectAgentProvider(f.ports, f.workspaceId)).rejects.toMatchObject({ code: "unavailable" });
   const registered = await registerAgentProvider(f.ports, f.workspaceId, first.caller, declaration());
@@ -62,7 +64,7 @@ test("registered backend resolves through its actual module and a colliding appl
   await selectAgentProvider(f.ports, f.workspaceId);
   expect(f.requests).toContainEqual({ name: "health", caller: { kind: "kernel" } });
   expect(f.routedRequests).toEqual([{ name: "health", providerId: undefined }]);
-  expect(await f.db.moduleInvocation.findFirstOrThrow({ where: { targetModuleId: first.module.id, tool: "health" } })).toMatchObject({ caller: "kernel", targetHash: first.module.activeHash, status: "succeeded" });
+  expect(await f.db.moduleInvocation.count({ where: { targetModuleId: first.module.id, tool: "health" } })).toBe(0);
   await expect(registerAgentProvider(f.ports, f.workspaceId, second.caller, declaration())).rejects.toMatchObject({ code: "conflict" });
   const selected = await selectAgentProvider(f.ports, f.workspaceId);
   expect(selected.moduleId).toBe(first.module.id);
@@ -71,7 +73,24 @@ test("registered backend resolves through its actual module and a colliding appl
   expect(await f.db.agentProvider.count()).toBe(1);
 });
 
-test("routes health and opted-in calls to the bound provider in a shared module", async () => {
+test("[KERNEL-027] pruning removes only obsolete registrations of the current approved owner", async () => {
+  registerSystemModules();
+  const f = await fixture(), remote = await f.install("backend-remote"), other = await f.install("backend-other");
+  for (const id of ["remote-node", "remote-node-pi"]) await registerAgentProvider(f.ports, f.workspaceId, remote.caller, declaration(id));
+  await registerAgentProvider(f.ports, f.workspaceId, other.caller, declaration("other"));
+  await expect(pruneAgentProviders(f.ports, f.workspaceId, { ...remote.caller, hash: "stale" }, [])).rejects.toMatchObject({ code: "forbidden" });
+  const prune = async (keep: string[]) => (await callSync(f.ports, { ...kernelOrigin(f.workspaceId), caller: remote.caller },
+    "agent.prune", { keep }, { key: crypto.randomUUID() })).output;
+  expect(await prune(["remote-node-pi"])).toEqual({ removed: 1 });
+  const full = ["remote-node-pi", ...Array.from({ length: 152 }, (_, i) => `node-${i}`)];
+  expect(await prune(full)).toEqual({ removed: 0 });
+  await expect(prune([...full, "overflow"])).rejects.toMatchObject({ code: "invalid" });
+  expect((await listAgentProviders(f.ports, f.workspaceId, {})).items.map(item => item.id)).toEqual(["other", "remote-node-pi"]);
+  expect(await prune([])).toEqual({ removed: 1 });
+  expect((await listAgentProviders(f.ports, f.workspaceId, {})).items.map(item => item.id)).toEqual(["other"]);
+});
+
+test("[KERNEL-030] routes health and opted-in calls to the bound provider in a shared module", async () => {
   const f = await fixture(), backend = await f.install("backend-remote", "kernel", true);
   for (const id of ["remote-online", "remote-offline"]) {
     const provider = declaration(id);
@@ -80,10 +99,17 @@ test("routes health and opted-in calls to the bound provider in a shared module"
       inspections: [{ query: "models", scope: "provider", version: 1 }],
     });
   }
+  // [KERNEL-029] File browsing negotiates capabilities without polling the node.
+  const before = f.requests.length;
+  const declarations = await listAgentProviders(f.ports, f.workspaceId, { declarationsOnly: true });
+  expect(declarations.items.map(item => item.available)).toEqual([false, false]);
+  expect(f.requests.length).toBe(before);
   const { items } = await listAgentProviders(f.ports, f.workspaceId, {});
   expect(items.map(({ id, available }) => ({ id, available }))).toEqual([
     { id: "remote-offline", available: false }, { id: "remote-online", available: true },
   ]);
+  await expect(selectAgentProvider(f.ports, f.workspaceId, "missing")).rejects.toMatchObject({ code: "not_found" });
+  await expect(selectAgentProvider(f.ports, f.workspaceId, "remote-offline")).rejects.toMatchObject({ code: "unavailable" });
   const binding = await selectAgentProvider(f.ports, f.workspaceId, "remote-online");
   for (const endpoint of ["start", "inspect", "transcript", "status"] as const) {
     await callProviderEndpoint(f.ports, f.workspaceId, binding, endpoint, {});
@@ -100,21 +126,35 @@ test("only approved active own kernel endpoints can register; pinned contracts c
   await f.db.module.update({ where: { id: backend.module.id }, data: { status: "active" } });
   await registerAgentProvider(f.ports, f.workspaceId, backend.caller, declaration());
   const binding = await selectAgentProvider(f.ports, f.workspaceId);
+  const before = f.requests.length;
+  const snapshot = providerSnapshot(binding.declaration);
+  snapshot.contracts.health = "0".repeat(64);
+  const stale = { ...binding, declaration: snapshot, revision: providerDigest([binding.moduleId, binding.hash, snapshot]) };
+  await expect(assertProviderBinding(f.ports.db, f.workspaceId, stale)).rejects.toMatchObject({ code: "conflict" });
+  await expect(callProviderEndpoint(f.ports, f.workspaceId, stale, "health", {})).rejects.toMatchObject({ code: "conflict" });
   const changed = { ...backend.manifest, tools: backend.manifest.tools.map(tool => tool.name === "health" ? { ...tool, output: { type: "string" } } : tool) };
   await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: backend.module.id, hash: backend.module.activeHash! } }, data: { manifest: changed } });
-  const before = f.requests.length;
-  await expect(assertProviderBinding(f.db, f.workspaceId, binding)).rejects.toMatchObject({ code: "conflict" });
-  await expect(callProviderEndpoint(f.ports, f.workspaceId, binding, "health", {})).rejects.toMatchObject({ code: "conflict" });
+  await expect(assertProviderBinding(f.ports.db, f.workspaceId, binding)).rejects.toMatchObject({ code: "forbidden" });
+  await expect(callProviderEndpoint(f.ports, f.workspaceId, binding, "health", {})).rejects.toMatchObject({ code: "forbidden" });
   expect(f.requests).toHaveLength(before);
 });
 
-test("new context pins its provider, request replay keeps the same Run, and another available provider requires selection", async () => {
+test("[KERNEL-030] new context pins its provider, request replay keeps the same Run, and another available provider requires selection", async () => {
   const f = await fixture(), backend = await f.install("backend-original"), caller = await f.install("entry-application");
-  await registerAgentProvider(f.ports, f.workspaceId, backend.caller, declaration());
   const principal = { workspaceId: f.workspaceId, ownerId: "owner", caller: caller.caller };
-  const request = { providerRegistration: true, requestKey: "first-request", prompt: "offline test", providerOptions: {}, attachments: [], tools: [], lane: "background", kind: "conversation" };
+  const request = { requestKey: "first-request", prompt: "offline test", providerOptions: {}, attachments: [], tools: [], lane: "background", kind: "conversation" };
+  await expect(admitContextPrimitive(f.ports, principal, "run", request)).rejects.toMatchObject({ code: "unavailable" });
+  await registerAgentProvider(f.ports, f.workspaceId, backend.caller, declaration());
   const result = await admitContextPrimitive(f.ports, principal, "run", request) as { contextId: string; runId: string };
   expect(await admitContextPrimitive(f.ports, principal, "run", request)).toEqual(result);
+  await expect(admitContextPrimitive(f.ports, principal, "run", { ...request, attachments: ["changed"] })).rejects.toMatchObject({ code: "conflict" });
+  // A receipt with the retired request format is not the same request.
+  const { attachments, ...args } = request;
+  await f.db.agentCommand.updateMany({ where: { operation: "run" }, data: {
+    requestDigest: moduleRequestDigest({ ...args, providerRegistration: true, content: attachments }),
+  } });
+  await expect(admitContextPrimitive(f.ports, principal, "run", request)).rejects.toMatchObject({ code: "conflict" });
+  expect(f.requests.map(item => item.name)).toEqual(["health"]);
   const pinned = await f.db.agentRunProvider.findUniqueOrThrow({ where: { runId: result.runId } });
   const context = await f.db.agentContext.findUniqueOrThrow({ where: { id: result.contextId } });
   expect(context).toMatchObject({ providerId: "offline", providerRevision: pinned.revision });
@@ -123,6 +163,10 @@ test("new context pins its provider, request replay keeps the same Run, and anot
   await expect(selectAgentProvider(f.ports, f.workspaceId)).rejects.toMatchObject({ code: "conflict" });
   await expect(admitContextPrimitive(f.ports, principal, "run", { ...request, requestKey: "switch-attempt", contextId: result.contextId, providerId: "alternative" })).rejects.toMatchObject({ code: "conflict" });
   expect(await f.db.agentRunProvider.findUniqueOrThrow({ where: { runId: result.runId } })).toEqual(pinned);
+  await admitContextPrimitive(f.ports, principal, "interrupt", { runId: result.runId, requestKey: "stop-first" });
+  await pruneAgentProviders(f.ports, f.workspaceId, backend.caller, []);
+  await expect(admitContextPrimitive(f.ports, principal, "run", { ...request, requestKey: "missing-context-provider", contextId: result.contextId }))
+    .rejects.toMatchObject({ code: "not_found" });
   expect(await f.db.run.count()).toBe(1);
 });
 

@@ -2,10 +2,11 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { moduleManifestSchema, type ModuleEvent, type ModuleManifest } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
+import { currentModuleEvolution } from "./module-evolution";
 import { diagnosticText } from "./module-diagnostics";
-import type { DeliveryOptions, DeliveryStage, Reply } from "./module-supervisor-state";
+import { eventLimits, promoteStable, type DeliveryOptions, type DeliveryStage, type Reply } from "./module-supervisor-state";
 
-type Active = { id: string; name: string; activeHash: string | null; activationId: string };
+type Active = { id: string; workspaceId: string; name: string; activeHash: string | null; activationId: string };
 type Registration = { signature: string; hash: string; state: "running" | "ready" | "retrying" | "failed";
   attempts: number; at: string; nextAt?: string; reason?: string };
 const delays = [30_000, 60_000, 120_000];
@@ -44,9 +45,10 @@ export class ModuleActivationAnnouncements {
     if (retry && (!prior.nextAt || prior.nextAt > now)) return;
     const row: Registration = { signature, hash, state: "running", at: now, attempts: retry ? prior.attempts + 1 : 1 };
     this.registrations.set(id, row);
+    await this.persistRegistration(module, row);
     try {
       await this.deliver(id, hash, { trigger: { kind: "register", id: "register", firedAt: now }, now, params: {} }, {
-        beforeDelivery: async () => {
+        retainHistory: false, beforeDelivery: async () => {
           if (!await this.ports.db.module.findFirst({ where: { id, activationId, activeHash: hash, status: "active" } })) throw new Error("Registration superseded");
         },
       });
@@ -58,12 +60,25 @@ export class ModuleActivationAnnouncements {
       if (row.state === "retrying") row.nextAt = new Date(this.ports.now().getTime() + delay!).toISOString();
     }
     row.at = this.ports.now().toISOString();
+    await this.persistRegistration(module, row);
+  }
+  private async persistRegistration(module: Active, row: Registration) {
+    const { id, activationId } = module;
+    await this.ports.db.$transaction(async tx => {
+      const current = await tx.module.findFirst({ where: { id, activationId, activeHash: row.hash, status: "active" } });
+      if (!current) return;
+      const outcome = await currentModuleEvolution(tx, current.workspaceId, id, row.hash);
+      if (!outcome) return;
+      const { signature: _, hash: __, ...registration } = row;
+      await tx.moduleActivation.update({ where: { activationId: outcome.activationId },
+        data: { checks: { ...outcome.checks, registration }, updatedAt: this.ports.now() } });
+      if (row.state === "ready") await promoteStable(tx, current.workspaceId);
+    }).catch(() => console.error(JSON.stringify({ component: "registration", event: "registration.persist_failed", moduleId: id })));
   }
   constructor(private readonly ports: StewardPorts,
     private readonly deliver: (moduleId: string, hash: string, event: ModuleEvent, options: DeliveryOptions) => Promise<Reply>,
     private readonly isStopped: () => boolean) {}
   /**
-   * Legacy activated-only modules also receive dependency changes. New modules refresh via register.
    * Successful delivery and unconfirmed dispatch remain distinct across restarts.
    */
   private announced?: Record<string, string | { signature: string; activationId: string; status: "unconfirmed" }>;
@@ -77,22 +92,30 @@ export class ModuleActivationAnnouncements {
   private async announceModule(file: string,
     module: Active, dependencies: Map<string, Active>) {
     const hash = module.activeHash!, manifest = await this.manifestOf(module.id, hash);
-    if ((!manifest?.activated && !manifest?.register) || this.isStopped()) return;
+    if (!manifest?.register || this.isStopped()) return;
+    if (manifest.activated) await this.activate(file, module);
+    if (this.isStopped()) return;
     // Exact tools and module wildcards name a dependency. Global use does not subscribe to every update.
     const uses = [...new Set(manifest.uses.filter(target => target !== "*").map(target => target.split(".")[0]!))]
       .filter(name => name !== module.name && dependencies.has(name)).sort();
     const signature = [hash, ...uses.map(name => {
       const dep = dependencies.get(name)!;
-      const identity = manifest.register ? [dep.id, dep.activationId, this.connections.get(dep.id) ?? 0, dep.activeHash].join(":") : dep.activeHash;
+      const identity = [dep.id, dep.activationId, this.connections.get(dep.id) ?? 0, dep.activeHash].join(":");
       return `${name}@${identity}`;
     })].join(" ");
-    if (manifest.activated) await this.activate(file, module, manifest.register ? hash : signature);
-    if (manifest.register && !this.isStopped()) await this.register(module, module.activationId + " " + signature);
+    const settings = await this.reloadSettings(module, manifest);
+    await this.register(module, `${module.activationId} ${this.connections.get(module.id) ?? 0} ${signature} ${settings}`);
   }
-  private async activate(file: string, module: Active, signature: string) {
+  private async reloadSettings(module: Active, manifest: ModuleManifest) {
+    const reload = Object.entries(manifest.settingsSchema ?? {}).filter(([, spec]) => spec.apply === "reload");
+    if (!reload.length) return "";
+    const { params } = await eventLimits(this.ports, manifest, module.workspaceId);
+    return JSON.stringify(reload.map(([key]) => params[key]));
+  }
+  private async activate(file: string, module: Active) {
     const hash = module.activeHash!;
     const previous = this.announced![module.id];
-    if (previous === signature) return;
+    if (previous === hash) return;
     if (typeof previous === "object" && previous.activationId === module.activationId) return;
     let recorded = false;
     const delivered = await this.deliverActivation(module.id, hash, async () => {
@@ -101,10 +124,10 @@ export class ModuleActivationAnnouncements {
       // Admission persists once. Later send and nested call checks may outlive the attempt.
       if (recorded) return;
       recorded = true;
-      this.announced![module.id] = { signature, activationId: module.activationId, status: "unconfirmed" };
+      this.announced![module.id] = { signature: hash, activationId: module.activationId, status: "unconfirmed" };
       await this.saveAnnouncements(file);
     });
-    if (delivered === true) this.announced![module.id] = signature;
+    if (delivered === true) this.announced![module.id] = hash;
     else if (delivered === false) delete this.announced![module.id];
     await this.saveAnnouncements(file);
   }

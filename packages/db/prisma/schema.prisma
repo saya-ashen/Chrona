@@ -23,13 +23,16 @@ model Workspace {
   invocations ModuleInvocation[]
   audits Audit[]
   stewardState StewardState?
+  generations Generation[]
+  configDraft ConfigDraft?
+  configBatches ConfigBatch[]
+  publicationId String?
+  stableGenerationId String?
   agentCommands AgentCommand[]
   agentProviders AgentProvider[]
   kernelFacts KernelFact[]
   factConsumer KernelFactConsumer?
   candidateAdmissions CandidateAdmission[]
-  installations ModuleInstallation[]
-  installationHeads ModuleInstallationHead[]
   moduleRemovals ModuleRemoval[]
 }
 
@@ -38,6 +41,7 @@ model Module {
   workspaceId String
   name String
   activeHash String?
+  runtimeHold String?
   activationId String @default(uuid())
   executionFenceAt DateTime?
   dataSchema Int?
@@ -142,7 +146,6 @@ model ModuleInvocation {
   targetBound Boolean @default(false)
   targetModuleId String?
   targetHash String?
-  targetContractHash String?
   callbackId String?
   tool String
   args Json
@@ -160,8 +163,6 @@ model ModuleInvocation {
   leaseToken String?
   leaseUntil DateTime?
   output Json?
-  /// Lifecycle status is separate from the immutable submission receipt.
-  operationOutput Json?
   error String?
   errorCode String?
   errorReason String?
@@ -266,6 +267,47 @@ model Audit {
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   @@index([workspaceId, createdAt])
   @@index([workspaceId, subjectId, createdAt])
+}
+
+model Generation {
+  id String
+  @@id([workspaceId, id])
+  workspaceId String
+  revision String
+  digest String
+  manifest Json
+  createdAt DateTime @default(now())
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  publications Publication[]
+  @@index([workspaceId, createdAt])
+}
+
+model ConfigDraft {
+  workspaceId String @id
+  revision String
+  contents Json
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+}
+
+model ConfigBatch {
+  workspaceId String
+  planId String
+  phase String
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  @@id([workspaceId, planId])
+}
+
+model Publication {
+  id String @id
+  workspaceId String
+  generationId String
+  generation Generation @relation(fields: [workspaceId, generationId], references: [workspaceId, id], onDelete: Cascade)
+  previousId String?
+  baseline String
+  details Json
+  observed Json @default(dbgenerated("'{}'"))
+  createdAt DateTime @default(now())
+  @@index([generationId, createdAt])
 }
 
 model StewardState {
@@ -473,48 +515,6 @@ model ModuleActivation {
   module Module @relation(fields: [moduleId], references: [id], onDelete: Cascade)
   @@index([moduleId, candidateHash, createdAt])
   @@index([moduleId, updatedAt])
-}
-
-/// Private installation request and its current bounded receipt, retained after removal.
-model ModuleInstallation {
-  id String @id
-  workspaceId String
-  requestKey String
-  package String
-  mode String
-  status String
-  moduleId String?
-  hash String?
-  approvalId String?
-  errorCode String?
-  errorReason String?
-  errorMessage String?
-  createdAt DateTime @default(now())
-  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  heads ModuleInstallationHead[]
-  submission ModuleInstallationSubmission?
-  @@unique([workspaceId, requestKey])
-}
-
-model ModuleInstallationHead {
-  workspaceId String
-  package String
-  installationId String
-  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  installation ModuleInstallation @relation(fields: [installationId], references: [id], onDelete: Cascade)
-  @@id([workspaceId, package])
-}
-
-model ModuleInstallationSubmission {
-  id String @id
-  installationId String @unique
-  hash String
-  moduleId String?
-  existingVersionId String?
-  marker String
-  phase String
-  error String?
-  installation ModuleInstallation @relation(fields: [installationId], references: [id], onDelete: Cascade)
 }
 
 /// Removal evidence survives application deletion and audit retention.

@@ -3,8 +3,18 @@ import fc from "fast-check";
 import { hardLimitsSchema, runToolResultSchema } from "./agent";
 import {
   agentHookContribution, agentProviderRegisterInput, agentReadInput, agentReadOutput,
-  agentRunInput, agentRunToolSchema, kernelAgentOutputs, providerOptionsSchema,
+  agentRunInput, agentRunToolSchema, agentWriteInput, kernelAgentOutputs, providerModelsV1, providerOptionsSchema,
 } from "./agent-provider";
+
+test("Agent preserves long requests, follow-ups and provider model identifiers without implicit deadlines", () => {
+  const prompt = "文".repeat(200_001), model = "m".repeat(601);
+  expect(agentRunInput.parse({ prompt, parentRunId: "parent" }).delegationTimeoutSeconds).toBeUndefined();
+  expect(agentRunInput.parse({ prompt, parentRunId: "parent", delegationTimeoutSeconds: 7200 }).prompt).toBe(prompt);
+  const write = { runId: "child", input: { kind: "message" as const, text: prompt } };
+  expect(agentWriteInput.parse(write)).toEqual(write);
+  const page = { defaultModel: model, nextCursor: model, models: [{ id: model, label: model, effort: null }] };
+  expect(providerModelsV1.parse(page)).toEqual(page);
+});
 
 const target = { moduleId: "fixture", tool: "lookup" };
 const source = { conversationId: "chat", messageId: "message" };
@@ -44,7 +54,7 @@ test("Agent Run defaults and explicit tool permissions survive a JSON round trip
 
 // Shrunk from Run PBT, seed -232444806, path 5:0:1:0:0:1:1:2:1:3:87:87:87:87 (original fc.jsonValue generator).
 // Expected: Provider-owned JSON is preserved or explicitly rejected. Actual: the accepted nested member disappears.
-test.skip("Provider options preserve accepted nested JSON members", () => {
+test("Provider options preserve accepted nested JSON members", () => {
   const wire = '{"a":[{"__proto__":false}]}';
   expect(JSON.stringify(providerOptionsSchema.parse(JSON.parse(wire)))).toBe(wire);
 });

@@ -41,7 +41,7 @@
 
 ## 存储与隐私
 
-故障状态作为不可变快照保存在现有 Audit（kind 为 module_runtime_incident），无需修改数据库结构。旧快照缺 activationId 时保留原字段，读取标记 attribution=legacy-unattributed，不猜测激活归属、不并入当前激活或更新其恢复状态；新证据没有可确认激活时记 activationId=null、attribution=unattributed，不据此推断跨激活连续次数。诊断查询每模块读取最近 30 个快照、返回其中最近 5 个故障；这是有界的近期视图，不是全部历史的保证，连续失败策略不依赖此近期视图。原始审计记录仍按现有存储生命周期保存，没有新增自动删除用户数据的策略。
+故障状态作为不可变快照保存在 Audit（kind 为 module_runtime_incident），按 activationId 和 revision 区分激活与修订。
 
 每个快照中首次与最近一次证据各自的 stderr 尾部最多 4000 字符；运行进程维护有界缓冲。stderr 按行脱敏后再写有模块 ID/hash/PID 的结构化主服务日志，超长单行丢弃而非打印秘密片段。实时诊断不返回尚未接收完整的 stderr 行，避免凭据跨 chunk 时泄露前缀；完整行或流结束后才脱敏入缓冲。识别主进程已知凭据值及常见凭据格式；它不是任意私人正文的自动识别器，模块仍不应打印敏感数据。
 

@@ -1,10 +1,11 @@
 import { apiPage } from "../api-page";
 import { publicSystemTools } from "./tool-contract-declarations";
-import { secretNames, moduleManifestSchema, type ModuleManifest } from "@chrona/contracts/steward";
+import { runtimeMembers } from "../modules/generation-runtime";
+import { secretNames, type ModuleManifest } from "@chrona/contracts/steward";
 import { CallError, type SystemModule } from "../modules/module-calls";
 import { createSecrets } from "../secrets/secrets";
 import { authorizeOAuth, hiddenField, invalidatePendingOAuth, locked, oauthToken } from "../secrets/oauth";
-import { resolveOAuthDefinition } from "../secrets/oauth-definition";
+import { definitions, resolveOAuthDefinition } from "../secrets/oauth-definition";
 import { kernelField } from "../secrets/secret-fields";
 import { audit } from "../audit";
 import type { StewardPorts } from "../ports";
@@ -18,11 +19,8 @@ import { currentCallerManifest } from "../modules/module-owner";
 const SECRET_NAME = /^[a-z][a-z0-9_]{1,40}$/;
 async function declaredSecrets(db: StewardPorts["db"], workspaceId: string) {
   const declared = new Map<string, string[]>();
-  for (const module of await db.module.findMany({ where: { workspaceId, status: "active", activeHash: { not: null } }, select: { id: true, name: true, activeHash: true } })) {
-    const version = await db.moduleVersion.findUnique({ where: { moduleId_hash: { moduleId: module.id, hash: module.activeHash! } } });
-    const manifest = version?.status === "approved" ? moduleManifestSchema.safeParse(version.manifest).data : null;
-    if (manifest?.name !== module.name) continue;
-    for (const secret of secretNames(manifest)) declared.set(secret, [...declared.get(secret) ?? [], module.name]);
+  for (const module of await runtimeMembers(db, { workspaceId })) {
+    for (const secret of secretNames(module.manifest)) declared.set(secret, [...declared.get(secret) ?? [], module.name]);
   }
   return declared;
 }
@@ -77,13 +75,17 @@ async function readSecret(ports: StewardPorts, store: ReturnType<typeof createSe
   });
   if (!value) throw new CallError("unavailable", "Secret not configured", "unconfigured");
   // Refresh tokens the kernel manages stay in the kernel (v2-30 §4); modules get access tokens from secrets.token.
-  return json({ value: Object.fromEntries(Object.entries(value).filter(([field]) => !hiddenField(field, value))) });
+  const linked = manifest.secrets.some(spec => typeof spec !== "string" && spec.name === secret && spec.accounts);
+  const binding = linked ? definitions(manifest).get(secret) : undefined;
+  const authorizedAccounts = binding?.definition.accounts && value.clientId ? Object.keys(value)
+    .filter(key => key.startsWith("oauthBinding_") && value[key] === binding.identity)
+    .map(key => key.slice("oauthBinding_".length)).filter(id => !!value["refreshToken_" + id]) : undefined;
+  return json({ value: Object.fromEntries(Object.entries(value).filter(([field]) => !hiddenField(field, value))), authorizedAccounts });
 }
 /** Field edits preserve omitted values, but changing a client invalidates its OAuth authorizations. */
 function mergeCredentialFields(current: Record<string, string> | null, value: Record<string, string>) {
-  if (Object.keys(value).some(kernelField)) throw new CallError("invalid", "OAuth token and binding fields are written by Chrona: authorize instead");
   const changed = current && ["clientId", "clientSecret"].some(field => Object.hasOwn(value, field) && value[field] !== current[field]);
-  const kept = changed ? Object.fromEntries(Object.entries(current).filter(([field]) => !kernelField(field))) : current;
+  const kept = changed ? Object.fromEntries(Object.entries(current).filter(([field]) => field === "oauthManaged" || !kernelField(field))) : current;
   const merged = { ...kept, ...value };
   if (Object.keys(merged).length > 50) throw new CallError("invalid", "A credential holds at most 50 fields");
   return merged;
@@ -98,18 +100,28 @@ async function manageSecrets(ports: StewardPorts, workspaceId: string, store: Re
   if (!SECRET_NAME.test(secret)) throw new CallError("invalid", "Invalid credential name");
   if (name === "remove" && args.field) {
     const field = String(args.field);
+    const revoke = /^refreshToken(_.+)?$/.test(field);
+    if (kernelField(field) && !revoke) throw new CallError("invalid", "Revoke the OAuth account instead of deleting a managed field");
     // Under the kernel's lock for this credential, so an OAuth refresh never writes the field back (v2-30 §4).
     const left = await locked(`${ports.dataDir}\0${secret}`, async () => {
       const current = await store.read(secret);
       if (!current || !Object.hasOwn(current, field)) throw new CallError("not_found", `${secret} has no field ${field}`);
-      const rest = Object.fromEntries(Object.entries(current).filter(([key]) => key !== field && (!(field === "clientId" || field === "clientSecret") || !kernelField(key))));
-      const configured = Object.keys(rest).length > 0;
+      const rest = { ...current };
+      delete rest[field];
+      if (revoke) {
+        const suffix = field.slice("refreshToken".length);
+        delete rest[`oauthBinding${suffix}`];
+        delete rest[`scope${suffix}`];
+      } else if (field === "clientId" || field === "clientSecret") {
+        for (const key of Object.keys(rest)) if (key !== "oauthManaged" && kernelField(key)) delete rest[key];
+      }
+      const configured = Object.keys(rest).some(key => key !== "oauthManaged");
       if (configured) await store.write(secret, rest); else await store.remove(secret);
       invalidatePendingOAuth(ports.dataDir, secret, configured ? field : undefined);
       return configured;
     });
     await audit(ports.db, { workspaceId, actor: "user", kind: left ? "secret_set" : "secret_removed", subjectId: null, details: { name: secret, field } });
-    return json(left ? { name: secret, configured: true } : { name: secret, configured: false });
+    return json({ name: secret, configured: left });
   }
   if (name === "remove") {
     await locked(`${ports.dataDir}\0${secret}`, async () => {
@@ -120,12 +132,12 @@ async function manageSecrets(ports: StewardPorts, workspaceId: string, store: Re
     return json({ name: secret, configured: false });
   }
   const value = secretValue(args.value);
+  if (Object.keys(value).some(kernelField)) throw new CallError("invalid", "OAuth token and binding fields are written by Chrona: authorize instead");
   if (args.merge === true || args.merge === "true") {
     await locked(`${ports.dataDir}\0${secret}`, async () => {
       await store.write(secret, mergeCredentialFields(await store.read(secret), value));
     });
   } else {
-    if (Object.keys(value).some(field => /^oauthBinding(_|$)/.test(field))) throw new CallError("invalid", "OAuth bindings are written by Chrona: authorize instead");
     await locked(`${ports.dataDir}\0${secret}`, () => store.write(secret, value));
   }
   // The name only: the value never reaches audits, call records or logs.

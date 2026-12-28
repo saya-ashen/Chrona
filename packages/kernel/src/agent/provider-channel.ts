@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { safeProviderPayload } from "./agent-provider-redaction";
+import { maskProviderPayload, safeProviderPayload } from "./agent-provider-redaction";
 import type { Prisma } from "@chrona/db";
 import type { Json } from "../modules/module-call-types";
 import { providerAnswerSchema, providerInteractionSchema, providerOutputSchema, providerProgressSchema, providerQuestionSchema, providerResourcesSchema,
@@ -14,19 +14,21 @@ import { notifyUser, withdrawNotice } from "../notify-user";
 import { drainCalls } from "../modules/module-calls";
 import { providerJournal, providerReceipt, providerRuns } from "./provider-journal";
 
-type Pending = { runId: string; workspaceId: string; db: StewardPorts["db"]; request: ProviderInteraction; claimed: boolean;
-  closed: boolean; settle(value: ProviderAnswer, status: ProviderInteraction["status"]): Promise<void> };
+type Pending = {
+  runId: string; workspaceId: string; db: StewardPorts["db"]; request: ProviderInteraction;
+  claimed: boolean; closed: boolean;
+  settle(value: ProviderAnswer, status: ProviderInteraction["status"]): Promise<void>;
+};
 const pending = new Map<string, Pending>();
 function assertPending(entry: Pending | undefined, workspaceId: string, db: StewardPorts["db"], now: Date): asserts entry is Pending {
   if (!entry || entry.workspaceId !== workspaceId || entry.db !== db || entry.closed || entry.claimed ||
     Date.parse(entry.request.expiresAt) <= now.getTime()) throw new StewardError("conflict", "Provider interaction is no longer active");
 }
-export function hasLiveProviderInteraction(ports: StewardPorts, workspaceId: string, runId: string, requestId: string): boolean {
+export function liveProviderQuestion(ports: StewardPorts, workspaceId: string, runId: string, requestId: string) {
   const entry = pending.get(requestId);
-  return !!entry && entry.db === ports.db && entry.workspaceId === workspaceId && entry.runId === runId && !entry.closed &&
-    !entry.claimed && Date.parse(entry.request.expiresAt) > ports.now().getTime() && liveRuns.has(runId);
+  return entry && entry.db === ports.db && entry.workspaceId === workspaceId && entry.runId === runId && !entry.closed && !entry.claimed
+    ? entry.request.question : null;
 }
-const alreadyClosed = (entry: Pending) => entry.closed;
 type RunIdentity = { id: string; workspaceId: string; sessionId: string | null; deadlineAt: Date | null; token?: string };
 type ToolResult = { result: Json };
 type AskToolQuestion = (input: Parameters<ProviderEvents["question"]>[0], deadline: number) => Promise<ProviderAnswer>;
@@ -51,10 +53,13 @@ export function withToolConfirmation(ports: StewardPorts, runId: string, key: st
 
 function prepareQuestion(run: RunIdentity, raw: Parameters<ProviderEvents["question"]>[0],
   source: ProviderInteraction["source"], deadline: number, now: StewardPorts["now"]) {
-  const input = source === "tool-confirmation" ? raw : parseInput(providerQuestionSchema, raw);
-  const safe = safeProviderQuestion(input, [run.token ?? ""]);
-  if (!safe) throw new StewardError("invalid", "Sensitive request context cannot be approved here");
-  const at = now(), expires = new Date(Math.min(run.deadlineAt?.getTime() ?? Infinity, deadline, at.getTime() + input.timeoutMs));
+  const token = run.token;
+  const safe = source === "tool-confirmation" ? safeProviderQuestion(raw, [token ?? ""]) : parseInput(providerQuestionSchema, raw);
+  if (!safe || (token && [safe.title, safe.message, safe.prefill, ...safe.options].some(text => text?.includes(token)))) {
+    throw new StewardError("invalid", "Sensitive request context cannot be approved here");
+  }
+  const at = now();
+  const expires = new Date(Math.min(run.deadlineAt?.getTime() ?? Date.UTC(9999, 11, 31), deadline, at.getTime() + (safe.timeoutMs ?? Infinity)));
   if (expires <= at) throw new StewardError("conflict", "Provider interaction expired");
   const request = providerInteractionSchema.parse({ id: randomUUID(), runId: run.id, sessionId: run.sessionId, question: safe,
     createdAt: at.toISOString(), expiresAt: expires.toISOString(), status: "pending", ...(source ? { source } : {}) });
@@ -75,12 +80,9 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
     catch (error) { observerFailure ??= error; }
   }
   const owned = new Set<string>();
-  function checkQuestionCapacity(signal?: AbortSignal) {
-    if (closed || signal?.aborted) throw new StewardError("conflict", "Provider interaction is closed or cancelled");
-    if (owned.size >= 3) throw new StewardError("conflict", "Provider interaction has 3 pending questions; wait for an answer");
-  }
   async function question(raw: Parameters<ProviderEvents["question"]>[0], signal?: AbortSignal, source?: ProviderInteraction["source"], deadline = Infinity): Promise<ProviderAnswer> {
-    checkQuestionCapacity(signal);
+    const cancelled = () => closed || signal?.aborted;
+    if (cancelled()) throw new StewardError("conflict", "Provider interaction is closed or cancelled");
     const { at, expires, request, safe } = prepareQuestion(run, raw, source, deadline, now);
     const noticeKey = `provider-input:${run.id}:${request.id}`;
     let resolve!: (value: ProviderAnswer) => void;
@@ -90,7 +92,7 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
       entry.closed = true; clearTimeout(timer); signal?.removeEventListener("abort", abort);
       try {
         await db.$transaction(async tx => {
-          await providerReceipt(tx, run.workspaceId, request.id, status, now());
+          await providerReceipt(tx, request.id, status, now());
           await withdrawNotice(tx, ports, run.workspaceId, noticeKey);
         });
         request.status = status;
@@ -100,14 +102,20 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
           component: "provider-channel", event: "drain_calls.failed", workspaceId: run.workspaceId, error: String(error).slice(0, 2000) })));
       } catch (error) { resolve({ decision: "cancel" }); throw error; }
       finally { pending.delete(request.id); owned.delete(request.id); }
-      resolve(signal?.aborted || closed || now() >= expires ? { decision: "cancel" } : value);
+      resolve(signal?.aborted || closed || source === "tool-confirmation" && now() >= expires ? { decision: "cancel" } : value);
     } };
     const abort = () => { void entry.settle({ decision: "cancel" }, now() >= expires ? "expired" : "interrupted").catch(error => console.error(JSON.stringify({
       component: "provider-channel", event: "interaction.settle_failed", runId: run.id, requestId: request.id, status: "interrupted",
       error: String(error).slice(0, 2000) }))); };
-    const timer = setTimeout(() => { void entry.settle({ decision: "cancel" }, "expired").catch(error => console.error(JSON.stringify({
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      const remaining = expires.getTime() - now().getTime();
+      if (remaining > 0) { timer = setTimeout(schedule, Math.min(remaining, 2_147_483_647)); return; }
+      void entry.settle({ decision: "cancel" }, "expired").catch(error => console.error(JSON.stringify({
       component: "provider-channel", event: "interaction.settle_failed", runId: run.id, requestId: request.id, status: "expired",
-      error: String(error).slice(0, 2000) }))); }, expires.getTime() - at.getTime());
+      error: String(error).slice(0, 2000) })));
+    };
+    if (safe.timeoutMs || run.deadlineAt || Number.isFinite(deadline)) schedule();
     pending.set(request.id, entry); owned.add(request.id);
     signal?.addEventListener("abort", abort, { once: true });
     try {
@@ -120,7 +128,7 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
       });
       wakeRunReaders(run.id);
       if (!entry.closed) await observe(request);
-      if (signal?.aborted || closed) abort();
+      if (cancelled()) abort();
       void drainCalls(ports, run.workspaceId).catch(error => console.error(JSON.stringify({ component: "provider-channel",
         event: "drain_calls.failed", workspaceId: run.workspaceId, error: String(error).slice(0, 2000) })));
       return await answer;
@@ -135,8 +143,11 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
       const value = parseInput(providerOutputSchema, raw);
       if (value.sequence <= outputSequence) return;
       if (value.sequence !== outputSequence + 1) throw new StewardError("conflict", "Provider output sequence has a gap");
-      write("output", { ...value, text: providerText(value.text, [run.token ?? ""], 24_000, true) });
+      write("output", { ...value, text: providerText(value.text, [run.token ?? ""], value.text.length, true) });
       outputSequence = value.sequence;
+    },
+    async session(value) {
+      if (!closed) await write('session', maskProviderPayload(value, [run.token ?? ''], Number.MAX_SAFE_INTEGER));
     },
     async raw(value) { if (!closed) await write("raw", safeProviderPayload(value, [run.token ?? ""])); },
     async progress(raw) {
@@ -151,7 +162,7 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
     async resources(raw) {
       if (closed) return;
       const value = parseInput(providerResourcesSchema, raw);
-      value.skills = value.skills.map(skill => providerText(skill, [run.token ?? ""], 100));
+      value.skills = value.skills.map(skill => providerText(skill, [run.token ?? ""], skill.length));
       await write("resources", value);
     },
     question,
@@ -171,12 +182,20 @@ export function createProviderChannel(ports: StewardPorts, run: RunIdentity, onI
 /** Validate the real live question using F's transaction, before consuming its command key. */
 export async function validateExecutionAnswer(ports: StewardPorts, tx: Prisma.TransactionClient, input: { workspaceId: string;
   runId: string; requestId: string; answer: ProviderAnswer }): Promise<void> {
+  const target = pending.get(input.requestId);
+  if (target && target.request.source !== "tool-confirmation") {
+    if (target.db !== ports.db || target.workspaceId !== input.workspaceId || target.runId !== input.runId) {
+      throw new StewardError("not_found", "Provider interaction not found");
+    }
+    assertPending(target, input.workspaceId, ports.db, ports.now());
+    return;
+  }
   const row = await tx.runInteraction.findFirst({ where: { id: input.requestId, runId: input.runId, run: { workspaceId: input.workspaceId } } });
   if (!row) throw new StewardError("not_found", "Provider interaction not found");
   const request = parseInput(providerInteractionSchema, row.request), entry = pending.get(input.requestId);
   assertPending(entry, input.workspaceId, ports.db, ports.now());
   if (entry.runId !== input.runId || request.runId !== input.runId) throw new StewardError("conflict", "Provider interaction belongs to another run");
-  if (!validProviderAnswer(entry.request.question, input.answer)) throw new StewardError("invalid", "Answer does not match question");
+  if (entry.request.source === "tool-confirmation" && !validProviderAnswer(entry.request.question, input.answer)) throw new StewardError("invalid", "Answer does not match question");
   if (row.status !== "pending") throw new StewardError("conflict", "Provider interaction already resolved");
 }
 
@@ -188,25 +207,33 @@ export function createProviderControl(ports: StewardPorts, workspaceId: string) 
     if (!providerRunActive(run, liveRuns.has(id), now())) throw new StewardError("conflict", "Run is no longer active");
     return run;
   }
+  function pendingQuestion(id: string) {
+    const target = pending.get(id);
+    return target && target.db === db && target.workspaceId === workspaceId && target.request.source !== "tool-confirmation" ? target : undefined;
+  }
   const cancel = (id: string) => cancelProviderRun(ports, workspaceId, id);
   return {
     list: (sessionId?: string, ids?: string[]) => providerRuns({ db, workspaceId, now }, { sessionId, ids }, id => liveRuns.has(id),
-      id => pending.has(id), id => {
-      const entry = pending.get(id);
-      return entry && entry.db === db && entry.workspaceId === workspaceId ? entry.request.question : null;
-    }),
+      (runId, id) => liveProviderQuestion(ports, workspaceId, runId, id)),
     async answer(id: string, raw: unknown) {
+      const target = pendingQuestion(id);
+      if (target) {
+        const value = parseInput(providerAnswerSchema, raw);
+        assertPending(target, workspaceId, db, now());
+        target.claimed = true;
+        await target.settle(value, value.decision === "cancel" ? "cancelled" : "answered");
+        return { ok: true as const };
+      }
       const row = await db.runInteraction.findFirst({ where: { id, run: { workspaceId } } });
       if (!row) throw new StewardError("not_found", "Provider interaction not found");
       const request = parseInput(providerInteractionSchema, row.request), entry = pending.get(id);
       const answer = parseInput(providerAnswerSchema, raw);
-      if (!validProviderAnswer(request.question, answer)) throw new StewardError("invalid", "Answer does not match question");
+      if (request.source === "tool-confirmation" && !validProviderAnswer(request.question, answer)) throw new StewardError("invalid", "Answer does not match question");
       assertPending(entry, workspaceId, db, now());
       entry.claimed = true;
       try {
         const run = await activeRun(request.runId);
-        if (run.cancelRequestedAt || row.status !== "pending" || alreadyClosed(entry)) throw new StewardError("conflict",
-          "Provider interaction already resolved");
+        if (run.cancelRequestedAt || row.status !== "pending" || entry.closed) throw new StewardError("conflict", "Provider interaction already resolved");
         await entry.settle(answer, answer.decision === "cancel" ? "cancelled" : "answered");
         return { ok: true as const };
       } catch (error) { entry.claimed = false; throw error; }

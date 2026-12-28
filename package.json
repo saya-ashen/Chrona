@@ -1,6 +1,6 @@
 {
   "name": "@chrona-org/cli",
-  "version": "0.4.0-rc.1",
+  "version": "0.4.0-rc.2",
   "private": true,
   "description": "Chrona kernel, host, CLI and application SDK",
   "license": "MIT",
@@ -76,7 +76,7 @@
     "deepmerge-ts": "8.0.0",
     "effect": "3.22.1",
     "fast-uri": "3.1.7",
-    "mysql2": "3.22.0"
+    "mysql2": "3.25.0"
   },
   "ignoreScripts": [],
   "trustedDependencies": [

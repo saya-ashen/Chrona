@@ -1,9 +1,11 @@
 import { z } from "zod";
+import { stringConstraints } from "./module-input";
 
 const jsonType = z.enum(["object", "array", "string", "number", "integer", "boolean", "null"]);
 /** Deliberately the same structural subset supported by generated call types; no refs or executable extensions. */
 const shape: z.ZodType = z.lazy(() => z.object({
   type: z.union([jsonType, z.array(jsonType).min(1)]).optional(),
+  ...stringConstraints,
   title: z.string().optional(), description: z.string().optional(),
   properties: z.record(z.string(), shape).optional(),
   required: z.array(z.string()).optional(),

@@ -14,11 +14,18 @@ export function isModuleMaterialPath(path: string): boolean {
     && !["node_modules", ".venv", ".chrona"].includes(parts[0]!);
 }
 const moduleMaterialPathSchema = z.string().refine(isModuleMaterialPath, "Invalid module material path");
-const moduleArtifactSchema = z.object({
+const displayText = (limit: number) => z.string().max(limit).refine(value => value.trim().length > 0);
+export const moduleMetadataSchema = z.strictObject({
+  schema: z.literal(1), title: displayText(80), titleZh: displayText(80), description: displayText(160), descriptionEn: displayText(160),
+  category: displayText(60), categoryZh: displayText(60), icon: z.string().regex(/^[a-z][a-z0-9-]{1,40}$/).optional(),
+});
+export type ModuleMetadata = z.infer<typeof moduleMetadataSchema>;
+export const moduleArtifactSchema = z.object({
   path: moduleMaterialPathSchema,
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
   executable: z.boolean().optional(),
 }).strict();
+export type ModuleArtifact = z.infer<typeof moduleArtifactSchema>;
 /** Build provenance describes the submitted bytes; it is not proof of reproducibility. */
 export const moduleMaterialSchema = z.object({
   schema: z.literal(1),

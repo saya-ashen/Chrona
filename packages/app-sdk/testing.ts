@@ -8,7 +8,7 @@ import { join } from "node:path";
 import type { Trigger, CallOptions, CallState } from "./sdk";
 
 type Call = { id: string; method: string; params: Record<string, unknown> };
-type Event = { trigger: Trigger; now: string; params: Record<string, string | number | boolean> };
+type Event = { trigger: Trigger; now: string; params: import("./sdk").ModuleParams };
 type Reply = { id: string; result?: { result?: unknown }; error?: string };
 /** The directories the module under test sees (same variables as `chrona.paths`). */
 export const paths = { module: process.env.CHRONA_MODULE ?? process.cwd(), data: process.env.CHRONA_DATA ?? "/data", content: process.env.CHRONA_CONTENT ?? "/content" };
@@ -54,7 +54,7 @@ async function callReply(call: Call, { stubs, manifest, receipts, completions, b
   const address = call.params.target as string | { moduleId: string; tool: string };
   const target = boundTarget(address, bindings), args = (call.params.args ?? {}) as Record<string, unknown>;
   // Match the host before either Agent fixtures or caller stubs can hide an invalid mode.
-  if (call.params.mode === "async" && ["agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover"].some(name => name === address)) return { error: { code: "invalid", message: `${address} is called synchronously (its arguments are never stored)` } };
+  if (call.params.mode === "async" && ["agent.skill-set", "agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover"].some(name => name === address)) return { error: { code: "invalid", message: `${address} is called synchronously (its arguments are never stored)` } };
   if (typeof address === "string" && target.startsWith("agent.") && !findStub(stubs, target)) {
     const result = await agentReply(target, args, completions, call.params.key);
     if (result) return result;
@@ -76,7 +76,7 @@ async function callReply(call: Call, { stubs, manifest, receipts, completions, b
  * `stubs.secret` also supplies secrets.get.
  */
 export async function startModule(entry: string | ExplicitModuleEntry, { stubs = {}, self }: { stubs?: Record<string, Stub>; self?: typeof import("./sdk").chrona.self } = {}) {
-  const manifest = JSON.parse(await readFile(join(process.env.CHRONA_MODULE ?? process.cwd(), "module.json"), "utf8")) as { name?: string; effects: string[]; uses?: string[]; secrets?: (string | { name: string })[] };
+  const manifest = JSON.parse(await readFile(join(process.env.CHRONA_MODULE ?? process.cwd(), "module.json"), "utf8")) as { name?: string; storage?: unknown; effects: string[]; uses?: string[]; secrets?: (string | { name: string })[] };
   const bindings = initialBindings(manifest.uses, Object.keys(stubs), manifest.name);
   const calls: Call[] = [], receipts = new Map<string, CallState>(), completions = new Map<string, unknown>();
   const state = { stubs, manifest, receipts, completions, bindings };
@@ -114,7 +114,7 @@ export async function startModule(entry: string | ExplicitModuleEntry, { stubs =
   try {
     const env: NodeJS.ProcessEnv = {
       ...process.env, CHRONA_IPC_ENDPOINT: channel.endpoint, CHRONA_IPC_TOKEN: channel.token,
-      CHRONA_MODULE_BINDINGS: JSON.stringify(bindings),
+      CHRONA_MODULE_BINDINGS: JSON.stringify(bindings), CHRONA_RESOURCES: JSON.stringify(manifest.storage ?? {}),
       CHRONA_MODULE_ID: self?.moduleId ?? `test-${manifest.name ?? "module"}`,
       CHRONA_MODULE_NAME: self?.name ?? manifest.name ?? "test-module",
       CHRONA_MODULE_HASH: self?.hash ?? "test-hash",
@@ -177,6 +177,7 @@ export async function startModule(entry: string | ExplicitModuleEntry, { stubs =
 }
 
 async function agentReply(target: string, args: Record<string, unknown>, completions: Map<string, unknown>, key: unknown) {
+  if (target === "agent.skill-set" && Array.isArray(args.skills)) return { result: { output: { count: args.skills.length } } };
   if (target === "agent.run") {
     const runId = `agent.run:${String(key)}`, contextId = String(args.contextId ?? `agent.context:${String(key)}`);
     const run = { runId, contextId, status: "finished", active: false };

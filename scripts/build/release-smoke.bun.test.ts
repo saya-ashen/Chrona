@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { buildTargets, currentBuildTarget } from "./manifest";
 import { writeReleaseIdentity } from "./release-identity";
-import { releaseSmokeEnvironment, smokeRelease } from "./release-smoke";
+import { releasePaths, releaseSmokeEnvironment, smokeRelease } from "./release-smoke";
+
+test("[REL-002] Windows checks use the standalone kernel, not the manager directory", () => {
+  expect(releasePaths("windows-x64", "dist/releases").binaryPath)
+    .toBe(resolve("dist/releases/chrona-windows-x64-kernel/chrona-kernel.exe"));
+});
 
 test("release smoke isolates configuration, database and inherited application credentials", () => {
   const env = releaseSmokeEnvironment("/tmp/smoke/data", "/tmp/smoke/config", {
@@ -18,10 +23,10 @@ test("release smoke isolates configuration, database and inherited application c
     CHRONA_SDK: "/must-not-use-source-sdk",
     MODEL_API_KEY: "inherited-model-key",
   });
-  expect(env.CHRONA_CONFIG_FILE).toBe("/tmp/smoke/config/config.json");
+  expect(env.CHRONA_CONFIG_FILE).toBe(join("/tmp/smoke/config", "config.json"));
   expect(env.API_KEY).toBeTruthy();
   expect(env.API_KEY).not.toBe("inherited-test-key");
-  expect(env.DATABASE_URL).toBe("file:/tmp/smoke/data/chrona.db");
+  expect(env.DATABASE_URL).toBe(`file:${join("/tmp/smoke/data", "chrona.db")}`);
   expect(env.PATH).toBe("/usr/bin");
   expect(env.HOME).toBe("/tmp/smoke/config");
   expect(env.USERPROFILE).toBe("/tmp/smoke/config");
@@ -34,7 +39,7 @@ test("release smoke rejects a changed or missing binary at the manifest path", a
   const releaseRoot = await mkdtemp(join(tmpdir(), "chrona-release-preflight-"));
   const target = currentBuildTarget();
   const { releaseName, binaryName, executable } = buildTargets[target];
-  const release = join(releaseRoot, releaseName);
+  const release = join(releaseRoot, releaseName + "-kernel");
   const binary = join(release, binaryName);
   const sourceRoot = resolve(import.meta.dirname, "../..");
   try {

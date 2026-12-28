@@ -1,4 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { installTestModuleVersion } from "./__testing__/module-release-test-fixture";
 import { testDb } from "./__testing__/test-db";
 import { KERNEL_MODULE_NAMES, moduleManifestSchema } from "@chrona/contracts/steward";
 import { registerSystemModules } from "./system/system-modules";
@@ -11,14 +15,15 @@ import type { StewardPorts } from "./ports";
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const close of cleanups.splice(0)) await close(); });
 async function fixture() {
-  const db = testDb({ injectedAgent: false }); cleanups.push(() => db.$disconnect());
+  const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp(join(tmpdir(), "chrona-minimization-"));
+  cleanups.push(async () => { await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); });
   const workspaceId = (await db.workspace.create({ data: { name: "minimization-boundaries" } })).id;
-  const ports: StewardPorts = { db, dataDir: "/unused", now: () => new Date("2026-11-08T12:00:00Z"), publicUrl: null };
+  const ports: StewardPorts = { db, dataDir, now: () => new Date("2026-11-08T12:00:00Z"), publicUrl: null };
   async function app(name: string, extra: Record<string, unknown> = {}) {
     const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, tests: ["test.ts"], effects: [], ...extra });
-    const row = await db.module.create({ data: { workspaceId, name, activeHash: "approved" } });
-    await db.moduleVersion.create({ data: { moduleId: row.id, hash: "approved", status: "approved", manifest, intent: {}, source: "", report: {} } });
-    return { kind: "module" as const, module: name, moduleId: row.id, hash: "approved" };
+    const row = await db.module.create({ data: { workspaceId, name } });
+    const hash = await installTestModuleVersion(ports, row, manifest);
+    return { kind: "module" as const, module: name, moduleId: row.id, hash };
   }
   return { db, workspaceId, ports, app };
 }

@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readdir, rename, rm, rmdir } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, rmdir } from "node:fs/promises";
 import { join, parse, relative, resolve, sep } from "node:path";
-import { MODULE_SOURCE_MAX_BYTES, MODULE_SOURCE_MAX_FILES } from "../../../contracts/src/steward/module-material";
+
 import { StewardError } from "../errors";
 import { publishDirectory } from "./module-publication";
 
@@ -37,6 +37,7 @@ const changed = () => new StewardError("conflict", "Module material changed duri
 
 /** Detect edits to selected files or replacement of their parent paths during a material read. */
 export class ModuleSnapshot {
+  constructor(readonly authorDelivery = false) {}
   private checks = new Map<string, () => Promise<boolean>>();
   remember(path: string, stat: BigIntStats, compare = unchanged, key = path) {
     if (!this.checks.has(key)) this.checks.set(key, async () => compare(stat, await stats(path)));
@@ -94,6 +95,14 @@ export class ModuleDirectory {
   }
   async entries() {
     if (this.snapshot) this.snapshot.remember(this.path, await stats(this.path), unchanged, `${this.path}/.`);
+    if (this.snapshot?.authorDelivery) {
+      const handle = await open(this.path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+      try {
+        const pinned = `/proc/self/fd/${handle.fd}`;
+        if (await realpath(pinned) !== this.path) throw unsafe();
+        return await readdir(pinned, { withFileTypes: true });
+      } finally { await handle.close(); }
+    }
     return readdir(this.path, { withFileTypes: true });
   }
   async removeEmptyDirectory(name: string) {
@@ -124,6 +133,13 @@ export class ModuleDirectory {
       } else if (!entry.isFile() || !paths.has(path)) throw new StewardError("conflict", "Installed material contains undeclared files");
     }
   }
+  private async checkOpenedFile(file: Awaited<ReturnType<typeof open>>, target: string, before: BigIntStats) {
+    const start = await file.stat({ bigint: true });
+    if (!start.isFile() || !sameEntry(before, start)) throw unsafe();
+    // Check the opened object before reading: O_NOFOLLOW only guards the last component.
+    if (this.snapshot?.authorDelivery && (start.nlink !== 1n || await realpath(`/proc/self/fd/${file.fd}`) !== target)) throw unsafe();
+    return start;
+  }
   async read(path: string, limit: number): Promise<ModuleFile> {
     const parts = validatePath(path), name = parts.pop()!;
     const directory = parts.length ? await this.directory(parts.join("/")) : this;
@@ -136,8 +152,7 @@ export class ModuleDirectory {
       throw error;
     });
     try {
-      const start = await file.stat({ bigint: true });
-      if (!start.isFile() || !sameEntry(before, start)) throw unsafe();
+      const start = await this.checkOpenedFile(file, target, before);
       const bytes = await readBoundedBytes(file, start.size, limit);
       const end = await file.stat({ bigint: true }), current = await stats(target);
       if (BigInt(bytes.length) !== start.size || !unchanged(start, end) || !unchanged(start, current)) throw changed();
@@ -155,6 +170,15 @@ export class ModuleDirectory {
       await syncDirectory(path);
       await this.publish(temporary, name);
     } finally { await rm(path, { recursive: true, force: true }); }
+  }
+  async replace(name: string, bytes: Uint8Array) {
+    if (validatePath(name).length !== 1) throw unsafe();
+    const path = ".progress-" + randomUUID();
+    try {
+      await this.write({ path, bytes }, 0o600);
+      await rename(join(this.path, path), join(this.path, name));
+      await syncDirectory(this.path);
+    } finally { await rm(join(this.path, path), { force: true }); }
   }
   async write(file: ModuleFile, mode = file.executable ? 0o755 : 0o644) {
     if (windows && file.executable) throw new StewardError("invalid", "Windows module materials cannot require POSIX executable bits");
@@ -191,28 +215,6 @@ export async function openModuleDirectory(root: string, path?: string, create = 
 
 /** Installed by Chrona, never submitted, hashed or shown in source diffs. */
 export const INSTALLED_DIRS = new Set(["node_modules", ".venv", ".chrona"]);
-export async function snapshotModule(root: string, path: string): Promise<ModuleFile[]> {
-  const snapshot = new ModuleSnapshot();
-  const directory = await openModuleDirectory(root, path, false, snapshot), files: ModuleFile[] = [];
-  let total = 0;
-  async function walk(dir: ModuleDirectory, prefix: string): Promise<void> {
-    for (const entry of await dir.entries()) {
-      if (!prefix && (entry.name === ".git" || INSTALLED_DIRS.has(entry.name))) continue;
-      validatePath(entry.name);
-      const relative = prefix + entry.name;
-      if (entry.isDirectory()) await walk(await dir.directory(entry.name), relative + "/");
-      else {
-        if (files.length >= MODULE_SOURCE_MAX_FILES) throw new StewardError("invalid", "Module exceeds file limits");
-        const file = await dir.read(entry.name, MODULE_SOURCE_MAX_BYTES - total);
-        total += file.bytes.byteLength;
-        files.push({ ...file, path: relative });
-      }
-    }
-  }
-  await walk(directory, "");
-  await snapshot.verify();
-  return files.sort((a, b) => a.path.localeCompare(b.path));
-}
 
 /** Write the complete export before rechecking authority and publishing it. */
 export async function publishModuleCheckout(root: string, path: string, files: ModuleFile[], authorize: () => Promise<unknown>) {

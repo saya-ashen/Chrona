@@ -37,7 +37,7 @@ function retainedReceipt(output: Prisma.JsonValue, sensitive: boolean) {
 
 /** The target identity was frozen before delivery, not inferred from a same-name current app. */
 export function appendRunToolResultIn(tx: Prisma.TransactionClient, row: { id: string; runId: string | null; target: string; tool: string;
-  targetModuleId: string | null; targetHash: string | null; targetContractHash: string | null; status: string; output: Prisma.JsonValue },
+  targetModuleId: string | null; targetHash: string | null; status: string; output: Prisma.JsonValue },
   at: Date, sensitive: boolean) {
   if (!row.runId || !row.targetModuleId || !row.targetHash) return;
   const result = retainedToolOutput(row.output, sensitive);

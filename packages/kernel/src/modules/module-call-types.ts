@@ -1,6 +1,7 @@
 import type { z } from "zod";
 import type { callerSchema, ModuleManifest } from "@chrona/contracts/steward";
 
+export type Invocation = Awaited<ReturnType<import("../ports").StewardPorts["db"]["moduleInvocation"]["findFirstOrThrow"]>>;
 export type Caller = z.infer<typeof callerSchema>;
 /** A JSON value as the contract carries it. */
 export type Json = z.output<ReturnType<typeof z.json>>;

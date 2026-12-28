@@ -3,12 +3,13 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { moduleManifestSchema, type AgentProviderRegistration } from "@chrona/contracts/steward";
-import { executeContextCommand, type ContextCommand } from "../agent/agent-context-admission";
+import { executeContextCommand } from "../agent/agent-context-admission";
 import { selectContextTools } from "../agent/agent-context-tools";
 import { registerAgentProvider, type ProviderBinding } from "../agent/agent-provider";
 import { assertExecutionModuleIdle } from "./execution-module-guard";
 import type { StewardPorts } from "../ports";
 import { createRuns } from "./runs";
+import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
 import { testDb } from "../__testing__/test-db";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -21,10 +22,10 @@ async function fixture() {
   const workspaceId = (await db.workspace.create({ data: { name: "provider drain" } })).id;
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date("2026-11-13T00:00:00Z") };
   async function install(name: string, tools: unknown[] = []) {
-    const module = await db.module.create({ data: { workspaceId, name, status: "active", activeHash: `${name}-v1` } });
+    const module = await db.module.create({ data: { workspaceId, name, status: "active" } });
     const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", tests: ["test.ts"], effects: [], uses: tools.length ? ["agent.register"] : [], keepAlive: true, tools });
-    await db.moduleVersion.create({ data: { moduleId: module.id, hash: module.activeHash!, manifest, source: "user", status: "approved", intent: {}, report: {} } });
-    return module;
+    const activeHash = await installTestModuleVersion(ports, module, manifest);
+    return { ...module, activeHash };
   }
   async function provider(name: string, id = name) {
     const declaration: AgentProviderRegistration = {
@@ -40,8 +41,8 @@ async function fixture() {
   const caller = await install("caller");
   const principal = { workspaceId, ownerId: "owner", caller: { kind: "module" as const, moduleId: caller.id, hash: caller.activeHash! } };
   const selection = await selectContextTools(ports, principal, []);
-  function command(name: string, args: Record<string, unknown>, settle = false) {
-    return db.$transaction(tx => executeContextCommand(ports, tx, { principal, name, args, settle } satisfies ContextCommand));
+  function native(args: Record<string, unknown>, settle = false) {
+    return db.$transaction(tx => executeContextCommand(ports, tx, { principal, name: "native", args, settle }));
   }
   const runs = createRuns(ports, workspaceId);
   async function run(binding: ProviderBinding) {
@@ -60,7 +61,7 @@ async function fixture() {
     expect(await db.run.findUniqueOrThrow({ where: { id: runId } })).toMatchObject({ status: "finished", stopStatus: "confirmed" });
   }
   const idle = (moduleId: string) => db.$transaction(tx => assertExecutionModuleIdle(tx, moduleId));
-  return { db, workspaceId, caller, principal, provider, command, run, finish, idle };
+  return { db, workspaceId, caller, principal, provider, native, run, finish, idle };
 }
 
 test("unsettled native admission blocks the bound provider after confirmed stop until exact settlement during drain", async () => {
@@ -69,7 +70,7 @@ test("unsettled native admission blocks the bound provider after confirmed stop 
   await f.finish(unrelatedRunId);
   const runId = await f.run(bound.binding);
   const args = { runId, requestKey: "native-unknown", request: { operationId: unrelatedRunId, runId: unrelatedRunId, providerId: unrelated.binding.providerId, moduleId: unrelated.module.id, hash: unrelated.binding.hash } };
-  expect(await f.command("native", args)).toMatchObject({ duplicate: false, output: { perform: true, operationId: runId } });
+  expect(await f.native(args)).toMatchObject({ duplicate: false, output: { perform: true, operationId: runId } });
   await f.finish(runId);
   expect(await f.db.agentCommand.findFirstOrThrow({ where: { operation: "native" } })).toMatchObject({ settled: false, moduleId: f.caller.id, hash: f.principal.caller.hash });
 
@@ -82,9 +83,9 @@ test("unsettled native admission blocks the bound provider after confirmed stop 
   await f.idle(replacement.module.id);
 
   await f.db.module.updateMany({ where: { id: { in: [f.caller.id, bound.module.id] } }, data: { executionFenceAt: new Date() } });
-  await expect(f.command("native", args)).rejects.toMatchObject({ code: "unknown" });
+  await expect(f.native(args)).rejects.toMatchObject({ code: "unknown" });
   await expect(f.idle(bound.module.id)).rejects.toMatchObject({ code: "conflict" });
-  await f.command("native", args, true);
+  await f.native(args, true);
   expect(await f.db.agentCommand.findFirstOrThrow({ where: { operation: "native" } })).toMatchObject({ settled: true });
   await f.idle(f.caller.id);
   await f.idle(bound.module.id);
@@ -92,7 +93,7 @@ test("unsettled native admission blocks the bound provider after confirmed stop 
 
 test("provider drain attributes a command only to the exact admitted caller version and workspace", async () => {
   const f = await fixture(), bound = await f.provider("bound"), runId = await f.run(bound.binding);
-  await f.command("native", { runId, requestKey: "native-unknown", request: {} });
+  await f.native({ runId, requestKey: "native-unknown", request: {} });
   await f.finish(runId);
   const receipt = await f.db.agentCommand.findFirstOrThrow({ where: { operation: "native" } });
   const foreignWorkspace = await f.db.workspace.create({ data: { name: "other workspace" } });

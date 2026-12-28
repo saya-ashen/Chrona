@@ -30,7 +30,7 @@ export function scenarioTool(name: string, properties: ModuleTool["parameters"][
 }
 
 export const scenarioProviderId = "scenario-provider";
-export const scenarioProviderManifest = moduleManifestSchema.parse({ ...testProviderManifest, name: scenarioProviderId, activated: true,
+export const scenarioProviderManifest = moduleManifestSchema.parse({ ...testProviderManifest, name: scenarioProviderId, register: true,
   uses: [...testProviderManifest.uses, "tool-delegation.invoke"],
   tools: testProviderManifest.tools.filter(tool => !["transcript", "complete"].includes(tool.name)),
 });
@@ -58,7 +58,7 @@ async function run(args, operation) {
   }
   await emit(args, { kind: "settled", operationId: args.operationId, outcome: operation.outcome });
 }
-on("activated", async () => { await chrona.call("agent.register", ${JSON.stringify(providerDeclaration)}); });
+on("register", async () => { await chrona.call("agent.register", ${JSON.stringify(providerDeclaration)}); });
 on("tool", ({ id, args }) => {
   if (id === "health") return { result: { name: "Scenario Provider", available: true, sandboxed: false, error: null, supportsRunModel: false, complete: false } };
   const { operationId } = args;

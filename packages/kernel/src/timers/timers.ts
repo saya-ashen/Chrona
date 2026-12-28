@@ -12,7 +12,7 @@ import { diagnosticText } from "../modules/module-diagnostics";
 import { withTimerLock } from "./timer-lock";
 import { apiPage } from "../api-page";
 
-import { storedTimerRule as storedRule, nextTimerAt, wakeAllowance, dispatchTimer, recoverTimers, removeObsoleteTimers, settleTimerSchedule } from "./timer-delivery";
+import { storedTimerRule as storedRule, nextTimerAt, wakeAllowance, dispatchTimer, recoverTimers, settleTimerSchedule } from "./timer-delivery";
 const timerIdentity = (workspaceId: string, moduleId: string,
   id: string) => `timer:${createHash("sha256").update(JSON.stringify([workspaceId, moduleId, id])).digest("hex")}`;
 async function owner(db: Prisma.TransactionClient, workspaceId: string, caller: Caller) {
@@ -30,9 +30,10 @@ const view = (row: { timerId: string; rule: Prisma.JsonValue; status: string; ne
     lastResult: row.lastResult };
 };
 async function listTimers(tx: Prisma.TransactionClient, workspaceId: string, moduleId: string, hash: string, args: Record<string, unknown>) {
-  await removeObsoleteTimers(tx, workspaceId, moduleId, hash);
-  const rows = await tx.timer.findMany({ where: { workspaceId, moduleId, status: { not: "retiring" } } });
-  return apiPage(rows.map(row => view(row)), args, `timers:${workspaceId}:${moduleId}`, row => row.id);
+  const rows = await tx.timer.findMany({ where: { workspaceId, moduleId, status: { notIn: ["retiring", "stale"] } },
+    select: { timerId: true, rule: true, status: true, nextAt: true, lastResult: true } });
+  const visible = rows.filter(row => row.status === "unknown" || storedRule.parse(row.rule).hash === hash);
+  return apiPage(visible.map(view), args, `timers:${workspaceId}:${moduleId}`, row => row.id);
 }
 function retainTimer(row: Parameters<typeof view>[0] & { payload: Prisma.JsonValue }, hash: string, input: z.infer<typeof timerSetInput>, keyed: boolean) {
   if (["retiring", "cancelling"].includes(row.status)) throw new CallError("conflict", "Previous timer delivery is still settling");
@@ -57,19 +58,24 @@ async function setTimer(tx: Prisma.TransactionClient, module: { id: string; work
   const workspace = await tx.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
   const wake = timerWakeSettings(workspace.settings);
   const nextAt = firstWake(input.schedule, now, wake.minIntervalMs);
-  if (!existing && await tx.timer.count({ where: { workspaceId, moduleId } }) >= 100) throw new CallError("conflict",
-    "An application may hold at most 100 timers");
+  // Prisma rebuilds JSON objects on input, losing own __proto__ members.
+  const serialized = JSON.stringify(input.payload ?? null);
+  const literal = serialized.includes('"__proto__":');
   const data = { rule: { revision: randomUUID(), hash: activeHash!, schedule: input.schedule },
-    payload: input.payload ?? Prisma.JsonNull, status: "active", nextAt, lastResult: null };
+    payload: literal ? Prisma.JsonNull : input.payload ?? Prisma.JsonNull, status: "active", nextAt, lastResult: null };
   const row = await tx.timer.upsert({ where: { id }, create: { id, workspaceId, moduleId, timerId: input.id, ...data }, update: data });
+  if (literal) await tx.$executeRaw`UPDATE "Timer" SET payload = ${serialized} WHERE id = ${id}`;
   return view(row);
 }
 export async function timerTool(ports: StewardPorts, workspaceId: string, caller: Caller,
   { name, args, keyed }: { name: string; args: Record<string, unknown>; keyed: boolean }) {
+  if (name === "list") return ports.db.$transaction(async tx => {
+    const module = await owner(tx, workspaceId, caller);
+    return listTimers(tx, workspaceId, module.id, module.activeHash!, args);
+  });
   return withTimerLock(ports, workspaceId, () => ports.db.$transaction(async tx => {
     await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${workspaceId}`;
     const module = await owner(tx, workspaceId, caller);
-    if (name === "list") return listTimers(tx, workspaceId, module.id, module.activeHash!, args);
     if (name === "cancel") {
       const id = timerIdentity(workspaceId, module.id, String(args.id));
       await tx.timer.updateMany({ where: { id, status: { notIn: ["running", "retiring", "cancelling", "unknown"] } },
@@ -98,7 +104,8 @@ async function claimTimer(ports: StewardPorts, workspaceId: string, timerId: str
     const eventId = `timer-event:${createHash("sha256").update(JSON.stringify([row.id, rule.revision, row.nextAt.toISOString()])).digest("hex")}`;
     const nextAt = nextTimerAt(rule.schedule, row.nextAt, now);
     const event: ModuleEvent = { trigger: { kind: "timer", id: row.timerId, timerId: row.timerId, timerRevision: rule.revision, eventId,
-      scheduledAt: row.nextAt.toISOString(), firedAt: now.toISOString(), payload: z.json().parse(row.payload) }, now: now.toISOString(), params: {} };
+      scheduledAt: row.nextAt.toISOString(), firedAt: now.toISOString(),
+      payload: timerSetInput.shape.payload.unwrap().parse(row.payload) }, now: now.toISOString(), params: {} };
     await tx.timer.update({ where: { id: row.id }, data: { nextAt, lastAt: now, status: "running" } });
     await tx.moduleInvocation.upsert({ where: { id: eventId }, create: { id: eventId, workspaceId, caller: "kernel", target: module.name,
       targetIdentity: module.id, targetBound: true, targetModuleId: module.id, targetHash: module.activeHash, tool: "timer", args: {

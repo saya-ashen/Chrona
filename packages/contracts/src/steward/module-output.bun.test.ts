@@ -2,6 +2,12 @@ import { expect, test } from "bun:test";
 import { compileModuleOutput, moduleOutputSchema } from "./module-output";
 import { moduleManifestSchema } from "./index";
 
+test("output validation enforces declared string patterns", () => {
+  const validator = compileModuleOutput(moduleOutputSchema.parse({ type: "string", pattern: "^abc$" }));
+  expect(validator.safeParse("abc").success).toBe(true);
+  expect(validator.safeParse("abcd").success).toBe(false);
+});
+
 test("output contracts compile once and validate nested records and unions", () => {
   const schema = moduleOutputSchema.parse({ type: "object", properties: {
     rows: { type: "array", items: { type: "object", additionalProperties: { anyOf: [{ type: "string" }, { type: "null" }] } } },
@@ -16,7 +22,7 @@ test("output contracts compile once and validate nested records and unions", () 
 test.each([
   { $ref: "https://example.invalid/schema" },
   { type: "object", properties: { nested: { $ref: "#/$defs/x" } } },
-  { type: "string", pattern: ".*" },
+  { type: "string", pattern: "[" },
   { type: "bogus" },
   { anyOf: [] },
   { type: "object", required: ["id"] },

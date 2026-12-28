@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { agentInspectOutput, agentTranscriptPageSchema, clipSubagentProjection, kernelAgentInputs, providerNativeOutput, runtimeTranscriptSchema } from "@chrona/contracts/steward";
+import { agentInspectOutput, agentTranscriptPageSchema, providerTranscriptCursor, clipSubagentProjection, kernelAgentInputs, providerNativeOutput, runtimeTranscriptSchema } from "@chrona/contracts/steward";
 import type { Prisma } from "@chrona/db";
 import { publicSystemTools } from "./tool-contract-declarations";
 import type { SystemModule } from "../modules/module-system-types";
@@ -8,9 +8,10 @@ import { json } from "./shared";
 import { assertApprovedAgentPrincipal } from "../agent/agent-context-admission";
 import { admitContextPrimitive, ownedRun, view, type ModulePrincipal } from "../agent/agent-context";
 import { assertAgentInterruptPrincipal } from "../agent/agent-context-admission";
+import { continuationContext, readableRun } from "../agent/agent-context-state";
 import { contextInteractions } from "../agent/agent-context-read";
 import { recoverAgentRun } from "../agent/agent-run-recovery";
-import { callProviderEndpoint, listAgentProviders, registerAgentProvider, runProviderBinding, providerSnapshot } from "../agent/agent-provider";
+import { callProviderEndpoint, listAgentProviders, pruneAgentProviders, registerAgentProvider, runProviderBinding, providerSnapshot } from "../agent/agent-provider";
 import { maskProviderPayload } from "../agent/agent-provider-redaction";
 import { diagnosticText } from "../modules/module-diagnostics";
 import { watchRunEvents } from "../execution/run-event-wake";
@@ -18,11 +19,14 @@ import { liveRuns } from "../execution/runs";
 import { finishRunFromProviderStatus } from "../agent/agent-provider-finalization";
 import type { StewardPorts } from "../ports";
 import { z } from "zod";
+import { replaceSkills } from "../agent/skills";
 
-const providerTranscriptPage = agentTranscriptPageSchema.extend({ gaps: z.array(z.object({ reason: z.string().max(100) })).max(100) });
+const providerTranscriptPage = agentTranscriptPageSchema.extend({
+  nextCursor: providerTranscriptCursor.nullable(), gaps: z.array(z.object({ reason: z.string().max(100) })).max(100),
+});
 
 function cursorSequence(cursor: string | undefined, runId: string, kind: string) {
-  if (!cursor) return 0;
+  if (cursor === undefined) return 0;
   try {
     const value = JSON.parse(Buffer.from(cursor, "base64url").toString()) as { runId: string; kind: string; sequence: number };
     if (value.runId !== runId || value.kind !== kind || !Number.isSafeInteger(value.sequence) || value.sequence < 0) throw new Error();
@@ -45,10 +49,10 @@ function maskTranscript(items: Transcript, maxBytes: number) {
 
 async function readTranscriptPage(ports: StewardPorts, principal: ModulePrincipal, args: Extract<AgentReadInput, { transcriptPage: unknown }>) {
   await assertApprovedAgentPrincipal(ports.db, principal);
-  const run = await ownedRun(ports.db, principal, args.runId);
+  const run = await readableRun(ports.db, principal, args.runId);
   const { cursor, limit } = args.transcriptPage;
   const prefix = `${run.id}:`;
-  if (cursor && (!cursor.startsWith(prefix) || cursor.length === prefix.length)) {
+  if (cursor && (!cursor.startsWith(prefix) || !providerTranscriptCursor.safeParse(cursor.slice(prefix.length)).success)) {
     throw new CallError("invalid", "Transcript cursor belongs to another Run or view");
   }
   const binding = await runProviderBinding(ports, principal.workspaceId, run.id);
@@ -58,7 +62,7 @@ async function readTranscriptPage(ports: StewardPorts, principal: ModulePrincipa
   });
   const page = providerTranscriptPage.parse(raw);
   const gaps = page.gaps.map(gap => gap.reason);
-  const items = page.items.filter(item => item.kind !== "text" || !item.partial).map(item => {
+  const items = page.items.filter(item => !("partial" in item && item.partial)).map(item => {
     if (item.kind !== "tool") return item;
     const { output: _liveOutput, ...call } = item;
     try { return { ...call, args: JSON.stringify(maskProviderPayload(JSON.parse(item.args), [], 512 * 1024)) }; }
@@ -75,21 +79,23 @@ async function readTranscriptPage(ports: StewardPorts, principal: ModulePrincipa
   }) };
 }
 
-async function read(ports: StewardPorts, principal: ModulePrincipal, args: Exclude<AgentReadInput, { transcriptPage: unknown }>) {
+async function read(ports: StewardPorts, principal: ModulePrincipal, args: Exclude<AgentReadInput, { transcriptPage: unknown } | { contextId: string }>) {
   await assertApprovedAgentPrincipal(ports.db, principal);
   const after = cursorSequence(args.cursor, args.runId, args.view), until = Date.now() + args.waitMs;
   const kind = args.view === "native" ? "raw" : { notIn: args.view === "events" ? ["raw"] : ["raw", "output"] };
+  const lookup = args.view === "native" || args.live ? ownedRun : readableRun;
   let run, rows;
   for (;;) {
     const watch = watchRunEvents(args.runId, Math.max(0, until - Date.now()));
     try {
-      run = await ownedRun(ports.db, principal, args.runId);
+      run = await lookup(ports.db, principal, args.runId);
+      if (after > run.eventSequence) throw new CallError("invalid", "Read cursor is ahead of this Run");
       rows = await ports.db.runEvent.findMany({ where: { runId: run.id, sequence: { gt: after },
         kind }, orderBy: { sequence: "asc" }, take: args.limit });
       if (rows.length || !view(run).active || Date.now() >= until || !await watch.changed) break;
       // Interaction changes can wake an event read without advancing the output cursor.
       if (args.view !== "native") {
-        run = await ownedRun(ports.db, principal, args.runId);
+        run = await lookup(ports.db, principal, args.runId);
         rows = await ports.db.runEvent.findMany({ where: { runId: run.id, sequence: { gt: after }, kind },
           orderBy: { sequence: "asc" }, take: args.limit });
         break;
@@ -108,7 +114,7 @@ async function read(ports: StewardPorts, principal: ModulePrincipal, args: Exclu
         const raw = await callProviderEndpoint(ports, principal.workspaceId, binding, "transcript", { sessionDir: join(ports.dataDir, "sessions", run.sessionId!, ".chrona", "sessions"), limit: args.limit, ...(live ? { runId: run.id } : {}) });
         // A normalized conversation is a collection of messages, not a native RPC reply.
         // Keep its complete bounded transcript below the 32 MiB module transport envelope.
-        const records = runtimeTranscriptSchema.parse(raw).filter(item => item.kind !== "text" || !item.partial || (live && item.id === run.id));
+        const records = runtimeTranscriptSchema.parse(raw).filter(item => !("partial" in item && item.partial) || (live && item.id === run.id));
         transcript = maskTranscript(records.map(item => {
           if (live || item.kind !== "tool" || item.output === undefined) return item;
           const { output: _liveOutput, ...call } = item;
@@ -189,10 +195,27 @@ async function stop(ports: StewardPorts, principal: ModulePrincipal, { runId }: 
   return { ...view(current), stopConfirmed: current.stopStatus === "confirmed" };
 }
 
+async function readContextWorkspace(ports: StewardPorts, principal: ModulePrincipal, contextId: string) {
+  const { workspaceId, caller } = principal;
+  await assertApprovedAgentPrincipal(ports.db, principal);
+  const context = await continuationContext(ports.db, principal, contextId);
+  // The context selects its admitted binding, even if two Runs share a timestamp.
+  const binding = context.cwd && context.providerId && context.providerRevision && await ports.db.agentRunProvider.findFirst({
+    where: { providerId: context.providerId, revision: context.providerRevision,
+      run: { workspaceId, sessionId: context.id, cwd: context.cwd, agentAdmission: { moduleId: caller.moduleId } } },
+    select: { providerId: true, declaration: true },
+  });
+  if (!binding || providerSnapshot(binding.declaration).capabilities.remote)
+    throw new CallError("unavailable", "Local context workspace unavailable");
+  return json({ providerId: binding.providerId, cwd: context.cwd });
+}
+
 export const agent: SystemModule = {
   name: "agent", description: "Registered providers and caller-owned durable Agent Runs.", tools: publicSystemTools.agent,
-  unrecorded: ["register", "providers", "inspect", "run", "read", "write", "stop", "native", "recover"],
+  unrecorded: ["skill-set", "register", "prune", "providers", "inspect", "run", "read", "write", "stop", "native", "recover"],
   async handle({ ports, workspaceId, caller, call, run: scope }, name, raw) {
+    if (name === "skill-set") return json(await replaceSkills(ports, workspaceId, caller, kernelAgentInputs["skill-set"].parse(raw).skills));
+    if (name === "prune") return json(await pruneAgentProviders(ports, workspaceId, caller, kernelAgentInputs.prune.parse(raw).keep));
     if (name === "register") return json(await registerAgentProvider(ports, workspaceId, caller, kernelAgentInputs.register.parse(raw)));
     if (name === "providers") return json(await listAgentProviders(ports, workspaceId, kernelAgentInputs.providers.parse(raw)));
     if (caller.kind !== "module") throw new CallError("forbidden", "Agent Runs require their actual module caller");
@@ -200,13 +223,14 @@ export const agent: SystemModule = {
     if (name === "inspect") return json(await inspect(ports, principal, kernelAgentInputs.inspect.parse(raw)));
     if (name === "read") {
       const args = kernelAgentInputs.read.parse(raw);
+      if ("contextId" in args) return readContextWorkspace(ports, principal, args.contextId);
       return json(await ("transcriptPage" in args ? readTranscriptPage(ports, principal, args) : read(ports, principal, args)));
     }
     if (name === "recover") return json(await recoverAgentRun(ports, principal, kernelAgentInputs.recover.parse(raw)));
     if (!call?.key) throw new CallError("invalid", "Agent commands require a call key");
     if (name === "run") {
       const args = kernelAgentInputs.run.parse(raw);
-      return json(await admitContextPrimitive(ports, principal, "run", { ...args, requestKey: call.key, providerRegistration: true, ...(scope ? { callScope: { moduleRunId: scope.moduleRunId, eventKey: scope.eventKey } } : {}) }));
+      return json(await admitContextPrimitive(ports, principal, "run", { ...args, requestKey: call.key, ...(scope ? { callScope: { moduleRunId: scope.moduleRunId, eventKey: scope.eventKey } } : {}) }));
     }
     if (name === "write") {
       const args = kernelAgentInputs.write.parse(raw);

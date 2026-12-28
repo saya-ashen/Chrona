@@ -8,5 +8,5 @@ export async function registeredProviderHealth(ports: StewardPorts) {
     const page = await listAgentProviders(ports, workspace.id, { limit: 100 });
     available ||= page.items.some(provider => provider.available);
   }
-  return { name: "registered", available, sandboxed: ports.sandbox?.isolated ?? false };
+  return { name: "registered", available };
 }

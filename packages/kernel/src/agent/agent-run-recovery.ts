@@ -2,13 +2,14 @@ import { agentRunViewSchema, type kernelAgentInputs, type kernelAgentOutputs } f
 import { CallError } from "../modules/module-call-error";
 import type { StewardPorts } from "../ports";
 import type { Prisma } from "@chrona/db";
-import { agentCommandId, assertApprovedAgentPrincipal, view, type ModulePrincipal } from "./agent-context-state";
+import { agentCommandId, applicationRun, assertApprovedAgentPrincipal, confirmedHistory, type ModulePrincipal } from "./agent-context-state";
 
 async function originalRun(tx: Prisma.TransactionClient, principal: ModulePrincipal, args: ReturnType<typeof kernelAgentInputs.recover.parse>) {
   if ("runId" in args) return { ...args, sourceHash: undefined };
   const receipt = await tx.agentCommand.findUnique({ where: { id: agentCommandId(principal, "run", args.requestKey) } });
   if (!receipt) return;
-  if (args.sourceHash !== undefined && receipt.hash !== args.sourceHash) throw new CallError("not_found", "Agent run receipt not found for the source version");
+  if (receipt.workspaceId !== principal.workspaceId || receipt.moduleId !== principal.caller.moduleId || receipt.operation !== "run" ||
+    args.sourceHash !== undefined && receipt.hash !== args.sourceHash) throw new CallError("not_found", "Agent run receipt not found for the source version");
   const { runId, contextId } = agentRunViewSchema.parse(receipt.output);
   return { runId, contextId, sourceHash: receipt.hash };
 }
@@ -21,15 +22,16 @@ export function recoverAgentRun(ports: StewardPorts, principal: ModulePrincipal,
     const original = await originalRun(tx, principal, args);
     if (!original) return { state: "unadmitted" };
     const { runId, contextId, sourceHash } = original;
-    const run = await tx.run.findFirst({ where: { id: runId, workspaceId: principal.workspaceId, sessionId: contextId,
-      session: { workspaceId: principal.workspaceId, ownerId: principal.ownerId, moduleId: principal.caller.moduleId, hash: sourceHash } },
-      include: { session: { select: { hash: true } } } });
-    if (!run) throw new CallError("not_found", "Agent run not found for this application");
-    if (run.session?.hash === principal.caller.hash) return { state: "current", runId, contextId };
-    if (run.stopStatus !== "confirmed" || !run.endedAt || view(run).active) return { state: "pending", runId, contextId };
+    const run = await applicationRun(tx, principal, runId);
+    if (run.sessionId !== contextId || sourceHash !== undefined && run.admissionHash !== sourceHash) {
+      throw new CallError("not_found", "Agent run not found for this application");
+    }
+    if (run.admissionHash === principal.caller.hash) return { state: "current", runId, contextId };
+    if (!confirmedHistory(run)) return { state: "pending", runId, contextId };
 
     const unresolved = await tx.moduleInvocation.findFirst({
-      where: { runId, OR: [{ status: { notIn: ["succeeded", "failed"] } }, { leaseToken: { not: null } }] },
+      where: { runId, OR: [{ status: { notIn: ["succeeded", "failed"] } }, { leaseToken: { not: null } },
+        { leaseUntil: { not: null } }, { reply: true, repliedAt: null }] },
       select: { id: true },
     });
     return { state: "stopped", runId, contextId, effectsPending: !!unresolved };

@@ -9,7 +9,7 @@ const KINDS = ["approval_created", "approval_resolved", "module_build_started", 
   "grant_created", "grant_revoked", "tool_delegation_attempted", "settings_updated", "secret_set", "secret_removed", "reflection_started", "reflection_suggested", "module_settings_updated"] as const;
 const recordSchema = z.object({ id: z.string(), at: z.string(), kind: z.string(), subject: z.string().nullable(), module: z.string().nullable(), hash: z.string().nullable(), approvalTitle: z.string().nullable(), details: z.record(z.string(), z.json()) });
 export const activityRecordsOutput = z.object({ rows: z.array(recordSchema).max(200), before: z.string().nullable() });
-const fields = ["id", "source", "decision", "hash", "succeeded", "automatic", "status", "deliveryUnknown", "failures", "from", "to", "reason", "unrestoredLegacyPause", "title", "why", "action", "mode", "name", "target", "recipientHash", "authorizer", "authorizerHash"];
+const fields = ["id", "source", "decision", "hash", "succeeded", "automatic", "status", "deliveryUnknown", "failures", "from", "to", "reason", "title", "why", "action", "mode", "name", "target", "recipientHash", "authorizer", "authorizerHash"];
 const scalar = (value: unknown) => typeof value === "string" ? redactSensitiveText(value, 4000) : value;
 function detailsView(raw: unknown, kind: string): Record<string, Json> {
   const details = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};

@@ -11,7 +11,8 @@ import { assertProviderBinding, callProviderEndpoint, registerAgentProvider, run
 import { reconcileAgentStops } from "./agent-recovery";
 import { admitContextPrimitive } from "./agent-context";
 import { moduleContext } from "../modules/module-context";
-import { requestStatus, setStatusIn } from "../modules/module-status";
+import { setTestStatus } from "../__testing__/module-transition.fixture";
+import { setStatusIn } from "../modules/module-status";
 import { moduleSupervisor } from "../modules/module-supervisor";
 import { testModuleProcess } from "../__testing__/module-test-process";
 import { testDb } from "../__testing__/test-db";
@@ -72,14 +73,14 @@ async function fixture({ activated = false, stage = "unknown", fenceApplication 
     return { result: {} };
   });
   const now = new Date();
-  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => now, sandbox: { available: true, isolated: false, startModule: peer.startModule } };
+  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => now, sandbox: { available: true, startModule: peer.startModule } };
   cleanups.push(async () => { await moduleSupervisor(ports).stop(); await ports.db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); await rm(dirname(databasePath), { recursive: true, force: true }); });
   async function reopen() {
     await moduleSupervisor(ports).stop();
     await ports.db.$disconnect();
     ports.db = new PrismaClient({ adapter: new PrismaBunSqlite({ url: `file:${databasePath}` }) });
   }
-  const backend = await db.module.create({ data: { workspaceId, name: "fenced-backend", status: "active", activeHash: "backend-v1", activationId: "original-activation" } });
+  const backend = await db.module.create({ data: { workspaceId, name: "fenced-backend", status: "active", activationId: "original-activation" } });
   const string = { type: "string" }, object = { type: "object", properties: {} };
   const startProperties = Object.fromEntries(["operationId", "runId", "token", "lane", "cwd", "sessionDir", "prompt", "systemPrompt", "resources", "callbacks", "model", "configurationRevision"].map(key => [key, string]));
   Object.assign(startProperties, { sessionId: { type: ["string", "null"] }, deadline: { type: ["string", "null"] }, providerOptions: object, searchTools: { type: "boolean" }, images: { type: "array", items: object }, tools: { type: "array", items: object }, hostPaths: { type: "array", items: string } });
@@ -93,9 +94,9 @@ async function fixture({ activated = false, stage = "unknown", fenceApplication 
   backend.activeHash = await installTestModuleVersion(ports, backend, manifest);
   const backendCaller = { kind: "module" as const, module: backend.name, moduleId: backend.id, hash: backend.activeHash! };
   await registerAgentProvider(ports, workspaceId, backendCaller, declaration);
-  const app = await db.module.create({ data: { workspaceId, name: "entry-app", activeHash: "app-v1" } });
+  const app = await db.module.create({ data: { workspaceId, name: "entry-app" } });
   const appManifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: app.name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["agent.run", "agent.stop"], model: { tier: "any", maxCalls: 2, maxOutputTokens: 20 } });
-  await db.moduleVersion.create({ data: { moduleId: app.id, hash: app.activeHash!, manifest: appManifest, source: "user", status: "approved", intent: {}, report: {} } });
+  app.activeHash = await installTestModuleVersion(ports, app, appManifest);
   const caller = { kind: "module" as const, module: app.name, moduleId: app.id, hash: app.activeHash! };
   const runs = createRuns(ports, workspaceId);
   const invoke = (name: string, args: Record<string, unknown>, key = name) => agent.handle({ ports, workspaceId, caller, call: { id: key, key } }, name, args);
@@ -132,7 +133,7 @@ async function fixture({ activated = false, stage = "unknown", fenceApplication 
   const context = moduleContext(ports, workspaceId);
   if (fence) {
     if (stage === "queued") await fenceAgentModule(ports, workspaceId, fenceApplication ? app.id : backend.id);
-    else await expect(requestStatus(context, fenceApplication ? app.id : backend.id, "paused", "drain")).rejects.toMatchObject({ code: "conflict" });
+    else await expect(setTestStatus(context, fenceApplication ? app.id : backend.id, "paused", "drain")).rejects.toMatchObject({ code: "conflict" });
   }
   const binding = await runProviderBinding(ports, workspaceId, run.id);
   const control = (endpoint: "status" | "abort" | "release", key?: string) => callProviderEndpoint(ports, workspaceId, { ...binding, requestKey: key }, endpoint, { operationId: run.id });
@@ -148,20 +149,20 @@ test("fenced original operation remains controllable; normal enable waits for re
   expect(fenced).toMatchObject({ status: "active", executionFenceAt: expect.any(Date) });
   await reconcileAgentStops(f.ports, f.workspaceId);
   expect(await f.db.run.findUniqueOrThrow({ where: { id: f.run.id } })).toMatchObject({ stopStatus: "unknown" });
-  await expect(requestStatus(f.context, f.backend.id, "active", "recover")).rejects.toMatchObject({ code: "conflict" });
+  await expect(setTestStatus(f.context, f.backend.id, "active", "recover")).rejects.toMatchObject({ code: "conflict" });
   await expect(f.db.$transaction(tx => setStatusIn(f.context, tx, f.backend.id, "active", "owner"))).rejects.toMatchObject({ code: "conflict" });
   expect((await f.db.module.findUniqueOrThrow({ where: { id: f.backend.id } })).executionFenceAt).toEqual(fenced.executionFenceAt);
   await f.control("abort", "original-abort");
   f.confirmStop();
   await expect(f.control("abort", "original-abort")).rejects.toMatchObject({ code: "unknown" });
   // Even an abort acknowledgement cannot itself release the fence or capacity.
-  await expect(requestStatus(f.context, f.backend.id, "active", "abort ack only")).rejects.toMatchObject({ code: "conflict" });
+  await expect(setTestStatus(f.context, f.backend.id, "active", "abort ack only")).rejects.toMatchObject({ code: "conflict" });
   await reconcileAgentStops(f.ports, f.workspaceId);
   expect(await f.db.run.findUniqueOrThrow({ where: { id: f.run.id } })).toMatchObject({ status: "cancelled", stopStatus: "confirmed" });
   await f.control("release");
-  expect(await requestStatus(f.context, f.backend.id, "active", "confirmed drain")).toMatchObject({ status: "active" });
+  expect(await setTestStatus(f.context, f.backend.id, "active", "confirmed drain")).toMatchObject({ status: "active" });
   expect(await f.db.module.findUniqueOrThrow({ where: { id: f.backend.id } })).toMatchObject({ executionFenceAt: null, activationId: "original-activation", activeHash: f.binding.hash });
-  await requestStatus(f.context, f.backend.id, "active", "idempotent");
+  await setTestStatus(f.context, f.backend.id, "active", "idempotent");
   expect(await f.db.audit.count({ where: { subjectId: f.backend.id, kind: "module_enabled" } })).toBe(1);
   await expect(startLocalProvider(f.ports, f.workspaceId, f.input)).rejects.toThrow();
   expect(f.requests.filter(row => row.name === "start")).toHaveLength(1);
@@ -174,7 +175,7 @@ test("fenced original operation remains controllable; normal enable waits for re
 
 test("fence never grants admission, health, new effects, or unbound controls", async () => {
   const f = await fixture(), before = f.requests.length;
-  await expect(assertProviderBinding(f.db, f.workspaceId, f.binding)).rejects.toMatchObject({ code: "forbidden" });
+  await expect(assertProviderBinding(f.ports.db, f.workspaceId, f.binding)).rejects.toMatchObject({ code: "forbidden" });
   await expect(selectAgentProvider(f.ports, f.workspaceId)).rejects.toMatchObject({ code: "unavailable" });
   await expect(registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration)).rejects.toMatchObject({ code: "forbidden" });
   for (const endpoint of ["health", "start", "complete", "inject", "native", "transcript"] as const) {
@@ -199,7 +200,7 @@ test.each(["changed hash", "paused", "removed", "deleted", "revoked", "changed c
   if (state === "deleted") await f.db.module.delete({ where: { id: f.backend.id } });
   if (state === "revoked") await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: f.backend.id, hash: f.binding.hash } }, data: { status: "revoked" } });
   if (state === "changed contract") await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: f.backend.id, hash: f.binding.hash } }, data: { manifest: { ...f.manifest, tools: f.manifest.tools.map(tool => tool.name === "status" ? { ...tool, output: { type: "string" } } : tool) } } });
-  for (const endpoint of ["status", "abort", "release"] as const) await expect(f.control(endpoint)).rejects.toMatchObject({ code: state === "changed contract" ? "conflict" : "forbidden" });
+  for (const endpoint of ["status", "abort", "release"] as const) await expect(f.control(endpoint)).rejects.toMatchObject({ code: "forbidden" });
   await reconcileAgentStops(f.ports, f.workspaceId);
   expect((await f.db.run.findUniqueOrThrow({ where: { id: f.run.id } })).stopStatus).toBe("unknown");
   expect(f.requests).toHaveLength(before);
@@ -210,7 +211,7 @@ test.each(["owner", "chrona"] as const)("%s enable clears a drained active fence
   await f.control("abort");
   f.confirmStop();
   await reconcileAgentStops(f.ports, f.workspaceId);
-  const enable = () => source === "chrona" ? requestStatus(f.context, f.backend.id, "active", "recover") : f.db.$transaction(tx => setStatusIn(f.context, tx, f.backend.id, "active", source));
+  const enable = () => source === "chrona" ? setTestStatus(f.context, f.backend.id, "active", "recover") : f.db.$transaction(tx => setStatusIn(f.context, tx, f.backend.id, "active", source));
   await f.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: f.backend.id, hash: f.binding.hash } }, data: { status: "revoked" } });
   await expect(enable()).rejects.toMatchObject({ code: "conflict" });
   expect((await f.db.module.findUniqueOrThrow({ where: { id: f.backend.id } })).executionFenceAt).not.toBeNull();
@@ -223,7 +224,7 @@ test.each(["queued", "running"] as const)("fenced application can stop only its 
   const f = await fixture({ stage, fenceApplication: true, confirmAbort: false });
   const principal = { workspaceId: f.workspaceId, ownerId: "owner", caller: f.caller };
   const invoke = (name: string, args: Record<string, unknown>, key = name) => agent.handle({ ports: f.ports, workspaceId: f.workspaceId, caller: f.caller, call: { id: key, key } }, name, args);
-  const enable = () => requestStatus(f.context, f.app.id, "active", "drained own run");
+  const enable = () => setTestStatus(f.context, f.app.id, "active", "drained own run");
   expect(await f.db.module.findUniqueOrThrow({ where: { id: f.app.id } })).toMatchObject({ status: "active", executionFenceAt: expect.any(Date) });
   if (stage === "running") await expect(enable()).rejects.toMatchObject({ code: "conflict" });
   await expect(invoke("run", { prompt: "new admission" })).rejects.toMatchObject({ code: "forbidden" });
@@ -321,8 +322,7 @@ async function assertStopRecoveryProgress(restartBetweenScans: boolean) {
 
 test("stop scans in one startup reach the recoverable tail behind blocked Runs with equal timestamps", () => assertStopRecoveryProgress(false));
 
-// Reproduced: reopening SQLite loses the in-memory scan cursor and repeats the blocked batch.
-test.skip("stop scans continue past the blocked head across SQLite restarts", () => assertStopRecoveryProgress(true));
+test("stop scans continue past the blocked head across SQLite restarts", () => assertStopRecoveryProgress(true));
 
 test("after reopening SQLite, an obsolete callback and idle status retain occupancy until the bound exit arrives", async () => {
   const received: unknown[] = [];
@@ -348,7 +348,7 @@ test("after reopening SQLite, an obsolete callback and idle status retain occupa
   expect(finished).toEqual([]);
   await reconcileAgentStops(f.ports, f.workspaceId);
   expect(await f.read(operationId)).toMatchObject({ ended: false, run: { status: "unknown", active: true } });
-  await expect(requestStatus(moduleContext(f.ports, f.workspaceId), f.backend.id, "active", "idle only")).rejects.toMatchObject({ code: "conflict" });
+  await expect(setTestStatus(moduleContext(f.ports, f.workspaceId), f.backend.id, "active", "idle only")).rejects.toMatchObject({ code: "conflict" });
   expect(f.requests.slice(baseline)).toEqual(["status", "abort", "status"].map(name => ({ name, args: { operationId } })));
   expect(finished).toEqual([]);
 
@@ -358,12 +358,11 @@ test("after reopening SQLite, an obsolete callback and idle status retain occupa
   expect(await f.read(operationId)).toMatchObject({ ended: true, run: { status: "cancelled", active: false } });
   expect(finished).toEqual([operationId]);
   expect(f.requests.slice(baseline)).toEqual(["status", "abort", "status", "status", "abort", "status", "release"].map(name => ({ name, args: { operationId } })));
-  expect(await requestStatus(moduleContext(f.ports, f.workspaceId), f.backend.id, "active", "exited")).toMatchObject({ status: "active" });
+  expect(await setTestStatus(moduleContext(f.ports, f.workspaceId), f.backend.id, "active", "exited")).toMatchObject({ status: "active" });
   expect(f.requests.filter(row => row.name === "start")).toHaveLength(1);
 });
 
-// Reproduced: still idle after abort emits one finish notification while the Run stays unknown. Expected none.
-test.skip("persistent idle status after abort does not notify Run completion", async () => {
+test("persistent idle status after abort does not notify Run completion", async () => {
   const f = await fixture();
   const operationId = f.run.id;
   const finished: string[] = [];
@@ -381,8 +380,7 @@ function replyAfterAbort(f: Awaited<ReturnType<typeof fixture>>, operationId: st
   f.statusReplies.set(operationId, () => ({ operationId, outcome: abortCount() > previousAborts ? outcome : idleOutcome }));
 }
 
-// Reproduced: another operation's exit receipt reports cancelled and frees the current Context.
-test.skip("a conversation Run ignores exit evidence from a different operation and releases once on matching evidence", async () => {
+test("[KERNEL-032] a conversation Run ignores exit evidence from a different operation and releases once on matching evidence", async () => {
   const f = await fixture({ fence: false });
   const operationId = f.run.id;
   const runInContext = (key: string) => f.invoke("run", { contextId: f.run.sessionId, prompt: "Continue in the original Context" }, key);
@@ -393,7 +391,7 @@ test.skip("a conversation Run ignores exit evidence from a different operation a
   await reconcileAgentStops(f.ports, f.workspaceId);
 
   expect(await f.read(operationId)).toMatchObject({ ended: false, run: { status: "unknown", active: true } });
-  await expect(runInContext("blocked-after-wrong-exit")).rejects.toMatchObject({ code: "conflict", message: "Agent context already has an active run" });
+  await expect(runInContext("blocked-after-wrong-exit")).rejects.toMatchObject({ code: "conflict", message: expect.stringContaining(operationId) });
   expect(finished).toEqual([]);
   expect(f.requests.filter(row => row.name === "release")).toEqual([]);
 
@@ -403,7 +401,7 @@ test.skip("a conversation Run ignores exit evidence from a different operation a
   expect(await f.read(operationId)).toMatchObject({ ended: true, run: { status: "cancelled", active: false } });
   expect(finished).toEqual([operationId]);
   expect(f.requests.filter(row => row.name === "release")).toEqual([{ name: "release", args: { operationId } }]);
-  const resumed = await runInContext("admit-after-matching-exit");
-  expect(resumed).toMatchObject({ runId: expect.any(String), contextId: f.run.sessionId, status: "queued", active: true });
-  await expect(runInContext("second-admission-after-matching-exit")).rejects.toMatchObject({ code: "conflict", message: "Agent context already has an active run" });
+  const resumed = await runInContext("admit-after-matching-exit") as { runId: string };
+  expect(resumed).toMatchObject({ contextId: f.run.sessionId, status: "queued", active: true });
+  await expect(runInContext("second-admission-after-matching-exit")).rejects.toMatchObject({ code: "conflict", message: expect.stringContaining(resumed.runId) });
 });

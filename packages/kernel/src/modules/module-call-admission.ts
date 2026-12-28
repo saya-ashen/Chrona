@@ -1,4 +1,4 @@
-import { matchesContract, matchesUse } from "@chrona/contracts/steward";
+import { matchesContract, matchesUse, type ModuleManifest } from "@chrona/contracts/steward";
 import type { Prisma } from "@chrona/db";
 import type { StewardPorts } from "../ports";
 import type { Caller, RoutedTool } from "./module-call-types";
@@ -15,11 +15,14 @@ export async function discoveryAdmission(db: StewardPorts["db"] | Prisma.Transac
   if (caller.kind === "kernel") return (tool: RoutedTool) => tool.visibility.includes("kernel");
   if (caller.kind === "system") return (tool: RoutedTool) => !tool.adminOnly && tool.visibility.includes("modules");
   if (caller.kind === "owner") return (tool: RoutedTool) => tool.visibility.includes("owner");
-  const manifest = await currentCallerManifest(db, workspaceId, caller);
+  return moduleAdmission(await currentCallerManifest(db, workspaceId, caller));
+}
+
+export function moduleAdmission(manifest: ModuleManifest | null) {
   return (tool: RoutedTool, target: Target) => {
     if (!manifest || isKernelOnlyTool(tool) || (tool.adminOnly && !manifest.admin)) return false;
     // This SDK operation binds the caller to a live grant in its handler.
-    if (target.id === "local:tool-delegation" && tool.name === "invoke") return true;
+    if (isDelegation(target.id, tool.name)) return true;
     if (tool.contract) {
       const range = manifest.optional?.[`${target.name}.${tool.contract}`];
       if (range && !matchesContract(target.provides?.[tool.contract], range)) return false;
@@ -28,14 +31,12 @@ export async function discoveryAdmission(db: StewardPorts["db"] | Prisma.Transac
   };
 }
 
+function isDelegation(id: string, tool: string) { return id === "local:tool-delegation" && tool === "invoke"; }
+
 export async function admitted(db: StewardPorts["db"] | Prisma.TransactionClient, caller: Caller, tool: RoutedTool, workspaceId: string, target: Target) {
   return (await discoveryAdmission(db, caller, workspaceId))(tool, target);
 }
 
 export function acceptsCallKey(target: string) {
   return target !== "agent.recover" && target !== "activity.resources";
-}
-
-export function keylessSystemCall(system: { name: string } | undefined, tool: string, unrecorded: boolean) {
-  return unrecorded || system?.name === "timers" && tool === "set";
 }

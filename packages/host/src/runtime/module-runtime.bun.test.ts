@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { executionMode, processHelperPath, resourcePath, stewardDataDir } from "./module-runtime";
+import { executionMode, stewardDataDir } from "./module-runtime";
+import { processHelperPath, resourcePath } from "./resource-path";
 
 test("data directory prefers a nonblank override and otherwise follows the SQLite file", () => {
   expect(stewardDataDir({ CHRONA_DATA_DIR: "  fixture data  ", DATABASE_URL: "file::memory:" })).toBe(resolve("fixture data"));

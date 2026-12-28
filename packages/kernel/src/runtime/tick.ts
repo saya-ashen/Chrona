@@ -14,7 +14,6 @@ import { createProviderChannel } from "../agent/provider-channel";
 import { providerStartGate } from "../agent/provider-start";
 import { startLocalProvider } from "../execution/local-runtime";
 import type { ProviderAdapter } from "@chrona/contracts/steward";
-import { refreshInstallationReceipts } from "../modules/module-install";
 import { pruneHistory } from "../retention";
 import { collectStore } from "../store-gc";
 
@@ -26,8 +25,8 @@ type PendingFinalization = { run: ClaimedRun; outcome: Awaited<ReturnType<Provid
 async function finishProvider(ports: StewardPorts, pending: Map<string, PendingFinalization>, entry: PendingFinalization) {
   const { run, outcome, stopEvidence } = entry;
   try {
-    await createRuns(ports, run.workspaceId).finish(run.id, outcome, { stopEvidence });
-    if (stopEvidence === "provider_idle") await releaseIdleProviderRun(ports, run.workspaceId, run.id);
+    const changed = await createRuns(ports, run.workspaceId).finish(run.id, outcome, { stopEvidence });
+    if (changed && stopEvidence === "provider_idle") await releaseIdleProviderRun(ports, run.workspaceId, run.id);
   }
   catch (error) {
     pending.set(run.id, entry);
@@ -151,7 +150,6 @@ export function createTick(ports: StewardPorts) {
       }
       for (const [stage, action] of [
         // Keep unrelated startup stages running even if one shipped app fails registration.
-        ["installations", async () => { await refreshInstallationReceipts(ports, workspaceId); }],
         ["modules", async () => { await createModules(ports, workspaceId).recoverMigrations(now); startInstallCheck(ports, installChecks,
           checkFailures, workspaceId, now); }],
         ["timers", async () => { void drainTimers(ports, workspaceId, now).catch(error => { checkFailures.set(workspaceId, error); }); }],
@@ -183,13 +181,17 @@ export function createTick(ports: StewardPorts) {
 
 const conversationSystemPrompt = [
   "Keep the Chrona instance serving this conversation running unless the user explicitly authorizes stopping or restarting it for this task.",
-  "This includes indirect stops or restarts through shell commands, service managers, background jobs, timers or deployment scripts. Inspect scripts before running them.",
-  "Install, upgrade and roll back applications through Chrona lifecycle tools. If the required tool or authorization is missing, or submission fails, explain the blocker and ask for what is needed. An application upgrade request does not authorize stopping Chrona. Report activation from its receipt.",
+  "This includes indirect stops or restarts through shell commands, service managers, background jobs, timers or deployment scripts. Before running a script that could stop or restart this Chrona instance, inspect it for those effects.",
+  "For Chrona-managed applications only, use Chrona lifecycle tools to install, upgrade or roll back. If a required Chrona tool or authorization is missing or submission fails, explain the blocker and ask for what is needed. Report activation from the Chrona receipt. Upgrading a Chrona application does not authorize stopping or restarting Chrona.",
+  "For external software, CLI tools and project dependencies, follow their usual procedures. Chrona lifecycle tools and receipts do not apply.",
 ].join("\n");
 
 async function genericInput(ports: StewardPorts, run: ClaimedRun, sessionId: string | null) {
   const tools = await contextRunTools(ports, run);
   if (!tools) return null;
+  const development = tools.entries.some(entry => entry.name === "m_author_template" || entry.name === "m_author_checkout")
+    ? "For Chrona app development, discover reusable capabilities, use official templates or exact active sources. Preserve data, source, settings and existing behavior. Use the SDK and shared UI. Verify each requirement; report built, tested, activated and verified separately. Never activate without explicit user confirmation."
+    : "";
   return { images: await contextRunImages(ports, run), prompt: run.prompt, inbound: null,
-    sessionId, hostPaths: [], systemPrompt: run.lane === "foreground" ? conversationSystemPrompt : "", resources: "configured" as const };
+    sessionId, hostPaths: [], systemPrompt: [run.lane === "foreground" ? conversationSystemPrompt : "", development].filter(Boolean).join("\n\n"), resources: "configured" as const };
 }

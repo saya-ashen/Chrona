@@ -29,10 +29,10 @@ test("regenerating contracts and SDK calls from the same declarations is byte-st
   expect(generateAppSdkCallsDeclaration(regenerated)).toBe(generateAppSdkCallsDeclaration(schemas));
 });
 
-test("system artifact contains only tools from the seven public namespaces", () => {
+test("system artifact contains only tools from the eight public namespaces", () => {
   const targets = Object.entries(publicSystemTools).flatMap(([namespace, tools]) => tools.map(tool => `${namespace}.${tool.name}`));
   expect(Object.keys(schemas["system-tools.json"]).sort()).toEqual(targets.sort());
-  expect(Object.keys(publicSystemTools).sort()).toEqual(["activity", "agent", "approvals", "modules", "secrets", "settings", "timers"]);
+  expect(Object.keys(publicSystemTools).sort()).toEqual(["activity", "agent", "approvals", "config", "modules", "secrets", "settings", "timers"]);
 });
 
 test("runtime discovery and hashing use committed JSON without evaluating Zod", () => {

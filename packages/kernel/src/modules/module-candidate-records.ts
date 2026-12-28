@@ -111,7 +111,7 @@ async function assertCandidateMemberIn(context: ModuleContext, db: CandidateDb, 
     throw new StewardError("conflict", "Candidate identity, baseline or member binding changed");
   }
   if (member.sourceCommit) {
-    if (moduleGitHash(module.id, member.sourceCommit) !== member.hash) throw new StewardError("conflict", "Fixed Git candidate identity changed");
+    if (moduleGitHash(module.name, member.sourceCommit) !== member.hash) throw new StewardError("conflict", "Fixed Git candidate identity changed");
     await assertPinnedCommit(context, module.id, member.sourceCommit);
   } else if (moduleMaterialDigest(await readStoredVersionMaterial(context.platform, member.hash)) !== member.materialDigest) {
     throw new StewardError("conflict", "Fixed candidate material digest changed");
@@ -126,7 +126,7 @@ async function reviewedSuccessor(db: CandidateDb, workspaceId: string, issuer: C
   if (!await requiresReviewedUpdate(db, issuer, set)) return;
   const successor = { ...issuer, hash: app.activeHash };
   const current = await currentCallerManifest(db, workspaceId, successor);
-  if (current?.admin && ["admit", "submit"].every(tool => matchesUse(current.uses, "modules", tool))) return successor;
+  if (current?.admin && matchesUse(current.uses, "modules", "admit")) return successor;
 }
 async function requiresReviewedUpdate(db: CandidateDb, issuer: Extract<Caller, { kind: "module" }>, set: CandidateSet) {
   if (!set.member.sourceCommit || !set.member.expectedActiveHash) return false;
@@ -170,11 +170,13 @@ export class CandidateIdentityError extends StewardError {
   constructor(message: string) { super("conflict", message); }
 }
 async function assertInitialGitVersion(context: ModuleContext, db: CandidateDb, version: Pick<ModuleVersion, "id" | "moduleId" | "hash">) {
-  const stored = await db.moduleVersion.findUnique({ where: { id: version.id }, select: { source: true, report: true } });
-  const git = stored && moduleVersionGit(stored);
+  const stored = await db.moduleVersion.findUnique({ where: { id: version.id }, select: { source: true, report: true, intent: true } });
+  if (!stored) return;
+  const git = moduleVersionGit(stored);
   if (!git?.initialMaterialDigest) return;
   const module = await assertExternalModule(db, context.workspaceId, version.moduleId, "activate");
-  if (module.activeHash || module.dataSchema !== null || moduleGitHash(module.id, git.commit) !== version.hash) {
+  const bootstrap = !intentSchema.parse(stored.intent).prepare;
+  if (bootstrap && (module.activeHash || module.dataSchema !== null) || moduleGitHash(module.name, git.commit) !== version.hash) {
     throw new StewardError("conflict", "Git bootstrap activation baseline changed");
   }
   await assertPinnedCommit(context, module.id, git.commit);

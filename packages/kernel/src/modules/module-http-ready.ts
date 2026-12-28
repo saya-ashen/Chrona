@@ -1,13 +1,11 @@
-import { listenPaths, moduleManifestSchema, RUN_LIMITS } from "@chrona/contracts/steward";
+import { runtimeMembers } from "./generation-runtime";
+import { listenPaths, RUN_LIMITS } from "@chrona/contracts/steward";
 import type { LoopbackHttpEndpoint } from "chrona/transport";
 import type { StewardPorts } from "../ports";
 
-export async function approvedModuleListener(db: StewardPorts["db"], path: string) {
-  for (const { id: moduleId, activeHash } of await db.module.findMany({ where: { status: "active", activeHash: { not: null } } })) {
-    const hash = activeHash!;
-    const version = await db.moduleVersion.findFirst({ where: { moduleId, hash, status: "approved" } });
-    const manifest = moduleManifestSchema.safeParse(version?.manifest).data;
-    if (manifest && listenPaths(manifest).includes(path)) return { moduleId, hash, publicAccess: manifest.publicListen?.includes(path) === true };
+export async function approvedModuleListener(db: StewardPorts["db"], path: string, includeUnavailable = false) {
+  for (const { id: moduleId, hash, manifest } of await runtimeMembers(db, undefined, includeUnavailable)) {
+    if (listenPaths(manifest).includes(path)) return { moduleId, hash, publicAccess: manifest.publicListen?.includes(path) === true };
   }
   return null;
 }

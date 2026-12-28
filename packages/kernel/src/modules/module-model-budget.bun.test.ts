@@ -8,6 +8,7 @@ import type { StewardPorts } from "../ports";
 import type { CallScope } from "./module-supervisor";
 import { finishCompletionIn, refused, reserveCompletionIn } from "./module-model-budget";
 import { createSettings, modelUsage } from "../settings";
+import { installTestModuleVersion } from "../__testing__/module-release-test-fixture";
 import { testDb } from "../__testing__/test-db";
 import { testProviderPorts } from "../__testing__/test-provider";
 import { registerSystemModules } from "../system/system-modules";
@@ -62,15 +63,23 @@ test("reservation exposes only declared tier and minimum kernel/manifest limits 
   expect(JSON.stringify(await f.db.audit.findMany())).not.toContain(params.prompt);
 });
 
-for (const reason of ["undeclared", "unconfigured", "no-event", "manifest-tokens", "kernel-tokens"] as const) test(`reservation rejects ${reason}`, async () => {
+test("unset model limits neither require a budget nor impose an event or output cap", async () => {
+  const f = await fixture();
+  f.scope.manifest.model = {};
+  await f.db.workspace.update({ where: { id: f.workspace.id }, data: { settings: { moduleModel: null } } });
+  for (let i = 0; i < 3; i++) expect(await f.reserve(50000)).toMatchObject({ error: null, effectiveHardLimits: {} });
+  await f.db.workspace.update({ where: { id: f.workspace.id }, data: { settings: { moduleModel: { dailyCalls: 3 } } } });
+  expect((await f.reserve()).error).toBe("budget_exceeded");
+});
+
+for (const reason of ["undeclared", "no-event", "manifest-tokens", "kernel-tokens"] as const) test(`reservation rejects ${reason}`, async () => {
   const f = await fixture(reason === "kernel-tokens" ? { maxOutputTokens: 10 } : {});
   if (reason === "undeclared") delete f.scope.manifest.model;
-  if (reason === "unconfigured") await f.db.workspace.update({ where: { id: f.workspace.id }, data: { settings: { moduleModel: null } } });
   if (reason === "no-event") delete f.scope.moduleRunId;
   const reservation = await f.reserve(reason === "manifest-tokens" ? 21 : 20);
-  expect(reservation.error).toBe(reason === "undeclared" || reason === "unconfigured" ? reason : "budget_exceeded");
+  expect(reservation.error).toBe(reason === "undeclared" ? reason : "budget_exceeded");
   if (reason === "undeclared") expect(reservation.declaredTier).toBeNull();
-  if (["undeclared", "unconfigured"].includes(reason)) expect(reservation.effectiveHardLimits).toBeNull();
+  if (reason === "undeclared") expect(reservation.effectiveHardLimits).toBeNull();
   expect(await f.db.moduleCall.findUnique({ where: { id: reservation.id } })).toMatchObject({ status: "rejected" });
 });
 
@@ -261,15 +270,16 @@ test("removed module usage keeps its original identity and still consumes the wo
   ]));
 });
 
-async function completionFixture(dailyCalls: number) {
-  const requests: number[] = [];
+async function completionFixture(dailyCalls?: number) {
+  const requests: (number | undefined)[] = [];
   const start = mock(() => { throw new Error("Completion must not start a conversation"); });
   const provider: ProviderAdapter = {
     name: "fixture", async health() { return { available: true, sandboxed: false, error: null }; },
     start,
-    async complete({ maxOutputTokens }) {
+    async complete({ maxOutputTokens, timeoutMs }) {
+      if (dailyCalls === undefined) expect(timeoutMs).toBeUndefined();
       requests.push(maxOutputTokens);
-      return { text: "synthetic completion", inputTokens: 3, outputTokens: maxOutputTokens + requests.length - 1 };
+      return { text: "synthetic completion", inputTokens: 3, outputTokens: (maxOutputTokens ?? 50000) + requests.length - 1 };
     },
   };
   const db = await temporaryDb(true), dataDir = await mkdtemp(join(tmpdir(), "chrona-budget-provider-"));
@@ -277,14 +287,14 @@ async function completionFixture(dailyCalls: number) {
   cleanups.push(async () => { await moduleSupervisor(ports).stop(); await rm(dataDir, { recursive: true, force: true }); });
   await testProviderPorts(ports);
   const workspace = await db.workspace.create({ data: { name: "completion budget", settings: {
-    timezone: "UTC", moduleModel: { ...limits, dailyCalls, maxOutputTokens: 1024 },
+    timezone: "UTC", moduleModel: dailyCalls === undefined ? null : { ...limits, dailyCalls, maxOutputTokens: 1024 },
   } } });
   const module = await db.module.create({ data: { workspaceId: workspace.id, name: "entry-app", activeHash: "v1", status: "active" } });
   const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", tests: ["test.ts"], effects: [],
     tools: [{ name: "noop", description: "Caller identity fixture", parameters: { type: "object", properties: {} }, output: {} }],
-    uses: ["agent.run", "agent.read"], model: { maxCalls: 2, maxOutputTokens: 1024 } });
-  await db.moduleVersion.create({ data: { moduleId: module.id, hash: "v1", status: "approved", source: "user", intent: {}, report: {}, manifest } });
-  const origin = { ...kernelOrigin(workspace.id), caller: { kind: "module" as const, module: module.name, moduleId: module.id, hash: "v1" } };
+    uses: ["agent.run", "agent.read"], model: dailyCalls === undefined ? {} : { maxCalls: 2, maxOutputTokens: 1024 } });
+  const hash = await installTestModuleVersion(ports, module, manifest);
+  const origin = { ...kernelOrigin(workspace.id), caller: { kind: "module" as const, module: module.name, moduleId: module.id, hash } };
   const call = (key: string, maxOutputTokens?: number) => callSync(ports, { ...origin, run: { eventKey: `execution:${key}` } },
     "agent.run", { kind: "completion", prompt: params.prompt, providerOptions: {
       model: "fixture/model", ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
@@ -304,7 +314,14 @@ async function completionFixture(dailyCalls: number) {
   return { db, module, requests, start, call, drain, execute, usage };
 }
 
-test("a failed agent.run command receipt rolls back the completion reservation and allows the same request to retry", async () => {
+test("[KERNEL-077] unbounded completion omits both Provider limits and accounts for actual output", async () => {
+  const f = await completionFixture();
+  await f.execute("unbounded");
+  expect(f.requests).toEqual([undefined]);
+  expect(await f.usage()).toMatchObject({ items: [{ calls: 1, outputTokens: 50000 }] });
+});
+
+test("[KERNEL-076] a failed agent.run command receipt rolls back the completion reservation and allows the same request to retry", async () => {
   const f = await completionFixture(1);
   // Require a pending reservation when the receipt write fails so the rollback exercises both writes.
   await f.db.$executeRawUnsafe(`CREATE TRIGGER fail_completion_receipt BEFORE INSERT ON "AgentCommand"
@@ -324,7 +341,7 @@ test("a failed agent.run command receipt rolls back the completion reservation a
   expect(f.start).not.toHaveBeenCalled();
 });
 
-test("completion admission defaults to 1024 tokens and usage keeps the overrun reservation without reporting excess tokens", async () => {
+test("[KERNEL-077] completion admission uses the explicit 1024 token cap and usage keeps the overrun reservation without reporting excess tokens", async () => {
   const f = await completionFixture(2);
   await expect(f.call("request-over-limit", 1025)).rejects.toMatchObject({ code: "failed", message: expect.stringContaining("budget_exceeded") });
   expect(f.requests).toEqual([]);

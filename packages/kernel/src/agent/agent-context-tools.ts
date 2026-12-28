@@ -1,10 +1,10 @@
 import { z } from "zod";
 import { confirmationTimeoutSecondsSchema, type AgentRunTool } from "@chrona/contracts/steward";
 import type { StewardPorts } from "../ports";
-import type { Prisma } from "@chrona/db";
 import { callSync, CallError, type Caller, type CallOrigin } from "../modules/module-calls";
+import type { Prisma } from "@chrona/db";
 import { runToolEntries, catalogEntry } from "../modules/module-tools";
-import { acceptsCallKey, admitted, discoveryAdmission } from "../modules/module-call-admission";
+import { acceptsCallKey, admitted, moduleAdmission } from "../modules/module-call-admission";
 import { assertApprovedAgentPrincipal, type ModulePrincipal } from "./agent-context-state";
 import { runExpired } from "../execution/run-finish";
 
@@ -33,12 +33,11 @@ function selectionPolicy(entry: ContextToolEntry, target: AgentRunTool) {
 }
 
 /** Bind explicitly requested tools under the originating module's authority, including tools hidden from user discovery. */
-type ToolLookup = { db: Prisma.TransactionClient };
-export async function selectContextTools(ports: ToolLookup, principal: ModulePrincipal, targets: AgentRunTool[]) {
-  const module = await ports.db.module.findUniqueOrThrow({ where: { id: principal.caller.moduleId }, select: { name: true } });
+export async function selectContextTools(ports: { db: Prisma.TransactionClient }, principal: ModulePrincipal, targets: AgentRunTool[]) {
+  const module = await assertApprovedAgentPrincipal(ports.db, principal, false);
   const caller = { ...principal.caller, module: module.name } satisfies Caller;
   const entries = await runToolEntries(ports, principal.workspaceId);
-  const canCall = await discoveryAdmission(ports.db, caller, principal.workspaceId);
+  const canCall = moduleAdmission(module.manifest);
   const selectedByName = new Map<string, (typeof entries)[number] & { confirmation?: ToolConfirmation; expectedHash?: string }>();
   for (const target of targets) {
     const entry = entries.find(entry => typeof target === "string" ? `${entry.module.name}.${entry.tool.name}` === target : entry.module.id === target.moduleId && entry.tool.name === target.tool);
@@ -58,7 +57,8 @@ export async function selectContextTools(ports: ToolLookup, principal: ModulePri
   const selected = [...selectedByName.values()];
   return { caller, entries: selected, catalog: selected.map(catalogEntry), runId: undefined as string | undefined, workspaceId: principal.workspaceId };
 }
-export async function contextRunTools(ports: ToolLookup, run: { id: string; sessionId: string | null; workspaceId: string }, name?: string) {
+export async function contextRunTools(ports: { db: Prisma.TransactionClient },
+  run: { id: string; sessionId: string | null; workspaceId: string }, name?: string) {
   if (!run.sessionId) return null;
   const context = await ports.db.agentContext.findFirst({ where: { id: run.sessionId, workspaceId: run.workspaceId } });
   if (!context) return null;
@@ -67,7 +67,6 @@ export async function contextRunTools(ports: ToolLookup, run: { id: string; sess
   const { hash, moduleId } = tools;
   if (moduleId !== context.moduleId) throw new CallError("forbidden", "Agent Run owner does not match its context");
   const principal: ModulePrincipal = { workspaceId: run.workspaceId, ownerId: context.ownerId, caller: { kind: "module", moduleId, hash } };
-  await assertApprovedAgentPrincipal(ports.db, principal, false);
   const { targets } = z.object({ targets: z.array(z.object({ target: z.string(), moduleId: z.string(),
     direct: z.boolean().optional(), contractHash: z.string().optional(), activeHash: z.string().nullable().optional(), expectedHash: z.string().optional(),
     launchHash: z.string().optional(),
@@ -100,8 +99,8 @@ function sameContextCaller(left: Extract<Caller, { kind: "module" }>, right: Ext
 }
 export async function callContextTool(ports: StewardPorts, context: NonNullable<Awaited<ReturnType<typeof contextRunTools>>>, name: string,
   raw: unknown, { deadline, key, delegate }: { deadline: number; key?: string; delegate?: RunToolDelegate }) {
-  async function liveRun() {
-    const run = context.runId && context.workspaceId ? await ports.db.run.findFirst({ where: { id: context.runId,
+  async function liveRun(db: Prisma.TransactionClient = ports.db) {
+    const run = context.runId && context.workspaceId ? await db.run.findFirst({ where: { id: context.runId,
       workspaceId: context.workspaceId, status: "running" }, include: { session: { select: { toolAllowances: true } } } }) : null;
     if (!run || runExpired(run, ports.now()) || run.cancelRequestedAt) throw new CallError("forbidden", "Agent run is no longer active");
     if (delegate && !delegate.active()) throw new CallError("forbidden", "Agent tool delegation is no longer active");
@@ -145,19 +144,19 @@ export async function callContextTool(ports: StewardPorts, context: NonNullable<
   if (!entry.confirmation) return deliver();
   if (!key) throw new CallError("invalid", "Confirmed tools require a call key");
   const contractHash = moduleCallbackContractHash(entry.tool);
-  const candidateSubmission = target === "author.submit";
   return confirmContextTool(ports, { runId: run.id, contextId: run.sessionId!, key, deadline: origin.deadline!, target,
     targetId: entry.module.id, targetHash: entry.module.activeHash!, contractHash,
-    confirmation: entry.confirmation, candidateSubmission, privateInput: entry.tool.retainInput === false || target === "secrets.set",
-    args: validArgs(entry.tool, raw), async checkRun(scope) {
-      const resolved = await resolveTarget(ports.db, origin.workspaceId, target);
+    confirmation: entry.confirmation, privateInput: entry.tool.retainInput === false || target === "secrets.set",
+    args: validArgs(entry.tool, raw), async checkRun(scope, db = ports.db) {
+      const resolved = await resolveTarget(db, origin.workspaceId, target);
       assertExpectedTarget(resolved, expectedTarget);
       if (resolved instanceof CallError || resolved.tool.agentCallable === false ||
         moduleCallbackContractHash(resolved.tool as typeof entry.tool) !== contractHash ||
-        !await admitted(ports.db, origin.caller, resolved.tool, origin.workspaceId, resolved.module)) {
+        !await admitted(db, origin.caller, resolved.tool, origin.workspaceId, resolved.module)) {
         throw new CallError("conflict", "Confirmed tool contract or admission changed");
       }
-      const { session } = await liveRun();
+      const { session } = await liveRun(db);
+      if (origin.deadline! <= ports.now().getTime()) throw new CallError("unavailable", "Tool call deadline ended");
       return !!scope && Array.isArray(session?.toolAllowances) && session.toolAllowances.includes(scope);
     }, deliver });
 }
