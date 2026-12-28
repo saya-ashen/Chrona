@@ -17,9 +17,10 @@ const presentation = z.strictObject({
 });
 const registration = presentation.extend({ title: z.string().min(1),
   registrations: z.record(z.string(), z.union([presentation, z.object({ slot: z.string() }).catchall(z.string())])).optional() });
-type StandardBuilder = {
-  type: "bun" | "page"; entry: string; inputs: string[]; outputs: string[]; target: string; toolchain: string;
-  styles?: string[]; registration?: z.output<typeof registration>;
+type Builder = {
+  type: "bun" | "python" | "rust" | "native" | "page";
+  entry?: string; inputs: string[]; outputs: string[]; target: string; toolchain: string;
+  styles?: string[]; registration?: z.output<typeof registration>; sha256?: string;
 };
 const excluded = (name: string) => name.startsWith(".") || ["node_modules", "dist", "coverage", "target", "data", "secrets"].includes(name);
 function localFiles(root: string, prefix = ""): string[] {
@@ -48,7 +49,7 @@ function standardBuild(manifest: z.output<typeof moduleManifestSchema>, files: s
   if (typeof manifest.entry !== "string") throw new Error("Explicit build required for native entry");
   const entries = new Set([manifest.entry, ...manifest.tests, ...Object.keys(scripts)]);
   if (manifest.data.migrate) entries.add(manifest.data.migrate);
-  const build: StandardBuilder[] = [...entries].map(output => ({ type: "bun", entry: scripts[output] ?? output,
+  const build: Builder[] = [...entries].map(output => ({ type: "bun", entry: scripts[output] ?? output,
     inputs, outputs: [output], target: process.platform + "-" + process.arch, toolchain: Bun.version }));
   if (page !== undefined) {
     const { entry, styles, output = "dist/page.js", ...fixed } = typeof page === "string" ? { entry: page, styles: [] } : page;
