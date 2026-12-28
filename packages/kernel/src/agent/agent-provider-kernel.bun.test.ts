@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { agentReadOutput, moduleManifestSchema, type AgentProviderRegistration, type ProviderRunInput, type ProviderTranscriptItem } from "@chrona/contracts/steward";
 import { agent } from "../system/agent";
 import { registerAgentProvider } from "./agent-provider";
+import { replaceSkills, providerSkills } from "./skills";
 import { moduleCliDirs } from "../execution/module-cli";
 import { startLocalProvider, stopAgentRuns } from "../execution/local-runtime";
 import { registeredProviderHealth } from "./agent-client";
@@ -83,7 +84,7 @@ async function fixture(onControl?: (name: string) => Promise<void>, registration
   const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, startModule: peer.startModule } };
   cleanups.push(async () => { await stopAgentRuns(ports); await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); await rm(dirname(databases.find(row => row.name === "main")!.file), { recursive: true, force: true }); });
   const startProperties = Object.fromEntries(["operationId", "runId", "token", "lane", "cwd", "sessionDir", "prompt", "systemPrompt", "resources", "callbacks", "model", "configurationRevision"].map(key => [key, string]));
-  Object.assign(startProperties, { sessionId: { type: ["string", "null"] }, deadline: { type: ["string", "null"] }, providerOptions: object, searchTools: { type: "boolean" }, images: { type: "array", items: object }, hostPaths: { type: "array", items: string }, moduleCliDirs: { type: "array", items: string } });
+  Object.assign(startProperties, { sessionId: { type: ["string", "null"] }, deadline: { type: ["string", "null"] }, providerOptions: object, searchTools: { type: "boolean" }, images: { type: "array", items: object }, hostPaths: { type: "array", items: string }, moduleCliDirs: { type: "array", items: string }, moduleSkillFiles: { type: "array", items: string }, moduleSkills: { type: "array", items: object } });
   Object.assign(startProperties, { tools: { type: "array", items: { type: "object", properties: {
     name: string, description: string, parameters: object, reference: string,
     ...(toolExposure ? { direct: { type: "boolean" }, namespace: { type: "object", properties: { name: string, description: string } } } : {}),
@@ -130,13 +131,15 @@ async function fixture(onControl?: (name: string) => Promise<void>, registration
     failNative: () => { nativeFails = true; }, unconfirmedStop: () => { confirmStop = false; } };
 }
 
-for (const mode of ["local", "remote", "minimal"] as const) test("[MODCLI-001] approved CLI visibility: " + mode, async () => {
+for (const mode of ["local", "remote", "minimal"] as const) test("[MODCLI-001] [KERNEL-252] approved CLI and skill visibility: " + mode, async () => {
   const provider = mode === "remote" ? { ...declaration, capabilities: { ...declaration.capabilities, remote: true as const } } : declaration;
   const f = await fixture(undefined, provider);
   const app = await f.db.module.create({ data: { workspaceId: f.workspaceId, name: "draw", status: "active" } });
-  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "1.0.0", name: app.name, entry: "index.ts", cli: ["draw-demo"] });
+  const manifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "1.0.0", name: app.name, entry: "index.ts", cli: ["draw-demo"], register: true, requires: { "kernel.lifecycle": "^1.1.0", "kernel.agent": "^1.3.0" }, uses: ["agent.skill-set"], skills: [{ name: "demo", description: "Example", entry: "demo/SKILL.md" }] });
   const hash = await installTestModuleVersion(f.ports, app, manifest);
   await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, provider);
+  const guide = { name: "demo", description: "Example", content: "---\nname: demo\ndescription: Example\n---\nGuide" };
+  await replaceSkills(f.ports, f.workspaceId, { kind: "module", module: app.name, moduleId: app.id, hash }, [guide]);
   const { runId } = await f.run("test-cli");
   const input = await f.claim(runId);
   if (mode === "minimal") input.resources = "minimal";
@@ -144,10 +147,13 @@ for (const mode of ["local", "remote", "minimal"] as const) test("[MODCLI-001] a
   await handle.abort();
   await handle.done;
   const start = f.requests.find(r => r.name === "start" && r.args.operationId === runId)!;
+  expect(start.args.moduleSkillFiles).toEqual(mode === "local" ? [join(f.ports.dataDir, "platform/store", hash, "demo/SKILL.md")] : undefined);
+  expect(start.args.moduleSkills).toEqual(mode === "remote" ? [{ name: guide.name, content: guide.content }] : undefined);
   expect(start.args.moduleCliDirs).toEqual(mode === "local" ? [join(f.ports.dataDir, "platform/store", hash, "bin")] : undefined);
   if (mode === "local") {
     await installTestModuleVersion(f.ports, app, { ...manifest, cli: undefined, keepAlive: true }, "next");
     expect(await moduleCliDirs(f.ports, f.workspaceId)).toEqual([]);
+    expect(await providerSkills(f.ports, f.workspaceId, true)).toEqual({});
   }
 }, 10000);
 
@@ -177,6 +183,7 @@ test("[KERNEL-190] a child inherits the live parent's directory, tool policy, an
     "run", { prompt: "different caller", parentRunId: parent.runId })).rejects.toMatchObject({ code: "not_found" });
   const expiring = await f.run("expiring-child", { parentRunId: parent.runId, delegationTimeoutSeconds: 1 });
   const trailing = await f.run("fresh-child", { parentRunId: parent.runId });
+  expect((await f.db.run.findUniqueOrThrow({ where: { id: trailing.runId } })).deadlineAt).toBeNull();
   expect((await createRuns(f.ports, f.workspaceId).claimNext("background", new Date(Date.now() + 2000)))?.runId).toBe(trailing.runId);
   expect((await f.invoke("read", { runId: expiring.runId }, "expired-read") as { ended: boolean }).ended).toBe(true);
   await f.db.run.update({ where: { id: parent.runId }, data: { cancelRequestedAt: new Date() } });
@@ -403,7 +410,7 @@ test.each(["scope failed", "scope reread failed", "invalid reply", "lost reply",
   });
   f.setHookReply(async isContext => {
     if (!isContext) return channelSystem;
-    if (fault === "invalid reply") return { reference: "r".repeat(8001) };
+    if (fault === "invalid reply") return { reference: null };
     if (fault === "lost reply") throw new CallError("unknown", "fixture reply lost after delivery");
     if (fault === "deadline") await release.promise;
     return contextReference;
@@ -596,8 +603,8 @@ test("inspection negotiates the declared scope and version and uses the owned Ru
   await f.invoke("stop", { runId }, "stop-inspection");
 }, 10000);
 
-test("a new application version recovers its drained Run without gaining context access", async () => {
-  const f = await fixture();
+test("[KERNEL-033] [KERNEL-055] a new application version reads history and recovers the original Run after continuation", async () => {
+  const f = await fixture(undefined, declaration, false, true);
   await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
   await seedTestGeneration(f.ports, f.workspaceId, [f.caller.module, f.backendCaller.module]);
   const key = "old-command";
@@ -629,7 +636,13 @@ test("a new application version recovers its drained Run without gaining context
   const current = { ...original, caller: { ...f.caller, hash } };
   const ids = { runId, contextId }, receipt = { sourceHash: f.caller.hash, requestKey: key };
 
-  await expect(callSync(f.ports, current, "agent.read", { runId })).rejects.toMatchObject({ code: "not_found" });
+  expect((await callSync(f.ports, current, "agent.read", { runId, view: "events" })).output).toMatchObject({ ended: true, run: ids });
+  const text = { id: "saved", kind: "text" as const, at: "", text: "saved history" };
+  f.setTranscript([text]);
+  expect((await callSync(f.ports, current, "agent.read", { runId })).output).toMatchObject({ ended: true, transcript: [text] });
+  expect((await callSync(f.ports, current, "agent.read", { runId, transcriptPage: { cursor: `${runId}:first` } })).output)
+    .toMatchObject({ transcriptPage: { items: [text], nextCursor: null } });
+  await expect(callSync(f.ports, current, "agent.read", { runId, view: "native" })).rejects.toMatchObject({ code: "not_found" });
   await expect(callSync(f.ports, current, "agent.stop", { runId }, { key: "cross-version-stop" })).rejects.toMatchObject({ code: "not_found" });
   await expect(callSync(f.ports, original, "agent.recover", ids)).rejects.toMatchObject({ code: "forbidden" });
   const other = { ...current, caller: await f.installCaller("other-app") };
@@ -639,10 +652,17 @@ test("a new application version recovers its drained Run without gaining context
   expect(await f.db.moduleInvocation.count({ where: { target: "agent", tool: "recover" } })).toBe(0);
   expect((await callSync(f.ports, current, "agent.recover", receipt)).output).toEqual({ state: "stopped", ...ids, effectsPending: true });
   expect((await callSync(f.ports, current, "agent.recover", { requestKey: key })).output).toEqual({ state: "stopped", ...ids, effectsPending: true });
-  await f.db.moduleInvocation.update({ where: { id: effect.id }, data: { status: "succeeded" } });
-  expect((await callSync(f.ports, current, "agent.recover", ids)).output).toEqual({ state: "stopped", ...ids, effectsPending: false });
+  await f.db.moduleInvocation.update({ where: { id: effect.id }, data: { status: "succeeded", reply: true } });
+  const next = (await callSync(f.ports, current, "agent.run", { prompt: "continue", contextId }, { key: "next-command" })).output as { runId: string };
+  expect((await callSync(f.ports, current, "agent.recover", { requestKey: "next-command" })).output).toEqual({ state: "current", runId: next.runId, contextId });
+  await expect(callSync(f.ports, current, "agent.recover", { ...receipt, sourceHash: hash })).rejects.toMatchObject({ code: "not_found" });
+  expect((await callSync(f.ports, current, "agent.recover", receipt)).output).toEqual({ state: "stopped", ...ids, effectsPending: true });
+  await f.db.moduleInvocation.update({ where: { id: effect.id }, data: { repliedAt: f.ports.now() } });
+  for (const query of [ids, receipt, { requestKey: key }]) {
+    expect((await callSync(f.ports, current, "agent.recover", query)).output).toEqual({ state: "stopped", ...ids, effectsPending: false });
+  }
   expect((await callSync(f.ports, current, "agent.recover", { requestKey: "never-admitted" })).output).toEqual({ state: "unadmitted" });
-  expect(await f.db.run.count()).toBe(1);
+  expect(await f.db.run.count()).toBe(2);
   expect(f.requests.filter(row => row.name === "start")).toHaveLength(1);
 }, 10000);
 
@@ -733,7 +753,7 @@ test("agent.read transcript cursors traverse every retained record once and reje
 });
 
 // A valid 17,000-character Provider cursor currently fails public output validation after the Run prefix is added.
-test.skip("agent.read returns a reusable cursor at the Provider page cursor limit", async () => {
+test("agent.read returns a reusable cursor at the Provider page cursor limit", async () => {
   const f = await fixture(undefined, declaration, false, true);
   await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
   const { runId } = await f.run("maximum-transcript-cursor");
@@ -931,7 +951,7 @@ test("[KERNEL-202] committed output wakes readers and resumes beyond 300 events 
   const origin = { ...kernelOrigin(f.workspaceId), caller: f.backendCaller };
   async function read(cursor?: string | null, waitMs = 0, view = "events") {
     const page = agentReadOutput.parse(await f.invoke("read", { runId: admitted.runId, view, limit: 100, waitMs, ...(cursor ? { cursor } : {}) }));
-    if ("transcriptPage" in page) throw new Error("Expected the Run event page");
+    if (!("run" in page)) throw new Error("Expected the Run event page");
     return page;
   }
   try {
@@ -944,6 +964,9 @@ test("[KERNEL-202] committed output wakes readers and resumes beyond 300 events 
     expect(live.ended).toBe(false);
     expect(live.items).toMatchObject([{ kind: "output", payload: { value: output(1) } }]);
     expect(live.transcript).toBeUndefined();
+    const ahead = Buffer.from(JSON.stringify({ runId: admitted.runId, kind: "events", sequence: 2 })).toString("base64url");
+    await expect(read(ahead)).rejects.toMatchObject({ code: "invalid" });
+    await expect(read(live.nextCursor, 0, "normalized")).rejects.toMatchObject({ code: "invalid" });
     const before = writes;
     await channel.events.output!(output(1));
     for (let sequence = 2; sequence <= 350; sequence++) await channel.events.output!(output(sequence));
@@ -1085,6 +1108,29 @@ test("unconfirmed stop blocks only its own context and cannot masquerade as a st
   await handle.done;
 });
 
+test("[KERNEL-033] [PROVIDERS-001] switching instance keeps context but not the previous native session or grants", async () => {
+  const f = await fixture();
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, declaration);
+  const frozen = f.ports.now();
+  f.ports.now = () => frozen;
+  const first = await f.run("first-instance");
+  await f.invoke("stop", { runId: first.runId }, "stop-first");
+  const where = { id: first.contextId };
+  await f.db.agentContext.update({ where, data: { providerSessionId: "private-session", toolAllowances: ["prior"] } });
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, { ...declaration, id: "second",
+    capabilities: { ...declaration.capabilities, resume: false, images: false } });
+  const next = await f.run("switch-instance", { contextId: first.contextId, providerId: "second", attachments: Array(11).fill("chat/image.png") });
+  expect(next.contextId).toBe(first.contextId);
+  expect(await f.db.agentContext.findUniqueOrThrow({ where })).toMatchObject({ providerId: "second", providerSessionId: null, toolAllowances: null });
+  expect(await f.db.agentRunProvider.findUniqueOrThrow({ where: { runId: first.runId } })).toMatchObject({ providerId: "offline" });
+  const workspace = { view: "workspace", contextId: first.contextId };
+  expect(await f.invoke("read", workspace)).toMatchObject({ providerId: "second" });
+  await f.invoke("stop", { runId: next.runId }, "stop-second");
+  await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, { ...declaration, id: "remote", capabilities: { ...declaration.capabilities, remote: true } });
+  await f.run("switch-remote", { contextId: first.contextId, providerId: "remote" });
+  await expect(f.invoke("read", workspace)).rejects.toMatchObject({ code: "unavailable" });
+}, 10000);
+
 test("configuration changes preserve queued and continuing context revisions", async () => {
   const f = await fixture();
   await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, { ...declaration, configuration: { tool: "configure", revision: "old-profile" } });
@@ -1138,13 +1184,15 @@ test.each([false, true])("[KERNEL-032] [PROVIDERS-001] only the same Provider ap
   const updated = { ...old, hash: await installTestModuleVersion(ports, { id: old.moduleId, activeHash: null }, backend, "updated") };
   await registerAgentProvider(ports, workspaceId, updated, { ...original, configuration: { tool: "configure", revision: remote ? "node-b" : "new-model" } });
   await expect(resume("changed-revision")).rejects.toMatchObject({ code: "conflict" });
-  await registerAgentProvider(ports, workspaceId, updated, original);
+  await registerAgentProvider(ports, workspaceId, updated, { ...original, name: "Renamed backend" });
   await expect(resume("moved", { remoteCwd: "/elsewhere" })).rejects.toMatchObject({ code: "conflict" });
   expect(await db.run.count({ where: { sessionId: first.contextId } })).toBe(1);
   const continued = await resume("same-application");
   expect(await db.run.findUniqueOrThrow({ where: { id: continued.runId }, include: { session: true, agentProvider: true } }))
     .toMatchObject({ session: { id: first.contextId, providerSessionId: "native-id" }, agentProvider: { moduleId: updated.moduleId, hash: updated.hash } });
-  await expect(f.invoke("read", { runId: first.runId })).rejects.toMatchObject({ code: "not_found" });
+  expect(await f.invoke("read", { runId: first.runId })).toMatchObject({ ended: true, transcriptState: { status: "pending" } });
+  expect(await f.invoke("recover", { requestKey: "original", sourceHash: originalHash }))
+    .toEqual({ state: "stopped", runId: first.runId, contextId: first.contextId, effectsPending: false });
   expect(await db.run.findUniqueOrThrow({ where: { id: first.runId }, include: { agentAdmission: true, agentProvider: true } }))
     .toMatchObject({ agentAdmission: { hash: originalHash }, agentProvider: { moduleId: old.moduleId, hash: old.hash } });
 });
@@ -1157,6 +1205,8 @@ test("[SDK-072] continuation rejects a changed remote session identity", async (
   const first = await f.run("remote-original", { providerOptions: { remoteCwd: "/project" } });
   await f.claim(first.runId);
   await createRuns(f.ports, f.workspaceId).finish(first.runId, { outcome: "finished", sessionId: "remote-session", error: null }, { stopEvidence: "provider_exited" });
+  await expect(f.run("moved-same-revision", { contextId: first.contextId, providerOptions: { remoteCwd: "/different" } }))
+    .rejects.toMatchObject({ code: "conflict" });
   await registerAgentProvider(f.ports, f.workspaceId, f.backendCaller, { ...remote, configuration: { ...remote.configuration, revision: "remote-node-b" } });
   await expect(f.run("remote-changed", { contextId: first.contextId, providerOptions: { remoteCwd: "/project" } }))
     .rejects.toMatchObject({ code: "conflict", message: expect.stringContaining("Start a new conversation") });
@@ -1294,6 +1344,14 @@ test("Agent cwd is fixed for its context while Provider sessions stay in the ses
   await f.invoke("stop", { runId: continued.runId }, "stop-same-cwd");
   const explicit = await f.run("explicit-same-cwd", { contextId: admitted.contextId, cwd });
   expect(await f.db.run.findUniqueOrThrow({ where: { id: explicit.runId } })).toMatchObject({ cwd });
+  await f.invoke("stop", { runId: explicit.runId }, "stop-explicit");
+  await rename(cwd, join(f.ports.dataDir, "moved-project"));
+  const { contextId } = admitted;
+  expect(await f.invoke("read", { view: "workspace", contextId })).toMatchObject({ cwd });
+  await expect(f.run("missing-project", { contextId })).rejects.toMatchObject({ code: "invalid" });
+  await symlink(other, cwd);
+  await expect(f.run("redirected-project", { contextId })).rejects.toMatchObject({ code: "conflict" });
+  expect(await f.db.run.count({ where: { sessionId: contextId } })).toBe(3);
 });
 
 test("[KERNEL-034] Agent defaults cwd to its session directory and rejects unprepared paths before admission", async () => {

@@ -9,8 +9,8 @@ import { CallError } from "../modules/module-call-error";
 import { moduleCallbackContractHash } from "../modules/module-tool-contract";
 import { callSync, kernelOrigin } from "../modules/module-calls";
 
-export const providerCompletionBudgetSchema = z.object({ reservationId: z.string(), maxOutputTokens: z.number().int().positive(),
-  limits: z.object({ eventTimeoutMs: z.number().int().positive(), maxOutputTokens: z.number().int().positive() }).passthrough() });
+export const providerCompletionBudgetSchema = z.object({ reservationId: z.string(), maxOutputTokens: z.number().int().positive().optional(),
+  limits: z.object({ eventTimeoutMs: z.number().int().positive().optional(), maxOutputTokens: z.number().int().positive().optional() }).passthrough() });
 export type ProviderDeclaration = z.infer<typeof agentRegisterSchema>;
 export type ProviderSnapshot = ProviderDeclaration & { contracts: Record<string, string> };
 export type ProviderBinding = { providerId: string; moduleId: string; hash: string; revision: string; declaration: unknown };
@@ -46,7 +46,8 @@ function providerStartToolFields(manifest: ReturnType<typeof moduleManifestSchem
   const tools = properties?.tools;
   const item = tools?.type === "array" ? tools.items : undefined;
   const fields: Partial<Record<"direct" | "namespace" | "minimumWaitSeconds", ModuleToolParameter>> = item?.type === "object" ? item.properties : {};
-  return { moduleCliDirs: properties?.moduleCliDirs?.type === "array",
+  const hasArray = (key: string) => properties?.[key]?.type === "array";
+  return { moduleSkills: hasArray("moduleSkills"), moduleSkillFiles: hasArray("moduleSkillFiles"), moduleCliDirs: hasArray("moduleCliDirs"),
     direct: fields.direct?.type === "boolean", namespace: fields.namespace?.type === "object", minimumWaitSeconds: fields.minimumWaitSeconds?.type === "number" };
 }
 async function providerManifest(tx: Prisma.TransactionClient, workspaceId: string, caller: Pick<ProviderBinding, "moduleId" | "hash">, allowFenced = false) {
@@ -150,6 +151,7 @@ export async function listAgentProviders(ports: StewardPorts, workspaceId: strin
 }
 export async function selectAgentProvider(ports: StewardPorts, workspaceId: string, providerId?: string) {
   const rows = await ports.db.agentProvider.findMany({ where: { workspaceId, ...(providerId ? { id: providerId } : {}) }, orderBy: { id: "asc" } });
+  if (providerId && !rows.length) throw new CallError("not_found", "Provider is not registered");
   const candidates = [];
   for (const row of rows) {
     const binding = { ...row, providerId: row.id };
@@ -200,7 +202,7 @@ export async function bindQueuedProviderIn(tx: Prisma.TransactionClient, workspa
   providerOptions: Prisma.InputJsonObject = {}) {
 
   const rows = await tx.agentProvider.findMany({ where: { workspaceId, ...(providerId ? { id: providerId } : {}) }, orderBy: { id: "asc" } });
-  if (!rows.length) { if (providerId) throw new CallError("unavailable", "Selected registered provider is unavailable"); return; }
+  if (!rows.length) { if (providerId) throw new CallError("not_found", "Provider is not registered"); return; }
   const candidates = [];
   for (const row of rows) {
     const binding = { ...row, providerId: row.id };

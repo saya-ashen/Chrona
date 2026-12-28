@@ -54,7 +54,7 @@ async function callReply(call: Call, { stubs, manifest, receipts, completions, b
   const address = call.params.target as string | { moduleId: string; tool: string };
   const target = boundTarget(address, bindings), args = (call.params.args ?? {}) as Record<string, unknown>;
   // Match the host before either Agent fixtures or caller stubs can hide an invalid mode.
-  if (call.params.mode === "async" && ["agent.skill-set", "agent.skill-read", "agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover"].some(name => name === address)) return { error: { code: "invalid", message: `${address} is called synchronously (its arguments are never stored)` } };
+  if (call.params.mode === "async" && ["agent.skill-set", "agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover"].some(name => name === address)) return { error: { code: "invalid", message: `${address} is called synchronously (its arguments are never stored)` } };
   if (typeof address === "string" && target.startsWith("agent.") && !findStub(stubs, target)) {
     const result = await agentReply(target, args, completions, call.params.key);
     if (result) return result;

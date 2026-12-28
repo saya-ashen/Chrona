@@ -39,7 +39,11 @@ export async function settleTimerSchedule(tx: Prisma.TransactionClient, id: stri
   await tx.timer.update({ where: { id }, data: { status, nextAt, lastResult: result.lastResult } });
 }
 export function nextTimerAt(schedule: z.infer<typeof timerScheduleSchema>, scheduledAt: Date, now: Date) {
-  return schedule.kind === "every" ? new Date(scheduledAt.getTime() + (Math.floor((now.getTime() - scheduledAt.getTime()) / schedule.milliseconds) + 1) * schedule.milliseconds) : null;
+  if (schedule.kind !== "every") return null;
+  // Dispatch consumes this occurrence even if the clock moved backwards during startup.
+  const elapsed = Math.max(0, now.getTime() - scheduledAt.getTime());
+  const intervals = Math.floor(elapsed / schedule.milliseconds) + 1;
+  return new Date(scheduledAt.getTime() + intervals * schedule.milliseconds);
 }
 /** Count durable admissions, including interrupted deliveries; exclude known unsent deferrals and this claim. */
 export async function wakeAllowance(db: Db, workspaceId: string, now: Date, claimId?: string) {

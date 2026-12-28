@@ -168,7 +168,7 @@ describe.skipIf(!posix)("host protocol contracts, not native Windows evidence", 
 
   // Expected: malformed status permanently rejects readiness. Actual: a valid ready frame
   // later in the same read resolves ready, although the final stop evidence stays unknown.
-  test.skip("a valid readiness frame cannot revive a stream after malformed input", async () => {
+  test("a valid readiness frame cannot revive a stream after malformed input", async () => {
     const ready = JSON.stringify({ event: "ready", version: 1, pid: 1, groupId: 1 });
     const task = spawnSupervised("chunks", [JSON.stringify([`invalid JSON\n${ready}\n`])], { helperPath: helper });
     const result = await task.exited;

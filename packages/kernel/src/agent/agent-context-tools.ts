@@ -99,8 +99,8 @@ function sameContextCaller(left: Extract<Caller, { kind: "module" }>, right: Ext
 }
 export async function callContextTool(ports: StewardPorts, context: NonNullable<Awaited<ReturnType<typeof contextRunTools>>>, name: string,
   raw: unknown, { deadline, key, delegate }: { deadline: number; key?: string; delegate?: RunToolDelegate }) {
-  async function liveRun() {
-    const run = context.runId && context.workspaceId ? await ports.db.run.findFirst({ where: { id: context.runId,
+  async function liveRun(db: Prisma.TransactionClient = ports.db) {
+    const run = context.runId && context.workspaceId ? await db.run.findFirst({ where: { id: context.runId,
       workspaceId: context.workspaceId, status: "running" }, include: { session: { select: { toolAllowances: true } } } }) : null;
     if (!run || runExpired(run, ports.now()) || run.cancelRequestedAt) throw new CallError("forbidden", "Agent run is no longer active");
     if (delegate && !delegate.active()) throw new CallError("forbidden", "Agent tool delegation is no longer active");
@@ -147,15 +147,16 @@ export async function callContextTool(ports: StewardPorts, context: NonNullable<
   return confirmContextTool(ports, { runId: run.id, contextId: run.sessionId!, key, deadline: origin.deadline!, target,
     targetId: entry.module.id, targetHash: entry.module.activeHash!, contractHash,
     confirmation: entry.confirmation, privateInput: entry.tool.retainInput === false || target === "secrets.set",
-    args: validArgs(entry.tool, raw), async checkRun(scope) {
-      const resolved = await resolveTarget(ports.db, origin.workspaceId, target);
+    args: validArgs(entry.tool, raw), async checkRun(scope, db = ports.db) {
+      const resolved = await resolveTarget(db, origin.workspaceId, target);
       assertExpectedTarget(resolved, expectedTarget);
       if (resolved instanceof CallError || resolved.tool.agentCallable === false ||
         moduleCallbackContractHash(resolved.tool as typeof entry.tool) !== contractHash ||
-        !await admitted(ports.db, origin.caller, resolved.tool, origin.workspaceId, resolved.module)) {
+        !await admitted(db, origin.caller, resolved.tool, origin.workspaceId, resolved.module)) {
         throw new CallError("conflict", "Confirmed tool contract or admission changed");
       }
-      const { session } = await liveRun();
+      const { session } = await liveRun(db);
+      if (origin.deadline! <= ports.now().getTime()) throw new CallError("unavailable", "Tool call deadline ended");
       return !!scope && Array.isArray(session?.toolAllowances) && session.toolAllowances.includes(scope);
     }, deliver });
 }

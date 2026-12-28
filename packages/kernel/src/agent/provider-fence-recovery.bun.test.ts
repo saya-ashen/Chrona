@@ -322,8 +322,7 @@ async function assertStopRecoveryProgress(restartBetweenScans: boolean) {
 
 test("stop scans in one startup reach the recoverable tail behind blocked Runs with equal timestamps", () => assertStopRecoveryProgress(false));
 
-// Reproduced: reopening SQLite loses the in-memory scan cursor and repeats the blocked batch.
-test.skip("stop scans continue past the blocked head across SQLite restarts", () => assertStopRecoveryProgress(true));
+test("stop scans continue past the blocked head across SQLite restarts", () => assertStopRecoveryProgress(true));
 
 test("after reopening SQLite, an obsolete callback and idle status retain occupancy until the bound exit arrives", async () => {
   const received: unknown[] = [];
@@ -363,8 +362,7 @@ test("after reopening SQLite, an obsolete callback and idle status retain occupa
   expect(f.requests.filter(row => row.name === "start")).toHaveLength(1);
 });
 
-// Reproduced: still idle after abort emits one finish notification while the Run stays unknown. Expected none.
-test.skip("persistent idle status after abort does not notify Run completion", async () => {
+test("persistent idle status after abort does not notify Run completion", async () => {
   const f = await fixture();
   const operationId = f.run.id;
   const finished: string[] = [];
@@ -382,8 +380,7 @@ function replyAfterAbort(f: Awaited<ReturnType<typeof fixture>>, operationId: st
   f.statusReplies.set(operationId, () => ({ operationId, outcome: abortCount() > previousAborts ? outcome : idleOutcome }));
 }
 
-// Reproduced: another operation's exit receipt reports cancelled and frees the current Context.
-test.skip("a conversation Run ignores exit evidence from a different operation and releases once on matching evidence", async () => {
+test("[KERNEL-032] a conversation Run ignores exit evidence from a different operation and releases once on matching evidence", async () => {
   const f = await fixture({ fence: false });
   const operationId = f.run.id;
   const runInContext = (key: string) => f.invoke("run", { contextId: f.run.sessionId, prompt: "Continue in the original Context" }, key);
@@ -394,7 +391,7 @@ test.skip("a conversation Run ignores exit evidence from a different operation a
   await reconcileAgentStops(f.ports, f.workspaceId);
 
   expect(await f.read(operationId)).toMatchObject({ ended: false, run: { status: "unknown", active: true } });
-  await expect(runInContext("blocked-after-wrong-exit")).rejects.toMatchObject({ code: "conflict", message: "Agent context already has an active run" });
+  await expect(runInContext("blocked-after-wrong-exit")).rejects.toMatchObject({ code: "conflict", message: expect.stringContaining(operationId) });
   expect(finished).toEqual([]);
   expect(f.requests.filter(row => row.name === "release")).toEqual([]);
 
@@ -404,7 +401,7 @@ test.skip("a conversation Run ignores exit evidence from a different operation a
   expect(await f.read(operationId)).toMatchObject({ ended: true, run: { status: "cancelled", active: false } });
   expect(finished).toEqual([operationId]);
   expect(f.requests.filter(row => row.name === "release")).toEqual([{ name: "release", args: { operationId } }]);
-  const resumed = await runInContext("admit-after-matching-exit");
-  expect(resumed).toMatchObject({ runId: expect.any(String), contextId: f.run.sessionId, status: "queued", active: true });
-  await expect(runInContext("second-admission-after-matching-exit")).rejects.toMatchObject({ code: "conflict", message: "Agent context already has an active run" });
+  const resumed = await runInContext("admit-after-matching-exit") as { runId: string };
+  expect(resumed).toMatchObject({ contextId: f.run.sessionId, status: "queued", active: true });
+  await expect(runInContext("second-admission-after-matching-exit")).rejects.toMatchObject({ code: "conflict", message: expect.stringContaining(resumed.runId) });
 });

@@ -34,14 +34,11 @@ async function exactReference(ports: StewardPorts, workspaceId: string, target: 
   return tool ? { target, provides: manifest?.provides, source: { kind: "module", hash: module.activeHash }, moduleId: module.id, tool } : undefined;
 }
 
-function retryDescription(idempotent: boolean) {
-  return idempotent ? "May be redelivered after an unknown async outcome; target declares idempotent." : "Unknown async outcomes are not redelivered automatically.";
-}
 function referenceContract(target: string, { tool, source }: Reference) {
   return { target, source, description: tool.description, inputSchema: moduleToolContract(tool).input, outputSchema: moduleToolContract(tool).output,
     documentation: "documentation" in tool ? tool.documentation ?? null : null, examples: "examples" in tool ? tool.examples ?? null : null,
     sideEffects: "sideEffects" in tool ? tool.sideEffects ?? null : null, errors: "errors" in tool ? tool.errors ?? null : null,
-    retry: retryDescription(tool.idempotent), admission: { visibility: tool.visibility, uses: target, policy: tool.policy, idempotent: tool.idempotent,
+    retry: "Unknown async outcomes are not redelivered automatically.", admission: { visibility: tool.visibility, uses: target, policy: tool.policy, idempotent: tool.idempotent,
       ...("readOnly" in tool && tool.readOnly === true ? { readOnly: true } : {}) },
     routingErrors: ["forbidden", "not_found", "conflict", "cycle", "invalid", "unknown", "failed", "unavailable"] };
 }

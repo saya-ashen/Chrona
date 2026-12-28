@@ -62,6 +62,7 @@ function completionStatus(raw: unknown, operationId: string, stopped: boolean) {
 
 /** Every external call, including abort/status, shares a bounded observation deadline. */
 async function bounded<T>(pending: Promise<T>, deadline: number): Promise<T | null> {
+  if (deadline === Infinity) return pending;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([pending, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), Math.max(1, deadline - Date.now())); })]);

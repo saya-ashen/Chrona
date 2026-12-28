@@ -658,7 +658,7 @@ test("installation checks neither copy private data nor execute application test
   expect(await readFile(join(f.live, "nested/state"))).toEqual(Buffer.from([0, 255, 1, 2]));
 });
 
-test.each(["nonempty", "empty", "missing", "unknown schema"])("schema upgrade without migrate: %s", async kind => {
+test.each(["nonempty", "empty", "missing", "unknown schema"])("[KERNEL-211] schema upgrade without migrate: %s", async kind => {
   const f = await dataFixture();
   await f.schema(2);
   if (kind === "empty" || kind === "missing") await rm(f.live, { recursive: true });
@@ -669,7 +669,7 @@ test.each(["nonempty", "empty", "missing", "unknown schema"])("schema upgrade wi
   }
   const result = await f.propose();
   expect(result.status).toBe(kind === "nonempty" ? "rejected" : "approved");
-  expect(result.report).toMatchObject({ continuity: { status: kind === "nonempty" ? "failed" : "skipped", migrated: false, toSchema: 2, ...(kind === "nonempty" ? { reason: "schema 升级需要 migrate" } : {}) } });
+  expect(result.report).toMatchObject({ continuity: { status: kind === "nonempty" ? "failed" : "skipped", migrated: false, toSchema: 2, ...(kind === "nonempty" ? { reason: "schema 升级需要 migrate；此版本不支持 V1 → V2，请保留原数据并使用兼容版本。" } : {}) } });
   if (kind === "nonempty") expect(JSON.stringify((await f.db.audit.findFirstOrThrow({ where: { kind: "module_build_failed" } })).details)).toContain("schema 升级需要 migrate");
 });
 

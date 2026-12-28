@@ -21,7 +21,7 @@ export type LoopbackChannel = {
   closedWithError: Promise<Error>;
   httpReady: Promise<LoopbackHttpEndpoint>;
   connected(): boolean;
-  send(value: unknown): void;
+  send(value: unknown, beforeWrite?: () => void): void;
   close(): Promise<void>;
 };
 export type LoopbackConnection = { ready: Promise<void>; send(value: unknown): void; close(): Promise<void> };
@@ -131,9 +131,11 @@ export async function createLoopbackChannel({ unix, onMessage, onDisconnect, aut
     endpoint: typeof address === "string" ? `unix://${address}` : `tcp://127.0.0.1:${address.port}`, token,
     ready: ready.promise, httpReady: httpReady.promise, closedWithError: closedWithError.promise,
     connected: () => !ended && !!active && !active.destroyed,
-    send(value) {
+    send(value, beforeWrite) {
       if (ended || !active || active.destroyed) throw new Error("Module disconnected");
-      active.write(encode(value));
+      const frame = encode(value);
+      beforeWrite?.();
+      active.write(frame);
     },
     close() {
       if (!closing) closing = new Promise<void>(resolve => {

@@ -1,5 +1,7 @@
 import type { StewardPorts } from "../ports";
-import { finishRunFromProviderStatus, releaseIdleProviderRun } from "./agent-provider-finalization";
+import { finishRunFromProviderStatus } from "./agent-provider-finalization";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { CallError } from "../modules/module-call-error";
 import { callProviderEndpoint, runProviderBinding } from "./agent-provider";
 import { liveRuns } from "../execution/runs";
@@ -10,27 +12,29 @@ function hasIdleEvidence(status: unknown) {
     status.outcome.stopEvidence === "provider_idle";
 }
 
-const stopCursors = new WeakMap<StewardPorts["db"], Map<string, { createdAt: Date; id: string }>>();
-
-async function nextStopBatch(db: StewardPorts["db"], workspaceId: string) {
-  let cursors = stopCursors.get(db);
-  if (!cursors) stopCursors.set(db, cursors = new Map());
-  const cursor = cursors.get(workspaceId);
-  const query = { where: { workspaceId, stopStatus: "unknown", providerLaunch: { isNot: null } },
-    orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 10 } as const;
-  let rows = await db.run.findMany({ ...query, orderBy: [...query.orderBy], where: { ...query.where, ...(cursor ? {
-    OR: [{ createdAt: { gt: cursor.createdAt } }, { createdAt: cursor.createdAt, id: { gt: cursor.id } }],
-  } : {}) } });
-  if (cursor && !rows.length) rows = await db.run.findMany({ ...query, orderBy: [...query.orderBy] });
-  if (!rows.length) cursors.delete(workspaceId);
-  return { rows, cursors };
+// The cursor only orders probes. A lost or stale file cannot authorize a stop.
+async function nextStopBatch({ db, dataDir }: StewardPorts, workspaceId: string) {
+  const path = join(dataDir, `stop-scan-${encodeURIComponent(workspaceId)}.cursor`);
+  const cursor = await readFile(path, "utf8").catch(error => {
+    if (error.code !== "ENOENT") console.error("agent-recovery: cursor read failed", error.code);
+    return "";
+  });
+  const scan = (after: string) => db.run.findMany({
+    where: { workspaceId, stopStatus: "unknown", providerLaunch: { isNot: null }, id: { gt: after } },
+    select: { id: true }, orderBy: { id: "asc" }, take: 10,
+  });
+  let rows = await scan(cursor);
+  if (cursor && !rows.length) rows = await scan("");
+  const next = rows.length === 10 ? rows.at(-1)!.id : "";
+  if (next !== cursor) await writeFile(path, next, { mode: 0o600 }).catch(error => {
+    console.error("agent-recovery: cursor write failed", error.code);
+  });
+  return rows;
 }
 
 /** Reconnect only to a previously admitted operation; this never launches a Provider. */
 export async function reconcileAgentStops(ports: StewardPorts, workspaceId: string) {
-  const { rows, cursors } = await nextStopBatch(ports.db, workspaceId);
-  for (const run of rows) {
-    cursors.set(workspaceId, { createdAt: run.createdAt, id: run.id });
+  for (const run of await nextStopBatch(ports, workspaceId)) {
     if (liveRuns.has(run.id)) continue;
     let status: unknown;
     let wasIdle: boolean;
@@ -38,7 +42,7 @@ export async function reconcileAgentStops(ports: StewardPorts, workspaceId: stri
       const binding = await runProviderBinding(ports, workspaceId, run.id);
       const args = { operationId: run.id };
       status = await callProviderEndpoint(ports, workspaceId, binding, "status", args);
-      wasIdle = hasIdleEvidence(status);
+      wasIdle = (status as { operationId?: unknown } | null)?.operationId === run.id && hasIdleEvidence(status);
       if (wasIdle) {
         await callProviderEndpoint(ports, workspaceId, binding, "abort", args);
         status = await callProviderEndpoint(ports, workspaceId, binding, "status", args);
@@ -52,7 +56,6 @@ export async function reconcileAgentStops(ports: StewardPorts, workspaceId: stri
       throw error;
     }
     // Missing/uncertain receipts are not stop evidence and cannot release capacity.
-    await finishRunFromProviderStatus(ports, workspaceId, run.id, status);
-    if (wasIdle) await releaseIdleProviderRun(ports, workspaceId, run.id);
+    await finishRunFromProviderStatus(ports, workspaceId, run.id, status, wasIdle);
   }
 }

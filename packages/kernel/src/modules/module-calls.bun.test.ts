@@ -430,7 +430,7 @@ test("callback delivery survives a schema update between resolution and binding"
   expect(calls).toBe(1);
 });
 
-test("expired callbacks recover only attributed idempotent delivery; unknown work is never replayed", async () => {
+test("[KERNEL-005] expired callbacks never repeat an uncertain delivery", async () => {
   for (const scenario of ["idempotent", "unknown", "legacy", "changed"] as const) {
     let calls = 0;
     const f = await fixture({ alpha: async () => ({}), beta: async () => { calls++; return { result: "recovered" }; } });
@@ -445,10 +445,9 @@ test("expired callbacks recover only attributed idempotent delivery; unknown wor
     }
     await f.db.moduleInvocation.update({ where: { id: queued.callId }, data: { status: "running", attempts: 1, targetHash: deliveredHash, leaseToken: "expired", leaseUntil: new Date(f.ports.now().getTime() - 1) } });
     await runDueCalls(f.ports, f.workspace.id);
-    const expected = scenario === "idempotent" ? "succeeded" : "unknown";
-    expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: queued.callId } })).toMatchObject({ status: expected });
+    expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: queued.callId } })).toMatchObject({ status: "unknown", attempts: 1 });
     await runDueCalls(f.ports, f.workspace.id);
-    expect(calls).toBe(scenario === "idempotent" ? 1 : 0);
+    expect(calls).toBe(0);
   }
 });
 
@@ -794,7 +793,7 @@ test("[KERNEL-005] interrupted idempotent delivery never switches to a different
   const queued = await enqueueCall({ tx: f.db, ports: f.ports, origin: kernelOrigin(f.workspace.id), target: "beta.again", raw: {} }, { key: "lost" });
   const row = () => f.db.moduleInvocation.findUniqueOrThrow({ where: { id: queued.callId } });
   await runDueCalls(f.ports, f.workspace.id);
-  expect(await row()).toMatchObject({ status: "queued", targetHash: f.hashes.beta });
+  expect(await row()).toMatchObject({ status: "unknown", targetHash: f.hashes.beta });
   await betaV2(f);
   await selectTestVersion(f.ports, f.beta.id, f.hashes.betaV2!);
   f.advance(60_000);
@@ -803,7 +802,20 @@ test("[KERNEL-005] interrupted idempotent delivery never switches to a different
   expect(received).toEqual([f.hashes.beta!]);
 });
 
-test("delivery outcomes: never-delivered retries, lost after sending is unknown, restarts redeliver only idempotent calls", async () => {
+test("[KERNEL-013] async handler reporting unknown stays unknown without a second dispatch", async () => {
+  let calls = 0;
+  const f = await fixture({ alpha: async () => ({}), beta: async () => {
+    calls++; throw Object.assign(new Error("no receipt"), { code: "unknown" });
+  } });
+  const call = await enqueueCall({ tx: f.db, ports: f.ports, origin: kernelOrigin(f.workspace.id), target: "beta.again", raw: {} }, { key: "unknown" });
+  await runDueCalls(f.ports, f.workspace.id);
+  f.advance(60_000);
+  await runDueCalls(f.ports, f.workspace.id);
+  expect(await f.db.moduleInvocation.findUniqueOrThrow({ where: { id: call.callId } })).toMatchObject({ status: "unknown", errorCode: "unknown" });
+  expect(calls).toBe(1);
+});
+
+test("[KERNEL-013] delivery outcomes: never-delivered retries, lost after sending is unknown", async () => {
   const seen: string[] = [];
   const f = await fixture({ alpha: async () => ({}), beta: async (event, _call, input) => {
     seen.push(event.trigger.id);
@@ -825,7 +837,7 @@ test("delivery outcomes: never-delivered retries, lost after sending is unknown,
   await runDueCalls(f.ports, f.workspace.id);
   expect(await find("crash")).toMatchObject({ status: "unknown", error: expect.stringContaining("Outcome unknown") });
 
-  // Chrona stopped mid-delivery (lease expired while running): only the idempotent call is sent again.
+  // A lease expiring during delivery cannot prove the effect did not happen.
   for (const [target, key] of [["beta.echo", "interrupted"], ["beta.again", "interrupted-idempotent"]] as const) {
     const queued = await enqueueCall({ tx: f.db, ports: f.ports, origin, target, raw: {} }, { key });
     await f.db.moduleInvocation.update({ where: { id: queued.callId }, data: { status: "running", attempts: 1, targetHash: f.hashes.beta!, leaseToken: "old", leaseUntil: new Date(f.ports.now().getTime() - 1) } });
@@ -833,8 +845,8 @@ test("delivery outcomes: never-delivered retries, lost after sending is unknown,
   seen.length = 0;
   await runDueCalls(f.ports, f.workspace.id);
   expect(await find("interrupted")).toMatchObject({ status: "unknown", error: "Delivery interrupted; outcome unknown" });
-  expect(await find("interrupted-idempotent")).toMatchObject({ status: "succeeded", attempts: 2 });
-  expect(seen).toEqual(["again"]);
+  expect(await find("interrupted-idempotent")).toMatchObject({ status: "unknown", attempts: 1 });
+  expect(seen).toEqual([]);
 });
 
 test.each([undefined, "lost-reply"])("[KERNEL-012] [KERNEL-248] owner tool calls preserve unknown outcomes with key %s", async key => {

@@ -80,7 +80,7 @@ test("JSON message round trips agree with committed wire on valid and invalid se
 
 // Expected: the published wire contract rejects a keyless asynchronous call like the runtime schema.
 // Actual: the generated JSON Schema accepts it because the source refinement is absent.
-test.skip("published wire rejects async calls with no request key", () => {
+test("published wire rejects async calls with no request key", () => {
   const raw = { id: "x", method: "call", params: { target: "modules.list", mode: "async" } };
   expect(moduleWireMessageSchema.safeParse(raw).success).toBe(false);
   expect(committed.safeParse(raw).success).toBe(false);

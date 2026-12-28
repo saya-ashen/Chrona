@@ -511,6 +511,37 @@ test("the Provider manifest restricts direct calls before registration while the
   } finally { grant.release(); }
 });
 
+test.each(["cancel", "revoke"] as const)("[KERNEL-062] %s while accepting a conversation grant prevents delivery", async action => {
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const f = await fixture(moduleId => [{ moduleId, tool: "observe", confirmation: { previewFields: [], allowForContext: true } }],
+    action === "revoke" ? async () => { started.resolve(); await release.promise; } : undefined);
+  const question = Promise.withResolvers<ProviderInteraction>(), repeated = Promise.withResolvers<ProviderInteraction>();
+  let answered = false;
+  const channel = createProviderChannel(f.ports, f.run, async item => {
+    if (item.status === "pending") (answered ? repeated : question).resolve(item);
+    if (item.status !== "answered") return;
+    answered = true;
+    if (action === "cancel") await f.db.run.update({ where: { id: f.run.id }, data: { cancelRequestedAt: new Date() } });
+  });
+  liveRuns.set(f.run.id, { done: new Promise(() => {}), inject: async () => {}, abort: async () => {} });
+  cleanups.push(async () => { liveRuns.delete(f.run.id); await channel.close(); });
+  const result = callContextTool(f.ports, f.context, "m_context_origin_observe", {}, { key: "grant", deadline: Date.now() + 5000 });
+  const rejected = result.catch((error: unknown) => error);
+  await admitContextPrimitive(f.ports, f.principal, "respond", { runId: f.run.id, requestKey: "grant-answer",
+    questionId: (await question.promise).id, answer: { decision: "submit", value: 1 } });
+  if (action === "revoke") {
+    try {
+      await started.promise;
+      await admitContextPrimitive(f.ports, f.principal, "clear-tool-allowances", { requestKey: "revoke", contextId: f.run.sessionId });
+    } finally { release.resolve(); }
+    const retry = await Promise.race([repeated.promise, result.then(() => { throw new Error("Revoked grant used for delivery"); })]);
+    await admitContextPrimitive(f.ports, f.principal, "respond", { runId: f.run.id, requestKey: "deny-answer",
+      questionId: retry.id, answer: { decision: "cancel" } });
+  }
+  expect(await rejected).toMatchObject({ message: expect.stringContaining(action === "cancel" ? "Agent run is no longer active" : "declined") });
+  expect((await f.db.agentContext.findUniqueOrThrow({ where: { id: f.run.sessionId! } })).toolAllowances).toBeNull();
+});
+
 test("[KERNEL-248] a Run cancelled during application startup cannot first deliver its tool", async () => {
   const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const f = await fixture(["context-origin.capture"], async () => { started.resolve(); await release.promise; });

@@ -68,12 +68,14 @@ export async function createModuleChannel<Scope = unknown>({ onCall, unix, timer
   const { ready, closedWithError } = transport;
   function exchange(message: { id: string; event?: ModuleEvent; ping?: true }, timeoutMs: number,
     dispatch?: (send: () => void) => Promise<void>, scope?: Scope): Promise<EventReply> {
-    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) return Promise.reject(new Error("Invalid event timeout"));
+    if (timeoutMs !== Infinity && (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0)) return Promise.reject(new Error("Invalid event timeout"));
     return new Promise<EventReply>((resolve, reject) => {
       let expired = false, written = false;
       let dispatched: Promise<void> = Promise.resolve();
       const fail = (error: Error) => reject(Object.assign(error, { written }));
-      const timer = timers.setTimeout(() => { expired = true; pending.delete(message.id); fail(new ModuleEventTimeout()); }, timeoutMs);
+      const timer = timeoutMs === Infinity ? undefined : timers.setTimeout(() => {
+        expired = true; pending.delete(message.id); fail(new ModuleEventTimeout());
+      }, timeoutMs);
       const send = () => {
         if (expired) throw new Error("Module event timeout");
         if (closed || !transport.connected()) throw new Error("Module channel closed");
@@ -81,8 +83,7 @@ export async function createModuleChannel<Scope = unknown>({ onCall, unix, timer
           scope,
           resolve: reply => { void dispatched.then(() => { timers.clearTimeout(timer); pending.delete(message.id); resolve(reply); }, fail); },
           reject: error => { timers.clearTimeout(timer); pending.delete(message.id); fail(error); } });
-        written = true;
-        transport.send(message);
+        transport.send(message, () => { written = true; });
       };
       void ready.then(async () => {
         if (expired) return;
@@ -102,7 +103,7 @@ export async function createModuleChannel<Scope = unknown>({ onCall, unix, timer
     diagnostics: () => [...records],
     /** Resolves true when it had to wait for calls the module was still waiting on. */
     drained: async () => { const waiting = [...inflight]; await Promise.allSettled(waiting); return waiting.length > 0; },
-    send(event: ModuleEvent, timeoutMs = 60_000, dispatch?: (send: () => void) => Promise<void>, scope?: Scope): Promise<EventReply> {
+    send(event: ModuleEvent, timeoutMs = Infinity, dispatch?: (send: () => void) => Promise<void>, scope?: Scope): Promise<EventReply> {
       return exchange(moduleEventMessageSchema.parse({ id: randomUUID(), event }), timeoutMs, dispatch, scope);
     },
     async close() {

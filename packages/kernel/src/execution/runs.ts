@@ -31,7 +31,7 @@ async function claimTimeout(tx: Prisma.TransactionClient, run: RunRow, minutes: 
   let timeoutMs = minutes === null ? null : minutes * 60_000;
   if (binding?.kind === "completion") {
     const budget = providerCompletionBudgetSchema.parse(binding.completion);
-    timeoutMs = Math.min(timeoutMs ?? Infinity, budget.limits.eventTimeoutMs);
+    if (budget.limits.eventTimeoutMs !== undefined) timeoutMs = Math.min(timeoutMs ?? Infinity, budget.limits.eventTimeoutMs);
   }
   return timeoutMs;
 }
@@ -122,9 +122,10 @@ class RunService {
       await tx.$executeRaw`UPDATE "Workspace" SET "id" = "id" WHERE "id" = ${this.workspaceId}`;
       return this.finishRunIn(tx, runId, outcome, this.ports.now(), options.stopEvidence);
     });
-    if (!finalized) return;
+    if (!finalized) return false;
     liveRuns.delete(runId);
     await this.ports.onRunFinished?.(this.workspaceId, runId);
+    return true;
   }
   async finishRunIn(tx: Prisma.TransactionClient, runId: string, outcome: RunOutcome, now: Date, evidence?: StopEvidence): Promise<boolean> {
     return finishRunIn(tx, this.workspaceId, runId, outcome, { now, evidence });

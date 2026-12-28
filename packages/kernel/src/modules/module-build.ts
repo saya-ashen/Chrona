@@ -4,7 +4,6 @@ import { assertBuildOwnership, buildOwnershipError } from "./checks/module-build
 import { StewardError } from "../errors";
 import { checkoutModule, moduleRelativePath } from "./module-files";
 import { publishGitRuntime, publishRestoredMaterial, versionMaterial } from "./module-source";
-import { moduleModelSettings } from "../settings";
 import { assertExternalModule, ModuleIdentityError } from "./module-identity";
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -61,19 +60,10 @@ async function installBuild(context: ModuleContext, staging: string, version: Mo
     "Installed material differs from its SHA256 identity; existing files preserved");
   return files;
 }
-async function modelManifestError(context: ModuleContext, manifest: ReturnType<typeof moduleManifestSchema.parse>) {
-  if (!manifest.model) return null;
-  const workspace = await context.db.workspace.findUniqueOrThrow({ where: { id: context.workspaceId } });
-  const limits = moduleModelSettings(workspace.settings);
-  return !limits ? "Module model capability unavailable: configure kernel.moduleModel in the system source before building"
-    : manifest.model.maxCalls > limits.maxCallsPerEvent ||
-      manifest.model.maxOutputTokens > limits.maxOutputTokens ? "Module model limits exceed owner moduleModel settings" : null;
-}
 async function validateBuildManifest(context: ModuleContext, version: ModuleVersion,
   manifest: ReturnType<typeof moduleManifestSchema.parse>, report: BuildReport) {
   const { db } = context;
-  let error = manifest.tools.map(moduleToolExampleError).find((value): value is string => value !== null) ?? null;
-  if (!error) error = await modelManifestError(context, manifest);
+  const error = manifest.tools.map(moduleToolExampleError).find((value): value is string => value !== null) ?? null;
   if (!error) return null;
   report.errors = [error];
   await db.moduleVersion.update({ where: { id: version.id }, data: { status: "rejected", report: json(report) } });

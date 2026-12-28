@@ -10,6 +10,7 @@ export { admitPackage } from "./modules/config-packages";
 export { generationHistory, generationPreview, jointPlan } from "./modules/generation-preview";
 export type { JointInput } from "./ports";
 export { scheduleConfigHistory, selectedConfig, configFor, saveVersion } from "./modules/config-workspace";
+export { confirmMaintenance } from "./modules/config-batch";
 export { withRestart, restartImpact } from "./modules/config-restart";
 export { configView, restoreVersion } from "./modules/config-history";
 export { recoveryTarget } from "./modules/generation-runtime";

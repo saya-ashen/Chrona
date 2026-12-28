@@ -194,8 +194,7 @@ async function assertObserverStopRace(first: "observer" | "stop") {
 }
 
 test("live completion and agent.stop retain the stop result when it settles first", () => assertObserverStopRace("stop"));
-// Observer finalization removes the live handle while stop is awaiting status. The late stop receipt sends a second release.
-test.skip("live completion and agent.stop release once when the observer settles first", () => assertObserverStopRace("observer"));
+test("live completion and agent.stop release once when the observer settles first", () => assertObserverStopRace("observer"));
 
 test("recovery settles a completion while its expired observer awaits another operation's receipt", async () => {
   let now = new Date("2026-11-17T12:00:00.000Z");

@@ -4,7 +4,7 @@
  * and interact only through routed calls. Provider execution contexts belong to their approved application.
  */
 import { z } from "zod";
-import { wakeBudgetSchema, routedTargetSchema, pageInput, PUBLIC_CALL_ERRORS, PUBLIC_CALL_REASONS } from "./kernel-api";
+import { literalJson, wakeBudgetSchema, routedTargetSchema, pageInput, PUBLIC_CALL_ERRORS, PUBLIC_CALL_REASONS } from "./kernel-api";
 import { THINKING_LEVELS } from "./agent";
 import { manifestFields, registrationCompatible } from "./module-compatibility";
 export * from "./module-compatibility";
@@ -172,7 +172,7 @@ export const moduleManifestSchema = z.object({
    */
   secrets: z.array(z.union([SECRET_NAME_SCHEMA, secretSpecSchema])).max(50).default([]),
   /** Hard per-event limits for completion runs; Provider owns model selection. */
-  model: z.object({ tier: modelTier.optional(), maxCalls: z.number().int().min(1).max(20), maxOutputTokens: z.number().int().min(1).max(32_000) }).strict().optional(),
+  model: z.object({ tier: modelTier.optional(), maxCalls: z.number().int().positive().optional(), maxOutputTokens: z.number().int().positive().optional() }).strict().optional(),
   effects: z.array(z.enum(MODULE_EFFECTS)).max(MODULE_EFFECTS.length).default([]),
   params: z.record(slug, z.object({ type: z.enum(["number", "string", "boolean"]), value: z.union([z.number(), z.string().max(2000), z.boolean()]) }).strict()).default({}),
   data: z.object({ schema: z.number().int().min(1), migrate: z.string().regex(/^[A-Za-z0-9_-]+\.(ts|py|sh)$/).optional() }).strict().default({ schema: 1 }),
@@ -277,7 +277,7 @@ export const callerSchema = z.discriminatedUnion("kind", [
 ]);
 export const moduleEventSchema = z.object({
   trigger: z.discriminatedUnion("kind", [
-    z.object({ kind: z.literal("timer"), id: z.string().min(1).max(120), eventId: z.string(), timerId: z.string(), timerRevision: z.string(), scheduledAt: iso, firedAt: iso, payload: z.json() }).strict(),
+    z.object({ kind: z.literal("timer"), id: z.string().min(1).max(120), eventId: z.string(), timerId: z.string(), timerRevision: z.string(), scheduledAt: iso, firedAt: iso, payload: literalJson }).strict(),
     /**
      * A tool call. `caller` is who called it; `call` is set for routed calls: `key` is the caller's idempotency key
      * (async calls only), `attempt` counts deliveries of the same call, `chain` lists the modules on the call path.
@@ -315,6 +315,11 @@ export const MAX_CALL_DEPTH = 16;
 /** A saved registration may bind an exact app version as well as identity; this grants no access. */
 export const expectedModuleTargetSchema = z.object({ moduleId: z.string().min(1), hash: z.string().min(1).optional() }).strict();
 export type ExpectedModuleTarget = z.infer<typeof expectedModuleTargetSchema>;
+const callParams = z.strictObject({
+  target: routedTargetSchema, args: z.record(z.string(), literalJson).default({}), reply: z.boolean().default(false),
+  timeoutMs: z.number().int().min(1000).max(600_000).optional(), expectedTarget: expectedModuleTargetSchema.optional(),
+});
+const callKey = z.string().min(1).max(200);
 export const moduleCallSchema = z.discriminatedUnion("method", [
   /**
    * A routed call to another module's tool (`target` must be in `uses`). `sync` waits for the result (bounded by
@@ -322,11 +327,11 @@ export const moduleCallSchema = z.discriminatedUnion("method", [
    * caller's idempotency `key` (a repeat returns the same call) and returns at once; Chrona delivers it, retrying only
    * deliveries that never reached the target, or `idempotent` targets. `reply` sends a `call_result` event back.
    */
-  z.object({ id: channelId, eventId: channelId.optional(), method: z.literal("call"), params: z.object({
-    target: routedTargetSchema, args: z.record(z.string(), z.json()).default({}), mode: z.enum(["sync", "async"]).default("sync"),
-    key: z.string().min(1).max(200).optional(), reply: z.boolean().default(false), timeoutMs: z.number().int().min(1000).max(600_000).optional(), expectedTarget: expectedModuleTargetSchema.optional(),
-    delegations: z.record(z.string().min(1).max(120), routedTargetSchema).refine(value => Object.keys(value).length <= 100).optional(),
-  }).strict().refine(params => params.mode === "sync" || params.delegations === undefined, "tool delegation requires a synchronous call").refine(params => params.mode === "sync" || params.key !== undefined, "async calls need a key") }).strict(),
+  z.object({ id: channelId, eventId: channelId.optional(), method: z.literal("call"), params: z.union([
+    callParams.extend({ mode: z.literal("sync").default("sync"), key: callKey.optional(),
+      delegations: z.record(z.string().min(1).max(120), routedTargetSchema).refine(value => Object.keys(value).length <= 100).optional() }),
+    callParams.extend({ mode: z.literal("async"), key: callKey }),
+  ]) }).strict(),
   /** State of an async call this module made. */
   z.object({ id: channelId, eventId: channelId.optional(), method: z.literal("callStatus"), params: z.union([z.object({ callId: z.string().min(1).max(128) }).strict(), z.object({ target: routedTargetSchema, key: z.string().min(1).max(200) }).strict()]) }).strict(),
 ]);
@@ -362,9 +367,9 @@ export const approvalSchema = z.object({
 }).strict();
 
 export const moduleModelSettingsSchema = z.object({
-  maxCallsPerEvent: z.number().int().min(1).max(20), maxOutputTokens: z.number().int().min(1).max(32_000),
+  maxCallsPerEvent: z.number().int().min(1).max(20).optional(), maxOutputTokens: z.number().int().min(1).max(32_000).optional(),
   /** All modules together per local day; `moduleDailyCalls` caps single modules (v2-17), absent ones only by this. */
-  dailyCalls: z.number().int().min(1).max(10_000), eventTimeoutMs: z.number().int().min(5_000).max(600_000),
+  dailyCalls: z.number().int().min(1).max(10_000).optional(), eventTimeoutMs: z.number().int().min(5_000).max(600_000).optional(),
   moduleDailyCalls: z.record(slug, z.number().int().min(0).max(10_000)).optional(),
 }).strict();
 export const settingsSchema = z.object({
@@ -372,7 +377,7 @@ export const settingsSchema = z.object({
   wake: wakeBudgetSchema.default({ minIntervalMs: 60_000 }),
   /** null: ordinary foreground/background Runs have no total execution deadline. */
   runTimeoutMinutes: z.number().int().min(1).max(525_600).nullable().default(null),
-  /** null: modules cannot use the `model` effect (builds declaring it fail). */
+  /** null: no owner-imposed limits. */
   moduleModel: moduleModelSettingsSchema.nullable(),
 }).strict();
 export function resolveKernelSettings(input: unknown) {
@@ -434,7 +439,7 @@ export type ProviderAdapter = {
   supportsRunModel?: boolean;
   health(): Promise<{ available: boolean; sandboxed: boolean; error: string | null }>;
   /** Internal adapter completion: no tools, session or fallback model. Public callers use agent.run with kind: completion. */
-  complete?(input: { model: string; thinking?: (typeof THINKING_LEVELS)[number]; system?: string; prompt: string; maxOutputTokens: number; timeoutMs: number }): Promise<{ text: string; inputTokens: number | null; outputTokens: number | null }>;
+  complete?(input: { model: string; thinking?: (typeof THINKING_LEVELS)[number]; system?: string; prompt: string; maxOutputTokens?: number; timeoutMs?: number }): Promise<{ text: string; inputTokens: number | null; outputTokens: number | null }>;
   /** Read normalized session history without exposing backend file formats to the kernel. */
   transcript?(input: { sessionDir: string; limit: number; runId?: string }): Promise<ProviderTranscriptItem[]>;
   /** Starts a run; returns a handle that can receive messages while running. */

@@ -22,18 +22,18 @@ test("Provider questions and answers preserve discriminator-specific fields in J
   }));
 });
 
-test("Provider question limits differ from tool confirmation interaction limits", () => {
-  for (const fields of [{ method: "select" }, { method: "input", timeoutMs: 300001 }, { method: "input", timeoutMs: 0 }, { method: "editor", prefill: "a".repeat(8001) }]) {
+test("[KERNEL-059] Provider timeouts are optional and independent of tool confirmation", () => {
+  for (const fields of [{ method: "select" }, { method: "input", timeoutMs: 0 }]) {
     expect(providerQuestionSchema.safeParse({ ...question, ...fields }).success).toBe(false);
   }
   const time = "2026-11-10T05:00:00Z";
   const interaction = { id: "request", runId: "run", sessionId: null, createdAt: time, expiresAt: time, status: "pending" as const, source: "tool-confirmation" as const,
     question: { ...question, method: "confirm" as const, timeoutMs: 86400000 } };
   expect(providerInteractionSchema.parse(interaction)).toEqual(interaction);
-  expect(providerInteractionSchema.safeParse({ ...interaction, question: { ...interaction.question, timeoutMs: 86400001 } }).success).toBe(false);
+  for (const timeoutMs of [undefined, 300001, 86400001]) expect(providerQuestionSchema.safeParse({ ...question, method: "input", timeoutMs }).success).toBe(true);
   for (const seconds of [60, 86400]) expect(confirmationTimeoutSecondsSchema.parse(seconds)).toBe(seconds);
   for (const seconds of [0, 59, 61, 86460]) expect(confirmationTimeoutSecondsSchema.safeParse(seconds).success).toBe(false);
-  for (const value of [-1, 0.5, null, "a".repeat(8001)]) expect(providerAnswerSchema.safeParse({ decision: "submit", value }).success).toBe(false);
+  for (const value of [-1, 0.5, null]) expect(providerAnswerSchema.safeParse({ decision: "submit", value }).success).toBe(false);
 });
 
 test("Provider usage cannot represent negative, fractional, infinite or unsafe counts", () => {

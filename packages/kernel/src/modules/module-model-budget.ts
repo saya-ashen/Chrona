@@ -6,10 +6,10 @@ import { moduleModelSettings, budgetTimezone } from "../settings";
 import { audit } from "../audit";
 import { CallError } from "./module-call-error";
 
-type ModelParams = { system?: string; prompt: string; maxOutputTokens: number };
+type ModelParams = { system?: string; prompt: string; maxOutputTokens?: number };
 type CompletionLimitsOverride = { maxCalls: number; maxOutputTokens: number; timeoutMs: number };
 export type ModelError = "undeclared" | "unconfigured" | "budget_exceeded" | "provider_error" | "timeout";
-type EffectiveHardLimits = { maxCallsPerEvent: number; maxOutputTokens: number; eventTimeoutMs: number };
+type EffectiveHardLimits = { maxCallsPerEvent?: number; maxOutputTokens?: number; eventTimeoutMs?: number };
 export type CompletionReservation = { id: string; declaredTier: string | null; effectiveHardLimits: EffectiveHardLimits | null; error: ModelError | null };
 export type CompletionOwner = { moduleId: string; hash: string };
 /** The call error for a refused or failed completion: its message starts with the SDK's ModelError code. */
@@ -21,30 +21,41 @@ async function eventModelCalls(tx: Prisma.TransactionClient, scope: CallScope) {
     eventKey: scope.eventKey, method: "model", status: { not: "rejected" } } });
   return Infinity;
 }
+function minimumLimit(...values: (number | undefined)[]) {
+  return Math.min(...values.map(value => value ?? Infinity));
+}
 function completionHardLimits(settings: ReturnType<typeof moduleModelSettings>, declaration: CallScope["manifest"]["model"],
   extra?: CompletionLimitsOverride): EffectiveHardLimits | null {
-  if (!settings || !declaration) return null;
-  return {
-    maxCallsPerEvent: Math.min(declaration.maxCalls, settings.maxCallsPerEvent, extra?.maxCalls ?? Infinity),
-    maxOutputTokens: Math.min(declaration.maxOutputTokens, settings.maxOutputTokens, extra?.maxOutputTokens ?? Infinity),
-    eventTimeoutMs: Math.min(settings.eventTimeoutMs, extra?.timeoutMs ?? Infinity),
-  };
+  if (!declaration) return null;
+  const limits: EffectiveHardLimits = {};
+  const calls = minimumLimit(declaration.maxCalls, settings?.maxCallsPerEvent, extra?.maxCalls);
+  const tokens = minimumLimit(declaration.maxOutputTokens, settings?.maxOutputTokens, extra?.maxOutputTokens);
+  const timeout = minimumLimit(settings?.eventTimeoutMs, extra?.timeoutMs);
+  if (Number.isFinite(calls)) limits.maxCallsPerEvent = calls;
+  if (Number.isFinite(tokens)) limits.maxOutputTokens = tokens;
+  if (Number.isFinite(timeout)) limits.eventTimeoutMs = timeout;
+  return limits;
 }
 async function completionBudgetError({ tx, scope, params, workspace, settings, limits, now }: { tx: Prisma.TransactionClient;
   scope: CallScope; params: ModelParams; workspace: { settings: unknown }; settings: ReturnType<typeof moduleModelSettings>;
   limits: EffectiveHardLimits | null; now: Date }): Promise<ModelError | null> {
-  if (!scope.manifest.model) return "undeclared";
-  if (!settings || !limits) return "unconfigured";
-  const eventCalls = await eventModelCalls(tx, scope);
-  const timezone = budgetTimezone(workspace.settings), day = localDayKey(now, timezone);
+  if (!limits) return "undeclared";
+  if (limits.maxOutputTokens !== undefined && (params.maxOutputTokens ?? 0) > limits.maxOutputTokens) return "budget_exceeded";
+  if (limits.maxCallsPerEvent !== undefined && await eventModelCalls(tx, scope) >= limits.maxCallsPerEvent) return "budget_exceeded";
+  return dailyBudgetError(tx, scope, workspace.settings, settings, now);
+}
+async function dailyBudgetError(tx: Prisma.TransactionClient, scope: CallScope, workspaceSettings: unknown,
+  settings: ReturnType<typeof moduleModelSettings>, now: Date): Promise<ModelError | null> {
+  const own = settings?.moduleDailyCalls?.[scope.manifest.name];
+  if (settings?.dailyCalls === undefined && own === undefined) return null;
+  const timezone = budgetTimezone(workspaceSettings), day = localDayKey(now, timezone);
   const recent = await tx.moduleCall.findMany({ where: { OR: [{ workspaceId: scope.workspaceId }, { module: {
     workspaceId: scope.workspaceId } }], method: "model", status: { not: "rejected" }, createdAt: {
     gte: new Date(now.getTime() - 48 * 3600_000), lte: now } }, select: { createdAt: true, moduleId: true, accountingModuleId: true } });
   const todays = recent.filter(row => localDayKey(row.createdAt, timezone) === day);
-  const own = settings.moduleDailyCalls?.[scope.manifest.name];
-  return eventCalls >= limits.maxCallsPerEvent || todays.length >= settings.dailyCalls
+  return todays.length >= (settings?.dailyCalls ?? Infinity)
     || (own !== undefined && todays.filter(row => (row.accountingModuleId ?? row.moduleId) === scope.moduleId).length >= own)
-    || params.maxOutputTokens > limits.maxOutputTokens ? "budget_exceeded" : null;
+    ? "budget_exceeded" : null;
 }
 export async function reserveCompletionIn(tx: Prisma.TransactionClient, scope: CallScope, params: ModelParams, now: Date,
   extra?: CompletionLimitsOverride): Promise<CompletionReservation> {

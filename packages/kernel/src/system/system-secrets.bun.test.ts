@@ -175,7 +175,7 @@ test("owner input and merged capacity boundaries reject invalid writes without c
 
 // Expected: reject oversized serialized data before replacing the file. Currently the third
 // write reports success and audits it, while subsequent reads fail as unsafe.
-test.skip("a merge exceeding the storage byte limit preserves the previous credential", async () => {
+test("a merge exceeding the storage byte limit preserves the previous credential", async () => {
   const name = "other_service", f = await fixture(name);
   const owner: Caller = { kind: "owner", via: null };
   const fields = (start: number, count: number) => Object.fromEntries(Array.from({ length: count }, (_, index) => [

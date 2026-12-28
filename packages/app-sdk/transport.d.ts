@@ -16,7 +16,7 @@ export type LoopbackChannel = {
     closedWithError: Promise<Error>;
     httpReady: Promise<LoopbackHttpEndpoint>;
     connected(): boolean;
-    send(value: unknown): void;
+    send(value: unknown, beforeWrite?: () => void): void;
     close(): Promise<void>;
 };
 export type LoopbackConnection = {

@@ -48,8 +48,9 @@ test.each(["unknown", "confirmed", "rotation"] as const)("restart reconciles per
   await db.providerLaunch.create({ data: { runId: run.id, digest: "fixed" } });
   await runs.finish(run.id, { outcome: "failed", sessionId: null, error: "disconnected" });
   if (mode === "rotation") {
+    // The persisted stop cursor orders by ID, not creation time. Put this batch before the real UUID.
     for (let index = 0; index < 10; index++) {
-      await db.run.create({ data: { workspaceId: workspace.id, lane: "background", trigger: "source", status: "failed", stopStatus: "unknown",
+      await db.run.create({ data: { id: `-older-${index}`, workspaceId: workspace.id, lane: "background", trigger: "source", status: "failed", stopStatus: "unknown",
         provider: "unavailable", prompt: "", cwd: dataDir, tokenHash: `older-${index}`, createdAt: new Date(0), providerLaunch: { create: { digest: "older" } } } });
     }
     await reconcileAgentStops(ports, workspace.id);

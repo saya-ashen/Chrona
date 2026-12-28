@@ -3,7 +3,30 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildModule, inspectConfig, prepareModule } from "../../../../apps/cli/src/config";
+import { z } from "zod";
+import compile from "./compile-declaration";
 import { writeZodFixture } from "./zod.fixture";
+
+test("[SDK-079] report exposes mutually exclusive periods and rejects hidden input checks", () => {
+  const report = (input: z.ZodType) => compile({ name: "ledger", description: "Ledger", tools: {
+    report: { description: "Report", input, output: z.strictObject({}) },
+  }}).tools![0];
+  const preset = z.enum(["today", "week"]);
+  const range = z.strictObject({ start: z.string(), end: z.string() });
+  expect(report(z.strictObject({ period: z.union([preset, range]) }))).toMatchObject({
+    parameters: { required: ["period"], properties: { period: { anyOf: [
+      { type: "string", enum: ["today", "week"] },
+      { type: "object", required: ["start", "end"], additionalProperties: false },
+    ] } } },
+  });
+  for (const input of [range.refine(r => r.start <= r.end), z.strictObject({ period: preset.superRefine(() => {}) }),
+    z.strictObject({ keyword: z.string().trim().optional() }), z.strictObject({ keyword: z.string().transform(s => s.length) })]) {
+    expect(() => report(input)).toThrow(/Tool report input.*JSON Schema/);
+  }
+  expect(() => compile({ name: "ledger", description: "Ledger", settings: {
+    title: { title: "Title", apply: "reload", schema: z.string().refine(Boolean) },
+  }})).toThrow(/Setting title.*JSON Schema/);
+});
 
 const local = process.platform === "linux" && !!Bun.which("bwrap");
 

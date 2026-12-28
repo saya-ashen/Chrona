@@ -1,5 +1,5 @@
 import type { Prisma } from "@chrona/db";
-import { moduleRuntimeParams, resolveSettings, RUN_LIMITS } from "@chrona/contracts/steward";
+import { moduleRuntimeParams, resolveSettings } from "@chrona/contracts/steward";
 import { publicationVerification, runtimeMembers } from "./generation-runtime";
 import { moduleModelSettings } from "../settings";
 import { CallError } from "./module-call-error";
@@ -26,11 +26,6 @@ export function staged(error: unknown, stage: DeliveryStage) {
   const base: Error & { stage?: DeliveryStage } = error instanceof Error ? error : new Error(String(error));
   return Object.assign(base, { stage: base.stage ?? stage });
 }
-export function isHandlerRejection(error: unknown, event: ModuleEvent) {
-  const rejection = error as { stage?: DeliveryStage; code?: string };
-  if (rejection.stage !== "handler") return false;
-  return event.trigger.kind === "register" || !!rejection.code && !["internal", "failed", "unknown"].includes(rejection.code);
-}
 export type Process = ReturnType<NonNullable<NonNullable<StewardPorts["sandbox"]>["startModule"]>>;
 export type Timers = Pick<typeof globalThis, "setTimeout" | "clearTimeout">;
 export type Options = { timers?: Timers; idleMs?: number; backoffMs?: number };
@@ -47,13 +42,13 @@ function unsent(error: unknown) { return Object.assign(staged(error, "unavailabl
 function notSentTimeout(error: unknown) { return error instanceof ModuleEventTimeout && (error as { written?: boolean }).written === false; }
 function fencedDispatch(ports: StewardPorts, deadline: number | undefined, beforeDelivery: DeliveryOptions["beforeDelivery"],
   dispatch: DeliveryOptions["dispatch"]) {
-  if (deadline === undefined) return dispatch;
+  if (deadline === undefined && !beforeDelivery) return dispatch;
   return async (send: () => void) => {
     try { await beforeDelivery?.(); }
     catch (error) { throw unsent(error); }
-    if (deadline <= ports.now().getTime()) throw unsent(new ModuleEventTimeout());
+    if (deadline !== undefined && deadline <= ports.now().getTime()) throw unsent(new ModuleEventTimeout());
     const boundedSend = () => {
-      if (deadline <= ports.now().getTime()) throw unsent(new ModuleEventTimeout());
+      if (deadline !== undefined && deadline <= ports.now().getTime()) throw unsent(new ModuleEventTimeout());
       send();
     };
     if (dispatch) await dispatch(boundedSend);
@@ -223,7 +218,7 @@ export async function eventLimits(ports: StewardPorts, manifest: ModuleManifest,
   const selected = rows.at(0);
   if (!selected) throw new Error("No current generation");
   const settings: unknown = JSON.parse(selected.settings);
-  const ceiling = manifest.model ? moduleModelSettings(settings)?.eventTimeoutMs ?? RUN_LIMITS.jobTimeoutMs : RUN_LIMITS.jobTimeoutMs;
+  const ceiling = moduleModelSettings(settings)?.eventTimeoutMs ?? Infinity;
   return { timeoutMs: Math.min(requested ?? ceiling, ceiling), params: eventParameters(manifest, settings), publicationId: selected.id };
 }
 function eventParameters(manifest: ModuleManifest, settings: unknown) {

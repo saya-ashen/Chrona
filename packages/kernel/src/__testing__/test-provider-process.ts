@@ -14,8 +14,8 @@ type Operation = { digest: string; handle: ReturnType<ProviderAdapter["start"]>;
 const moduleName = "test-provider";
 const operationInput = runtimeOperationSchema.extend({ message: z.string().max(2 * 1024 * 1024).optional(), images: runtimeStartSchema.shape.images });
 const completionInput = z.object({ commandKey: z.string(), prompt: z.string(), system: z.string().optional(), model: z.string().optional(),
-  thinking: z.enum(THINKING_LEVELS).optional(), configurationRevision: z.string().optional(), maxOutputTokens: z.number().int().positive(),
-  timeoutMs: z.number().int().positive() }).strict();
+  thinking: z.enum(THINKING_LEVELS).optional(), configurationRevision: z.string().optional(), maxOutputTokens: z.number().int().positive().optional(),
+  timeoutMs: z.number().int().positive().optional() }).strict();
 const declarations = [
   ["health", z.object({}).strict(), runtimeHealthSchema], ["start", runtimeStartSchema, runtimeOperationSchema],
   ["status", runtimeOperationSchema, runtimeOperationSchema.extend({ outcome: runtimeOutcomeSchema.nullable(), failure: z.boolean() })],

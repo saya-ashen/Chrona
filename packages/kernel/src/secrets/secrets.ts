@@ -2,6 +2,9 @@ import { constants } from "node:fs";
 import { chmod, lstat, mkdir, open, readdir, realpath, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
+import { CallError } from "../modules/module-call-error";
+
+const MAX_SECRET_BYTES = 1024 * 1024;
 
 /** Engine-only storage. Never pass these values to projections, activity or audit. */
 export function createSecrets(dataDir: string) {
@@ -23,11 +26,13 @@ export function createSecrets(dataDir: string) {
   }
   return {
     async write(id: string, secret: Record<string, string>) {
+      const serialized = JSON.stringify(secret);
+      if (Buffer.byteLength(serialized) > MAX_SECRET_BYTES) throw new CallError("invalid", "Credential exceeds 1 MiB");
       const target = await path(id), temporary = join(dirname(target), `.${randomUUID()}.tmp`);
       const file = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
       try {
         await file.chmod(0o600);
-        await file.writeFile(JSON.stringify(secret));
+        await file.writeFile(serialized);
         await file.sync();
       } finally { await file.close(); }
       try { await rename(temporary, target); }
@@ -39,7 +44,7 @@ export function createSecrets(dataDir: string) {
       catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
       try {
         const info = await file.stat();
-        if (!info.isFile() || info.nlink !== 1 || (info.mode & 0o777) !== 0o600 || info.size > 1024 * 1024) throw new Error("Unsafe secret file");
+        if (!info.isFile() || info.nlink !== 1 || (info.mode & 0o777) !== 0o600 || info.size > MAX_SECRET_BYTES) throw new Error("Unsafe secret file");
         const value: unknown = JSON.parse(await file.readFile("utf8"));
         if (!value || typeof value !== "object" || Array.isArray(value) || !Object.values(value).every(v => typeof v === "string")) throw new Error("Invalid secret file");
         return value as Record<string, string>;

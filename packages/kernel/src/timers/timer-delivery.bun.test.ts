@@ -51,7 +51,7 @@ test("periodic wakes use the first forward grid point and progress monotonically
 test("legal timer inputs survive JSON round trips with either schedule kind", () => {
   const recurring = intervals.map(milliseconds => ({ kind: "every" as const, milliseconds }));
   const once = dateMillis.map(at => ({ kind: "at" as const, at: new Date(at).toISOString() }));
-  const payloads = fc.json().filter(json => Buffer.byteLength(json) <= 16_384 && !json.includes('"__proto__":'));
+  const payloads = fc.json().filter(json => Buffer.byteLength(json) <= 16_384);
   fc.assert(fc.property(recurring, once, fc.string({ minLength: 1, maxLength: 120 }), payloads, (every, at, id, json) => {
     for (const schedule of [every, at]) {
       const args: unknown = { id, schedule, payload: JSON.parse(json) };
@@ -61,7 +61,7 @@ test("legal timer inputs survive JSON round trips with either schedule kind", ()
 });
 
 // The public input accepts this JSON, but Zod currently strips the literal key during parsing.
-test.skip("timer input preserves a literal __proto__ payload key across JSON parsing", () => {
+test("timer input preserves a literal __proto__ payload key across JSON parsing", () => {
   const payload = JSON.parse('[{"__proto__":[]}]');
   const parsed = timerSetInput.parse({ id: "check", schedule: { kind: "every", milliseconds: second }, payload });
   expect(parsed.payload).toEqual(payload);

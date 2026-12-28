@@ -17,7 +17,6 @@ import type { ProviderAdapter } from "@chrona/contracts/steward";
 import { pruneHistory } from "../retention";
 import { collectStore } from "../store-gc";
 
-import { skillPrompt } from "../agent/skills";
 import { contextRunTools } from "../agent/agent-context-tools";
 import { contextRunImages } from "../agent/agent-context-read";
 
@@ -26,8 +25,8 @@ type PendingFinalization = { run: ClaimedRun; outcome: Awaited<ReturnType<Provid
 async function finishProvider(ports: StewardPorts, pending: Map<string, PendingFinalization>, entry: PendingFinalization) {
   const { run, outcome, stopEvidence } = entry;
   try {
-    await createRuns(ports, run.workspaceId).finish(run.id, outcome, { stopEvidence });
-    if (stopEvidence === "provider_idle") await releaseIdleProviderRun(ports, run.workspaceId, run.id);
+    const changed = await createRuns(ports, run.workspaceId).finish(run.id, outcome, { stopEvidence });
+    if (changed && stopEvidence === "provider_idle") await releaseIdleProviderRun(ports, run.workspaceId, run.id);
   }
   catch (error) {
     pending.set(run.id, entry);
@@ -190,10 +189,9 @@ const conversationSystemPrompt = [
 async function genericInput(ports: StewardPorts, run: ClaimedRun, sessionId: string | null) {
   const tools = await contextRunTools(ports, run);
   if (!tools) return null;
-  const skills = tools.entries.some(entry => entry.name === "m_agent_skill_read") ? await skillPrompt(ports, run.workspaceId) : "";
   const development = tools.entries.some(entry => entry.name === "m_author_template" || entry.name === "m_author_checkout")
-    ? "For Chrona app development, consult relevant skills, discover reusable capabilities, use official templates or exact active sources. Preserve data, source, settings and existing behavior. Use the SDK and shared UI. Verify each requirement; report built, tested, activated and verified separately. Never activate without explicit user confirmation."
+    ? "For Chrona app development, discover reusable capabilities, use official templates or exact active sources. Preserve data, source, settings and existing behavior. Use the SDK and shared UI. Verify each requirement; report built, tested, activated and verified separately. Never activate without explicit user confirmation."
     : "";
   return { images: await contextRunImages(ports, run), prompt: run.prompt, inbound: null,
-    sessionId, hostPaths: [], systemPrompt: [run.lane === "foreground" ? conversationSystemPrompt : "", development, skills].filter(Boolean).join("\n\n"), resources: "configured" as const };
+    sessionId, hostPaths: [], systemPrompt: [run.lane === "foreground" ? conversationSystemPrompt : "", development].filter(Boolean).join("\n\n"), resources: "configured" as const };
 }

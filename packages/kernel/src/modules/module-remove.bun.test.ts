@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import type { Prisma } from "@chrona/db";
@@ -146,6 +146,16 @@ test("approval restoration rechecks the approved hash and unknown results", asyn
   await f.db.moduleInvocation.create({ data: { workspaceId: f.workspace.id, caller: "owner", target: f.module.name, tool: "read", args: {}, key: "unknown", mode: "sync", status: "unknown" } });
   await expect(removeApproved(f.context, action)).rejects.toMatchObject({ code: "conflict" });
   expect((await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).status).toBe("active");
+});
+
+test.skipIf(process.platform === "win32")("an unreadable backup source leaves the module paused and its data intact", async () => {
+  const f = await fixture();
+  const content = join(f.context.platform, "content", f.module.id);
+  await mkdir(join(f.context.platform, "content"), { recursive: true });
+  await symlink(content, content);
+  await expect(removeApproved(f.context, await f.approved())).rejects.toMatchObject({ code: "ELOOP" });
+  expect(await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).toMatchObject({ status: "paused" });
+  expect(await readFile(join(f.data, "keep.txt"), "utf8")).toBe("valuable");
 });
 
 test("final deletion transaction rechecks associations created during backup", async () => {

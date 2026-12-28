@@ -77,7 +77,7 @@ type OutputOf<K extends NamedContract> = ChronaCalls[K] extends {
 type SyncOptions = CallOptions & {
     mode?: "sync";
 };
-declare const syncOnlyAgentTargets: readonly ["agent.skill-set", "agent.skill-read", "agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover"];
+declare const syncOnlyAgentTargets: readonly ["agent.skill-set", "agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover"];
 type SyncOnlyAgentTarget = typeof syncOnlyAgentTargets[number];
 type Call = {
     <K extends Contract>(target: K, ...rest: object extends ArgsOf<K> ? [args?: ArgsOf<K>, options?: SyncOptions] : [args: ArgsOf<K>, options?: SyncOptions]): Promise<OutputOf<K>>;

@@ -26,14 +26,14 @@ function transcriptSchema<T extends z.ZodType>(projection: T) {
     z.object({ id: z.string().optional(), at: z.string(), kind: z.literal("user"), inputDigest: z.string().regex(/^[0-9a-f]{64}$/) }).strict(),
     z.object({ id: z.string().optional(), messageId, at: z.string(), kind: z.literal("tool"), callId: z.string().optional(), tool: z.string(), args: z.string(),
       partial: z.literal(true).optional(), argumentChars: z.number().int().nonnegative().optional(),
-      toolPhase: z.enum(["generating", "ready", "executing", "interrupted"]).optional(), output: z.string().max(24_000).optional(), subagent }).strict(),
+      toolPhase: z.enum(["generating", "ready", "executing", "interrupted"]).optional(), output: z.string().optional(), subagent }).strict(),
     z.object({ id: z.string().optional(), at: z.string(), kind: z.literal("result"), callId: z.string().optional(), tool: z.string(), text: z.string(), error: z.boolean(), batchDetails: runtimeBatchDetailsSchema.optional(), subagent }).strict(),
   ])).max(300);
 }
 export const runtimeTranscriptSchema = transcriptSchema(subagentProjectionSchema);
 /** Provider manifest output shape fits the 8,000-character limit when expanded in a tail and a page. */
 export const runtimeTranscriptManifestSchema = transcriptSchema(z.looseObject({ version: z.literal(1) }));
-export const runtimeImageSchema = z.object({ mime: z.string().max(200), base64: z.string().max(8 * 1024 * 1024) }).strict();
+export const runtimeImageSchema = z.object({ mime: z.string().max(200), base64: z.string() }).strict();
 export const runtimeToolSchema = z.object({
   name: z.string().max(64), description: z.string(), parameters: z.record(z.string(), z.json()), reference: z.string().uuid(),
   direct: z.boolean().optional(),
@@ -46,10 +46,10 @@ export const runtimeStartSchema = z.object({
   operationId: runtimeOperationSchema.shape.operationId,
   runId: z.string().min(1).max(128), token: z.string().min(1).max(1024).optional(), lane: z.enum(["foreground", "background"]),
   cwd: z.string().min(1).max(8192), sessionDir: z.string().min(1).max(8192), sessionId: z.string().nullable(),
-  prompt: z.string().max(2 * 1024 * 1024), systemPrompt: z.string().max(200_000), resources: z.enum(["configured", "minimal"]),
+  prompt: z.string(), systemPrompt: z.string(), resources: z.enum(["configured", "minimal"]),
   /** null means no total Run time limit. */
-  deadline: z.string().datetime({ offset: true }).nullable(), model: z.string().max(500).optional(),
-  images: z.array(runtimeImageSchema).max(10).optional(), extraTools: z.array(z.string().max(200)).max(2000).optional(),
+  deadline: z.string().datetime({ offset: true }).nullable(), model: z.string().optional(),
+  images: z.array(runtimeImageSchema).optional(), extraTools: z.array(z.string().max(200)).max(2000).optional(),
   searchTools: z.boolean().optional(), tools: z.array(runtimeToolSchema).optional(),
   moduleCliDirs: z.array(z.string().min(1).max(8192)).max(128).optional(),
   hostPaths: z.array(z.string().max(8192)).max(1000).optional(),

@@ -126,7 +126,14 @@
                       "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
                     },
                     "payload": {
-                      "$ref": "#/$defs/__schema0"
+                      "type": [
+                        "string",
+                        "number",
+                        "boolean",
+                        "null",
+                        "array",
+                        "object"
+                      ]
                     }
                   },
                   "required": [
@@ -463,7 +470,7 @@
                       ]
                     },
                     "output": {
-                      "$ref": "#/$defs/__schema1"
+                      "$ref": "#/$defs/__schema0"
                     },
                     "error": {
                       "type": "string",
@@ -610,7 +617,7 @@
                       "minLength": 1
                     },
                     "additionalProperties": {
-                      "$ref": "#/$defs/__schema2"
+                      "$ref": "#/$defs/__schema1"
                     }
                   }
                 ]
@@ -646,7 +653,7 @@
               "type": "object",
               "properties": {
                 "result": {
-                  "$ref": "#/$defs/__schema3"
+                  "$ref": "#/$defs/__schema2"
                 }
               },
               "additionalProperties": false
@@ -740,126 +747,225 @@
               "const": "call"
             },
             "params": {
-              "type": "object",
-              "properties": {
-                "target": {
-                  "anyOf": [
-                    {
-                      "type": "string",
-                      "pattern": "^(?:modules|approvals|settings|config|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
-                      "description": "Kernel or local capability target. For an application use {moduleId, tool}."
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "target": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "pattern": "^(?:modules|approvals|settings|config|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
+                          "description": "Kernel or local capability target. For an application use {moduleId, tool}."
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "moduleId": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 128
+                            },
+                            "tool": {
+                              "type": "string",
+                              "pattern": "^[a-z][a-z0-9-]{1,40}$"
+                            }
+                          },
+                          "required": [
+                            "moduleId",
+                            "tool"
+                          ],
+                          "additionalProperties": false
+                        }
+                      ]
                     },
-                    {
+                    "args": {
+                      "default": {},
+                      "type": "object",
+                      "propertyNames": {
+                        "type": "string"
+                      },
+                      "additionalProperties": {
+                        "type": [
+                          "string",
+                          "number",
+                          "boolean",
+                          "null",
+                          "array",
+                          "object"
+                        ]
+                      }
+                    },
+                    "reply": {
+                      "default": false,
+                      "type": "boolean"
+                    },
+                    "timeoutMs": {
+                      "type": "integer",
+                      "minimum": 1000,
+                      "maximum": 600000
+                    },
+                    "expectedTarget": {
                       "type": "object",
                       "properties": {
                         "moduleId": {
                           "type": "string",
-                          "minLength": 1,
-                          "maxLength": 128
+                          "minLength": 1
                         },
-                        "tool": {
+                        "hash": {
                           "type": "string",
-                          "pattern": "^[a-z][a-z0-9-]{1,40}$"
+                          "minLength": 1
                         }
                       },
                       "required": [
-                        "moduleId",
-                        "tool"
+                        "moduleId"
                       ],
                       "additionalProperties": false
-                    }
-                  ]
-                },
-                "args": {
-                  "default": {},
-                  "type": "object",
-                  "propertyNames": {
-                    "type": "string"
-                  },
-                  "additionalProperties": {
-                    "$ref": "#/$defs/__schema4"
-                  }
-                },
-                "mode": {
-                  "default": "sync",
-                  "type": "string",
-                  "enum": [
-                    "sync",
-                    "async"
-                  ]
-                },
-                "key": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 200
-                },
-                "reply": {
-                  "default": false,
-                  "type": "boolean"
-                },
-                "timeoutMs": {
-                  "type": "integer",
-                  "minimum": 1000,
-                  "maximum": 600000
-                },
-                "expectedTarget": {
-                  "type": "object",
-                  "properties": {
-                    "moduleId": {
-                      "type": "string",
-                      "minLength": 1
                     },
-                    "hash": {
+                    "mode": {
+                      "default": "sync",
                       "type": "string",
-                      "minLength": 1
+                      "const": "sync"
+                    },
+                    "key": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 200
+                    },
+                    "delegations": {
+                      "type": "object",
+                      "propertyNames": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 120
+                      },
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^(?:modules|approvals|settings|config|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
+                            "description": "Kernel or local capability target. For an application use {moduleId, tool}."
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "moduleId": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 128
+                              },
+                              "tool": {
+                                "type": "string",
+                                "pattern": "^[a-z][a-z0-9-]{1,40}$"
+                              }
+                            },
+                            "required": [
+                              "moduleId",
+                              "tool"
+                            ],
+                            "additionalProperties": false
+                          }
+                        ]
+                      }
                     }
                   },
                   "required": [
-                    "moduleId"
+                    "target"
                   ],
                   "additionalProperties": false
                 },
-                "delegations": {
+                {
                   "type": "object",
-                  "propertyNames": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 120
-                  },
-                  "additionalProperties": {
-                    "anyOf": [
-                      {
-                        "type": "string",
-                        "pattern": "^(?:modules|approvals|settings|config|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
-                        "description": "Kernel or local capability target. For an application use {moduleId, tool}."
-                      },
-                      {
-                        "type": "object",
-                        "properties": {
-                          "moduleId": {
-                            "type": "string",
-                            "minLength": 1,
-                            "maxLength": 128
-                          },
-                          "tool": {
-                            "type": "string",
-                            "pattern": "^[a-z][a-z0-9-]{1,40}$"
-                          }
+                  "properties": {
+                    "target": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "pattern": "^(?:modules|approvals|settings|config|secrets|activity|timers|agent|runtime-callback|tool-delegation|workspace-local|module-callback)\\.[a-z][a-z0-9-]*$",
+                          "description": "Kernel or local capability target. For an application use {moduleId, tool}."
                         },
-                        "required": [
-                          "moduleId",
-                          "tool"
-                        ],
-                        "additionalProperties": false
+                        {
+                          "type": "object",
+                          "properties": {
+                            "moduleId": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 128
+                            },
+                            "tool": {
+                              "type": "string",
+                              "pattern": "^[a-z][a-z0-9-]{1,40}$"
+                            }
+                          },
+                          "required": [
+                            "moduleId",
+                            "tool"
+                          ],
+                          "additionalProperties": false
+                        }
+                      ]
+                    },
+                    "args": {
+                      "default": {},
+                      "type": "object",
+                      "propertyNames": {
+                        "type": "string"
+                      },
+                      "additionalProperties": {
+                        "type": [
+                          "string",
+                          "number",
+                          "boolean",
+                          "null",
+                          "array",
+                          "object"
+                        ]
                       }
-                    ]
-                  }
+                    },
+                    "reply": {
+                      "default": false,
+                      "type": "boolean"
+                    },
+                    "timeoutMs": {
+                      "type": "integer",
+                      "minimum": 1000,
+                      "maximum": 600000
+                    },
+                    "expectedTarget": {
+                      "type": "object",
+                      "properties": {
+                        "moduleId": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "hash": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      },
+                      "required": [
+                        "moduleId"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "mode": {
+                      "type": "string",
+                      "const": "async"
+                    },
+                    "key": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 200
+                    }
+                  },
+                  "required": [
+                    "target",
+                    "mode",
+                    "key"
+                  ],
+                  "additionalProperties": false
                 }
-              },
-              "required": [
-                "target"
-              ],
-              "additionalProperties": false
+              ]
             }
           },
           "required": [
@@ -973,7 +1079,7 @@
                   "type": "object",
                   "properties": {
                     "output": {
-                      "$ref": "#/$defs/__schema5"
+                      "$ref": "#/$defs/__schema3"
                     }
                   },
                   "required": [
@@ -1003,7 +1109,7 @@
                       "type": "boolean"
                     },
                     "output": {
-                      "$ref": "#/$defs/__schema6"
+                      "$ref": "#/$defs/__schema4"
                     },
                     "error": {
                       "type": "string",
@@ -1121,37 +1227,6 @@
     "__schema1": {
       "anyOf": [
         {
-          "type": "string"
-        },
-        {
-          "type": "number"
-        },
-        {
-          "type": "boolean"
-        },
-        {
-          "type": "null"
-        },
-        {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/__schema1"
-          }
-        },
-        {
-          "type": "object",
-          "propertyNames": {
-            "type": "string"
-          },
-          "additionalProperties": {
-            "$ref": "#/$defs/__schema1"
-          }
-        }
-      ]
-    },
-    "__schema2": {
-      "anyOf": [
-        {
           "anyOf": [
             {
               "type": "boolean"
@@ -1175,6 +1250,37 @@
           "propertyNames": {
             "type": "string",
             "minLength": 1
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/__schema1"
+          }
+        }
+      ]
+    },
+    "__schema2": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/__schema2"
+          }
+        },
+        {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
           },
           "additionalProperties": {
             "$ref": "#/$defs/__schema2"
@@ -1240,68 +1346,6 @@
           },
           "additionalProperties": {
             "$ref": "#/$defs/__schema4"
-          }
-        }
-      ]
-    },
-    "__schema5": {
-      "anyOf": [
-        {
-          "type": "string"
-        },
-        {
-          "type": "number"
-        },
-        {
-          "type": "boolean"
-        },
-        {
-          "type": "null"
-        },
-        {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/__schema5"
-          }
-        },
-        {
-          "type": "object",
-          "propertyNames": {
-            "type": "string"
-          },
-          "additionalProperties": {
-            "$ref": "#/$defs/__schema5"
-          }
-        }
-      ]
-    },
-    "__schema6": {
-      "anyOf": [
-        {
-          "type": "string"
-        },
-        {
-          "type": "number"
-        },
-        {
-          "type": "boolean"
-        },
-        {
-          "type": "null"
-        },
-        {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/__schema6"
-          }
-        },
-        {
-          "type": "object",
-          "propertyNames": {
-            "type": "string"
-          },
-          "additionalProperties": {
-            "$ref": "#/$defs/__schema6"
           }
         }
       ]

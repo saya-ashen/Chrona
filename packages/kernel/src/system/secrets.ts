@@ -84,9 +84,8 @@ async function readSecret(ports: StewardPorts, store: ReturnType<typeof createSe
 }
 /** Field edits preserve omitted values, but changing a client invalidates its OAuth authorizations. */
 function mergeCredentialFields(current: Record<string, string> | null, value: Record<string, string>) {
-  if (Object.keys(value).some(kernelField)) throw new CallError("invalid", "OAuth token and binding fields are written by Chrona: authorize instead");
   const changed = current && ["clientId", "clientSecret"].some(field => Object.hasOwn(value, field) && value[field] !== current[field]);
-  const kept = changed ? Object.fromEntries(Object.entries(current).filter(([field]) => !kernelField(field))) : current;
+  const kept = changed ? Object.fromEntries(Object.entries(current).filter(([field]) => field === "oauthManaged" || !kernelField(field))) : current;
   const merged = { ...kept, ...value };
   if (Object.keys(merged).length > 50) throw new CallError("invalid", "A credential holds at most 50 fields");
   return merged;
@@ -101,18 +100,28 @@ async function manageSecrets(ports: StewardPorts, workspaceId: string, store: Re
   if (!SECRET_NAME.test(secret)) throw new CallError("invalid", "Invalid credential name");
   if (name === "remove" && args.field) {
     const field = String(args.field);
+    const revoke = /^refreshToken(_.+)?$/.test(field);
+    if (kernelField(field) && !revoke) throw new CallError("invalid", "Revoke the OAuth account instead of deleting a managed field");
     // Under the kernel's lock for this credential, so an OAuth refresh never writes the field back (v2-30 §4).
     const left = await locked(`${ports.dataDir}\0${secret}`, async () => {
       const current = await store.read(secret);
       if (!current || !Object.hasOwn(current, field)) throw new CallError("not_found", `${secret} has no field ${field}`);
-      const rest = Object.fromEntries(Object.entries(current).filter(([key]) => key !== field && (!(field === "clientId" || field === "clientSecret") || !kernelField(key))));
-      const configured = Object.keys(rest).length > 0;
+      const rest = { ...current };
+      delete rest[field];
+      if (revoke) {
+        const suffix = field.slice("refreshToken".length);
+        delete rest[`oauthBinding${suffix}`];
+        delete rest[`scope${suffix}`];
+      } else if (field === "clientId" || field === "clientSecret") {
+        for (const key of Object.keys(rest)) if (key !== "oauthManaged" && kernelField(key)) delete rest[key];
+      }
+      const configured = Object.keys(rest).some(key => key !== "oauthManaged");
       if (configured) await store.write(secret, rest); else await store.remove(secret);
       invalidatePendingOAuth(ports.dataDir, secret, configured ? field : undefined);
       return configured;
     });
     await audit(ports.db, { workspaceId, actor: "user", kind: left ? "secret_set" : "secret_removed", subjectId: null, details: { name: secret, field } });
-    return json(left ? { name: secret, configured: true } : { name: secret, configured: false });
+    return json({ name: secret, configured: left });
   }
   if (name === "remove") {
     await locked(`${ports.dataDir}\0${secret}`, async () => {
@@ -123,12 +132,12 @@ async function manageSecrets(ports: StewardPorts, workspaceId: string, store: Re
     return json({ name: secret, configured: false });
   }
   const value = secretValue(args.value);
+  if (Object.keys(value).some(kernelField)) throw new CallError("invalid", "OAuth token and binding fields are written by Chrona: authorize instead");
   if (args.merge === true || args.merge === "true") {
     await locked(`${ports.dataDir}\0${secret}`, async () => {
       await store.write(secret, mergeCredentialFields(await store.read(secret), value));
     });
   } else {
-    if (Object.keys(value).some(field => /^oauthBinding(_|$)/.test(field))) throw new CallError("invalid", "OAuth bindings are written by Chrona: authorize instead");
     await locked(`${ports.dataDir}\0${secret}`, () => store.write(secret, value));
   }
   // The name only: the value never reaches audits, call records or logs.

@@ -31,10 +31,10 @@ async function continuationProvider(ports: StewardPorts, principal: ModulePrinci
   const { workspaceId } = principal;
   const { providerId, providerRevision } = context;
   if (!providerId || !providerRevision) throw new CallError("conflict", "Context has no registered provider binding");
-  if (requested && providerId !== requested) throw new CallError("conflict", "Context provider cannot change");
+  if (requested && providerId !== requested) return selectAgentProvider(ports, workspaceId, requested);
   const unavailable = () => new CallError("unavailable", "Context provider is unavailable. Check the provider before continuing this conversation.");
   const current = await ports.db.agentProvider.findUnique({ where: { workspaceId_id: { workspaceId, id: providerId } } });
-  if (!current) throw unavailable();
+  if (!current) throw new CallError("not_found", "Context provider is not registered");
   const previous = context.hash === principal.caller.hash && !providerSnapshot(current.declaration).capabilities.remote &&
     await ports.db.agentRunProvider.findFirst({
       where: { run: { workspaceId, sessionId: context.id }, providerId, revision: providerRevision, hash: current.hash },
@@ -53,13 +53,6 @@ async function runReceipt(ports: StewardPorts, principal: ModulePrincipal, args:
     "Agent request identity changed");
   await assertRunReceiptOwner(ports.db, principal, prior.output);
   return prior;
-}
-
-async function selectRunTools(ports: StewardPorts, principal: ModulePrincipal, args: Record<string, unknown>) {
-  const selection = await selectContextTools(ports, principal, args.tools as import("@chrona/contracts/steward").AgentRunTool[]);
-  if ((args.attachments as string[]).some(ref => !ref.startsWith(`${selection.caller.module}/`))) throw new CallError("forbidden",
-    "Agent attachments must belong to the originating module");
-  return selection;
 }
 
 function parseAnswer(raw: unknown) {
@@ -105,7 +98,8 @@ async function prepareSessionDirectory(dataDir: string, existingContextId: strin
   const directory = cwd ?? join(dataDir, "sessions", contextId);
   const preparedRun = { contextId, cwd: directory };
   if (existingContextId || cwd) {
-    await mkdir(directory, { recursive: true });
+    // Reusing a binding must not recreate a moved project or follow a replacement link.
+    if (await preparedCwd(directory) !== directory) throw new CallError("conflict", "Context working directory changed");
     return { preparedRun };
   }
   // Only an exclusively created default session directory can be cleaned up on failure.
@@ -158,7 +152,7 @@ async function selectRunInputs(ports: StewardPorts, principal: ModulePrincipal, 
   const context = args.contextId ? await continuationContext(ports.db, principal, String(args.contextId)) : null;
   const binding = context ? await continuationProvider(ports, principal, context, requested)
     : await selectAgentProvider(ports, principal.workspaceId, requested);
-  return { binding, context, selection: await selectRunTools(ports, principal, args) };
+  return { binding, context, selection: await selectContextTools(ports, principal, args.tools as import("@chrona/contracts/steward").AgentRunTool[]) };
 }
 
 async function prepareRun(ports: StewardPorts, principal: ModulePrincipal, args: Record<string, unknown>) {

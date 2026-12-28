@@ -33,6 +33,7 @@ export async function finishRunIn(tx: Prisma.TransactionClient, workspaceId: str
   if (!run) throw new StewardError("not_found", "Run not found");
   if (!canFinishRun(run, evidence)) return false;
   const { status, stopStatus, error } = finalRunOutcome(outcome, { evidence, cancelled: !!run.cancelRequestedAt, expired: runExpired(run, now) });
+  if (run.stopStatus === "unknown" && stopStatus === "unknown") return false;
   if (evidence === "never_started") await releaseUnstartedCompletion(tx, workspaceId, runId);
   await tx.run.update({ where: { id: runId }, data: { status, stopStatus, error: error?.slice(0, 1000) ?? null, endedAt: now,
     ...(stopStatus === "confirmed" ? { leaseUntil: null } : {}) } });

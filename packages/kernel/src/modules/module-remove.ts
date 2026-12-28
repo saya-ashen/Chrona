@@ -15,7 +15,13 @@ import { readVersionMaterial } from "./module-source";
 import { moduleRepository } from "./module-git";
 import { checkoutModule, moduleRelativePath } from "./module-files";
 
-const exists = (path: string) => stat(path).then(() => true, () => false);
+async function exists(path: string) {
+  try { await stat(path); return true; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
 export async function removeApproved(context: ModuleContext, action: ApprovedAction) {
   const { workspaceId, ports, platform } = context, { moduleId, hash, name } = moduleRemovePayloadSchema.parse(action.payload);
   const approved = await context.db.approval.findFirst({ where: { id: action.approvalId, workspaceId, action: "delete_data", status: "approved" } });

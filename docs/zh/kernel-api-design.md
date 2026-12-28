@@ -140,7 +140,7 @@
 | `cancel` | 取消自己的 timer；重复取消幂等 | 新增 |
 | `list` | 分页查询自己的 timer、状态与 `nextAt` | 新增 |
 
-第一版不含 cron、日历业务或通用事件总线。schedule 精确形状为 `{kind: "at", at: ISO时间字符串}` 或 `{kind: "every", milliseconds: 整数}`，两者严格互斥。`at` 必须在未来，`every` 为 1 秒至 365 天并满足当前最小唤醒间隔；默认最小间隔 60 秒。每应用保留至多 100 个 timer ID 槽位（包括终态），应用可用同 ID 替换；payload 上限 16 KiB。到点投递 `timer` 事件，包含稳定 `eventId / timerId / timerRevision / scheduledAt / firedAt / payload`；应用据此去重。timer ID 作用域为实际应用身份，不由参数指定其他应用。
+第一版不含 cron、日历业务或通用事件总线。schedule 精确形状为 `{kind: "at", at: ISO时间字符串}` 或 `{kind: "every", milliseconds: 整数}`，两者严格互斥。`at` 必须在未来，`every` 为 1 秒至 365 天并满足当前最小唤醒间隔；默认最小间隔 60 秒。timer ID 可复用，列表按页只读查询，不按历史 ID 数拒绝新建；payload 上限 16 KiB。到点投递 `timer` 事件，包含稳定 `eventId / timerId / timerRevision / scheduledAt / firedAt / payload`；应用据此去重。timer ID 作用域为实际应用身份，不由参数指定其他应用。
 
 内核负责持久化、同一应用的最短唤醒间隔及重启后错过多次合并一次。同版本暂停期间不投递，恢复后合并过期唤醒；timer 绑定注册时的活动代码 hash。切换活动版本时，内核在同一事务中清理失效计划，应用激活时按需重新 set。`list` 也会清理早期内核留下的 stale 记录。正在投递或结果未知的计划保留到结算或核对，投递回执独立保留。激活和回滚使用同一个稳定 ID 调用 `timers.set`，省略调用 key。相同的已启用计划及 payload 保留 revision、下次触发时间和上次结果，配置变更则替换计划。显式传入 key 的请求保留原回执语义。取消或替换不撤销已送出的事件，但旧处理器的迟到返回不能覆盖新 revision 或取消结果。运行中断且没有完成证据时标为 unknown、停止后续唤醒，无 key 的 `set` 返回该状态，须由应用核对效果后显式使用新 key 调用 `set` 才可恢复。取消不撤销已执行效果，未知效果不自动重放，不承诺业务恰好执行一次。唤醒成功不证明业务完成或通知送达。timer 不直接启动模型，模型工作仍走 Agent 准入及预算。
 

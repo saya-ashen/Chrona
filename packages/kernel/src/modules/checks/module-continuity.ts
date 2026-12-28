@@ -17,7 +17,7 @@ export async function checkContinuity(context: ModuleContext, staging: string, m
   }
   const needsMigration = from !== null && to > from && !empty;
   const reason = from !== null && to < from ? "schema 不能降低；降级只能经回滚"
-    : needsMigration && !manifest.data.migrate ? "schema 升级需要 migrate" : null;
+    : needsMigration && !manifest.data.migrate ? `schema 升级需要 migrate；此版本不支持 V${from} → V${to}，请保留原数据并使用兼容版本。` : null;
   continuity.status = reason ? "failed" : "skipped";
   continuity.reason = reason ?? "Application checks belong to the application; migration runs only after approval";
   return { passed: !reason, needsMigration };

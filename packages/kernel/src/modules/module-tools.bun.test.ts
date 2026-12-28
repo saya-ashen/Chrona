@@ -127,15 +127,15 @@ test("[KERNEL-248] success returns result, runs sandbox with scoped input and de
   expect(await f.db.run.count({ where: { lane: "background" } })).toBe(0);
   expect(await f.db.moduleRun.count({ where: { moduleId: f.module.id } })).toBe(0);
 });
-test("module failure returns truncated public stderr and shares the consecutive failure pause", async () => {
+test("handler errors return bounded diagnostics without pausing the module or hiding its tools", async () => {
   const f = await fixture();
   f.fail("x".repeat(3000));
   for (let i = 0; i < 3; i++) await expect(f.call()).rejects.toMatchObject({ code: "failed", message: expect.stringContaining("x".repeat(1900)) });
-  expect((await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).status).toBe("paused");
-  expect(await f.db.moduleRun.count()).toBe(3);
-  expect((await notices(f.db, { kind: "module-paused" })).length).toBe(1);
-  await expect(f.call()).rejects.toMatchObject({ code: "not_found" });
-  expect((await f.catalog()).some(tool => tool.name.startsWith("m_mail_sort_"))).toBe(false);
+  expect((await f.db.module.findUniqueOrThrow({ where: { id: f.module.id } })).status).toBe("active");
+  expect(await f.db.moduleRun.count()).toBe(0);
+  expect(await notices(f.db, { kind: "module-paused" })).toHaveLength(0);
+  await expect(f.call()).rejects.toMatchObject({ code: "failed" });
+  expect((await f.catalog()).some(tool => tool.name.startsWith("m_mail_sort_"))).toBe(true);
 });
 test.each(["paused", "migrating", "no-hash"])("catalog and call re-resolve module state: %s", async status => {
   const f = await fixture(), before = await f.catalog();

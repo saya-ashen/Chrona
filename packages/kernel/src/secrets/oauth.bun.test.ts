@@ -66,6 +66,30 @@ async function fixture(definition = google, publicUrl: string | null = "https://
   }
   return { db, ports, store, module, hash, restore, workspaceId, call, update, bound, args, authorize, owner };
 }
+test("[KERNEL-143] owner edits cannot unmask OAuth secrets; revocation only clears the selected account", async () => {
+  const f = await fixture(), owner = await f.owner(), { name } = f.args;
+  await f.bound();
+  const initial = { ...await f.store.read(name), scope: "mail", refreshToken_work: "work", oauthBinding_work: "bound", scope_work: "mail" };
+  await f.store.write(name, initial);
+  for (const field of ["oauthManaged", "scope", "oauthBinding_work", "refreshToken", "refreshToken_work"]) {
+    for (const merge of [false, true]) await expect(owner("secrets.set", { name, merge, value: { [field]: "changed" } })).rejects.toMatchObject({ code: "invalid" });
+    if (!field.startsWith("refreshToken")) await expect(owner("secrets.remove", { name, field })).rejects.toMatchObject({ code: "invalid" });
+  }
+  expect(await f.store.read(name)).toEqual(initial);
+  await owner("secrets.remove", { name, field: "refreshToken_work" });
+  expect(await f.store.read(name)).toEqual(Object.fromEntries(Object.entries(initial).filter(([key]) => !key.endsWith("_work"))));
+  await owner("secrets.remove", { name, field: "refreshToken" });
+  expect(await f.store.read(name)).toEqual({ clientId: "cid", clientSecret: "cs", oauthManaged: "1" });
+  for (const action of ["set", "remove"]) {
+    await f.bound();
+    await owner(`secrets.${action}`, { name, ...action === "set" ? { merge: true, value: { clientId: "new" } } : { field: "clientId" } });
+    const stored = await f.store.read(name);
+    expect(stored).toMatchObject({ oauthManaged: "1", clientSecret: "cs" });
+    expect(stored).not.toHaveProperty("refreshToken");
+    expect((await f.call("secrets.get", { name })).value).not.toHaveProperty("clientSecret");
+  }
+});
+
 function provider(replies: (body: URLSearchParams) => { status?: number; json: Record<string, unknown> }) {
   const requests: { url: string; body: URLSearchParams }[] = [];
   globalThis.fetch = (async (url: string, init: RequestInit) => {
@@ -175,10 +199,10 @@ test("entry authorization uses the approved manifest; credential edits clear bin
   await expect(f.call("secrets.token", { ...f.args, account: "work" })).rejects.toMatchObject({ code: "unavailable", reason: "reauthorize" });
   for (const merge of [true, false]) await expect(owner("secrets.set", { name: "mail_google", merge, value: { oauthBinding_work: "forged" } })).rejects.toMatchObject({ code: "invalid" });
   await owner("secrets.set", { name: "mail_google", merge: true, value: { clientId: "new-client" } });
-  expect(await f.store.read("mail_google")).toEqual({ clientId: "new-client", clientSecret: "cs" });
+  expect(await f.store.read("mail_google")).toEqual({ clientId: "new-client", clientSecret: "cs", oauthManaged: "1" });
   await f.bound();
   await owner("secrets.remove", { name: "mail_google", field: "clientSecret" });
-  expect(await f.store.read("mail_google")).toEqual({ clientId: "cid" });
+  expect(await f.store.read("mail_google")).toEqual({ clientId: "cid", oauthManaged: "1" });
 });
 
 test("entry authorization refuses ambiguous definitions for the same declared secret", async () => {

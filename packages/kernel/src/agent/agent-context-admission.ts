@@ -10,7 +10,7 @@ import { runExpired } from "../execution/run-finish";
 import { moduleCallbackContractHash } from "../modules/module-tool-contract";
 import { assertProviderBinding, providerDigest, providerSnapshot, type ProviderBinding } from "./agent-provider";
 import { reserveCompletionIn, refused } from "../modules/module-model-budget";
-import { agentCommandId, assertApprovedAgentPrincipal, assertRunReceiptOwner, contextRequestDigest, continuationContext, view, ownedContext, ownedRun, type ModulePrincipal } from "./agent-context-state";
+import { agentCommandId, assertApprovedAgentPrincipal, assertRunReceiptOwner, contextRequestDigest, continuationContext, view, ownedRun, type ModulePrincipal } from "./agent-context-state";
 
 export { assertApprovedAgentPrincipal } from "./agent-context-state";
 
@@ -81,12 +81,10 @@ async function runContext(ports: StewardPorts, tx: Prisma.TransactionClient, com
 async function assertRunProvider(tx: Prisma.TransactionClient, context: Awaited<ReturnType<typeof runContext>>, command: RunCommand) {
   const { principal, binding, args } = command;
   const declaration = await assertProviderBinding(tx, principal.workspaceId, binding);
-  if (context.providerId !== binding.providerId) throw new CallError("conflict", "Context provider cannot change");
   const kind = args.kind === "completion" ? "completion" : "conversation";
   if (!declaration.capabilities[kind]) throw new CallError("unavailable", `Provider does not support ${kind}`);
-  if (args.contextId && !declaration.capabilities.resume && kind === "conversation") throw new CallError("unavailable",
+  if (context.providerId === binding.providerId && context.providerSessionId && !declaration.capabilities.resume && kind === "conversation") throw new CallError("unavailable",
     "Provider does not support context continuation");
-  if ((args.attachments as string[]).length && !declaration.capabilities.images) throw new CallError("unavailable", "Provider does not support images");
   return declaration;
 }
 
@@ -123,13 +121,21 @@ function canResumeWithBinding(previous: PriorBinding, newDeclaration: RunProvide
 
 async function rebindContinuation(tx: Prisma.TransactionClient, context: Awaited<ReturnType<typeof runContext>>, command: RunCommand, provider: RunProvider) {
   const { principal, binding, args } = command;
-  if (!args.contextId || context.hash === principal.caller.hash && context.providerRevision === binding.revision) return;
+  if (!args.contextId) return;
+  const switched = context.providerId !== binding.providerId;
+  if (!switched) {
+    // Storage options are per Run, not part of the registration revision.
+    if (context.providerSessionId) {
+      const previous = await priorConversationBinding(tx, context, binding);
+      if (!canResumeWithBinding(previous, provider, command)) throw incompatibleContinuation();
+    }
+    if (context.hash === principal.caller.hash && context.providerRevision === binding.revision) return;
+  }
   const current = await tx.agentProvider.findUnique({ where: { workspaceId_id: { workspaceId: principal.workspaceId, id: binding.providerId } } });
   if (current?.revision !== binding.revision) throw new CallError("conflict", "Context provider changed during admission");
   if (args.kind === "completion" || args.parentRunId) throw incompatibleContinuation();
-  const previous = await priorConversationBinding(tx, context, binding);
-  if (!canResumeWithBinding(previous, provider, command)) throw incompatibleContinuation();
   await tx.agentContext.update({ where: { id: context.id }, data: { hash: principal.caller.hash,
+    providerId: binding.providerId, ...(switched ? { providerSessionId: null } : {}),
     providerRevision: binding.revision, toolAllowances: Prisma.DbNull } });
 }
 
@@ -138,15 +144,17 @@ async function reserveCompletion(ports: StewardPorts, tx: Prisma.TransactionClie
   const { workspaceId } = principal;
   if (args.kind !== "completion") return;
   const options = (args.providerOptions ?? {}) as Record<string, unknown>;
-  const maxOutputTokens = options.maxOutputTokens === undefined ? 1024 : Number(options.maxOutputTokens);
-  if (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > 32000) throw new CallError("invalid",
+  const maxOutputTokens = options.maxOutputTokens === undefined ? undefined : Number(options.maxOutputTokens);
+  if (maxOutputTokens !== undefined && (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1)) throw new CallError("invalid",
     "Invalid completion output budget");
   const scope = args.callScope as { moduleRunId?: string; eventKey?: string } | undefined;
   const reservation = await reserveCompletionIn(tx, { workspaceId, moduleId: principal.caller.moduleId, hash: principal.caller.hash,
     manifest, ...scope }, { prompt: String(args.prompt), maxOutputTokens, ...(typeof options.system === "string" ? {
     system: options.system } : {}) }, ports.now());
   if (reservation.error) throw refused(reservation.error);
-  return { reservationId: reservation.id, limits: reservation.effectiveHardLimits!, maxOutputTokens };
+  const limits = reservation.effectiveHardLimits!;
+  const output = maxOutputTokens ?? limits.maxOutputTokens;
+  return { reservationId: reservation.id, limits, ...(output === undefined ? {} : { maxOutputTokens: output }) };
 }
 
 function providerOptionsForRun({ args, delegationTarget }: RunCommand) {
@@ -248,7 +256,7 @@ async function assertIdleContext(tx: Prisma.TransactionClient, workspaceId: stri
   if (context.status !== "active") throw new CallError("conflict", "Agent context is not active");
   const active = await tx.run.findFirst({ where: { workspaceId, sessionId: context.id, OR: [{ status: { in: ["queued", "running"] } }, {
     stopStatus: "unknown" }] }, select: { id: true } });
-  if (active) throw new CallError("conflict", "Agent context already has an active run");
+  if (active) throw new CallError("conflict", `Agent context already has an active run: ${active.id}`);
 }
 
 async function bindRunDirectory(ports: StewardPorts, tx: Prisma.TransactionClient, context: { id: string; cwd: string | null },
@@ -279,8 +287,8 @@ async function admitRun(ports: StewardPorts, tx: Prisma.TransactionClient, comma
   }
   const cwd = await bindRunDirectory(ports, tx, context, command, inherited?.cwd);
   const run = await createRuns(ports, workspaceId).enqueue({ cwd, sessionId: context.id, lane: args.lane as "foreground" | "background",
-    trigger: "source", prompt: String(args.prompt), ...(inherited ? {
-      deadlineAt: new Date(ports.now().getTime() + Number(args.delegationTimeoutSeconds ?? 300) * 1000),
+    trigger: "source", prompt: String(args.prompt), ...(inherited && args.delegationTimeoutSeconds !== undefined ? {
+      deadlineAt: new Date(ports.now().getTime() + Number(args.delegationTimeoutSeconds) * 1000),
     } : {}) }, tx);
   await tx.agentRunAdmission.create({ data: { runId: run.id, moduleId: principal.caller.moduleId, hash: principal.caller.hash,
     targets, attachments: args.attachments as string[] } });
@@ -309,7 +317,7 @@ async function applyCommand(ports: StewardPorts, tx: Prisma.TransactionClient, c
   const { manifest } = await assertApprovedAgentPrincipal(tx, command.principal, command.name === "interrupt");
   if (command.name === "run") return admitRun(ports, tx, command, manifest);
   if (command.name === "clear-tool-allowances") {
-    const context = await ownedContext(tx, command.principal, String(command.args.contextId));
+    const context = await continuationContext(tx, command.principal, String(command.args.contextId));
     await tx.agentContext.update({ where: { id: context.id }, data: { toolAllowances: Prisma.DbNull } });
     return { accepted: true };
   }

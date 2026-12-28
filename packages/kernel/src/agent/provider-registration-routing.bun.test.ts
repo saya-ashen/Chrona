@@ -90,7 +90,7 @@ test("[KERNEL-027] pruning removes only obsolete registrations of the current ap
   expect((await listAgentProviders(f.ports, f.workspaceId, {})).items.map(item => item.id)).toEqual(["other"]);
 });
 
-test("routes health and opted-in calls to the bound provider in a shared module", async () => {
+test("[KERNEL-030] routes health and opted-in calls to the bound provider in a shared module", async () => {
   const f = await fixture(), backend = await f.install("backend-remote", "kernel", true);
   for (const id of ["remote-online", "remote-offline"]) {
     const provider = declaration(id);
@@ -108,6 +108,8 @@ test("routes health and opted-in calls to the bound provider in a shared module"
   expect(items.map(({ id, available }) => ({ id, available }))).toEqual([
     { id: "remote-offline", available: false }, { id: "remote-online", available: true },
   ]);
+  await expect(selectAgentProvider(f.ports, f.workspaceId, "missing")).rejects.toMatchObject({ code: "not_found" });
+  await expect(selectAgentProvider(f.ports, f.workspaceId, "remote-offline")).rejects.toMatchObject({ code: "unavailable" });
   const binding = await selectAgentProvider(f.ports, f.workspaceId, "remote-online");
   for (const endpoint of ["start", "inspect", "transcript", "status"] as const) {
     await callProviderEndpoint(f.ports, f.workspaceId, binding, endpoint, {});
@@ -161,6 +163,10 @@ test("[KERNEL-030] new context pins its provider, request replay keeps the same 
   await expect(selectAgentProvider(f.ports, f.workspaceId)).rejects.toMatchObject({ code: "conflict" });
   await expect(admitContextPrimitive(f.ports, principal, "run", { ...request, requestKey: "switch-attempt", contextId: result.contextId, providerId: "alternative" })).rejects.toMatchObject({ code: "conflict" });
   expect(await f.db.agentRunProvider.findUniqueOrThrow({ where: { runId: result.runId } })).toEqual(pinned);
+  await admitContextPrimitive(f.ports, principal, "interrupt", { runId: result.runId, requestKey: "stop-first" });
+  await pruneAgentProviders(f.ports, f.workspaceId, backend.caller, []);
+  await expect(admitContextPrimitive(f.ports, principal, "run", { ...request, requestKey: "missing-context-provider", contextId: result.contextId }))
+    .rejects.toMatchObject({ code: "not_found" });
   expect(await f.db.run.count()).toBe(1);
 });
 

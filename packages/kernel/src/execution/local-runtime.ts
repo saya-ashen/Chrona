@@ -7,6 +7,7 @@ import { callSync, kernelOrigin, CallError } from "../modules/module-calls";
 import { registerProviderCallbacks, retainProviderCallbacks } from "../agent/local-provider";
 import { callProviderEndpoint, runProviderBinding, assertProviderBinding, providerDigest } from "../agent/agent-provider";
 import { authenticateRun } from "./run-auth";
+import { providerSkills } from "../agent/skills";
 import { moduleCliDirs } from "./module-cli";
 import { startProviderCompletion } from "./local-runtime-completion";
 import { contextRunTools } from "../agent/agent-context-tools";
@@ -90,9 +91,14 @@ export async function startLocalProvider(ports: StewardPorts, workspaceId: strin
   const completion = new Promise<import("@chrona/contracts/steward").RuntimeEvent & { kind: "settled" }>(resolve => { settle = resolve; });
   const { __chronaTurnSource, __chronaParentRunId, __chronaLocalDelegationRoot, ...providerOptions } = binding.providerOptions as Record<string, unknown>;
   await assertLocalDelegationDirectory(__chronaLocalDelegationRoot, input.cwd);
-  const allowModuleCli = () => declaration.startToolFields.moduleCliDirs && !declaration.capabilities.remote &&
-    !__chronaParentRunId && input.resources === "configured" && providerOptions.chronaRestrictedDelegation !== true;
-  const cli = allowModuleCli() ? await moduleCliDirs(ports, workspaceId) : [];
+  function moduleResourcesConfigured() {
+    return !__chronaParentRunId && input.resources === "configured" && providerOptions.chronaRestrictedDelegation !== true;
+  }
+  const configured = moduleResourcesConfigured();
+  const local = configured && !declaration.capabilities.remote;
+  const cli = local && declaration.startToolFields.moduleCliDirs ? await moduleCliDirs(ports, workspaceId) : [];
+  const skills = configured && declaration.startToolFields.moduleSkills
+    ? await providerSkills(ports, workspaceId, local && declaration.startToolFields.moduleSkillFiles) : {};
   const { tools, grants, targets } = await retainRunTools(ports, workspaceId, input, binding, declaration.startToolFields);
   let contributions: ReturnType<typeof beforeAgentStart> | undefined;
   const assertActive = async () => {
@@ -114,7 +120,7 @@ export async function startLocalProvider(ports: StewardPorts, workspaceId: strin
   const delegated = delegatedStartOptions(providerOptions, __chronaParentRunId, declaration.capabilities.remote);
   const start = startRequest();
   function startRequest() {
-    return { ...request, ...delegated, ...(cli.length ? { moduleCliDirs: cli } : {}),
+    return { ...request, ...delegated, ...skills, ...(cli.length ? { moduleCliDirs: cli } : {}),
       ...(tools?.length ? { tools } : {}), ...(declaration.configuration?.revision ? {
       configurationRevision: declaration.configuration.revision } : {}), operationId, deadline: deadline?.toISOString() ?? null,
       callbacks: callback.id };

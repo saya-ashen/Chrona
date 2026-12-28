@@ -17,7 +17,7 @@ import { ensureVersionMaterial } from "./module-source";
 import { assertModuleOperation } from "./module-identity";
 import { recordEventResult, validateTrigger, trackDelivery, eventLimits, sendModuleEvent, activationChanged, availableInstance, evidence,
   deliveryFailure, handlerFailureData, isClosing,
-  instanceStatus, isHandlerRejection, keyOf, linkRetirementWait, moduleEffects, staged, triggerKey, type CallScope, type Delivery, type WaitNode,
+  instanceStatus, keyOf, linkRetirementWait, moduleEffects, staged, triggerKey, type CallScope, type Delivery, type WaitNode,
   moduleSupervisors, type DeliveryOptions, type DeliveryStage, type Instance, type Options, type Process, type Reply, type Timers } from "./module-supervisor-state";
 export { registerModuleEffects, type CallScope, type DeliveryStage } from "./module-supervisor-state";
 
@@ -127,7 +127,7 @@ class ModuleSupervisor {
       let timeout: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([Promise.all(owners.map(instance => this.retire(instance))), new Promise<never>((_, reject) => {
-          timeout = this.timers.setTimeout(() => reject(new ModuleEventTimeout()), remaining);
+          if (Number.isFinite(remaining)) timeout = this.timers.setTimeout(() => reject(new ModuleEventTimeout()), remaining);
         })]);
       } finally {
         if (timeout) this.timers.clearTimeout(timeout);
@@ -457,7 +457,7 @@ class ModuleSupervisor {
     catch (error) { throw staged(error, "unavailable"); }
     const { timeoutMs, params, publicationId } = await eventLimits(this.ports, manifest, workspaceId, requested);
     const bindings = await this.bindings(workspaceId);
-    if (event.trigger.kind === "timer") options.deadline ??= this.ports.now().getTime() + timeoutMs;
+    if (event.trigger.kind === "timer" && Number.isFinite(timeoutMs)) options.deadline ??= this.ports.now().getTime() + timeoutMs;
     return { reply: await sendModuleEvent(this.ports, instance, { ...event, params, bindings }, timeoutMs, options), publicationId };
   }
   private async failedDelivery(instance: Instance, event: ModuleEvent, runId: string | undefined, error: unknown) {
@@ -530,9 +530,9 @@ class ModuleSupervisor {
       // A bounded private observation may abandon a result while the application serves other work.
       if (retainHistory === false && privateTransport && error instanceof ModuleEventTimeout &&
         instance.manifest.tools.some(tool => tool.name === event.trigger.id && tool.readOnly)) return;
-      if (isHandlerRejection(error, event) || (error as { deliveryRejected?: boolean }).deliveryRejected) {
-        // A validated application rejection (invalid input, conflict, permission, capacity)
-        // completes this call; the SDK process remains healthy and can serve the next one.
+      const failure = error as { stage?: DeliveryStage; deliveryRejected?: boolean };
+      // A reply, even an unclassified error, is not evidence of a broken process.
+      if (failure.stage === "handler" || failure.deliveryRejected) {
         if (retainHistory !== false) await this.ports.db.moduleRun.update({ where: { id: runId }, data: handlerFailureData(error, event, privateTransport) });
       } else await this.failedDelivery(instance, event, retainHistory === false ? undefined : runId,
         privateTransport ? staged(new Error("Private operation failed"), (error as { stage?: DeliveryStage }).stage ?? "lost") : error);
@@ -554,7 +554,7 @@ class ModuleSupervisor {
     if (options.activationId !== undefined &&
       options.activationId !== instance.activationId) throw staged(new Error("Module activation changed before event delivery"), "unavailable");
     // Scheduled wakes have a separate startup budget. Their event clock starts on connection.
-    const deliveryDeadline = event.trigger.kind === "timer" && options.timeoutMs === undefined ? options.deadline : deadline;
+    const deliveryDeadline = !Number.isFinite(deadline) || event.trigger.kind === "timer" && options.timeoutMs === undefined ? options.deadline : deadline;
     return trackDelivery(instance, event, this.deliveryRuns, options.callerRunId, delivery => this.deliverEvent(instance, event,
       { ...options, deadline: deliveryDeadline }, delivery));
   }

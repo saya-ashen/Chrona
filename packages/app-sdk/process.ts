@@ -139,8 +139,8 @@ export function spawnSupervised(command: string, args: readonly string[] = [], o
           readySeen = true;
           resolveReady({ pid: value.pid, groupId: value.groupId, ...(accounting ? { accounting: value.accounting === true } : {}) });
         } else if (value.event === "exit" && readySeen && !record && Number.isSafeInteger(value.code) && Number.isSafeInteger(value.signal) && typeof value.reason === "string" && typeof value.groupStopped === "boolean" && typeof value.descendantsStopped === "boolean") record = value;
-        else { invalid = true; stop(); }
-      } catch { invalid = true; stop(); }
+        else { invalid = true; stop(); return; }
+      } catch { invalid = true; stop(); return; }
     }
   });
   // A failed stop request cannot invalidate evidence received on the status pipe.

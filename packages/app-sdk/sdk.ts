@@ -35,7 +35,7 @@ type ArgsOf<K extends NamedContract> = ChronaCalls[K] extends { args: infer A } 
 type OutputOf<K extends NamedContract> = ChronaCalls[K] extends { output: infer O } ? O : never;
 type SyncOptions = CallOptions & { mode?: "sync" };
 // These kernel tools never enqueue routed async work; a Run has its own lifecycle.
-const syncOnlyAgentTargets = ["agent.skill-set", "agent.skill-read", "agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover"] as const;
+const syncOnlyAgentTargets = ["agent.skill-set", "agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover"] as const;
 type SyncOnlyAgentTarget = typeof syncOnlyAgentTargets[number];
 type Call = {
   <K extends Contract>(target: K, ...rest: object extends ArgsOf<K>
@@ -122,8 +122,17 @@ function ensureChannel() {
 }
 function send(message: unknown) { ensureChannel().send(message); }
 async function registerSkills(skills: NonNullable<Manifest["skills"]>) {
-  const entries = await Promise.all(skills.map(async ({ entry, ...spec }) => ({ ...spec,
-    content: await fs.readFile(join(paths.module, entry), "utf8") })));
+  const entries = await Promise.all(skills.map(async ({ entry, ...spec }) => {
+    const content = await fs.readFile(join(paths.module, entry), "utf8");
+    const header = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(content);
+    const meta = header && Bun.YAML.parse(header[1]!);
+    if (entry.split("/").slice(-2).join("/") !== spec.name + "/SKILL.md" ||
+        !meta || typeof meta !== "object" || !("name" in meta) || meta.name !== spec.name ||
+        !("description" in meta) || meta.description !== spec.description) {
+      throw new Error("Expected <name>/SKILL.md with matching YAML name and description: " + entry);
+    }
+    return { ...spec, content };
+  }));
   await chrona.call("agent.skill-set", { skills: entries });
 }
 async function event(message: { id: string; event: { trigger: Trigger; now: string; bindings?: Record<string, string>; params: ModuleParams } }) {

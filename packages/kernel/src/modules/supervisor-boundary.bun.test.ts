@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import "./module-effects";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { moduleManifestSchema, RUN_LIMITS, type ModuleEvent } from "@chrona/contracts/steward";
+import { moduleManifestSchema, type ModuleEvent } from "@chrona/contracts/steward";
 import { createModuleSupervisor } from "./module-supervisor";
 import { testModuleProcess } from "../__testing__/module-test-process";
 import { testDb } from "../__testing__/test-db";
@@ -97,7 +97,7 @@ for (const model of [false, true]) test(`literal params ignore caller/workspace 
   const app = await f.app("ordinary", { params: { limit: { type: "number", value: 7 }, enabled: { type: "boolean", value: false }, label: { type: "string", value: "literal" } }, ...(model ? { uses: ["agent.run"], model: { tier: "normal", maxCalls: 2, maxOutputTokens: 20 } } : {}) });
   // Warm the fake process so recorded timers below cover event delivery only.
   await app.deliver();
-  const ceiling = model ? modelCaps.eventTimeoutMs : RUN_LIMITS.jobTimeoutMs;
+  const ceiling = modelCaps.eventTimeoutMs;
   for (const requested of [undefined, 2500, 100_000]) {
     f.delays.length = 0;
     await app.deliver(event, { timeoutMs: requested });
@@ -112,7 +112,7 @@ for (const model of [false, true]) test(`literal params ignore caller/workspace 
   await seedTestGeneration(f.ports, f.workspace.id, [app.row.name]);
   f.delays.length = 0;
   await app.deliver();
-  expect(f.delays[0]).toBe(RUN_LIMITS.jobTimeoutMs);
+  expect(f.delays).toEqual([10 * 60_000]); // Only process idle cleanup, no event timer.
   expect(seen.at(-1)!.params.limit).toBe(7);
 });
 

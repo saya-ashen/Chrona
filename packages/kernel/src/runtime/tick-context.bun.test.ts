@@ -32,22 +32,20 @@ async function fixture(done = Promise.resolve(finished)) {
   await testProviderPorts(ports);
   const workspaceId = (await db.workspace.create({ data: { name: "context" } })).id;
   const module = await db.module.create({ data: { workspaceId, name: "mind" } });
-  const hash = await installTestModuleVersion(ports, module, { manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", keepAlive: true, effects: [], register: true, requires: { "kernel.lifecycle": "^1.1.0" }, uses: ["agent.run", "agent.skill-read", "agent.skill-set"], tests: ["test.ts"] });
+  const hash = await installTestModuleVersion(ports, module, { manifestVersion: 1, version: "0.1.0", name: module.name, entry: "index.ts", keepAlive: true, effects: [], register: true, requires: { "kernel.lifecycle": "^1.1.0" }, uses: ["agent.run", "agent.skill-set"], tests: ["test.ts"] });
   const origin = { ...kernelOrigin(workspaceId), caller: { kind: "module" as const, module: module.name, moduleId: module.id, hash } };
   const tick = createTick(ports);
   return { db, ports, workspaceId, module, origin, starts, tick };
 }
-test("[KERNEL-252] provider receives only the index and only with the read binding", async () => {
+test("[KERNEL-252] registered guides are not injected into provider prompts", async () => {
   const f = await fixture();
   const guide = { name: "guide", description: "Reference for development", content: "on-demand body" };
   await callSync(f.ports, f.origin, "agent.skill-set", { skills: [guide] });
-  for (const tools of [[], ["agent.skill-read"]]) {
-    await callSync(f.ports, f.origin, "agent.run", { prompt: "Develop", tools, lane: "foreground" }, { key: "run-" + tools.length });
-    await f.tick(); await f.tick.settled({ includeRuns: true });
-    const input = f.starts[tools.length]!;
-    expect(input.systemPrompt.includes("mind/guide@")).toBe(Boolean(tools.length));
-    expect(input.systemPrompt).not.toContain(guide.content);
-  }
+  await callSync(f.ports, f.origin, "agent.run", { prompt: "Develop", lane: "foreground" }, { key: "run" });
+  await f.tick(); await f.tick.settled({ includeRuns: true });
+  const { systemPrompt } = f.starts[0]!;
+  expect(systemPrompt).not.toContain(guide.description);
+  expect(systemPrompt).not.toContain(guide.content);
 });
 test("[KERNEL-210] foreground instructions scope lifecycle and script checks to Chrona and preserve the application prompt", async () => {
   const f = await fixture();

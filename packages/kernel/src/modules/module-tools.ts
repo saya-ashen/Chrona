@@ -56,7 +56,7 @@ export function catalogEntry(resolved: Resolved) {
     outputSchema: moduleToolContract(tool).output, examples: "examples" in tool ? tool.examples ?? null : null,
     sideEffects: "sideEffects" in tool ? tool.sideEffects ?? null : null, errors: "errors" in tool ? tool.errors ?? null : null,
     idempotent: tool.idempotent, policy: tool.policy,
-    retry: tool.idempotent ? "May be redelivered after an unknown async outcome; target declares idempotent." : "Unknown async outcomes are not redelivered automatically." };
+    retry: "Unknown async outcomes are not redelivered automatically." };
 }
 /** Application tools are deferred; Agent admission selects direct tools for each Run. */
 export async function moduleToolCatalog(ports: StewardPorts, scope: Scope) {

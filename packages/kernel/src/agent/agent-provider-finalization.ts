@@ -13,16 +13,15 @@ export async function releaseIdleProviderRun(ports: StewardPorts, workspaceId: s
 }
 
 /** Stop evidence may close a completion Run only after its durable settlement. */
-export async function finishRunFromProviderStatus(ports: StewardPorts, workspaceId: string, runId: string, raw: unknown) {
+export async function finishRunFromProviderStatus(ports: StewardPorts, workspaceId: string, runId: string, raw: unknown, wasIdle = false) {
   const outcome = await settleRunProviderStatus(ports, workspaceId, runId, raw);
   if (!outcome) return;
   const observedLive = liveRuns.has(runId);
-  await createRuns(ports, workspaceId).finish(runId, outcome, { stopEvidence: outcome.stopEvidence ?? "provider_exited" });
-  const binding = await runProviderBinding(ports, workspaceId, runId);
-  // An attached observer owns its own bounded release after the same settlement.
-  if (outcome.stopEvidence === "provider_idle") {
+  const changed = await createRuns(ports, workspaceId).finish(runId, outcome, { stopEvidence: outcome.stopEvidence ?? "provider_exited" });
+  if (!changed) return;
+  // A live completion observer owns its own release.
+  const { kind } = await runProviderBinding(ports, workspaceId, runId);
+  if (kind === "completion" ? !observedLive : wasIdle || outcome.stopEvidence === "provider_idle") {
     await releaseIdleProviderRun(ports, workspaceId, runId);
-    return;
   }
-  if (binding.kind === "completion" && !observedLive) await releaseRegisteredCompletion((name, args, key) => callProviderEndpoint(ports, workspaceId, { ...binding, requestKey: key }, name, args), runId);
 }

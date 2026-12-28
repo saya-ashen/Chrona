@@ -32,7 +32,7 @@ const projection = z.strictObject({
   status: subagentStatusSchema,
   runtimeLabel: z.string().min(1).max(limits.title),
   providerId: id.optional(),
-  model: z.string().min(1).max(500).optional(),
+  model: z.string().min(1).optional(),
   depth: z.number().int().min(1).max(2),
   startedAt: timestamp.optional(),
   endedAt: timestamp.optional(),

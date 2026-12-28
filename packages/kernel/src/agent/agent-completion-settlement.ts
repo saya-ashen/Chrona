@@ -30,6 +30,10 @@ function retainedCompletion(observation: Observation, maxOutputTokens: number, s
   }
 }
 
+function outputLimit(budget: ReturnType<typeof providerCompletionBudgetSchema.parse>) {
+  return Math.min(budget.maxOutputTokens ?? Infinity, budget.limits.maxOutputTokens ?? Infinity);
+}
+
 /** One writer transaction owns both the retained result and its original caller's accounting. */
 export async function settleRunCompletion(ports: StewardPorts, workspaceId: string, runId: string, observation: Observation,
   secrets: string[] = []): Promise<Outcome> {
@@ -52,7 +56,7 @@ export async function settleRunCompletion(ports: StewardPorts, workspaceId: stri
     }
     if (reservation.status === "failed") return { outcome: reservation.error === "timeout" ? "timed_out" : "failed", sessionId: null,
       error: "Provider completion failed" };
-    const settled = retainedCompletion(observation, Math.min(budget.maxOutputTokens, budget.limits.maxOutputTokens), secrets);
+    const settled = retainedCompletion(observation, outputLimit(budget), secrets);
     if (settled.result) await appendRunEventIn(tx, runId, "completion", settled.result as Prisma.InputJsonValue, ports.now());
     await finishCompletionIn(tx, workspaceId, { id: budget.reservationId, result: settled.result, error: settled.error }, expectedOwner);
     return settled.outcome;
@@ -62,11 +66,11 @@ export async function settleRunCompletion(ports: StewardPorts, workspaceId: stri
 /** A finished completion without its result remains unknown, even when the Provider has exited. */
 export async function settleRunProviderStatus(ports: StewardPorts, workspaceId: string, runId: string, raw: unknown): Promise<Outcome | null> {
   if (!raw || typeof raw !== "object" || !("outcome" in raw)) return null;
+  if (!("operationId" in raw) || raw.operationId !== runId) return null;
   const outcome = runtimeOutcomeSchema.safeParse(raw.outcome);
   if (!outcome.success) return null;
   const binding = await runProviderBinding(ports, workspaceId, runId);
   if (binding.kind !== "completion") return outcome.data;
-  if (!("operationId" in raw) || raw.operationId !== runId) return null;
   if (outcome.data.outcome !== "finished") return settleRunCompletion(ports, workspaceId, runId, { outcome: outcome.data });
   if (!("completion" in raw) || raw.completion == null) return null;
   return settleRunCompletion(ports, workspaceId, runId, { result: raw.completion });

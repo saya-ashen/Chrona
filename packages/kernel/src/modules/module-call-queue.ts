@@ -6,7 +6,7 @@ import type { Caller, Json, Invocation as Row } from "./module-call-types";
 import type { SystemTool } from "./module-system-types";
 import { CallError } from "./module-call-error";
 import { targetFence, checkInvocationTarget, resolveTarget, routeAdmission, toolEvent, type Target } from "./module-call-target";
-import { systemError, systemFailureData, checkSystemOutput, checkModuleOutput, moduleOutputError, stageOf, asyncArgs, message, hasStoredOutput } from "./module-call-output";
+import { systemError, systemFailureData, checkSystemOutput, checkModuleOutput, moduleOutputError, deliveryErrorCode, stageOf, asyncArgs, message, hasStoredOutput } from "./module-call-output";
 import { moduleSupervisor } from "./module-supervisor";
 import { recordModuleOutputMismatch } from "./module-diagnostics";
 import { currentModuleEvolution } from "./module-evolution";
@@ -24,7 +24,6 @@ export function settleWaiting(db: Prisma.TransactionClient, callId: string, outp
 }
 const MAX_ATTEMPTS = 6;
 const BATCH = 20;
-const canReplay = (idempotent: boolean, attempts: number) => idempotent && attempts < MAX_ATTEMPTS;
 
 function originOf(row: { workspaceId: string; caller: string; callerHash: string | null; chain: Prisma.JsonValue }, callerModule: {
   id: string; name: string } | null): Caller {
@@ -54,11 +53,8 @@ async function deliverModuleRow({ ports, row, resolved, args, caller, path, now,
       return settle({ status: "failed", errorCode: "conflict", finishedAt: ports.now(),
         error: changed ? "conflict: queued target version changed before delivery" : `conflict: ${message(error)}` });
     }
-    if (stage === "handler") return settle({ status: "failed", error: message(error), finishedAt: ports.now() });
-    // Sent but no answer: the target may have acted. Only an idempotent target is asked again.
-    if (canReplay(resolved.tool.idempotent, row.attempts)) return settle({ status: "queued", idempotent: true, errorCode: "unknown",
-      nextAttemptAt: backoff(now, row.attempts), error: message(error) });
-    return settle({ status: "unknown", error: `Outcome unknown: ${message(error)}`, finishedAt: ports.now() });
+    if (deliveryErrorCode(error) !== "unknown") return settle({ status: "failed", error: message(error), finishedAt: ports.now() });
+    return settle({ status: "unknown", errorCode: "unknown", error: `Outcome unknown: ${message(error)}`, finishedAt: ports.now() });
   }
 }
 async function deliverSystemRow(ports: StewardPorts, row: Row, input: { resolved: Target; caller: Caller; args: Record<string, unknown>;
@@ -153,14 +149,10 @@ async function replyRow(ports: StewardPorts, row: Row) {
 /** One pass over the workspace's async calls: recover expired leases, deliver due calls, send results back. */
 export async function runDueCalls(ports: StewardPorts, workspaceId: string) {
   const { db } = ports, now = ports.now();
-  for (const row of await db.moduleInvocation.findMany({ where: { workspaceId, mode: "async", status: "running", leaseUntil: { lte: now } } })) {
-    // Chrona stopped or lost the delivery mid-flight: the target may have acted.
-    const identityBound = row.targetBound && row.targetModuleId !== null && row.targetHash !== null;
-    await db.moduleInvocation.updateMany({ where: { id: row.id, status: "running", leaseToken: row.leaseToken }, data: identityBound &&
-      canReplay(row.idempotent, row.attempts)
-      ? { status: "queued", leaseToken: null, leaseUntil: null, nextAttemptAt: now, errorCode: "unknown", error: "Delivery interrupted; retrying an idempotent call" }
-      : { status: "unknown", leaseToken: null, leaseUntil: null, error: "Delivery interrupted; outcome unknown", finishedAt: now } });
-  }
+  // A lost lease is not evidence that the target did nothing.
+  await db.moduleInvocation.updateMany({ where: { workspaceId, mode: "async", status: "running", leaseUntil: { lte: now } },
+    data: { status: "unknown", errorCode: "unknown", leaseToken: null, leaseUntil: null,
+      error: "Delivery interrupted; outcome unknown", finishedAt: now } });
   let delivered = 0;
   for (const row of await db.moduleInvocation.findMany({ where: { workspaceId, mode: "async", status: "queued", nextAttemptAt: {
     lte: now } }, orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: BATCH })) {

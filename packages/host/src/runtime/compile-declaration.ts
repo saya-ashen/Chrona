@@ -11,8 +11,16 @@ function normalizeObject(field: z.core.JSONSchema.JSONSchema, io: "input" | "out
   }
 }
 
-function contract(schema: unknown, io: "input" | "output") {
-  const { $schema: _dialect, ...result } = z.toJSONSchema(schema as z.ZodType, { io, override({ jsonSchema: field }) {
+function checkStaticInput(schema: z.core.$ZodType, label: string) {
+  const def = schema._zod.def;
+  if (def.type === 'pipe' || def.checks?.some(c => ['custom', 'overwrite'].includes(c._zod.def.check))) {
+    throw Error(label + ' uses a callback that cannot be stored in JSON Schema; use declarative constraints or validate in the handler');
+  }
+}
+
+function contract(schema: unknown, io: "input" | "output", name: string) {
+  const { $schema: _dialect, ...result } = z.toJSONSchema(schema as z.ZodType, { io, override({ jsonSchema: field, zodSchema }) {
+    if (io === 'input') checkStaticInput(zodSchema, 'Tool ' + name + ' input');
     if (field.minimum === Number.MIN_SAFE_INTEGER) delete field.minimum;
     if (field.maximum === Number.MAX_SAFE_INTEGER) delete field.maximum;
     if (io === 'output' && 'const' in field) delete field.type;
@@ -87,18 +95,16 @@ export default function compile(config: Definition) {
     if ('agentTool' in tool || 'agentCallable' in tool) throw Error('Use agent instead of legacy Agent flags: ' + name);
     if (agent && !['default', 'explicit', 'never'].includes(agent)) throw Error('Invalid agent mode: ' + name);
     if (input) {
-      const { additionalProperties: _closed, ...parameters } = contract(input, 'input');
+      const { additionalProperties: _closed, ...parameters } = contract(input, 'input', name);
       if (parameters.type !== 'object') throw Error('Expected object input: ' + name);
       Object.assign(tool, { parameters });
     }
-    return { name, ...tool, ...(output && { output: contract(output, 'output') }),
+    return { name, ...tool, ...(output && { output: contract(output, 'output', name) }),
       ...(agent === 'never' ? { agentTool: false, agentCallable: false } : agent === 'explicit' ? { agentTool: false } : {}) };
   });
   if (settings) manifest.settings = Object.fromEntries(Object.entries(settings).map(([key, { schema, ...spec }]) => {
     const { $schema: _dialect, ...shape } = z.toJSONSchema(schema as z.ZodType, { io: 'input', override({ zodSchema }) {
-      if (zodSchema._zod.def.checks?.some(c => ['custom', 'overwrite'].includes(c._zod.def.check))) {
-        throw Error('Setting ' + key + ' uses a callback that cannot be stored in JSON Schema');
-      }
+      checkStaticInput(zodSchema, 'Setting ' + key);
     } });
     return [key, { ...spec, scope: 'module', description: spec.description ?? spec.title, schema: shape }];
   }));

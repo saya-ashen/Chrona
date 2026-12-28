@@ -155,8 +155,7 @@ test("keyless set preserves an identical plan and updates changed configuration"
   expect((await callSync(f.ports, app.origin, "timers.set", update)).output).toMatchObject({ lastResult: "delivered" });
 });
 
-// Setting a timer with payload [{"__proto__":[]}] currently delivers [{}].
-test.skip("timers.set preserves a literal __proto__ payload key in the delivered event", async () => {
+test("timers.set preserves a literal __proto__ payload key in the delivered event", async () => {
   const f = await fixture(), app = await f.app("literal-payload-clock");
   const payload = [{ ["__proto__"]: [] }];
   await callSync(f.ports, app.origin, "timers.set", { ...every(), payload });
@@ -259,11 +258,23 @@ test("an in-flight delivery cannot re-arm its timer after upgrade and rollback",
   expect(f.received).toHaveLength(1);
 });
 
-test("listing clears stale schedules left by an earlier kernel", async () => {
+test("[KERNEL-156] listing hides stale schedules without rewriting the owner or deleting timers", async () => {
   const f = await fixture(), app = await f.app("stale-clock");
   await callSync(f.ports, app.origin, "timers.set", { id: "check", schedule: { kind: "every", milliseconds: 60_000 } }, { key: "set" });
   await f.db.timer.updateMany({ where: { moduleId: app.row.id }, data: { status: "stale", nextAt: null } });
+  await f.db.$executeRawUnsafe("CREATE TRIGGER forbid_list_write BEFORE UPDATE ON Workspace BEGIN SELECT RAISE(ABORT, 'read wrote workspace'); END");
   expect((await callSync(f.ports, app.origin, "timers.list", {})).output).toEqual({ items: [], nextCursor: null });
+  expect(await f.db.timer.count({ where: { moduleId: app.row.id, status: "stale" } })).toBe(1);
+});
+
+test("[KERNEL-156] past timer IDs do not exhaust future schedules", async () => {
+  const f = await fixture(), app = await f.app("many-timers");
+  const schedule = { kind: "every", milliseconds: 60_000 };
+  await f.db.timer.createMany({ data: Array.from({ length: 100 }, (_, i) => ({
+    id: `old-${i}`, timerId: `old-${i}`, workspaceId: app.row.workspaceId, moduleId: app.row.id,
+    rule: { hash: app.origin.caller.hash, revision: `r${i}`, schedule }, status: "done", payload: {},
+  })) });
+  expect((await callSync(f.ports, app.origin, "timers.set", { id: "new", schedule })).output).toMatchObject({ id: "new", status: "active" });
 });
 
 
@@ -636,7 +647,7 @@ test.each(["mismatched success", "ambiguous success", "unproven earlier attempt"
 });
 
 // dispatchTimer recomputes nextAt from the regressed clock and repeats the already dispatched eventId.
-test.skip("a clock step backward during dispatch never reuses an already delivered occurrence", async () => {
+test("a clock step backward during dispatch never reuses an already delivered occurrence", async () => {
   const f = await fixture(), app = await f.app("clock-regression");
   await callSync(f.ports, app.origin, "timers.set", every());
   const start = f.ports.sandbox!.startModule!;

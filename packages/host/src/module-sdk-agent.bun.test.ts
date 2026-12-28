@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startModule } from "../../app-sdk/testing";
 
-const targets = ["agent.skill-set", "agent.skill-read", "agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover"];
+const targets = ["agent.skill-set", "agent.register", "agent.providers", "agent.run", "agent.read", "agent.write", "agent.stop", "agent.native", "agent.recover"];
 const cleanups: (() => void | Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 async function fixture(source: string) {
@@ -26,14 +26,22 @@ async function launch(root: string, stubs: NonNullable<Parameters<typeof startMo
 }
 test('[KERNEL-252] SDK registers packaged skills alongside existing registrations', async () => {
   const { root } = await fixture('import { on } from "chrona"; on("register", () => ({ result: "existing" }));');
-  const skill = { name: 'demo', description: 'Example', entry: 'SKILL.md' };
+  const skill = { name: 'demo', description: 'Example', entry: 'demo/SKILL.md' };
   await writeFile(join(root, 'module.json'), JSON.stringify({ skills: [skill], uses: ['agent.skill-set'] }));
-  await writeFile(join(root, skill.entry), 'Guide text');
+  await mkdir(join(root, 'demo'));
+  const content = '---\nname: demo\ndescription: Example\n---\nGuide text';
+  await writeFile(join(root, skill.entry), content);
   const calls: unknown[] = [];
   const module = await launch(root, { 'agent.skill-set': args => { calls.push(args); return { count: 1 }; } });
   const now = new Date().toISOString();
   expect(await module.send({ trigger: { kind: 'register', id: 'register', firedAt: now }, now, params: {} })).toMatchObject({ result: { result: 'existing' } });
-  expect(calls).toEqual([{ skills: [{ name: 'demo', description: 'Example', content: 'Guide text' }] }]);
+  expect(calls).toEqual([{ skills: [{ name: 'demo', description: 'Example', content }] }]);
+  for (const invalid of ['Guide text', content.replace('name: demo', 'name: other'), content.replace('Example', 'Other')]) {
+    await writeFile(join(root, skill.entry), invalid);
+    expect(await module.send({ trigger: { kind: 'register', id: 'register', firedAt: now }, now, params: {} })).toHaveProperty('error');
+  }
+  expect(calls).toHaveLength(1);
+  await writeFile(join(root, skill.entry), content);
   const unstubbed = await launch(root);
   expect(await unstubbed.send({ trigger: { kind: 'register', id: 'register', firedAt: now }, now, params: {} })).toMatchObject({ result: { result: 'existing' } });
 });

@@ -28,24 +28,33 @@ export function modulePrincipal(principal: AgentPrincipal): ModulePrincipal {
   if (principal.caller.kind !== "module") throw new CallError("forbidden", "Agent context requires a module caller");
   return principal as ModulePrincipal;
 }
-export async function ownedContext(tx: Prisma.TransactionClient, principal: ModulePrincipal, contextId: string) {
-  const context = await tx.agentContext.findFirst({ where: { id: contextId, workspaceId: principal.workspaceId, ownerId: principal.ownerId,
-    moduleId: principal.caller.moduleId, hash: principal.caller.hash } });
-  if (!context) throw new CallError("not_found", "Agent context not found");
-  return context;
-}
+// Stable context ownership permits lookup and revocation, not control of an admitted Run.
 export async function continuationContext(tx: Prisma.TransactionClient, principal: ModulePrincipal, contextId: string) {
   const context = await tx.agentContext.findFirst({ where: { id: contextId, workspaceId: principal.workspaceId,
     ownerId: principal.ownerId, moduleId: principal.caller.moduleId } });
   if (!context) throw new CallError("not_found", "Agent context not found");
   return context;
 }
+export async function applicationRun(tx: Prisma.TransactionClient, principal: ModulePrincipal, runId: string) {
+  const { workspaceId, ownerId, caller: { moduleId } } = principal;
+  const row = await tx.run.findFirst({ where: { id: runId, workspaceId,
+    session: { ownerId, moduleId, workspaceId }, agentAdmission: { moduleId } },
+    include: { agentAdmission: { select: { hash: true } } } });
+  if (!row?.sessionId || !row.agentAdmission) throw new CallError("not_found", "Agent run not found");
+  return { ...row, admissionHash: row.agentAdmission.hash };
+}
+export function confirmedHistory(run: { status: string; stopStatus: string; endedAt: Date | null }) {
+  return run.stopStatus === "confirmed" && run.endedAt !== null && run.status !== "queued" && run.status !== "running";
+}
+export async function readableRun(tx: Prisma.TransactionClient, principal: ModulePrincipal, runId: string) {
+  const run = await applicationRun(tx, principal, runId);
+  if (run.admissionHash !== principal.caller.hash && !confirmedHistory(run)) throw new CallError("not_found", "Agent run not found");
+  return run;
+}
 export async function ownedRun(tx: Prisma.TransactionClient, principal: ModulePrincipal, runId: string) {
-  const row = await tx.run.findFirst({ where: { id: runId, workspaceId: principal.workspaceId,
-    session: { ownerId: principal.ownerId, moduleId: principal.caller.moduleId, workspaceId: principal.workspaceId },
-    agentAdmission: { moduleId: principal.caller.moduleId, hash: principal.caller.hash } } });
-  if (!row?.sessionId) throw new CallError("not_found", "Agent run not found");
-  return row;
+  const run = await applicationRun(tx, principal, runId);
+  if (run.admissionHash !== principal.caller.hash) throw new CallError("not_found", "Agent run not found");
+  return run;
 }
 export async function assertRunReceiptOwner(tx: Prisma.TransactionClient, principal: ModulePrincipal, output: Prisma.JsonValue) {
   if (!output || typeof output !== "object" || !("runId" in output) || typeof output.runId !== "string") {
