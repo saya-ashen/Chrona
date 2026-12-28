@@ -133,7 +133,6 @@ function waitsFor(from: WaitNode, target: WaitNode, seen = new Set<WaitNode>()):
   seen.add(from);
   return [...from.waits].some(next => waitsFor(next, target, seen));
 }
-export function deliveryWaitsFor(from: Delivery, target: Delivery) { return waitsFor(from, target); }
 export function linkRetirementWait(parent: WaitNode | undefined, retiring: WaitNode[]) {
   if (!parent) return () => {};
   if (retiring.some(delivery => waitsFor(delivery, parent))) {

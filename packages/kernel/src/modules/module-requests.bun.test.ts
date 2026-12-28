@@ -16,7 +16,8 @@ import { moduleSupervisor } from "./module-supervisor";
 import { createApprovals, expireModuleRequests } from "../approvals";
 import { moduleContext } from "./module-context";
 import { activateIn } from "./module-generation";
-import { requestRemove, removeApproved } from "./module-remove";
+import { createRemovalApproval } from "../__testing__/module-transition.fixture";
+import { removeApproved } from "./module-remove";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -198,7 +199,7 @@ test('removing an application settles its pending decision before deleting the a
   await f.settle();
   const [card] = await f.api.approvals.list('open');
   const context = moduleContext(f.ports, f.w);
-  const { approvalId } = await requestRemove(context, app.module.id, 'remove requester');
+  const { id: approvalId } = await createRemovalApproval(context, app.module.id, 'remove requester');
   const { payload } = await createApprovals({ db: f.db, workspaceId: f.w, now: f.ports.now }).resolve(approvalId, { decision: 'approve' });
   await removeApproved(context, { workspaceId: f.w, approvalId, payload: payload! });
   expect(await f.api.approvals.list('open')).toEqual([]);

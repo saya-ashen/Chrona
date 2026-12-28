@@ -25,7 +25,7 @@ import { fenceAgentModule } from "./module-drain";
 import { activateIn } from "../modules/module-generation";
 import { ensureVersionMaterial } from "../modules/module-source";
 import { finishRunFromProviderStatus } from "./agent-provider-finalization";
-import { requestRemove } from "../modules/module-remove";
+import { createRemovalApproval } from "../__testing__/module-transition.fixture";
 import { moduleContext } from "../modules/module-context";
 import { redactSensitiveValue } from "@chrona/logging/redaction";
 
@@ -1034,7 +1034,7 @@ test.each(["stop", "caller-drain", "provider-drain"] as const)("unstarted comple
   if (action === "stop") await f.invoke("stop", { runId: admitted.runId }, "stop-unstarted");
   else await fenceAgentModule(f.ports, f.workspaceId, action === "caller-drain" ? f.caller.moduleId : f.backendCaller.moduleId);
   expect(await f.invoke("read", { runId: admitted.runId })).toMatchObject({ run: { status: "cancelled", active: false } });
-  expect(await requestRemove(moduleContext(f.ports, f.workspaceId), f.caller.moduleId, "remove drained caller")).toMatchObject({ status: "pending_approval" });
+  expect(await createRemovalApproval(moduleContext(f.ports, f.workspaceId), f.caller.moduleId, "remove drained caller")).toMatchObject({ status: "open" });
   expect(f.requests.filter(request => ["start", "complete", "abort"].includes(request.name))).toEqual([]);
 });
 

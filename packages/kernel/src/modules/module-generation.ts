@@ -35,13 +35,6 @@ export async function activateIn(context: ModuleContext, tx: Prisma.TransactionC
     details: { hash, previousHash: activation.previousHash, activationId: activation.activationId } });
   return activation;
 }
-export async function reinstallIn(context: ModuleContext, tx: Prisma.TransactionClient, moduleId: string, hash: string) {
-  const module = await assertExternalModule(tx, context.workspaceId, moduleId, "install");
-  if (module.activeHash || module.dataSchema === null) throw new ActivationConflict("Expected a previously removed application");
-  const target = await buildManagedChange(context, tx, module.name, { hash });
-  await activateGenerationIn(context, tx, target.id, { managed: "user" });
-  return { moduleId, status: "active" as const };
-}
 
 type Manifest = ReturnType<typeof moduleManifestSchema.parse>;
 async function assertResourceContinuity(tx: Prisma.TransactionClient, moduleId: string, hash: string | null, manifest: Manifest) {

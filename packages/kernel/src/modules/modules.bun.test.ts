@@ -11,9 +11,9 @@ import { createModules } from "./modules";
 import { buildPending } from "./module-build";
 import { reviewManifest } from "./module-build-review";
 import { readStoredVersionMaterial, moduleSourceFiles, snapshotModuleMaterial, moduleMaterialDigest } from "./module-artifacts";
-import { snapshotModule } from "./module-files";
-import { requestStatus } from "./module-status";
-import { requestRemove } from "./module-remove";
+import { snapshotModule } from "../__testing__/module-snapshot.fixture";
+import { setTestStatus } from "../__testing__/module-transition.fixture";
+import { createRemovalApproval } from "../__testing__/module-transition.fixture";
 import { moduleContext, publicBuildReport, type BuildReport } from "./module-context";
 import { moduleEvolutionOutcomes } from "./module-evolution";
 import { createTick } from "../runtime/tick";
@@ -1139,27 +1139,26 @@ test("Chrona pauses and resumes an app while preserving its timer state", async 
   await f.approve(result.approvalId!);
   const moduleId = result.moduleId!;
   const legacy = await f.db.timer.create({ data: { workspaceId: f.workspace.id, moduleId, rule: { kind: "every", minutes: 5 }, timerId: "inert legacy fixture", nextAt: f.ports.now() } });
-  const request = await requestStatus(moduleContext(f.ports, f.workspace.id), moduleId, "paused", "连续三天抓取失败");
+  const request = await setTestStatus(moduleContext(f.ports, f.workspace.id), moduleId, "paused", "连续三天抓取失败");
   expect(request).toMatchObject({ status: "paused" });
   expect(await f.db.approval.count({ where: { status: "open" } })).toBe(0);
   expect((await f.db.module.findUniqueOrThrow({ where: { id: moduleId } })).status).toBe("paused");
   expect(await f.db.timer.findUniqueOrThrow({ where: { id: legacy.id } })).toMatchObject({ status: "active", nextAt: f.ports.now() });
 
-  await requestStatus(moduleContext(f.ports, f.workspace.id), moduleId, "active", "resume");
+  await setTestStatus(moduleContext(f.ports, f.workspace.id), moduleId, "active", "resume");
   expect((await f.db.module.findUniqueOrThrow({ where: { id: moduleId } })).status).toBe("active");
   expect(await f.db.timer.findUniqueOrThrow({ where: { id: legacy.id } })).toMatchObject({ status: "active", nextAt: f.ports.now() });
   expect((await f.db.audit.findMany({ where: { subjectId: moduleId, kind: { in: ["module_disabled", "module_enabled"] } }, orderBy: { createdAt: "asc" } })).map(row => row.kind)).toEqual(["module_disabled", "module_enabled"]);
 });
 
-test("removing an app asks once from any entry and backs up data and code", async () => {
+test("resolving a removal approval backs up data and code", async () => {
   const f = await fixture(), result = await f.propose();
   await f.approve(result.approvalId!);
   const moduleId = result.moduleId!, data = join(f.dataDir, "platform", "data", moduleId);
   await mkdir(data, { recursive: true });
   await writeFile(join(data, "prices.json"), "[1]");
-  const request = await requestRemove(moduleContext(f.ports, f.workspace.id), moduleId, "三个月没用过");
-  const approvalId = "approvalId" in request ? request.approvalId : undefined;
-  if (!approvalId) throw new Error("expected an approval");
+  const request = await createRemovalApproval(moduleContext(f.ports, f.workspace.id), moduleId, "三个月没用过");
+  const approvalId = request.id;
   expect(await f.db.approval.findUniqueOrThrow({ where: { id: approvalId } })).toMatchObject({ action: "delete_data", moduleId: null });
   await f.service.approvals.resolve(approvalId, { decision: "approve", scope: "once" }, "qq");
   expect(await f.db.module.findUnique({ where: { id: moduleId } })).toBeNull();

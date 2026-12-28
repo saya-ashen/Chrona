@@ -1,5 +1,5 @@
 import { installTestModuleVersion } from "./__testing__/module-release-test-fixture";
-import { requestRemove } from "./modules/module-remove";
+import { createRemovalApproval } from "./__testing__/module-transition.fixture";
 import { moduleContext } from "./modules/module-context";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -144,19 +144,19 @@ test("concurrent enqueues with one key deliver only the original timer request",
 
 test("an approval for the prior version cannot remove the current application", async () => {
   const f = await fixture(), app = await f.app("updated");
-  const receipt = await requestRemove(moduleContext(f.ports, f.workspace.id), app.row.id, "remove original version");
+  const receipt = await createRemovalApproval(moduleContext(f.ports, f.workspace.id), app.row.id, "remove original version");
   const nextHash = await installTestModuleVersion(f.ports, app.row, app.manifest, "next version");
   expect(nextHash).not.toBe(app.row.activeHash);
-  await expect(callSync(f.ports, f.owner, "approvals.resolve", { approval: receipt.approvalId, decision: "approve" })).rejects.toMatchObject({ code: "conflict" });
+  await expect(callSync(f.ports, f.owner, "approvals.resolve", { approval: receipt.id, decision: "approve" })).rejects.toMatchObject({ code: "conflict" });
   expect((await callSync(f.ports, f.owner, "modules.describe", { moduleId: app.row.id })).output).toMatchObject({ activeHash: nextHash, status: "active" });
-  const denied = await callSync(f.ports, f.owner, "approvals.resolve", { approval: receipt.approvalId, decision: "deny" });
-  expect(denied.output).toMatchObject({ id: receipt.approvalId, status: "denied" });
+  const denied = await callSync(f.ports, f.owner, "approvals.resolve", { approval: receipt.id, decision: "deny" });
+  expect(denied.output).toMatchObject({ id: receipt.id, status: "denied" });
   expect(await f.db.audit.count({ where: { workspaceId: f.workspace.id, kind: "module_removed", subjectId: app.row.id } })).toBe(0);
 });
 
 test("[KERNEL-093] repeating a committed removal approval during backup copies data only once", async () => {
   const f = await fixture(), { row } = await f.app("repeated-approval"), moduleId = row.id;
-  const { approvalId } = await requestRemove(moduleContext(f.ports, f.workspace.id), moduleId, "unused");
+  const { id: approvalId } = await createRemovalApproval(moduleContext(f.ports, f.workspace.id), moduleId, "unused");
   const approve = () => callSync(f.ports, f.owner, "approvals.resolve", { approval: approvalId, decision: "approve" });
   const source = join(f.ports.dataDir, "platform", "data", moduleId);
   await filesystem.mkdir(source, { recursive: true });

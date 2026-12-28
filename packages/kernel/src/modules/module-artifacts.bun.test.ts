@@ -9,9 +9,10 @@ import { MODULE_MATERIAL_FILE, MODULE_SOURCE_MAX_BYTES, MODULE_SOURCE_MAX_FILES,
 // Engine imports must never inherit a developer/live database URL.
 const databaseRoot = mkdtempSync(join(tmpdir(), "chrona-material-test-db-"));
 process.env.DATABASE_URL = `file:${join(databaseRoot, "test.db")}`;
-const [{ snapshotModuleMaterial, moduleMaterialDigest, moduleSourceFiles, storeModuleArtifacts, storeVersionMaterial, readStoredVersionMaterial }, { snapshotModule, ModuleDirectory, checkoutModule }, { testDb }, { moduleContext }, { buildPending }, { ensureVersionMaterial }, { testModuleProcess }] = await Promise.all([
+const [{ snapshotModuleMaterial, moduleMaterialDigest, moduleSourceFiles, storeModuleArtifacts, storeVersionMaterial, readStoredVersionMaterial }, { ModuleDirectory, checkoutModule }, { testDb }, { moduleContext }, { buildPending }, { ensureVersionMaterial }, { testModuleProcess }] = await Promise.all([
   import("./module-artifacts"), import("./module-files"), import("../__testing__/test-db"), import("./module-context"), import("./module-build"), import("./module-source"), import("../__testing__/module-test-process"),
 ]);
+const { snapshotModule } = await import("../__testing__/module-snapshot.fixture");
 const roots: string[] = [];
 const closes: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const close of closes.splice(0)) await close(); for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });

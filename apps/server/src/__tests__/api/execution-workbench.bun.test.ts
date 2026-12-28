@@ -10,8 +10,8 @@ import { testDb } from "@chrona/kernel/test-support";
 import { registerTestProvider, testProviderPorts } from "../../../../../packages/kernel/src/__testing__/test-provider";
 import { moduleContext } from "../../../../../packages/kernel/src/modules/module-context";
 import { activateIn } from "../../../../../packages/kernel/src/modules/module-generation";
-import { requestRemove } from "../../../../../packages/kernel/src/modules/module-remove";
-import { requestStatus } from "../../../../../packages/kernel/src/modules/module-status";
+import { createRemovalApproval } from "../../../../../packages/kernel/src/__testing__/module-transition.fixture";
+import { setTestStatus } from "../../../../../packages/kernel/src/__testing__/module-transition.fixture";
 import { createServerApp } from "../../app";
 import { readEnv, resetEnvCacheForTests } from "../../config/env";
 import { createStewardRuntime } from "../../steward-runtime";
@@ -124,13 +124,13 @@ function caller() { return { kind: "module" as const, module: "execution-test", 
 function direct(who: Parameters<typeof callSync>[1]["caller"], tool: string, args: Record<string, unknown>, key?: string) { return callSync(runtime.ports, { workspaceId, caller: who, chain: [], path: [] }, tool, args, { key }); }
 async function lifecycleRefused() {
   const context = moduleContext(runtime.ports, workspaceId);
-  await expect(requestStatus(context, entry.id, "paused", "fixture pause")).rejects.toMatchObject({ code: "conflict" });
+  await expect(setTestStatus(context, entry.id, "paused", "fixture pause")).rejects.toMatchObject({ code: "conflict" });
   const manifest = moduleManifestSchema.parse((await db.moduleVersion.findFirstOrThrow({ where: { moduleId: entry.id, hash: entry.hash } })).manifest);
   const hash = await storeTestModuleMaterial(context.platform, manifest, "replacement");
   await db.moduleVersion.create({ data: { moduleId: entry.id, hash, manifest, status: "approved", source: "user", intent: {}, report: {} } });
   await expect(db.$transaction(tx => activateIn(context, tx, { moduleId: entry.id, hash, reason: "activate" })))
     .rejects.toMatchObject({ code: "conflict", message: expect.stringContaining("Agent") });
-  await expect(requestRemove(context, entry.id, "fixture removal")).rejects.toMatchObject({ code: "conflict" });
+  await expect(createRemovalApproval(context, entry.id, "fixture removal")).rejects.toMatchObject({ code: "conflict" });
 }
 
 test("HTTP Agent Runs retain auth, actual SDK caller identity, private fences, queue replay, questions and completion", async () => {
@@ -228,7 +228,7 @@ test("HTTP stop acknowledgement retains the live Run and blocks lifecycle change
   expect(await db.run.findUniqueOrThrow({ where: { id: view.runId } })).toMatchObject({ status: "failed", stopStatus: "unknown" });
   run.finish({ outcome: "failed", sessionId: null, error: "Process exited after cancellation" });
   expect(await until(() => db.run.findUniqueOrThrow({ where: { id: view.runId } }), row => row.stopStatus === "confirmed", "actual exit")).toMatchObject({ status: "cancelled" });
-  await requestStatus(moduleContext(runtime.ports, workspaceId), entry.id, "paused", "Stop checked");
+  await setTestStatus(moduleContext(runtime.ports, workspaceId), entry.id, "paused", "Stop checked");
   await expect(direct(caller(), "agent.read", target(view))).rejects.toMatchObject({ code: "forbidden" });
   expect(fake.started).toHaveLength(1); expect(errors).toEqual([]);
 }, 30_000);

@@ -4,9 +4,7 @@ import { assertCanDisable } from "./module-compatibility";
 import { runtimeMembers } from "./generation-runtime";
 import { ensureVersionMaterial } from "./module-source";
 import { randomUUID } from "node:crypto";
-import { fenceAgentModule } from "../agent/module-drain";
 import { Prisma } from "@chrona/db";
-import { audit } from "../audit";
 import { StewardError } from "../errors";
 import { requireModule, type ModuleContext } from "./module-context";
 import { assertExecutionModuleIdle } from "../execution/execution-module-guard";
@@ -83,18 +81,4 @@ async function resumeIn(context: ModuleContext, tx: Prisma.TransactionClient, mo
     activationId: randomUUID() } : {}), executionFenceAt: null } });
   await recordStatus(context, tx, moduleId, "module_enabled", { source });
   return result;
-}
-
-/** Chrona pauses or resumes directly, recording its reason in the audit. */
-export async function requestStatus(context: ModuleContext, moduleId: string, status: ModuleStatus, reason: string) {
-  const module = await requireModule(context, context.db, moduleId);
-  if (status === "active") assertModuleOperation(module, "enable");
-  if (!module.activeHash) throw new StewardError("conflict", "Module has no active version");
-  if (status === "active" && module.status !== "paused" && module.status !== "active") throw new StewardError("conflict", "Module is not paused");
-  if (status === "paused") await fenceAgentModule(context.ports, context.workspaceId, moduleId);
-  return context.db.$transaction(async tx => {
-    const result = await setStatusIn(context, tx, moduleId, status, { source: "chrona", reason });
-    await audit(tx, { workspaceId: context.workspaceId, actor: "chrona", kind: "module_status_changed", subjectId: moduleId, details: { status, reason } });
-    return result;
-  });
 }

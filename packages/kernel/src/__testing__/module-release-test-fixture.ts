@@ -1,6 +1,7 @@
 import { mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { checkoutModule, snapshotModule } from "../modules/module-files";
+import { checkoutModule } from "../modules/module-files";
+import { snapshotModule } from "./module-snapshot.fixture";
 import { moduleMaterialDigest, snapshotModuleMaterial, storeVersionMaterial } from "../modules/module-artifacts";
 import { existsSync } from "node:fs";
 import type { StewardPorts } from "../ports";

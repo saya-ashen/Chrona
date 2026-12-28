@@ -3,7 +3,8 @@ import { link, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MODULE_SOURCE_MAX_BYTES } from "../../../contracts/src/steward/module-material";
-import { checkoutModule, ModuleSnapshot, openModuleDirectory, snapshotModule } from "./module-files";
+import { checkoutModule, ModuleSnapshot, openModuleDirectory } from "./module-files";
+import { snapshotModule } from "../__testing__/module-snapshot.fixture";
 
 const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });

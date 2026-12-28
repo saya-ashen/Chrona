@@ -8,7 +8,7 @@ import { createStewardService } from "../runtime/service";
 import type { StewardPorts } from "../ports";
 import { testDb } from "../__testing__/test-db";
 import { testModuleSandbox } from "../__testing__/module-test-process";
-import { requestStatus } from "./module-status";
+import { setTestStatus } from "../__testing__/module-transition.fixture";
 import { moduleContext } from "./module-context";
 import { moduleSupervisor } from "./module-supervisor";
 import { callsSettled, callSync } from "./module-calls";
@@ -99,7 +99,7 @@ test("resuming a paused module restores routed execution without recreating cale
   f.setResult({ status: "failed", exitCode: 1, output: "", error: "boom" });
   for (let i = 0; i < 3; i++) await expect(f.fire()).rejects.toThrow();
   expect((await f.db.module.findUniqueOrThrow({ where: { id: f.moduleId } })).status).toBe("paused");
-  await requestStatus(moduleContext(f.ports, f.workspace.id), f.moduleId, "active", "resume");
+  await setTestStatus(moduleContext(f.ports, f.workspace.id), f.moduleId, "active", "resume");
   f.setResult({ status: "succeeded", exitCode: 0, output: '{"result":{"restored":true}}', error: null });
   expect(await f.fire()).toEqual({ result: { restored: true } });
   expect(await f.db.timer.count()).toBe(0);

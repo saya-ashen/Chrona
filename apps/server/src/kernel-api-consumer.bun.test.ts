@@ -90,9 +90,9 @@ test("independent consumer crosses HTTP and real SDK, then resumes persisted rec
     const target = "modules.remove", key = "remove-fixture";
     const submission = { target, args: { moduleId, deleteData: true, reason: "remove test application" }, options: { key } };
     expect(await request("owner", submission)).toEqual({ error: { code: "not_found" } });
-    const { requestRemove } = await import("../../../packages/kernel/src/modules/module-remove");
+    const { createRemovalApproval } = await import("../../../packages/kernel/src/__testing__/module-transition.fixture");
     const { moduleContext } = await import("../../../packages/kernel/src/modules/module-context");
-    const { approvalId } = await requestRemove(moduleContext(runtime!.ports, workspaceId), moduleId, submission.args.reason);
+    const { id: approvalId } = await createRemovalApproval(moduleContext(runtime!.ports, workspaceId), moduleId, submission.args.reason);
     await restart();
     const ownerCall = (target: string, args: Record<string, unknown>) => request("owner", { target, args });
     const removedRoot = join(dataDir, "platform", "removed");

@@ -8,7 +8,7 @@ import { moduleContext } from "./module-context";
 import { startMigration } from "./module-generation";
 import { migrateData, recoverMigrations } from "./module-migration";
 import { activateApprovedIn } from "./module-activation";
-import { requestStatus } from "./module-status";
+import { setTestStatus } from "../__testing__/module-transition.fixture";
 import { migrationCrashExit, migrationFixture, type MigrationCrashStage } from "./module-migration-crash.fixture";
 import type { StewardPorts } from "../ports";
 
@@ -76,7 +76,7 @@ test.each([false, true])("paused app migration preserves state and data (failure
   expect(await readFile(join(data, "value.txt"), "utf8")).toBe(failure ? "original" : "migrated");
   expect(await db.moduleVersion.findUniqueOrThrow({ where: { id: version.id } })).toMatchObject({ status: failure ? "rejected" : "approved" });
   expect(await db.timer.findMany({ where: { moduleId: module.id } })).toMatchObject([{ id: timer.id, status: "cancelled", nextAt: null }]);
-  await requestStatus(context, module.id, "active", "explicit enable");
+  await setTestStatus(context, module.id, "active", "explicit enable");
   expect(await db.module.findUniqueOrThrow({ where: { id: module.id } })).toMatchObject({ status: "active", activeHash: failure ? module.activeHash : version.hash, dataSchema: failure ? 1 : 2 });
   expect(await db.timer.findMany({ where: { moduleId: module.id } })).toMatchObject([{ id: timer.id, status: "cancelled", nextAt: null }]);
 });
@@ -233,7 +233,7 @@ test.each(rollbackCrashes)("reopens and recovers a snapshot rollback interrupted
   if (committed) {
     await expect(stat(join(f.live, "migration-effects"))).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readFile(join(f.live, "after-commit"), "utf8")).toBe("still current");
-    await requestStatus(moduleContext(f.ports, f.workspaceId), f.moduleId, "paused", "maintenance");
+    await setTestStatus(moduleContext(f.ports, f.workspaceId), f.moduleId, "paused", "maintenance");
   }
   expect(await f.ports.db.approval.count({ where: { id: submitted.approvalId, status: "approved" } })).toBe(1);
   expect(await f.processRuns()).toBe("index.ts\n");

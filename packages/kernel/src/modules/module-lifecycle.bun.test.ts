@@ -6,7 +6,7 @@ import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { callSync, type Caller } from "./module-calls";
 import { registerSystemModules } from "../system/system-modules";
 import { moduleSupervisor } from "./module-supervisor";
-import { requestRemove } from "./module-remove";
+import { createRemovalApproval } from "../__testing__/module-transition.fixture";
 import { testModuleProcess } from "../__testing__/module-test-process";
 import { testDb } from "../__testing__/test-db";
 import { installTestModuleVersion, seedTestModuleRelease, selectTestVersion } from "../__testing__/module-release-test-fixture";
@@ -69,17 +69,17 @@ test("ordinary modules and Provider cannot acquire owner lifecycle access", asyn
   expect(await f.db.module.findUniqueOrThrow({ where: { id: f.target.id } })).toMatchObject({ status: "active" });
 });
 
-test("web removal approval backs up data, removes the app and schedules, and cleans its registered page", async () => {
+test("resolving a seeded deletion approval backs up data and removes the app, timers and registered page", async () => {
   const f = await fixture(), data = join(f.dataDir, "platform", "data", f.target.id);
   await mkdir(data, { recursive: true }); await writeFile(join(data, "mail.json"), "[1]");
   const timer = await f.db.timer.create({ data: { workspaceId: f.workspace.id, moduleId: f.target.id, timerId: "retained mail timer", rule: { kind: "every", minutes: 60 }, status: "active", nextAt: f.ports.now() } });
-  const result = await requestRemove(moduleContext(f.ports, f.workspace.id), f.target.id, "用户在网页申请删除应用");
-  expect(result.status).toBe("pending_approval");
+  const result = await createRemovalApproval(moduleContext(f.ports, f.workspace.id), f.target.id, "确认删除应用及其数据");
+  expect(result.status).toBe("open");
   expect(await f.db.module.findUnique({ where: { id: f.target.id } })).not.toBeNull();
   expect(await f.db.timer.findUniqueOrThrow({ where: { id: timer.id } })).toMatchObject({ status: "active" });
   expect(await readFile(join(data, "mail.json"), "utf8")).toBe("[1]");
-  expect(await f.db.approval.findUniqueOrThrow({ where: { id: result.approvalId } })).toMatchObject({ action: "delete_data", status: "open" });
-  await f.call("approvals.resolve", { approval: result.approvalId, decision: "approve" });
+  expect(await f.db.approval.findUniqueOrThrow({ where: { id: result.id } })).toMatchObject({ action: "delete_data", status: "open" });
+  await f.call("approvals.resolve", { approval: result.id, decision: "approve" });
   expect(await f.db.module.findUnique({ where: { id: f.target.id } })).toBeNull();
   expect(await f.db.timer.findUnique({ where: { id: timer.id } })).toBeNull();
   expect(await stat(data).catch(() => null)).toBeNull();
@@ -88,18 +88,18 @@ test("web removal approval backs up data, removes the app and schedules, and cle
   const audit = await f.db.audit.findFirstOrThrow({ where: { kind: "module_removed", subjectId: f.target.id } });
   expect(await readFile(join((audit.details as { backup: string }).backup, "data", "mail.json"), "utf8")).toBe("[1]");
   const pi = await f.app("pi", [], true);
-  const removePi = await requestRemove(moduleContext(f.ports, f.workspace.id), pi.id, "remove ordinary Provider application");
-  expect(removePi.status).toBe("pending_approval");
+  const removePi = await createRemovalApproval(moduleContext(f.ports, f.workspace.id), pi.id, "remove ordinary Provider application");
+  expect(removePi.status).toBe("open");
   expect(await f.db.module.findUniqueOrThrow({ where: { id: pi.id } })).toMatchObject({ activeHash: pi.activeHash });
   expect(await f.db.moduleVersion.findUniqueOrThrow({ where: { moduleId_hash: { moduleId: pi.id, hash: pi.activeHash! } } })).toMatchObject({ source: "user", status: "approved", report: { tests: [] } });
-  await f.call("approvals.resolve", { approval: removePi.approvalId, decision: "approve" });
+  await f.call("approvals.resolve", { approval: removePi.id, decision: "approve" });
   expect(await f.db.module.findUnique({ where: { id: pi.id } })).toBeNull();
   expect(await f.db.moduleVersion.count({ where: { moduleId: pi.id } })).toBe(0);
   expect(await f.db.audit.findFirstOrThrow({ where: { kind: "module_removed", subjectId: pi.id } })).toMatchObject({ details: { hash: pi.activeHash } });
   const owner: Caller = { kind: "owner", via: "test" };
-  const removeWeb = await requestRemove(moduleContext(f.ports, f.workspace.id), f.entry.id, "remove ordinary application");
-  expect(removeWeb.status).toBe("pending_approval");
+  const removeWeb = await createRemovalApproval(moduleContext(f.ports, f.workspace.id), f.entry.id, "remove ordinary application");
+  expect(removeWeb.status).toBe("open");
   expect(await f.db.module.findUniqueOrThrow({ where: { id: f.entry.id } })).toMatchObject({ activeHash: f.entry.activeHash });
-  await f.call("approvals.resolve", { approval: removeWeb.approvalId, decision: "approve" }, owner);
+  await f.call("approvals.resolve", { approval: removeWeb.id, decision: "approve" }, owner);
   expect(await f.db.module.findUnique({ where: { id: f.entry.id } })).toBeNull();
 });

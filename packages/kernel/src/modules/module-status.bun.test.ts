@@ -5,7 +5,7 @@ import { testDb } from "../__testing__/test-db";
 import { notices } from "../__testing__/test-notices";
 import { moduleContext } from "./module-context";
 import { pauseFailedModule } from "./module-effects";
-import { requestStatus, setStatusIn } from "./module-status";
+import { setStatusIn } from "./module-status";
 import { recordModuleFailure } from "./module-diagnostics";
 import { recordModuleActivation } from "./module-evolution";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
@@ -68,7 +68,7 @@ test("three failures pause the module, preserving timers and incident evidence",
 
 test.each(["owner", "cli", "chrona"])("%s pause/resume is idempotent and preserves timer state", async source => {
   const f = await fixture(), timer = await f.schedule();
-  const pause = () => source === "chrona" ? requestStatus(f.context, f.module.id, "paused", "maintenance") : f.status("paused", source, "maintenance");
+  const pause = () => f.status("paused", source, "maintenance");
   await pause(); await pause();
   expect(await f.db.audit.count({ where: { kind: "module_disabled" } })).toBe(1);
   expect((await f.audit("module_disabled")).details).toEqual({ source, reason: "maintenance" });

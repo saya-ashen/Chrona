@@ -9,7 +9,7 @@ import { parseInput, StewardError } from "./errors";
 import { toApproval } from "./store";
 import { assertDynamicModuleActivation } from "./modules/module-context";
 import { assertExternalModule } from "./modules/module-identity";
-import { moduleRemovePayloadSchema } from "./modules/module-remove-payload";
+import { assertRemovable, moduleRemovePayloadSchema } from "./modules/module-remove-payload";
 import { drainCalls } from "./modules/module-calls";
 const inputSchema = approvalSchema.pick({ action: true, title: true, detail: true, preview: true }).extend({
   moduleId: z.string().min(1).optional(), payload: z.json() }).strict();
@@ -17,7 +17,7 @@ const inputSchema = approvalSchema.pick({ action: true, title: true, detail: tru
 async function approve(tx: Prisma.TransactionClient, workspaceId: string, row: Parameters<typeof toApproval>[0]) {
   if (row.action === "activate_module") await assertDynamicModuleActivation(tx, workspaceId, row.moduleId);
   const removal = moduleRemovePayloadSchema.safeParse(row.payload);
-  if (row.action === 'delete_data' && removal.success && !await tx.module.findFirst({ where: { id: removal.data.moduleId, workspaceId, activeHash: removal.data.hash } }))
+  if (row.action === 'delete_data' && removal.success && !await tx.module.findFirst({ where: { id: removal.data.moduleId, workspaceId, name: removal.data.name, activeHash: removal.data.hash } }))
     throw new StewardError('conflict', 'Application version changed; request removal again');
   if (isModuleRequest(row.payload) && !await tx.module.findFirst({ where: { id: row.moduleId ?? '', workspaceId, activeHash: row.payload.hash, status: 'active' } }))
     throw new StewardError('conflict', 'Requesting application version is no longer active');
@@ -158,7 +158,8 @@ export function createApprovals(context: RecordContext & { ports?: StewardPorts 
       if (input.action === "delete_data" && (input.payload as { kind?: unknown }).kind === "module_remove") {
         const removal = parseInput(moduleRemovePayloadSchema, input.payload);
         if (input.moduleId && input.moduleId !== removal.moduleId) throw new StewardError("invalid", "Removal approval must bind the same module");
-        await assertExternalModule(tx, workspaceId, removal.moduleId, "remove");
+        const module = await assertExternalModule(tx, workspaceId, removal.moduleId, "remove");
+        await assertRemovable(tx, module, removal);
       }
       const row = await tx.approval.create({ data: { ...input, payload: input.payload as Prisma.InputJsonValue, workspaceId, createdAt: now() } });
       await recordApprovalFact(tx, row);
